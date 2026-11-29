@@ -34,6 +34,7 @@ from vnp_sim.core.clock import SimClock
 from vnp_sim.core.engine import SimEngine
 from vnp_sim.core.events import EventBus, JsonlEventSink
 from vnp_sim.core.rng import RngRegistry
+from vnp_sim.lineage.db import LineageRecorder
 from vnp_sim.protocol import PROTOCOL_VERSION, Command
 from vnp_sim.world import deposits as deposits_mod
 from vnp_sim.world.state import WorldState
@@ -130,13 +131,19 @@ class SimSession:
         ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
         run_dir = self.runs_root / f"{ts}-seed{self.settings.EPISODE_SEED}"
         self._sink = JsonlEventSink(run_dir / "events.jsonl")
+        self._lineage = LineageRecorder(run_dir / "lineage.db")
         self.bus.subscribe(self._sink)
+        self.bus.subscribe(self._lineage)
 
     def _close_corpus(self) -> None:
         if self._sink is not None:
             self.bus.unsubscribe(self._sink)
             self._sink.close()
             self._sink = None
+        if getattr(self, "_lineage", None) is not None:
+            self.bus.unsubscribe(self._lineage)
+            self._lineage.close()
+            self._lineage = None
 
 
 def _snapshot_msg(session: SimSession) -> str:

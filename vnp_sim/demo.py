@@ -27,6 +27,7 @@ from vnp_sim.core.clock import RealtimePacer, SimClock
 from vnp_sim.core.engine import SimEngine
 from vnp_sim.core.events import EventBus, JsonlEventSink
 from vnp_sim.core.rng import RngRegistry
+from vnp_sim.lineage.db import LineageRecorder
 from vnp_sim.world.state import WorldState
 
 
@@ -74,8 +75,13 @@ def run_demo(
     engine = SimEngine(
         settings=settings, world=world, bus=bus, clock=clock, episode_id=episode_id
     )
-    with JsonlEventSink(events_path) as sink:
+    lineage_path = run_dir / "lineage.db"
+    with (
+        JsonlEventSink(events_path) as sink,
+        LineageRecorder(lineage_path) as lineage,
+    ):
         bus.subscribe(sink)
+        bus.subscribe(lineage)
         final_tick = engine.run(ticks)
 
     # spec 17.5: every run stores its full identification alongside the log.
@@ -92,6 +98,7 @@ def run_demo(
         "ticks": final_tick,
         "settings_fingerprint": settings.fingerprint(),
         "event_log": events_path.name,
+        "lineage_db": lineage_path.name,
     }
     manifest_path.write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
