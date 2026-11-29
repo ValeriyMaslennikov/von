@@ -1,0 +1,18 @@
+# Ruff configuration (PLAN.md section 6 conventions; invariant I-11: English code/docs).
+target-version = "py312"
+line-length = 100
+src = ["vnp_sim", "tests"]
+
+[lint]
+select = [
+    "E",   # pycodestyle errors
+    "F",   # pyflakes
+    "W",   # pycodestyle warnings
+    "I",   # isort
+    "UP",  # pyupgrade
+    "B",   # flake8-bugbear
+    "RUF", # ruff-specific
+]
+
+[lint.isort]
+known-first-party = ["vnp_sim"]

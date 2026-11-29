@@ -1,0 +1,32 @@
+[project]
+name = "vnp-sim"
+version = "0.0.1"
+description = "Von Neumann Probe Simulator: autonomous self-reproducing agents with physically verified production and irreversible death (implements docs/spec_ru.md v1.0)"
+readme = "README.md"
+requires-python = ">=3.12"
+# License intentionally unset: private during development; owner decision at the
+# first-publication gate (PLAN.md section 2 decision 6, RESEARCH.md section 8).
+dependencies = [
+    "numpy>=2.5,<3",
+    "pydantic>=2.14,<3",
+    "pydantic-settings>=2.16,<3",
+    "structlog>=26,<27",
+]
+
+[dependency-groups]
+dev = [
+    "hypothesis>=6.170,<7",
+    "pytest>=9.2,<10",
+    "ruff>=0.17,<1",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["vnp_sim"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
