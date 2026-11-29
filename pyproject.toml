@@ -1,16 +1,21 @@
 [project]
 name = "vnp-sim"
-version = "0.0.1"
+version = "0.0.2"
 description = "Von Neumann Probe Simulator: autonomous self-reproducing agents with physically verified production and irreversible death (implements docs/spec_ru.md v1.0)"
 readme = "README.md"
 requires-python = ">=3.12"
 # License intentionally unset: private during development; owner decision at the
 # first-publication gate (PLAN.md section 2 decision 6, RESEARCH.md section 8).
 dependencies = [
+    "networkx>=3.7,<4",
     "numpy>=2.5,<3",
     "pydantic>=2.14,<3",
     "pydantic-settings>=2.16,<3",
     "structlog>=26,<27",
+    "fastapi>=0.165,<1",
+    "uvicorn>=0.55,<1",
+    "websockets>=17,<18",
+    "wsproto>=1.3,<2",  # gateway WS backend: uvicorn+websockets>=17 drops inbound frames
 ]
 
 [dependency-groups]
