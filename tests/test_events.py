@@ -38,6 +38,20 @@ def test_bus_delivery_order() -> None:
     assert received == ["a:tick", "b:tick", "a:episode_finished", "b:episode_finished"]
 
 
+def test_bus_unsubscribe() -> None:
+    received: list[str] = []
+
+    def handler_a(event: SimEvent) -> None:
+        received.append(f"a:{event.kind}")
+
+    bus = EventBus()
+    bus.subscribe(handler_a)
+    bus.publish(TickEvent(episode_id="e", tick=1))
+    bus.unsubscribe(handler_a)
+    bus.publish(TickEvent(episode_id="e", tick=2))
+    assert received == ["a:tick"]
+
+
 def test_jsonl_sink_writes_corpus(tmp_path) -> None:
     path = tmp_path / "run" / "events.jsonl"
     bus = EventBus()
