@@ -27,3 +27,6 @@ client_godot/.godot/
 # --- OS junk ---
 Thumbs.db
 .DS_Store
+
+# --- godot export artifacts ---
+dist/

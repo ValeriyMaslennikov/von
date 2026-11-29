@@ -1,13 +1,13 @@
-"""Gate-0 demo: tick an empty world, headless and deterministic (PLAN.md 7, Gate 0).
+"""Gate-0/1 demo: tick a world headless and deterministically (PLAN.md Gates 0/1).
 
 Usage:
     uv run python -m vnp_sim.demo --seed 42 --ticks 500
+    uv run python -m vnp_sim.demo --seed 42 --ticks 500 --drone
 
 Writes `runs/<episode_id>/events.jsonl` (the run corpus) and `manifest.json`
-(the spec 17.5 fields available at Phase 0), then prints the event log's
-sha256 — run twice with the same seed and the hashes must match (Gate 0
-evidence). Add `--realtime 2` to pace ticks against the wall clock; the
-simulation loop itself is identical in both modes (PLAN.md 4.2).
+(spec 17.5 fields), then prints the event log's sha256 — two runs with the same
+seed must produce the same hash (Gate 0/1 determinism evidence). `--drone`
+spawns one scripted G0 unit at the landing site before the run (VIS-T03 demo).
 """
 
 from __future__ import annotations
@@ -45,17 +45,24 @@ def configure_logging(level: str = "INFO") -> None:
     )
 
 
+def build_world(settings: Settings) -> WorldState:
+    """Deterministic world from the episode seed (P1-T01/T02/T04)."""
+    return WorldState(RngRegistry(settings.EPISODE_SEED), size=settings.WORLD_SIZE)
+
+
 def run_demo(
     *,
     seed: int,
     ticks: int,
     runs_dir: str | Path,
     realtime_hz: float | None = None,
+    drone: bool = False,
 ) -> tuple[Path, Path, str]:
-    """Run the Gate-0 demo; returns (events_path, manifest_path, events_sha256)."""
+    """Run the demo; returns (events_path, manifest_path, events_sha256)."""
     settings = Settings(EPISODE_SEED=seed)
-    world = WorldState()
-    rngs = RngRegistry(settings.EPISODE_SEED)
+    world = build_world(settings)
+    if drone:
+        world.spawn_unit()
     episode_id = f"ep-{settings.EPISODE_SEED:08d}-{world.scenario_id}"
     run_dir = Path(runs_dir) / episode_id
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -65,12 +72,7 @@ def run_demo(
     clock = SimClock(RealtimePacer(realtime_hz)) if realtime_hz else SimClock()
     bus = EventBus()
     engine = SimEngine(
-        settings=settings,
-        world=world,
-        rngs=rngs,
-        bus=bus,
-        clock=clock,
-        episode_id=episode_id,
+        settings=settings, world=world, bus=bus, clock=clock, episode_id=episode_id
     )
     with JsonlEventSink(events_path) as sink:
         bus.subscribe(sink)
@@ -79,14 +81,14 @@ def run_demo(
     # spec 17.5: every run stores its full identification alongside the log.
     manifest = {
         "episode_id": episode_id,
-        "experiment_id": "p0-gate-demo",
+        "experiment_id": "p0-gate-demo" if not drone else "vis-drone-demo",
         "simulation_version": __version__,
-        "physics_version": "p0-world-stub",
-        "agent_version": "none",
+        "physics_version": world.scenario_id,
+        "agent_version": "g0-scripted" if drone else "none",
         "model_identifier": "none",
         "random_seed": settings.EPISODE_SEED,
         "scenario_id": world.scenario_id,
-        "initial_population": 0,
+        "initial_population": len(world.units),
         "ticks": final_tick,
         "settings_fingerprint": settings.fingerprint(),
         "event_log": events_path.name,
@@ -111,11 +113,12 @@ def run_demo(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m vnp_sim.demo",
-        description="Gate-0 demo: tick an empty world headlessly and deterministically.",
+        description="Headless deterministic demo run (Gate 0/1 evidence).",
     )
     parser.add_argument("--seed", type=int, default=42, help="episode seed (default 42)")
     parser.add_argument("--ticks", type=int, default=500, help="ticks to run (default 500)")
     parser.add_argument("--runs-dir", type=Path, default=Path("runs"), help="output root")
+    parser.add_argument("--drone", action="store_true", help="spawn one scripted G0 drone")
     parser.add_argument(
         "--realtime",
         type=float,
@@ -132,6 +135,7 @@ def main(argv: list[str] | None = None) -> int:
         ticks=args.ticks,
         runs_dir=args.runs_dir,
         realtime_hz=args.realtime,
+        drone=args.drone,
     )
     print(f"episode      : {events_path.parent.name}")
     print(f"event log    : {events_path}")
