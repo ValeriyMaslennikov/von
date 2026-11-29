@@ -1,0 +1,599 @@
+# PLAN.md — Von Neumann Probe Simulator: Implementation Plan for AI Coding Agents
+
+> **Read this file fully before writing any code.** The plan is written for an AI orchestrator-agent
+> that delegates work to sub-agents. The owner supervises **stage by stage** (approval gate after
+> every phase). All code, comments, identifiers and internal docs are in **English**; this plan is
+> in Russian (owner's language). Domain truth is `docs/spec_ru.md` (the 20-section technical
+> project, v1.0); global goals, hypotheses H1–H4, sources and the science action plan live in
+> `RESEARCH.md` — read both. If this plan conflicts with the spec, **the spec wins** — open a
+> ticket to reconcile them.
+
+---
+
+## 0. Agent Protocol (how to work with this plan)
+
+### 0.1 Roles
+
+- **Orchestrator** (you): owns `PLAN.md`, the ticket board, stage reports; never writes large
+  bodies of code itself — it decomposes, delegates, reviews and integrates.
+- **Sub-agents**: one ticket = one self-contained task for one sub-agent. Use research/read-only
+  sub-agents for exploration (spec lookups, library surveys) and implementation sub-agents for
+  code. Never hand a sub-agent a vague task: give it the ticket ID, the exact files to
+  touch, the DoD checklist, and the relevant spec section numbers.
+- **Owner (human)**: approves each stage gate, owns budget and secrets (API keys are set by the
+  owner in `.env`, never committed, never printed by agents).
+
+### 0.2 Stage gates (owner control: "по этапам")
+
+1. Work proceeds **phase by phase** (section 7). Do not start phase N+1 before the gate of
+   phase N is approved by the owner.
+2. At a gate, the orchestrator produces `reports/STAGE-P<N>.md` using the template in
+   Appendix C: what is done, test evidence, demo command, deviations from plan, decisions taken,
+   open questions.
+3. The owner replies approve / revise. "Revise" means: fix within the same phase, update the
+   stage report, re-submit. Never silently roll scope forward.
+
+### 0.3 Ticket rules
+
+- Every ticket has: `ID`, `Goal`, `DoD` (checkbox list), `Size` (S/M/L), `Deps`, and touches an
+  explicit list of paths.
+- Size means agent sessions: **S ≈ 1 session, M ≈ 2–3, L — must be split** into 2–4 sub-tickets
+  before assignment. If a ticket overruns its estimate, stop and re-scope it — do not drift.
+- One ticket = one PR-style change set: code + tests + doc updates + `CHANGELOG.md` entry,
+  all in English.
+- After every merged ticket the full test suite must be green and the **determinism smoke test**
+  must pass (see §4.10). Breaking determinism or budget caps is a revert, not a follow-up.
+
+### 0.4 Invariants (hard rules, see §10)
+
+Read §10 before every phase. Violations are never "fixed later".
+
+---
+
+## 1. Project Summary
+
+A simulator of **autonomous self-reproducing agents** ("von Neumann probes") in which:
+
+- Production is **physically verified**, not abstract crafting: a manufactured part has factual
+  parameters (quality, mass, tolerance), assembly can fail, and a built unit either *actually
+  works* under the simulated physics or does not (spec §3, §11 — fidelity classes A/B/C).
+- Death is **irreversible** (owner decision "Жёстко"): a dead unit becomes a wreck; its lineage
+  continues only through offspring built earlier.
+- **Everything evolvable**: hardware genome, the brain (the *parent* decides which AI its child
+  gets, from a "zoo" of small open models plus prompt/tool configuration), and production
+  strategies. LoRA weight mutations are a later, cloud-funded stage.
+- Knowledge is **inherited between generations** through a Verified Knowledge Ledger (VKL), and
+  degradation of unverified knowledge is the core research question (hypotheses H1–H4, spec §20).
+- The environment never helps agents ("ground-truth firewall", spec §23): an agent may be wrong,
+  hallucinate, and die from it — but it can never edit the world's truth.
+
+**MVP (the ladder ×2)**: on one planet's surface, unit A mines ore → produces parts through a
+tech chain → assembles a child unit B (with A choosing B's brain) → B passes a qualification
+test → B autonomously completes a full work cycle. Headless batch mode + realtime watch mode.
+
+**MVP ≠ the whole project.** After the MVP the course is a product with a 3D client (owner
+decision) and a research program (G0–G5, H1/H2 pairs, factorial ablations) — see §8.
+
+Uniqueness measures from the novelty report that this plan embeds: VKL (P5), ground-truth
+firewall as tested property (P1), knowledge-decay curve metric (P6), physical cost of
+hallucination (P4/P6), inherited-defect tracking (P3/P5), API-as-standard contracts (P4),
+run corpus (P6), preregistration template (P6), release discipline (P0).
+
+---
+
+## 2. Confirmed Owner Decisions (do not re-litigate)
+
+| # | Topic | Decision |
+|---|-------|----------|
+| 1 | Local hardware | CPU-only, ~16 GB RAM, no usable GPU (≤4 GB VRAM, not used for LLM) |
+| 2 | "Brain" provider | Z.ai GLM via OpenAI-compatible API, **budget ≤ $20/month**, hard client-side caps |
+| 3 | Child brains | **Zoo strategy**: parent composes child's brain from open models 0.5–4B (run locally on CPU) + evolves prompts/tools/params; LoRA weight mutations — later cloud stage |
+| 4 | Inheritance | **Everything** is inherited with mutations: body, brain, strategies, knowledge |
+| 5 | Death | Hard, irreversible |
+| 6 | Repository | **Private** during development; flip-to-public is an explicit owner decision at first-publication gate (P8) |
+| 7 | 3D engine | **Godot 4** (chosen by assistant; owner delegated the choice) |
+| 8 | Role of 3D | Client/viewer only + human confirmation of critical operations; no game logic in client |
+| 9 | First client version | Minimum: watch a run, inspect a unit, approve critical ops, replay a saved run |
+| 10 | Time modes | Both: realtime ticking for the client **and** headless accelerated batch runs |
+| 11 | Thought cost | LLM token/cost accounting is charged against the unit (fitness and energy-adjacent credit), and logged in real $ |
+| 12 | Code language | English (code, comments, internal docs); this plan and stage reports — Russian |
+| 13 | Owner supervision | Stage gates after each phase |
+| 14 | After MVP | Product course with 3D client; research program runs in parallel (§8) |
+
+---
+
+## 3. Hardware & Budget (what runs where, and what power is needed)
+
+### 3.1 Current machine (Tier 0 — confirmed: CPU-only, ~16 GB RAM)
+
+Sufficient for phases 0–7 and the MVP: tick simulation (numpy-friendly data, few hundred
+entities at most), zoo models 0.5–4B in Q4 quantization (~0.5–3 GB RAM per instance,
+plan for **≤ 3 concurrent local instances**), batch episodes with GLM-API brains limited by
+rate/cost caps rather than hardware.
+
+Not sufficient for: local 7B+ inference at scale, LoRA training, hundreds of parallel
+episodes, multi-architecture population studies (H4) with local brains.
+
+Practical limits to encode in config: local brain concurrency default `3`;
+batch episode parallelism default `min(cpu_cores - 1, 4)`.
+
+### 3.2 What power is *needed* per stage (owner's original question, answered)
+
+| Tier | Hardware | Opens up | Needed at |
+|------|----------|----------|-----------|
+| 0 | 4+ core CPU, 16 GB RAM, SSD 50 GB (owner has this) | MVP ladder, zoo 0.5–4B, G0–G2 small runs | Phases 0–7 |
+| 1 | +32 GB RAM (total 48) **or** GPU 12 GB VRAM (e.g. RTX 3060) | Local 7–8B Q4 brains (≈5 GB/instance), 6–10 concurrent local instances, small QLoRA experiments locally | Phase 8 evolution runs |
+| 2 | 2×12 GB GPU or hourly cloud GPU rental, 64 GB RAM | Hundreds of episodes, H4 multi-architecture populations, factorial ablation 2×2×2 with statistical power | P8+ research program |
+| Cloud | RTX 4090-class ~$0.3–0.5/h | QLoRA weight mutations of 1–4B models (only stage that *requires* GPU) | Optional, post-MVP decision |
+
+**Budget rule**: API spending is capped in code (`LLM_MONTHLY_BUDGET_USD`, default 20) and per
+episode (`EPISODE_COST_CAP_USD`). When the monthly cap trips: automatic downgrade to the local
+zoo tier, batch runs pause. Rough sizing (estimate, verify at P4): one ladder E2E run with an
+LLM brain ≈ 100–400 LLM calls → dozens of ladder runs fit in the $20 cap with the cheap model
+tier doing routine ticks and the strong tier reserved for design/assembly decisions.
+
+### 3.3 Secrets & config hygiene
+
+`.env` (git-ignored) holds `LLM_API_KEY`, `LLM_BASE_URL`. Agents must never print keys, never
+write them into logs or the run corpus (corpus scrubbing is a P6 ticket DoD item).
+
+---
+
+## 4. Architecture
+
+### 4.1 Components (monorepo)
+
+```
+┌──────────────────────────── your PC (CPU) ────────────────────────────┐
+│  vnp-sim (Python core)          llama-server(s)         Godot 4 client │
+│  ┌────────────────────┐  HTTP  ┌──────────────┐   WS    ┌───────────┐ │
+│  │ SimEngine (ticks)  │◄───────►│ zoo 0.5–4B   │         │ 3D viewer │ │
+│  │ World / Units      │        │ (gguf, Q4)   │         │ approve   │ │
+│  │ Production / QA    │  HTTPS │──────────────│         │ replay    │ │
+│  │ Genome / VKL       │───┐    │ GLM API      │         └─────▲─────┘ │
+│  │ Lineage DB (sq)    │   │    │ (cloud,      │               │WS     │
+│  └─────────▲──────────┘   │    │  strong tier)│        sim-gateway    │
+│            │Observations  │    └──────────────┘        (FastAPI+WS,   │
+│       BrainProvider      │                            optional proc) │
+│       (unified interface)│                                           │
+└──────────────────────────┼───────────────────────────────────────────┘
+                           ▼
+              runs/ (JSONL events, snapshots), SQLite lineage DB, parquet aggregates
+```
+
+- `vnp-sim` — the simulator + agent runtime (single Python package, console entry points
+  `vnp-sim run`, `vnp-sim batch`, `vnp-sim replay`, `vnp-sim gateway`).
+- `BrainProvider` — one interface, two backends speaking the same OpenAI-compatible protocol:
+  cloud GLM (strong/cheap tiers) and local `llama-server`. The unit's code never knows which.
+- `sim-gateway` — optional FastAPI+WebSocket process for the Godot client (off in batch mode).
+- Client is a pure consumer of snapshots and a producer of approvals. **No simulation logic in
+  the client, ever** (invariant I-8).
+
+### 4.2 Deterministic tick core
+
+- `SimEngine.step()` advances the world one tick (1 tick = 1 sim-minute, see spec §2/§14 scale).
+- All randomness via a seeded RNG registry: `rng("mining", episode_seed)`, `rng("quality", …)`.
+  No `random.` / `np.random.` direct calls anywhere outside the registry (CI-enforced).
+- **Time modes** are wrappers over the same `step()`:
+  - `batch`: no sleeps, episodes in a process pool, event logging always on;
+  - `realtime`: wall-clock paced ticks, snapshots pushed to the gateway, human approvals may
+    pause the world (pausing is a mode concern, not a sim concern).
+- Agents do **not** decide every tick: decision cadence = every `DECIDE_EVERY_TICKS` (default 20)
+  and immediately on events (arrival, machine done, damage, death nearby, blueprint ready).
+  This is the primary cost-control lever (§11 of decisions).
+
+### 4.3 World model (MVP scope)
+
+One star system, one planet. MVP deliberately freezes scope (invariant I-7):
+
+- Surface: seeded heightmap grid 64×64, terrain types → movement cost, several mineral deposit
+  fields (3 resource kinds: regolith, metal ore, silicates — align names with spec §2.4).
+- Day/night + temperature: sinusoidal solar curve → charging rate and thermal class-C penalties.
+- **Interstellar transfer, orbital ops and landing are class-C stubs** (spec §2.2, §11.3): a
+  scripted "arrival" event sequence, no orbital mechanics in MVP. A stub emits the same events
+  the future real model will, so nothing upstream depends on the stub.
+- Truth lives in exactly one place: `WorldState`. Observations are **immutable snapshots**
+  (pydantic models, validated). Units hold no world state, only cached beliefs (their own
+  memory) — which may be wrong (that's the science).
+
+### 4.4 Genome contract (the evolvable unit design)
+
+```jsonc
+// genome v1 (full JSON Schema generated from pydantic models — P5-T01)
+{
+  "hardware": {           // from the parts catalog + parameter jitters
+    "chassis": "ch-std-1", "drill": "drill-2", "manipulator": "man-1",
+    "sensors": ["nav-cam", "spectrometer-1"],
+    "power": {"battery_kwh": 12.0, "solar_m2": 2.0},
+    "modules_seed": ["fab-basic-1"]        // pre-installed modules (spec §14.3 allows some)
+  },
+  "brain": {
+    "base_model": "qwen2.5-1.5b-instruct-q4",   // zoo entry
+    "system_prompt": "promptlib.engineer.v7",   // mutable pointer into prompt library
+    "toolset": ["mine", "craft", "move", "build", "vk_query"],
+    "temperature": 0.2, "decide_every_ticks": 20,
+    "reflection": {"enabled": true, "every_ticks": 200}
+  },
+  "production_strategy": {
+    "qa_threshold": 0.62,            // accept/reject quality gate
+    "recipe_preference": ["metal", "structural", "chassis"],
+    "fallback_policy": "retry_then_salvage"
+  },
+  "knowledge": {"ledger_ref": "vkl:lineage-42", "inherit_policy": "verified_only"},
+  "lineage": {"parent_id": "unit-17", "generation": 3, "mutation_log": ["…"]}
+}
+```
+
+Mutation operators (registry, each is a small pure function + test): numeric jitter within
+catalog constraints; brain: swap zoo entry, prompt mutation (LLM-assisted paraphrase, budgeted),
+toolset add/drop, cadence/temperature jitter; strategy: threshold jitter, preference reorder.
+Crossover / sexual reproduction — Phase 8 (MVP is asexual: clone + mutate by parent decision).
+
+### 4.5 Brain layer
+
+- `BrainProvider.complete(messages, schema, tier) -> StructuredResult` with retries
+  (tenacity), per-call usage/cost capture, and hard budget checks.
+- Structured outputs: pydantic schema → JSON Schema; cloud: strict JSON mode + repair loop;
+  local: llama.cpp grammar (GBNF/json-schema) — tiny models must be constrained, not trusted.
+- **Zoo qualification bench (P4-T07)**: every candidate model passes a micro-task suite
+  (navigate, mine, craft a part, answer a VKL query) before it may be referenced by a genome;
+  scores stored → this is the parent's design space.
+- **Hallucination injector**: `p_hallucination` knob in the provider wrapper — with probability
+  p (seeded RNG!), a mutation strategy perturbs the model's structured output *before* env
+  validation (swap a parameter, point at a wrong deposit, inflate a quality claim). This makes
+  hallucination a controlled experimental variable → "physical cost of hallucination" metric
+  (§8). Default 0 in normal runs.
+- In-sim multi-agent crewing (geologist/engineer/QA specialists) is **out of MVP scope**;
+  the brain interface is designed so a "crew" is just a composite provider added in Phase 8.
+  The unit-level task→sub-agent delegation the owner asked about is covered two ways:
+  (a) the coding-agent orchestration protocol in §0, and (b) the composite-provider extension
+  point here.
+
+### 4.6 Production & quality (the scientific core)
+
+- Parts catalog + tech-operations graph as data (JSON + networkx DAG): ore → metal → structural
+  parts → chassis / mechanical components → assembly. Machines (refinery, fabricator) occupy
+  tiles, have throughput, wear, energy draw.
+- Every operation produces a part with **factual quality** q ∈ [0,1] (seeded roll driven by
+  machine wear, operator state, material grade); assembly enforces compatibility + quality
+  gates; scrap is real waste.
+- **Hidden defects** (spec §4.3): assembly can insert a latent defect (probability depends on
+  quality margins); a latent defect fires later (seeded failure-time distribution). Defect
+  records follow the genome lineage → inherited-defect metrics (§8, P5-T06 queries).
+- A manufactured unit **works or doesn't**: qualification test (P3-T06) exercises power-up and
+  actuator checks against the same physical models; there is no "success by declaration".
+
+### 4.7 VKL — Verified Knowledge Ledger
+
+- Entry: `{id, kind(blueprint|recipe|world_fact|procedure), content, origin(agent, episode, tick),
+  verification: {status: verified|refuted|unverified, evidence_ref}}`.
+- The **Experiment API** (spec §9) is how entries get verified: a unit declares a micro-experiment
+  ("drill X on rock Y"), the environment resolves ground truth (it is the only verifier), result
+  → VKL entry with evidence link. Agents can also write *unverified* entries (beliefs, rumors).
+- Inheritance policies (per experiment config): `all` / `verified_only` / `all_with_mutation`
+  (unverified entries mutate on transfer). This switch is the H2 axis — build it as config,
+  never as hardcoded behavior.
+
+### 4.8 Death & lineage
+
+- Death is terminal: unit → wreck entity + salvage pile; its genome and full event history are
+  already persisted in the lineage DB (SQLite). No resurrection code paths (invariant I-2).
+- The lineage DB is the scientific record: genomes, deaths (+causal trace), defects, VKL diffs
+  per birth. Schema built in P5-T06, but **written to from day one** (P2 onwards: unit table).
+
+### 4.9 Transport & Godot client (minimum viable viewer)
+
+- Protocol: pydantic models → JSON Schema (single source of truth in `vnp_sim/protocol/`).
+  Snapshot ~N Hz (default 2) + event stream + approval requests; commands: approve/reject,
+  pause/resume, step-one-tick, load-replay.
+- Godot 4 (GDScript) scenes: planet surface grid, units as primitives with tiny state banners,
+  camera pan/zoom, HUD panels (energy/wear/current thought/cost ticker), event log feed,
+  modal approval dialogs, replay scrubber. No physics engine use in client; no AI in client.
+
+### 4.10 Ground-truth firewall — how it is enforced, not just declared
+
+1. `WorldState` mutations are confined to the `sim/world/` package; units and brains receive
+   frozen snapshots (pydantic frozen models).
+2. Agent outputs are **proposals**: every action is validated against physics/catalog/budget by
+   the sim; the sim computes outcomes with its own RNG — agent-stated outcomes are ignored.
+3. Property tests (hypothesis): for any agent message sequence, world invariants hold
+   (mass/energy conservation on closed systems, no truth writes, death finality).
+4. CI golden-seed determinism test: same seed → byte-identical event log in batch+replay modes.
+
+---
+
+## 5. Ready-Made Solutions — use these, build nothing here
+
+> Owner's explicit requirement: no reinventing wheels. Anything not in the "build" column of
+> §4 must come from this table. If an agent discovers a better library mid-phase: stop, post a
+> one-page comparison in the stage report, swap only with owner approval.
+
+| Need | Take | Notes / what it replaces |
+|------|------|--------------------------|
+| Arrays, numeric models | **numpy** | All class-B/C physics models |
+| Contracts & schemas | **pydantic v2** (+ pydantic-settings) | Genome, observations, actions, protocol; generates JSON Schema for providers/client |
+| Tech-tree & graphs | **networkx** | Production DAG, topological order, grid pathfinding graphs, lineage trees |
+| LLM protocol (cloud) | **openai SDK** pointed at Z.ai OpenAI-compatible endpoint | GLM strong/cheap tiers; model IDs pinned in config — **verify current IDs in Z.ai docs at P4 start** |
+| LLM protocol (local) | **llama.cpp `llama-server`** | Same OpenAI-compatible protocol for zoo models; subprocess supervisor in P4-T06 |
+| Structured output (local) | llama.cpp **GBNF / json-schema grammars** | Do not trust 0.5–4B models with free-form JSON |
+| Retries / resilience | **tenacity** | Backoff, circuit-breaker-ish guards around API calls |
+| Logs | **structlog** → JSONL | Event log IS the run corpus — structured from day one |
+| Local DB | **SQLite** (stdlib) | Lineage DB, runs index. No Postgres/Redis/Kafka — overkill |
+| Analysis | **duckdb** or pandas + **parquet** | Notebook-friendly aggregates over JSONL/SQLite |
+| Survival stats | **lifelines** | Kaplan–Meier curves for survival metrics (spec §16.2) |
+| Stats tests | **scipy.stats**, statsmodels | Group comparisons in experiment reports |
+| Quick plots | **matplotlib** | Experiment report charts |
+| Gateway | **FastAPI + uvicorn + websockets** | Optional realtime transport; disabled in batch |
+| 3D client | **Godot 4** (GDScript) | Chosen by delegation; free, light, runs on any GPU/iGPU |
+| Env & tooling | **uv**, **ruff**, **pytest**, (+ **mypy** optional per ticket), **hypothesis** | Lint/format/property tests |
+| CI | **GitHub Actions** (private repo) | Lint + tests + determinism smoke |
+| Zoo downloads | **huggingface_hub** CLI | GGUF Q4 quants of: Qwen2.5/Qwen3 0.5–4B instruct, Llama-3.2 1B/3B, SmolLM2 360M/1.7B, Phi-3.5-mini, Gemma-2-2b (final list = bench survivors) |
+| Changelog | manual **CHANGELOG.md** (Keep-a-Changelog) | Release discipline (P0-T06) |
+
+**Explicitly NOT used** (documented so agents don't drift): ROS (no robots hardware), Unity/Unreal
+(client is Godot; sim is headless Python), Celery/Redis/Kafka (process pool is enough), Postgres
+(SQLite is enough), poliastro (unmaintained; MVP needs class-C stubs only — reconsider at P8 if
+real orbital mechanics is scoped), heavyweight rigid-body physics engines (class-B models are
+analytic; Godot physics is client-side only), Docker (not needed for a CPU single-machine dev
+flow; revisit if a cloud LoRA stage is greenlit).
+
+---
+
+## 6. Repo Layout & Conventions
+
+```
+von-neumann-sim/
+├── PLAN.md  CHANGELOG.md  README.md        # README: positioning vs FLE/Sid/DGM/electricsheephq (P0-T05)
+├── docs/
+│   ├── spec_ru.md                          # owner's 20-section technical project (domain truth)
+│   ├── adr/ADR-001-stack.md …              # short decision records (1 per big choice)
+│   └── prereg/PREREG-H1.md PREREG-H2.md    # preregistration template + first entries (P6)
+├── pyproject.toml  uv.lock  ruff.toml  .github/workflows/ci.yml  .env.example
+├── vnp_sim/
+│   ├── config/      core/      # clock, scheduler, RNG registry, event bus
+│   ├── world/       # WorldState, planet, deposits, weather  ← the ONLY truth-writers
+│   ├── units/       # body, energy, wear, actions, death
+│   ├── production/  # catalog, techops DAG, machines, quality, assembly, defects
+│   ├── brains/      # providers (cloud/local), schemas, budgets, hallucination injector, zoo
+│   ├── genome/      # genome models, mutation operators, VKL, inheritance policies
+│   ├── lineage/     # SQLite schema & queries
+│   ├── batch/       # runner, seeds matrix, record/replay, budget monitor
+│   ├── metrics/     # survival, decay K(g), hallucination cost, thought cost
+│   ├── protocol/    # pydantic → JSON Schema for gateway/client
+│   └── gateway/     # FastAPI+WS (optional)
+├── client_godot/            # Godot 4 project (GDScript), consumes protocol schemas
+├── zoo/                     # model cards, download script, bench tasks (git-ignored weights)
+├── tests/                   # unit + property + golden-seed E2E
+├── scripts/                 # dev utilities (download_zoo.py, run_ladder_demo.sh …)
+├── runs/                    # git-ignored: JSONL event archives, snapshots, parquet
+└── reports/                 # STAGE-P<N>.md, experiment reports
+```
+
+Conventions: English identifiers and comments; conventional commits (`feat:`, `fix:`, `test:`,
+`docs:`…); ruff clean; every public module has a docstring saying which spec section it implements;
+no `random`/`np.random` outside `core/rng.py` (CI grep); runs/ and zoo weights never committed.
+
+---
+
+## 7. Roadmap — Phases and Tickets
+
+> Gate rule (§0.2) applies to every phase. Sizes: S≈1 session, M≈2–3, L=split before assigning.
+
+### Phase 0 — Foundation (repo, CI, conventions)
+
+| ID | Ticket | DoD (abridged) | Size | Deps |
+|----|--------|----------------|------|------|
+| P0-T01 | Repo skeleton | layout per §6; `pyproject.toml` via uv; ruff+pytest run locally; `.env.example`; README stub | S | — |
+| P0-T02 | CI | GitHub Actions: ruff, pytest, no-random-outside-rng grep | S | T01 |
+| P0-T03 | Config module | pydantic-settings; all knobs of §3–§4 present (seeds, budget caps, cadence, endpoints, tiers, zoo paths) with defaults; tests | S | T01 |
+| P0-T04 | Event bus + logging | typed events (pydantic), in-proc pub/sub, JSONL sink, every event has episode_id+tick | M | T03 |
+| P0-T05 | Docs & ADRs | spec copied to `docs/spec_ru.md`; ADR-001 stack, ADR-002 Godot, ADR-003 providers; README positioning section vs FLE / Project Sid / DGM / ADAS / electricsheephq | S | T01 |
+| P0-T06 | Release discipline | semver tags policy, CHANGELOG.md, version string in every run manifest | S | T01 |
+| P0-T07 | Clock & scheduler | tick loop + wall-clock/fast modes behind one interface; pause/step for gateway later; unit tests | M | T03 |
+
+**Gate 0**: CI green; `python -m vnp_sim.demo` ticks an empty world deterministically (same seed
+→ identical JSONL), with logs.
+
+### Phase 1 — Minimal world (MVP freeze)
+
+| ID | Ticket | DoD | Size | Deps |
+|----|--------|-----|------|------|
+| P1-T01 | Planet procgen | seeded 64×64 heightmap, terrain types, ≥3 deposit fields; parameters in config | M | P0-T07 |
+| P1-T02 | Resource model | deposit kind/hardness/abundance/depletion; docs mapping to spec §2.4 | S | T01 |
+| P1-T03 | Class-C travel stubs | scripted arrival event sequence replacing transfer/landing; stub documented as replaceable | S | — |
+| P1-T04 | WorldState & snapshots | single truth object; frozen observation snapshots; save/load + seed; round-trip identity test | M | T01 |
+| P1-T05 | Firewall tests | property tests: no agent-write path to truth; conservation checks on closed systems | M | T04 |
+| P1-T06 | Environment cycles | day/night solar curve, temperature class-C effects on charge & wear | M | T01 |
+
+**Gate 1**: 10k-tick headless run deterministic; snapshot round-trip identical; firewall tests
+red if any truth-write is simulated.
+
+### Phase 2 — Unit & survival
+
+| ID | Ticket | DoD | Size | Deps |
+|----|--------|-----|------|------|
+| P2-T01 | Unit body | parts from catalog, per-part integrity/wear, hidden-defect record fields (data now, mechanics in P3) | M | P1-T04 |
+| P2-T02 | Energy | battery, per-action consumption, solar charging (uses P1-T06), brownout→skip action, starvation→death | S | T01 |
+| P2-T03 | Movement | grid pathfinding (networkx), terrain cost, energy cost | S | T01 |
+| P2-T04 | Mining | yield = f(tool tier, hardness, wear) + seeded noise; deposits deplete | M | T01,T02 |
+| P2-T05 | Damage & death | damage sources (impact/thermal), death → wreck + salvage pile + lineage record; **no respawn paths** | M | T01 |
+| P2-T06 | Scripted baseline agent G0 | rule-based: navigate→mine→return; integration test on golden seed | M | T02–T04 |
+
+**Gate 2**: scripted unit completes mining quota on golden seed; energy=0 → death observed;
+determinism test green.
+
+### Phase 3 — Production chain (scientific core)
+
+| ID | Ticket | DoD | Size | Deps |
+|----|--------|-----|------|------|
+| P3-T01 | Parts catalog | JSON catalog: specs, mass, quality requirements, compatibility matrix; docs = spec §3.1 | M | — |
+| P3-T02 | TechOps DAG | ops graph (ore→metal→structural→chassis/components) in networkx; time/energy/inputs/outputs per op | M | T01 |
+| P3-T03 | Machines | refinery/fabricator entities: tile placement, throughput, wear, energy draw | M | T02 |
+| P3-T04 | Quality model | per-op seeded quality roll (machine wear, material grade, operator state); scrap; thresholds | M | T03 |
+| P3-T05 | Assembly | compatibility + quality gates; child unit constructed from parts + seed modules (spec §3.5, §14.3) | L→split (5a checks, 5b hidden-defect insertion mechanics + failure-time distributions) | T04 |
+| P3-T06 | Qualification test | boot + actuator self-check against real models; pass/fail event; no declaration-success | S | T05 |
+| P3-T07 | E2E scripted reproduction | scripted chain builds non-LLM child that passes qualification and mines ore | M | T06 |
+
+**Gate 3 (important)**: the ladder passes **with scripted brains** — proof the environment is
+complete and learnable before any LLM money is spent.
+
+### Phase 4 — Brain layer (LLM)
+
+| ID | Ticket | DoD | Size | Deps |
+|----|--------|-----|------|------|
+| P4-T01 | BrainProvider | one interface, two backends (cloud GLM via openai-SDK config; local llama-server subprocess); strong/cheap tiers; **pin current GLM model IDs from Z.ai docs** into config; unit tests with stubbed HTTP | M | P0-T03 |
+| P4-T02 | Structured outputs | pydantic action schemas → JSON Schema; cloud: strict JSON + repair loop; local: GBNF grammar; malformed-output counters | M | T01 |
+| P4-T03 | Thought budget | per-call usage/cost capture; sim-compute credits charged to unit; `EPISODE_COST_CAP_USD` + monthly monitor enforced in code; real-$ logged per event | M | T01 |
+| P4-T04 | Decision cadence | decide every K ticks + on events; observation serializer with size budget; event-trigger table | M | T02 |
+| P4-T05 | Hallucination injector | `p_hallucination` knob + seeded mutation strategies applied pre-validation; fully logged (which output was perturbed) | S | T02 |
+| P4-T06 | Zoo infra | download script (huggingface_hub), llama-server supervisor with RAM profiles (≤3 concurrent on 16 GB), model cards | M | T01 |
+| P4-T07 | Zoo bench | micro-task suite; every candidate model scored; results → `zoo/bench.json` = the parent's design space | M | T06 |
+| P4-T08 | Prompt pack v1 | English system prompts (engineer/generalist); prompt library versioned (`promptlib.*`); parent-designs-child-brain prompt template | M | T02 |
+| P4-T09 | Record/replay | responses cached by (seed, model, prompt, template-hash); replay mode = deterministic re-run without network; CI replay smoke | M | T02,T03 |
+| P4-T10 | Resilience | tenacity retries, provider circuit breaker, budget-trip → auto local-tier fallback | M | T03 |
+
+**Gate 4**: LLM unit matches the scripted baseline's tasks on ≥3 seeds; cost/episode measured and
+documented; replay determinism test green; monthly-cap trip tested (stub provider).
+
+### Phase 5 — Reproduction, inheritance, VKL (the ladder ×2 E2E)
+
+| ID | Ticket | DoD | Size | Deps |
+|----|--------|-----|------|------|
+| P5-T01 | Genome schema v1 | models per §4.4; JSON Schema export; mutation-operator registry, each operator unit-tested | M | P3-T01,P4-T02 |
+| P5-T02 | Parent designs child | Engineering API call → child genome proposal; sim validates against catalog/budget; parent pays thought cost | M | T01,P4-T04 |
+| P5-T03 | VKL store | entries per §4.7; Experiment API: declared micro-experiment → env resolves truth → verified entry with evidence_ref; refuted entries possible | L→split (3a store+API, 3b experiment resolution mechanics) | T01 |
+| P5-T04 | Inheritance policies | config switch all / verified_only / all_with_mutation (unverified mutate on transfer); inheritance events logged | M | T03 |
+| P5-T05 | Birth & knowledge transfer | assembly → qualification → transfer action → child boot on its designed brain (zoo, local CPU) | M | T02,P4-T06 |
+| P5-T06 | Lineage DB | SQLite schema: units, genomes, deaths (+causal trace), defects, VKL diffs; written from P2 data onwards; query pack for decay/defect metrics | M | P2-T05 |
+| P5-T07 | **Ladder ×2 acceptance** | E2E on golden seed + 2 variants: LLM unit A mines → produces parts → assembles B (A chose B's brain) → B qualified → B completes a work cycle; within tick & $ caps; replay deterministic; demo GIF + saved run | L→split (7a parent-side, 7b child-side E2E) | T04,T05,P4-* |
+
+**Gate 5 = MVP DONE.** Demo artifacts in `reports/`; CHANGELOG `0.1.0`; owner reviews cost report.
+
+### Phase 6 — Batch science instruments
+
+| ID | Ticket | DoD | Size | Deps |
+|----|--------|-----|------|------|
+| P6-T01 | BatchRunner | process pool, seed matrices, episode configs, resume-safe, budget-aware scheduling | M | P5-T07 |
+| P6-T02 | Metrics module | survival (lifelines KM), reproduction success, quality yields, energy efficiency, **decay curve K(g)** (share of verified knowledge by generation), **physical cost of hallucination** (loss deltas across p_hallucination), thought-cost share; stub for independent-discovery detection (full algo = P8) | M | T01 |
+| P6-T03 | Run corpus | JSONL archives + parquet aggregates + dataset manifest; **scrubbing check: no keys/secrets**; DOI-ready layout documented | M | T02 |
+| P6-T04 | H1 minimal pair | physical production vs abstract-recipe mode (config axis), N episodes, `reports/EXP-H1.md` + charts | L→split | T01,T02 |
+| P6-T05 | H2 minimal pair | inheritance all vs verified_only; decay curve plots; `reports/EXP-H2.md` | M | T02, P5-T04 |
+| P6-T06 | Preregistration | template `docs/prereg/TEMPLATE.md` + PREREG-H1/H2 filled **before** running P6-T04/05 | S | — |
+
+**Gate 6**: two experiment reports with pre-registered hypotheses; corpus reproducible from
+manifest; budget report within cap.
+
+### Phase 7 — Godot client (minimum)
+
+| ID | Ticket | DoD | Size | Deps |
+|----|--------|-----|------|------|
+| P7-T01 | sim-gateway | FastAPI+WS: snapshots @2 Hz, event feed, commands (approve/reject/pause/step/load-replay); local token auth; off in batch mode | M | P5-T07 |
+| P7-T02 | Godot scaffold + WS client | Godot 4 project, connect/disconnect, surface grid scene, unit primitives, camera pan/zoom | M | T01 |
+| P7-T03 | HUD | unit panel (energy/wear/current thought/$ ticker), event log feed | M | T02 |
+| P7-T04 | Approval flow | critical ops (launch assembly, activate child) pause world → modal confirm → command; audit-logged | M | T02 |
+| P7-T05 | Replay viewer | load corpus, scrub timeline, watch any historical moment | L→split | T02,P6-T03 |
+
+**Gate 7**: owner watches a ladder run live, approves an assembly, scrubs a replay — from the client.
+
+### Phase 8 — Evolution program (post-MVP; re-plan sizing with owner)
+
+- G0–G5 group matrix as configs; crossover/sexual reproduction; production-strategy evolution.
+- **Factorial ablation 2×2×2** harness: (physical production on/off) × (irreversible death on/off)
+  × (inheritance policy) — the "measured effect of integration" artifact.
+- **LoRA cloud stage** (optional, needs owner budget decision ≥ $30–50/mo): QLoRA mutations of
+  1–4B zoo models on rented GPU; mutation = adapter swap in genome.
+- **H4 multi-architecture populations**: mixed-zoo vs mono-zoo populations under mid-run
+  environment shift; metrics: post-shift survival, reproduction recovery time.
+- Independent-discovery detection (blueprint similarity hashing across isolated lineages).
+- Publication gate: repo flip-to-public decision, corpus DOI, preprint draft, positioning
+  section finalized (electricsheephq / FLE / DGM / ADAS contrast table).
+
+---
+
+## 8. Metrics, Data & Experiments (summary)
+
+- **Fitness (config per experiment)**: survival time, reproduction success, resource efficiency,
+  minus **thought cost** (sim-compute credits + real $ share). Exact weights are experiment
+  config, never hardcoded — G0–G5 and ablations reuse the same metrics.
+- **Survival**: Kaplan–Meier per group (lifelines), log-rank tests (scipy) in reports.
+- **K(g) decay curve**: per lineage, share of verified/refuted/unverified entries by generation;
+  slope = headline artifact for H2 (novelty report measure "knowledge decay curve").
+- **Physical cost of hallucination**: Δ(wrecked parts + wasted energy + attributable deaths) per
+  1k ticks between `p_hallucination=0` and `p=x` runs.
+- **Inherited defects**: fraction of deaths from inherited (vs new) defects; lineage lifetime
+  from defect-insertion event (queries in P5-T06).
+- Every experiment: preregistration file → batch run → report (`.md` + charts) → corpus entry.
+  Data layout is DOI-ready from P6-T03 so publishing later is a copy operation, not a project.
+
+---
+
+## 9. Risks & Fallbacks
+
+| Risk | Signal | Fallback |
+|------|--------|----------|
+| GLM API outage/limits | provider errors, queue latency | local zoo tier auto-fallback (P4-T10); batch pauses at budget trip |
+| LLM brains too weak (0.5–4B) | zoo bench scores low; ladder fails with LLM but passes scripted | expand zoo (4B tier), raise decide-cadence, narrow toolset; scripted agents keep the project unblocked — **sim never waits on AI competence** |
+| Cost overrun | monthly monitor trips | hard caps (I-9); strong tier only for design/assembly decisions; replay mode for CI |
+| Determinism breaks | CI golden-seed fails | revert PR; no exceptions (I-3) |
+| Godot/protocol drift | client crashes on snapshot | schemas are generated from pydantic (single source); protocol version field in every snapshot |
+| Scope creep | ticket touches non-ladder features | MVP freeze (I-7); new idea → ticket in Phase 8 backlog |
+| Zoo RAM pressure (16 GB) | OOM / swap during batch | ≤3 local instances; batch parallelism auto-drops; P4-T06 RAM profiles |
+| Data loss | runs/ deleted | runs/ git-ignored but corpus manifests + aggregates committed per experiment; owner backs up runs/ |
+
+---
+
+## 10. Invariants (hard rules)
+
+1. **I-1**: `WorldState` is the only truth; agents see frozen snapshots; agent-stated outcomes are
+   never trusted — the sim computes results with its own seeded RNG.
+2. **I-2**: death is irreversible; no respawn code path may exist; dead units never act again.
+3. **I-3**: all randomness via the seeded RNG registry; same seed ⇒ byte-identical batch/replay
+   event log (CI-enforced).
+4. **I-4**: every LLM call is logged with prompt, response, usage, cost — never discarded.
+5. **I-5**: no wall-clock reads inside sim logic; only the clock abstraction.
+6. **I-6**: batch mode runs fully offline in replay mode; live-provider batch requires explicit
+   budget config.
+7. **I-7**: MVP scope freeze: one planet, grid surface, class-C travel stubs; no orbital
+   mechanics, no multi-planet, no sexual reproduction until Phase 8.
+8. **I-8**: zero simulation logic in the Godot client; client = viewer + approvals only.
+9. **I-9**: budget caps are enforced in code, not by discipline; keys never in logs/corpus/git.
+10. **I-10**: spec (`docs/spec_ru.md`) wins over this plan on domain conflicts; reconciliation via
+    ticket, not silent edits.
+11. **I-11**: English code/docs; every module docstring cites the spec section it implements.
+
+---
+
+## Appendix A — Ticket Template
+
+```markdown
+### <P?-T??> <title>
+- Goal: <one sentence, outcome-shaped>
+- Paths: <exact files/dirs to create or touch>
+- Spec refs: <§…>   Plan refs: <§…>
+- DoD:
+  - [ ] <observable, testable condition>
+  - [ ] tests: <which>
+  - [ ] docs: <docstring cites spec §; CHANGELOG entry>
+- Size: S|M   Deps: <IDs>
+- Notes for implementer: <constraints, e.g. "use networkx, do not hand-roll">
+```
+
+## Appendix B — Stage Report Template (`reports/STAGE-P<N>.md`)
+
+```markdown
+# Stage P<N> report
+- Done: tickets <IDs> — one line each with evidence (test names, demo command)
+- Demo: exact command(s) the owner can run
+- Deviations from PLAN.md: <list or "none">
+- Decisions taken without owner: <list or "none">
+- Open questions for owner: <list>
+- Next phase readiness: <what Gate N+1 needs>
+```
+
+## Appendix C — First actions for the orchestrator (start here)
+
+1. Read `RESEARCH.md` (at least §0–§5: goal, hypotheses, novelty claims) and create the private
+   repo; lay out §6; execute P0-T01…P0-T07 (some in parallel via sub-agents).
+2. Ask the owner to fill `.env` (GLM key) — before Phase 4, not needed for Phases 0–3.
+3. Prepare Gate 0 demo: `python -m vnp_sim.demo` determinism evidence.
+4. Deliver `reports/STAGE-P0.md` and **stop for owner approval**.
