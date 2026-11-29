@@ -1,0 +1,72 @@
+# vnp-sim — Von Neumann Probe Simulator
+
+A deterministic, headless-first simulator of autonomous self-reproducing agents
+("von Neumann probes") with **physically verified production**, **irreversible
+death**, and **inheritance of everything** — body, brain, production strategy,
+and knowledge. Research code implementing the owner's technical project
+[docs/spec_ru.md](docs/spec_ru.md) v1.0 (domain truth) via the roadmap in
+[PLAN.md](PLAN.md) and the science program in [RESEARCH.md](RESEARCH.md).
+
+## The MVP "ladder" (acceptance target — PLAN.md §7, Gate 5)
+
+On one planet's surface: unit A mines ore → builds a tech chain → produces
+parts (real quality rolls, real failures) → assembles a child unit B, itself
+choosing B's brain → B passes physical qualification → B autonomously completes
+a full work cycle. Headless batch mode + realtime watch mode.
+
+## Positioning (nearest neighbors; full survey: RESEARCH.md §2, docs/survey_2026-11.md)
+
+| System | Has | Lacks here |
+|---|---|---|
+| Factorio Learning Environment [9] | LLM agents building production chains in a game | fixed recipes; no physical quality/failure, no death, no inheritance |
+| Project Sid [10] | large LLM agent populations, cultural transmission | no physically verified production, no evolution of bodies |
+| Darwin Gödel Machine [12] / ADAS [13] | self-improving agent code vs benchmarks | no body/world; validation by benchmark, not physics |
+| electricsheephq/von-neumann-probe [8] | roadmap + engine-neutral action contract (docs-only, MIT) | no implementation |
+| **vnp-sim (this repo)** | full lifecycle — mine → produce → assemble → qualify → inherit → die — with a tested ground-truth firewall, a Verified Knowledge Ledger (VKL), and hypotheses H1–H4 as a preregistered experiment program | — |
+
+## Core principles (spec §23; PLAN.md §10 invariants)
+
+- **Ground-truth firewall**: agents only *propose* actions; the environment is
+  the sole verifier of outcomes. Tested as a property (P1-T05), not a slogan.
+- **Irreversible death**: dead units become wrecks; no respawn code paths.
+- **Determinism**: one seed → byte-identical event log (CI-enforced; all
+  randomness flows through the seeded RNG registry).
+- **Inheritance of everything**: hardware genome + brain + production strategy
+  + knowledge (VKL) with per-experiment inheritance policies.
+- **Budget-capped cognition**: every LLM call is costed in real $ against the
+  unit and hard caps enforced in code ($20/month, per-episode cap).
+
+## Status
+
+Phase 0 (foundation) complete — Gate 0 in owner review. Phases per PLAN.md §7.
+
+## Quickstart (Python ≥ 3.12; [uv](https://docs.astral.sh/uv/))
+
+```bash
+uv sync
+uv run python -m vnp_sim.demo --seed 42 --ticks 500   # prints the events sha256
+uv run python -m vnp_sim.demo --seed 42 --ticks 500   # same seed → same sha256
+bash scripts/ci_local.sh                              # ruff + full test suite
+```
+
+## Layout (PLAN.md §6)
+
+```
+vnp_sim/            simulator core (config, core: clock/events/rng/engine, world, …)
+tests/              unit + property + determinism tests
+docs/               spec_ru.md (domain truth), survey, adr/, prereg/ (P6+)
+reports/            stage reports (STAGE-P<N>.md)
+scripts/            dev utilities
+runs/               git-ignored: JSONL event archives + manifests
+client_godot/       Godot 4 viewer (Phase 7)
+zoo/                local model zoo (Phase 4)
+```
+
+## Docs
+
+- [docs/spec_ru.md](docs/spec_ru.md) — the owner's technical project (domain truth)
+- [PLAN.md](PLAN.md) — phases, tickets, stage gates (§10: invariants I-1…I-11)
+- [RESEARCH.md](RESEARCH.md) — hypotheses H1–H4, metrics, sources
+- [docs/survey_2026-11.md](docs/survey_2026-11.md) — ready-made solutions survey (2026-11-29)
+- [docs/adr/](docs/adr/) — decision records · [CHANGELOG.md](CHANGELOG.md) ·
+  [docs/VERSIONING.md](docs/VERSIONING.md)
