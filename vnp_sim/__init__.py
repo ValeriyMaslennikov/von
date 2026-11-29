@@ -5,4 +5,4 @@ via the roadmap in PLAN.md and the science program in RESEARCH.md.
 All code, identifiers and internal docs are in English (invariant I-11).
 """
 
-__version__ = "0.0.1"
+__version__ = "0.0.2"

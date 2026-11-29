@@ -52,6 +52,10 @@ class EventBus:
         """Register a handler; delivery order = subscription order."""
         self._subscribers.append(handler)
 
+    def unsubscribe(self, handler: EventHandler) -> None:
+        """Remove a handler (used by the gateway to swap corpus sinks)."""
+        self._subscribers.remove(handler)
+
     def publish(self, event: SimEvent) -> None:
         """Deliver to all subscribers in subscription order; errors propagate."""
         for handler in list(self._subscribers):

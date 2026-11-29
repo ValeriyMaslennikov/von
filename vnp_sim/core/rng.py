@@ -48,3 +48,27 @@ class RngRegistry:
             seed = stream_seed(self._episode_seed, stream)
             self._generators[stream] = np.random.default_rng(seed)
         return self._generators[stream]
+
+    # --- Save/load (P1-T04: resume must reproduce exact stream positions) ---
+    def to_state(self) -> dict[str, dict]:
+        """Export full stream positions (JSON-safe ints) for world save files."""
+        out: dict[str, dict] = {}
+        for stream, gen in self._generators.items():
+            state = gen.bit_generator.state
+            out[stream] = {
+                "bit_generator": str(state["bit_generator"]),
+                "state": {k: int(v) for k, v in state["state"].items()},
+                "has_uint32": int(state.get("has_uint32", 0)),
+                "uinteger": int(state.get("uinteger", 0)),
+            }
+        return out
+
+    @classmethod
+    def from_state(cls, state: dict[str, dict]) -> RngRegistry:
+        """Restore a registry with exact stream positions (replay-identical)."""
+        registry = cls(0)
+        for stream, bit_state in state.items():
+            gen = np.random.default_rng(0)
+            gen.bit_generator.state = bit_state
+            registry._generators[stream] = gen
+        return registry
