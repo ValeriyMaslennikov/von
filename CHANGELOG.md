@@ -3,6 +3,47 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — Phase 2 (pending owner Gate-2 approval; becomes 0.0.3)
+
+### Added
+
+- Unit body parts with wear/failure (P2-T01; spec 4.3): chassis/drill/manipulator/
+  power/compute, per-part accumulated damage with one-shot `PART_FAILED` events;
+  a worn drill slows mining; failed drill/manipulator block mining/salvage,
+  failed chassis blocks movement; power/compute failure is death
+  (`component_failure:<part>`, spec 10.3). Hidden-defect record fields present as
+  data only (mechanics arrive with P3-T05b).
+- Damage model (P2-T05): impact wear on the chassis scales with terrain
+  roughness; night cold (< -65 C) stresses the power part each tick.
+- Wrecks + salvage (P2-T05; spec 10.4 spirit): death converts the unit into a
+  wreck holding cargo + full body mass (cargo cleared on the corpse — mass can
+  never be double-counted or destroyed, spec 17.1); live units may `Salvage` a
+  wreck tile into "scrap" cargo (bounded per op and by cargo space), storable at
+  the base; `WRECK_CLEARED` when emptied. Scripted brains prioritize visible
+  wrecks when no usable deposits are in memory and stop mining when the drill
+  is dead.
+- Lineage DB (PLAN.md 4.8 "written from day one"; P5-T06 schema seed): SQLite
+  `lineage.db` next to every run's event log — units (birth/death/cause/yields)
+  and wrecks tables, fed from the event bus in demo and gateway modes.
+- Mass accounting: `mass_balance_error` property (deposits + cargo + stored +
+  wrecks + alive bodies vs initial + spawned bodies) — asserted ~0 by tests.
+- Gateway/viewer: snapshots now carry per-unit `parts_integrity`, `salvaged_
+  total_kg` and a `wrecks` list; the Godot viewer renders wrecks (dark red
+  slabs) and shows a wreck counter in the HUD.
+- Tests: parts wear/failure, wreck creation/salvage/scrap storage, lineage
+  birth/death rows, firewall property tests (hypothesis: mass conservation and
+  seed-determinism over random seeds; brain decisions never mutate truth), the
+  Gate-2 mining-quota check on the golden seed.
+
+### Fixed
+
+- `Wait` actions never completed (a stuck tick counter froze the unit forever);
+  they now finish and return the unit to idle.
+- Critical-part failure via gradual wear emitted `PART_FAILED` but did not
+  kill; the kill now happens at the crossing itself (spec 10.3).
+- Dead units' cargo was counted both on the corpse and inside the wreck;
+  cargo now transfers into the wreck at death.
+
 ## [0.0.2] - 2026-11-29
 
 ### Added
