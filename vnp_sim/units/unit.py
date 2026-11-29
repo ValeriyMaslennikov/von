@@ -9,8 +9,10 @@ the parts catalog until P2-T01/P3-T01 build it properly.
 from __future__ import annotations
 
 from vnp_sim.units.actions import AnyAction, action_from_dict
+from vnp_sim.units.parts import PART_NAMES, PartState
 
 # --- Body constants (catalog stub until P2-T01/P3-T01) ---
+BODY_MASS_KG = 300.0  # full dry mass; becomes a wreck on death (mass conserved)
 BATTERY_KWH = 12.0
 SOLAR_M2 = 3.0
 SOLAR_ETA = 0.40  # spec 5.1: P = eta * A * flux
@@ -42,7 +44,10 @@ class Unit:
         self.cargo: dict[str, float] = {}
         self.wear = 0.0
         self.mined_total_kg = 0.0
+        self.salvaged_total_kg = 0.0
         self.brain = brain
+        # Per-part wear/failure state (P2-T01; spec 4.3). Only the world mutates.
+        self.parts: dict[str, PartState] = {name: PartState(name=name) for name in PART_NAMES}
 
         # Action execution state (world-owned).
         self.queue: list[AnyAction] = []
@@ -77,6 +82,18 @@ class Unit:
         self.energy_out_kwh += kwh
         return True
 
+    # --- Parts (P2-T01): data-holder helpers; the world decides semantics ---
+    def part_integrity(self, name: str) -> float:
+        """1.0 = pristine, 0.0 = failed (integrity = 1 - wear)."""
+        return max(0.0, 1.0 - self.parts[name].wear)
+
+    def add_wear(self, name: str, amount: float) -> None:
+        """Accumulate part damage; clamped at 1.0 (failed). World checks crossing."""
+        part = self.parts[name]
+        if part.failed:
+            return
+        self.parts[name] = part.model_copy(update={"wear": min(1.0, part.wear + amount)})
+
     # --- Save/load ---
     def to_dict(self) -> dict:
         return {
@@ -88,6 +105,8 @@ class Unit:
             "cargo": dict(sorted(self.cargo.items())),
             "wear": self.wear,
             "mined_total_kg": self.mined_total_kg,
+            "salvaged_total_kg": self.salvaged_total_kg,
+            "parts": {name: part.model_dump() for name, part in self.parts.items()},
             "brain": self.brain.to_dict(),
             "queue": [a.model_dump() for a in self.queue],
             "current": self.current.model_dump() if self.current else None,
@@ -109,6 +128,8 @@ class Unit:
         unit.cargo = dict(data["cargo"])
         unit.wear = data["wear"]
         unit.mined_total_kg = data["mined_total_kg"]
+        unit.salvaged_total_kg = data.get("salvaged_total_kg", 0.0)
+        unit.parts = {name: PartState.model_validate(p) for name, p in data["parts"].items()}
         unit.queue = [action_from_dict(a) for a in data["queue"]]
         unit.current = action_from_dict(data["current"]) if data["current"] else None
         unit.action_ticks_left = data["action_ticks_left"]

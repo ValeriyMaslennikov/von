@@ -11,7 +11,16 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from vnp_sim.units.actions import Action, Mine, MoveTo, NoOp, ReturnHome, Unload, Wait
+from vnp_sim.units.actions import (
+    Action,
+    Mine,
+    MoveTo,
+    NoOp,
+    ReturnHome,
+    Salvage,
+    Unload,
+    Wait,
+)
 from vnp_sim.units.unit import MIN_USABLE_ABUNDANCE
 
 if TYPE_CHECKING:
@@ -75,10 +84,18 @@ class ScriptedBrain:
             for cell in self.known_deposits
             if cell not in visible or visible[cell] >= MIN_USABLE_ABUNDANCE
         }
+        wrecks = {(wx, wy): m for wx, wy, m in obs.visible_wrecks if m > 0}
 
         home = obs.landing_site
         ux, uy = obs.unit.x, obs.unit.y
         at_home = (ux, uy) == home
+        parts = obs.unit.parts_integrity
+        drill_ok = parts.get("drill", 1.0) > 0.05
+        chassis_ok = parts.get("chassis", 1.0) > 0.05
+
+        # 0. Immobility: a failed chassis means no more travelling (spec 4.3).
+        if not chassis_ok:
+            return (Wait(ticks=30),)
 
         # 1. Survival: low battery -> go home and wait for daylight charging.
         if obs.unit.energy_kwh < 0.25 * obs.unit.battery_kwh:
@@ -92,25 +109,42 @@ class ScriptedBrain:
                 return (Unload(),)
             return (ReturnHome(),)
 
-        # 3. Standing on a usable deposit cell -> mine it.
-        if visible.get((ux, uy), 0.0) >= MIN_USABLE_ABUNDANCE:
+        # 3. Standing on a usable deposit cell -> mine it (needs a working drill).
+        if drill_ok and visible.get((ux, uy), 0.0) >= MIN_USABLE_ABUNDANCE:
             self.target = (ux, uy)
             return (Mine(x=ux, y=uy),)
+
+        # 3.5. Standing on a wreck with cargo space -> salvage it (spec 10.4 spirit:
+        #      dead units' mass is a resource, and scrapping beats idle travel).
+        if (ux, uy) in wrecks:
+            return (Salvage(x=ux, y=uy),)
 
         # 4. Head to the nearest usable deposit cell (in-range verified usable,
         #    out-of-range remembered, never blacklisted). Ties deterministic.
         candidates = []
-        for (x, y) in sorted(self.known_deposits):
-            if (x, y) in self.failed_targets:
-                continue
-            if (x, y) in visible and visible[(x, y)] < MIN_USABLE_ABUNDANCE:
-                continue
-            candidates.append((abs(x - ux) + abs(y - uy), x, y))
+        if drill_ok:
+            for (x, y) in sorted(self.known_deposits):
+                if (x, y) in self.failed_targets:
+                    continue
+                if (x, y) in visible and visible[(x, y)] < MIN_USABLE_ABUNDANCE:
+                    continue
+                candidates.append((abs(x - ux) + abs(y - uy), x, y))
         if candidates:
             candidates.sort()
             _, tx, ty = candidates[0]
             if (tx, ty) == (ux, uy):
                 return (Mine(x=ux, y=uy),)
+            self.target = (tx, ty)
+            return (MoveTo(x=tx, y=ty),)
+
+        # 4.5. No usable deposits in memory -> nearest visible wreck is free mass.
+        if wrecks:
+            wreck_list = sorted(
+                (abs(x - ux) + abs(y - uy), x, y) for (x, y) in wrecks
+            )
+            _, tx, ty = wreck_list[0]
+            if (tx, ty) == (ux, uy):
+                return (Salvage(x=ux, y=uy),)
             self.target = (tx, ty)
             return (MoveTo(x=tx, y=ty),)
 

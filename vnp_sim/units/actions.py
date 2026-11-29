@@ -30,6 +30,12 @@ class Mine(Action):
     y: int
 
 
+class Salvage(Action):
+    type: Literal["salvage"] = "salvage"
+    x: int
+    y: int
+
+
 class ReturnHome(Action):
     type: Literal["return_home"] = "return_home"
 
@@ -47,12 +53,13 @@ class NoOp(Action):
     type: Literal["no_op"] = "no_op"
 
 
-AnyAction = MoveTo | Mine | ReturnHome | Unload | Wait | NoOp
+AnyAction = MoveTo | Mine | Salvage | ReturnHome | Unload | Wait | NoOp
 
 
 _ACTION_TYPES: dict[str, type[Action]] = {
     "move_to": MoveTo,
     "mine": Mine,
+    "salvage": Salvage,
     "return_home": ReturnHome,
     "unload": Unload,
     "wait": Wait,
