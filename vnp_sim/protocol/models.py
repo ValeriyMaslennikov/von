@@ -33,8 +33,10 @@ class UnitView(_Frozen):
     wear: float
     state: str
     mined_total_kg: float
+    salvaged_total_kg: float = 0.0
     energy_in_kwh: float
     energy_out_kwh: float
+    parts_integrity: dict[str, float] = {}
 
 
 class ObservationSnapshot(_Frozen):
@@ -46,6 +48,7 @@ class ObservationSnapshot(_Frozen):
     landing_site: tuple[int, int]
     unit: UnitView
     visible_deposits: tuple[tuple[int, int, str, float], ...]
+    visible_wrecks: tuple[tuple[int, int, float], ...] = ()  # (x, y, mass_kg)
     last_result: str | None = None  # action-result feedback (spec 9.2)
 
 
@@ -60,6 +63,7 @@ class ViewerSnapshot(_Frozen):
     units: tuple[UnitView, ...]
     stored_kg: dict[str, float]
     deposit_totals: tuple[tuple[int, float], ...]
+    wrecks: tuple[tuple[int, int, float], ...] = ()  # (x, y, mass_kg)
 
 
 class Command(_Frozen):

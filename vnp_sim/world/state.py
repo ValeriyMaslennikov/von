@@ -1,14 +1,17 @@
-"""WorldState v1: the single truth object (PLAN.md P1-T04, 4.10; spec 1.1, 2, 9).
+"""WorldState v1: the single truth object (PLAN.md P1-T04, 4.10, P2-T05; spec 1.1, 2, 9, 10).
 
 Truth lives exactly here (invariant I-1): terrain, deposits, environment, unit
-positions/energy/cargo. Units receive only frozen snapshots; brains return
-proposals that THIS module validates and executes — agent-stated outcomes are
-never trusted (spec 23). Only the world/ package may mutate any of this state.
+positions/energy/cargo/parts, wrecks. Units receive only frozen snapshots; brains
+return proposals that THIS module validates and executes — agent-stated outcomes
+are never trusted (spec 23). Only the world/ package may mutate any of this state.
 
-Implements: P1-T01 (planet), P1-T02 (resources), P1-T04 (state + snapshots +
-save/load with exact RNG stream positions), P1-T06 (environment cycles), and
-the VIS-T03/P2 slice of unit actions (move/mine/return/unload/wait, brownout,
-starvation death).
+Implements: P1-T01/T02/T04/T06 (planet, resources, save/load, cycles), the
+VIS-T03/P2 action slice (move/mine/salvage/return/unload/wait, brownout,
+starvation), P2-T01 (per-part wear/failure records), P2-T05 (damage model:
+impact/thermal wear; irreversible death -> wreck + salvage mass; lineage events).
+
+Mass conservation (P1-T05, spec 17.1): deposits + cargo + stored + wrecks +
+alive-unit bodies is invariant across ticks; `mass_balance_error` must stay ~0.
 """
 
 from __future__ import annotations
@@ -29,12 +32,15 @@ from vnp_sim.units.actions import (
     MoveTo,
     NoOp,
     ReturnHome,
+    Salvage,
     Unload,
     Wait,
 )
 from vnp_sim.units.brain import ScriptedBrain
+from vnp_sim.units.parts import CRITICAL_PARTS
 from vnp_sim.units.unit import (
     BATTERY_KWH,
+    BODY_MASS_KG,
     CARGO_CAP_KG,
     IDLE_DRAIN_PER_TICK,
     MIN_USABLE_ABUNDANCE,
@@ -52,14 +58,28 @@ from vnp_sim.units.unit import (
 from vnp_sim.world import deposits as deposits_mod
 from vnp_sim.world import environment
 from vnp_sim.world import terrain as terrain_mod
+from vnp_sim.world.wrecks import Wreck
 
-_WORLD_VERSION = 1
+_WORLD_VERSION = 2
+
+# --- Wear model (spec 4.3 D(t+dt)=D(t)+k*dt; class-C constants, P2-T01/T05) ---
+THERMAL_WEAR_PER_TICK = 5e-5  # power stress while colder than THERMAL_COLD_C
+THERMAL_COLD_C = -65.0
+MOVE_WEAR_BY_TERRAIN = {0: 1e-5, 1: 5e-5, 2: 2e-4}  # chassis per tile entered
+MINE_DRILL_WEAR = 3e-3  # drill per completed mining op
+MINE_MANIP_WEAR = 1e-3  # manipulator per mining op
+SALVAGE_MANIP_WEAR = 1e-3  # manipulator per salvage op
+
+# --- Salvage (P2-T05) ---
+SALVAGE_TICKS = 25
+SALVAGE_COST_KWH = 0.06
+SALVAGE_OP_CAP_KG = 60.0
 
 
 class WorldState:
     """Mutable world truth + action executor. Mutated only inside sim/world/."""
 
-    scenario_id = "p1-planet-v1"
+    scenario_id = "p2-planet-v2"
 
     def __init__(self, rngs: RngRegistry, size: int = 64) -> None:
         self._rngs = rngs
@@ -79,10 +99,14 @@ class WorldState:
         self.sun_flux, self.sun_angle_rad = environment.sun_state(0, 1440)
         self.temperature_c = environment.temperature_c(self.sun_flux)
 
-        # Units and the base store (P2 slice).
+        # Units, wrecks and the base store (P2 slice).
         self.units: dict[str, Unit] = {}
+        self.wrecks: dict[int, Wreck] = {}
         self.stored_kg: dict[str, float] = {k: 0.0 for k in deposits_mod.RESOURCE_KINDS}
         self._spawn_counter = 0
+        self._wreck_counter = 0
+        self._spawned_bodies = 0
+        self._pending: list[dict[str, Any]] = []  # events raised outside advance()
         self._initial_mass_kg = float(self.deposit_abundance.sum())
 
     # ---------------- Environment ----------------
@@ -95,11 +119,15 @@ class WorldState:
     def spawn_unit(self, unit_id: str | None = None) -> Unit:
         """Spawn a G0 scripted unit at the landing site (death is I-2 final)."""
         self._spawn_counter += 1
+        self._spawned_bodies += 1
         uid = unit_id or f"u-{self._spawn_counter:03d}"
         if uid in self.units:
             raise ValueError(f"duplicate unit id: {uid}")
         unit = Unit(uid, self.landing_site[0], self.landing_site[1], ScriptedBrain())
         self.units[uid] = unit
+        self._pending.append(
+            {"event": "UNIT_SPAWNED", "unit_id": uid, "x": unit.x, "y": unit.y}
+        )
         return unit
 
     def _unit_view(self, unit: Unit) -> UnitView:
@@ -115,8 +143,12 @@ class WorldState:
             wear=round(unit.wear, 6),
             state=unit.state_label,
             mined_total_kg=round(unit.mined_total_kg, 6),
+            salvaged_total_kg=round(unit.salvaged_total_kg, 6),
             energy_in_kwh=round(unit.energy_in_kwh, 6),
             energy_out_kwh=round(unit.energy_out_kwh, 6),
+            parts_integrity={
+                name: round(unit.part_integrity(name), 4) for name in unit.parts
+            },
         )
 
     def snapshot_for(self, unit: Unit) -> ObservationSnapshot:
@@ -135,6 +167,12 @@ class WorldState:
                 kind = self.deposit_fields[dep_id].kind
                 visible.append((x, y, kind, ab))  # raw value: brain and world must agree
         visible.sort(key=lambda v: (v[0], v[1]))
+        wrecks = [
+            (w.x, w.y, w.mass_kg)
+            for w in self.wrecks.values()
+            if w.mass_kg > 0 and max(abs(w.x - unit.x), abs(w.y - unit.y)) <= radius
+        ]
+        wrecks.sort(key=lambda v: (v[0], v[1]))
         last_result = unit.last_result
         unit.last_result = None  # one-shot feedback: delivered exactly once
         return ObservationSnapshot(
@@ -144,6 +182,7 @@ class WorldState:
             landing_site=self.landing_site,
             unit=self._unit_view(unit),
             visible_deposits=tuple(visible[:256]),
+            visible_wrecks=tuple((x, y, round(m, 3)) for x, y, m in wrecks[:64]),
             last_result=last_result,
         )
 
@@ -153,6 +192,9 @@ class WorldState:
         for field in self.deposit_fields:
             mask = self.deposit_ids == field.id
             totals.append((field.id, round(float(self.deposit_abundance[mask].sum()), 3)))
+        wrecks = [
+            (w.x, w.y, round(w.mass_kg, 3)) for _, w in sorted(self.wrecks.items())
+        ]
         return ViewerSnapshot(
             tick=self.tick,
             sun_flux=self.sun_flux,
@@ -162,18 +204,17 @@ class WorldState:
             units=tuple(self._unit_view(u) for u in self.units.values()),
             stored_kg=dict(sorted(self.stored_kg.items())),
             deposit_totals=tuple(sorted(totals)),
+            wrecks=tuple(wrecks),
         )
 
     # ---------------- Tick advance (the only world mutation driver) ----------------
     def advance(self, tick: int) -> list[dict[str, Any]]:
-        """Advance truth by one tick; returns event payload dicts.
-
-        Event payloads carry an uppercase ``event`` kind (spec 8.2) that the
-        engine publishes to the corpus.
-        """
+        """Advance truth by one tick; returns event payload dicts (spec 8.2)."""
+        events: list[dict[str, Any]] = list(self._pending)
+        self._pending.clear()
         self._advance_environment(tick)
-        events: list[dict[str, Any]] = []
-        # Charging + idle drain for every unit (spec 5.1/5.2).
+
+        # Energy: solar charge + idle drain + thermal wear (spec 5.1/5.2, 11.2).
         charge_kwh = self.sun_flux * SOLAR_M2 * SOLAR_ETA / 60.0
         for unit in self.units.values():
             if not unit.alive:
@@ -182,28 +223,95 @@ class WorldState:
             before = unit.energy_kwh
             unit.energy_kwh = max(0.0, unit.energy_kwh - IDLE_DRAIN_PER_TICK)
             unit.energy_out_kwh += before - unit.energy_kwh
+            if self.temperature_c < THERMAL_COLD_C:
+                self._apply_wear(unit, "power", THERMAL_WEAR_PER_TICK, events)
             if unit.energy_kwh <= 0.0:
                 self._die(unit, "energy_starvation", events)
+
+        # Part failures may kill critical parts (spec 10.3: D_power or D_compute).
+        for unit in self.units.values():
+            if unit.alive:
+                self._check_failures(unit, events)
+
         # Action execution.
         for unit in self.units.values():
-            if not unit.alive:
-                continue
-            self._progress_unit(unit, events)
+            if unit.alive:
+                self._progress_unit(unit, events)
         return events
 
+    def _apply_wear(
+        self, unit: Unit, part: str, amount: float, events: list[dict[str, Any]]
+    ) -> None:
+        """Accumulate part damage; emits PART_FAILED once at the crossing (P2-T01).
+
+        Critical parts (power/compute) kill immediately on failure — death =
+        D_energy or D_computation (spec 10.3), irreversible (I-2).
+        """
+        before = unit.parts[part].wear
+        unit.add_wear(part, amount)
+        after = unit.parts[part].wear
+        if before < 1.0 <= after:
+            failed_part = unit.parts[part].model_copy(update={"failed": True})
+            unit.parts[part] = failed_part
+            events.append({"event": "PART_FAILED", "unit_id": unit.id, "part": part})
+            if part in CRITICAL_PARTS:
+                self._die(unit, f"component_failure:{part}", events)
+
+    def _check_failures(self, unit: Unit, events: list[dict[str, Any]]) -> None:
+        """A part at wear >= 1 that has not been announced yet -> failure now.
+
+        Covers parts that arrive at wear 1.0 from outside the wear helpers
+        (e.g. load/rebirth paths in later phases). Critical parts kill (I-2):
+        death = D_power or D_compute (spec 10.3).
+        """
+        for name, part in list(unit.parts.items()):
+            if part.wear >= 1.0 and not part.failed:
+                unit.parts[name] = part.model_copy(update={"failed": True})
+                events.append({"event": "PART_FAILED", "unit_id": unit.id, "part": name})
+                if name in CRITICAL_PARTS:
+                    self._die(unit, f"component_failure:{name}", events)
+
     def _die(self, unit: Unit, cause: str, events: list[dict[str, Any]]) -> None:
-        """Irreversible death (invariant I-2): no respawn path exists."""
+        """Irreversible death (invariant I-2) -> wreck holds ALL remaining mass."""
         unit.alive = False
         unit.state_label = "dead"
         unit.queue.clear()
         unit.current = None
         unit.path = None
-        events.append({"event": "UNIT_DIED", "unit_id": unit.id, "cause": cause})
-
-    def _fail(self, unit: Unit, reason: str, events: list[dict[str, Any]]) -> None:
-        """Rejected proposal: corpus event + one-shot result feedback (spec 9.2)."""
-        events.append({"event": "ACTION_FAILED", "unit_id": unit.id, "reason": reason})
-        unit.last_result = reason
+        wreck = Wreck(
+            id=self._wreck_counter,
+            unit_id=unit.id,
+            x=unit.x,
+            y=unit.y,
+            mass_kg=unit.cargo_kg + BODY_MASS_KG,
+            died_tick=self.tick,
+            cause=cause,
+        )
+        # The cargo physically transfers into the wreck: clear it on the corpse
+        # so mass accounting cannot double-count (spec 17.1, 23).
+        unit.cargo.clear()
+        self._wreck_counter += 1
+        self.wrecks[wreck.id] = wreck
+        events.append(
+            {
+                "event": "UNIT_DIED",
+                "unit_id": unit.id,
+                "cause": cause,
+                "mined_total_kg": round(unit.mined_total_kg, 3),
+                "salvaged_total_kg": round(unit.salvaged_total_kg, 3),
+            }
+        )
+        events.append(
+            {
+                "event": "WRECK_CREATED",
+                "wreck_id": wreck.id,
+                "unit_id": unit.id,
+                "x": wreck.x,
+                "y": wreck.y,
+                "mass_kg": round(wreck.mass_kg, 3),
+                "cause": cause,
+            }
+        )
 
     def _progress_unit(self, unit: Unit, events: list[dict[str, Any]]) -> None:
         """Start/progress one unit's current action (loop-bounded per tick)."""
@@ -243,6 +351,8 @@ class WorldState:
             )
         if isinstance(action, Mine):
             return self._start_mine(unit, action, events)
+        if isinstance(action, Salvage):
+            return self._start_salvage(unit, action, events)
         if isinstance(action, Unload):
             return self._start_unload(unit, events)
         if isinstance(action, Wait):
@@ -256,9 +366,17 @@ class WorldState:
         self._fail(unit, "unknown_action", events)
         return False
 
+    def _fail(self, unit: Unit, reason: str, events: list[dict[str, Any]]) -> None:
+        """Rejected proposal: corpus event + one-shot result feedback (spec 9.2)."""
+        events.append({"event": "ACTION_FAILED", "unit_id": unit.id, "reason": reason})
+        unit.last_result = reason
+
     def _start_move(
         self, unit: Unit, tx: int, ty: int, label: str, events: list
     ) -> bool:
+        if unit.parts["chassis"].failed:
+            self._fail(unit, "part_failed_chassis", events)
+            return False
         if not (0 <= tx < self.size and 0 <= ty < self.size):
             self._fail(unit, "target_out_of_bounds", events)
             return False
@@ -274,6 +392,9 @@ class WorldState:
         return True
 
     def _start_mine(self, unit: Unit, action: Mine, events: list) -> bool:
+        if unit.parts["drill"].failed or unit.parts["manipulator"].failed:
+            self._fail(unit, "part_failed_drill", events)
+            return False
         if (action.x, action.y) != (unit.x, unit.y):
             self._fail(unit, "not_on_target", events)
             return False
@@ -286,8 +407,37 @@ class WorldState:
             self._fail(unit, "brownout", events)
             return False
         hardness = self.deposit_fields[dep_id].hardness
-        unit.action_ticks_left = int(MINE_BASE_TICKS + hardness * MINE_TICKS_PER_HARDNESS)
+        # A worn drill takes longer (class-C degradation; spec 4.3).
+        duration = MINE_BASE_TICKS + hardness * MINE_TICKS_PER_HARDNESS
+        duration *= 1.0 + 2.0 * unit.parts["drill"].wear
+        unit.action_ticks_left = int(duration)
         unit.state_label = "mining"
+        return True
+
+    def _wreck_at(self, x: int, y: int) -> Wreck | None:
+        for wreck in self.wrecks.values():
+            if (wreck.x, wreck.y) == (x, y) and wreck.mass_kg > 0:
+                return wreck
+        return None
+
+    def _start_salvage(self, unit: Unit, action: Salvage, events: list) -> bool:
+        if unit.parts["manipulator"].failed:
+            self._fail(unit, "part_failed_manipulator", events)
+            return False
+        if (action.x, action.y) != (unit.x, unit.y):
+            self._fail(unit, "not_on_target", events)
+            return False
+        if self._wreck_at(action.x, action.y) is None:
+            self._fail(unit, "wreck_gone", events)
+            return False
+        if unit.cargo_kg >= CARGO_CAP_KG - 1e-6:
+            self._fail(unit, "no_space", events)
+            return False
+        if not unit.consume(SALVAGE_COST_KWH):
+            self._fail(unit, "brownout", events)
+            return False
+        unit.action_ticks_left = SALVAGE_TICKS
+        unit.state_label = "salvaging"
         return True
 
     def _start_unload(self, unit: Unit, events: list) -> bool:
@@ -302,7 +452,7 @@ class WorldState:
             self._fail(unit, "brownout", events)
             return False
         for kind, kg in sorted(unit.cargo.items()):
-            self.stored_kg[kind] += kg
+            self.stored_kg[kind] = self.stored_kg.get(kind, 0.0) + kg
         events.append(
             {
                 "event": "CARGO_UNLOADED",
@@ -330,6 +480,10 @@ class WorldState:
                     unit.path = None
                     return
                 unit.x, unit.y = int(nxt[0]), int(nxt[1])
+                # Impact wear: rough terrain is harder on the chassis (spec 4.3).
+                self._apply_wear(
+                    unit, "chassis", MOVE_WEAR_BY_TERRAIN[int(self.terrain[nxt])], events
+                )
                 unit.path_pos += 1
                 if unit.path_pos >= len(unit.path):
                     unit.current = None
@@ -339,13 +493,17 @@ class WorldState:
                     )
                     return
                 unit.move_delay_left += terrain_mod.MOVE_DELAY_TICKS[int(self.terrain[nxt])]
-        elif isinstance(action, Mine):
+        elif isinstance(action, (Mine, Salvage)):
             if unit.action_ticks_left <= 0:
                 self._complete_action(unit, events)
                 unit.current = None
+        elif isinstance(action, Wait):
+            if unit.action_ticks_left <= 0:
+                unit.current = None
+                unit.state_label = "idle"
 
     def _complete_action(self, unit: Unit, events: list) -> None:
-        """Resolve a finished long action (currently: mining) — the only rng draw."""
+        """Resolve a finished long action — mining or salvage (the only rng draw)."""
         action = unit.current
         if isinstance(action, Mine):
             x, y = action.x, action.y
@@ -365,6 +523,8 @@ class WorldState:
             unit.cargo[field.kind] = unit.cargo.get(field.kind, 0.0) + yield_kg
             unit.mined_total_kg += yield_kg
             unit.wear += 0.001
+            self._apply_wear(unit, "drill", MINE_DRILL_WEAR, events)
+            self._apply_wear(unit, "manipulator", MINE_MANIP_WEAR, events)
             events.append(
                 {
                     "event": "MINING_COMPLETED",
@@ -379,18 +539,69 @@ class WorldState:
                 events.append(
                     {"event": "DEPOSIT_CELL_DEPLETED", "unit_id": unit.id, "x": x, "y": y}
                 )
+        elif isinstance(action, Salvage):
+            wreck = self._wreck_at(action.x, action.y)
+            if wreck is None:
+                self._fail(unit, "wreck_gone", events)
+                return
+            take = min(
+                wreck.mass_kg,
+                SALVAGE_OP_CAP_KG,
+                CARGO_CAP_KG - unit.cargo_kg,
+            )
+            if take <= 0:
+                self._fail(unit, "no_space", events)
+                return
+            self.wrecks[wreck.id] = wreck._replace(mass_kg=wreck.mass_kg - take)
+            unit.cargo["scrap"] = unit.cargo.get("scrap", 0.0) + take
+            unit.salvaged_total_kg += take
+            self._apply_wear(unit, "manipulator", SALVAGE_MANIP_WEAR, events)
+            events.append(
+                {
+                    "event": "SALVAGE_COMPLETED",
+                    "unit_id": unit.id,
+                    "wreck_id": wreck.id,
+                    "mass_kg": round(take, 3),
+                }
+            )
+            if self.wrecks[wreck.id].mass_kg <= 1e-6:
+                del self.wrecks[wreck.id]
+                events.append(
+                    {
+                        "event": "WRECK_CLEARED",
+                        "wreck_id": wreck.id,
+                        "x": wreck.x,
+                        "y": wreck.y,
+                    }
+                )
 
     # ---------------- Conservation & fingerprints (P1-T05 support) ----------------
     @property
     def mass_now_kg(self) -> float:
+        """Total tracked mass: deposits + cargo + stored + wrecks + alive bodies.
+
+        Dead units' cargo lives inside their wreck (cleared at death), so only
+        LIVING units' cargo is counted — a corpse carries nothing.
+        """
         deposits = float(self.deposit_abundance.sum())
-        cargo = sum(u.cargo_kg for u in self.units.values())
+        cargo = sum(u.cargo_kg for u in self.units.values() if u.alive)
         stored = sum(self.stored_kg.values())
-        return deposits + cargo + stored
+        wrecks = sum(w.mass_kg for w in self.wrecks.values())
+        alive_bodies = sum(BODY_MASS_KG for u in self.units.values() if u.alive)
+        return deposits + cargo + stored + wrecks + alive_bodies
 
     @property
     def initial_mass_kg(self) -> float:
         return self._initial_mass_kg
+
+    @property
+    def spawned_body_mass_kg(self) -> float:
+        return self._spawned_bodies * BODY_MASS_KG
+
+    @property
+    def mass_balance_error(self) -> float:
+        """Conservation residual: must stay ~0 forever (spec 17.1, I-1 tests)."""
+        return self.mass_now_kg - (self.initial_mass_kg + self.spawned_body_mass_kg)
 
     def truth_fingerprint(self) -> str:
         """sha256 over world TRUTH only (units excluded) — firewall tests use it."""
@@ -405,6 +616,9 @@ class WorldState:
             "deposit_ids": _arr(self.deposit_ids),
             "deposit_abundance": _arr(self.deposit_abundance),
             "stored_kg": dict(sorted(self.stored_kg.items())),
+            "wrecks": sorted(
+                (w.x, w.y, round(w.mass_kg, 6), w.died_tick) for w in self.wrecks.values()
+            ),
         }
         return hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -437,8 +651,23 @@ class WorldState:
             "sun_angle_rad": self.sun_angle_rad,
             "temperature_c": self.temperature_c,
             "units": [u.to_dict() for u in self.units.values()],
+            "wrecks": [
+                {
+                    "id": w.id,
+                    "unit_id": w.unit_id,
+                    "x": w.x,
+                    "y": w.y,
+                    "mass_kg": w.mass_kg,
+                    "died_tick": w.died_tick,
+                    "cause": w.cause,
+                }
+                for _, w in sorted(self.wrecks.items())
+            ],
             "rng_state": self._rngs.to_state(),
             "initial_mass_kg": self._initial_mass_kg,
+            "spawn_counter": self._spawn_counter,
+            "wreck_counter": self._wreck_counter,
+            "spawned_bodies": self._spawned_bodies,
         }
 
     @classmethod
@@ -471,5 +700,20 @@ class WorldState:
         world._initial_mass_kg = float(data["initial_mass_kg"])
         world._graph = pathfinding.build_graph(world.terrain)
         world.units = {u["id"]: Unit.from_dict(u, ScriptedBrain) for u in data["units"]}
-        world._spawn_counter = len(world.units)
+        world.wrecks = {
+            int(w["id"]): Wreck(
+                id=int(w["id"]),
+                unit_id=w["unit_id"],
+                x=int(w["x"]),
+                y=int(w["y"]),
+                mass_kg=float(w["mass_kg"]),
+                died_tick=int(w["died_tick"]),
+                cause=w["cause"],
+            )
+            for w in data["wrecks"]
+        }
+        world._spawn_counter = int(data["spawn_counter"])
+        world._wreck_counter = int(data["wreck_counter"])
+        world._spawned_bodies = int(data["spawned_bodies"])
+        world._pending = []
         return world
