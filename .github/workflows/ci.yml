@@ -1,0 +1,22 @@
+# CI (PLAN.md P0-T02): lint + tests. The "no random outside core/rng.py" gate
+# (invariant I-3) runs as pytest test tests/test_no_random_outside_rng.py.
+# NOTE: the GitHub remote is deferred (owner decision, 2026-11-29); until it is
+# connected, run the identical checks locally via scripts/ci_local.sh.
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+      - name: Sync environment
+        run: uv sync
+      - name: Lint (ruff)
+        run: uv run ruff check .
+      - name: Tests (pytest, incl. determinism and random-usage gates)
+        run: uv run pytest
