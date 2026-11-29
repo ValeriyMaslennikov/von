@@ -1,0 +1,20 @@
+; Von Viewer — Godot 4 project (VIS-T02; ADR-002: client is a pure viewer).
+; Pinned to Godot 4.7.2-stable; compatibility renderer (runs on any GPU/iGPU).
+config_version=5
+
+[application]
+
+config/name="Von Viewer"
+run/main_scene="res://main.tscn"
+config/features=PackedStringArray("4.7", "GL Compatibility")
+
+[display]
+
+window/size/viewport_width=1366
+window/size/viewport_height=768
+
+[rendering]
+
+renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"
+anti_aliasing/quality/msaa_3d=1
