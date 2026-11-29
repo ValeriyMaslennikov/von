@@ -26,6 +26,8 @@ var deposit_mmi: MultiMeshInstance3D
 var base_marker: MeshInstance3D
 var unit_root: Node3D
 var units := {}  # unit id -> {node, mat, label}
+var wreck_root: Node3D
+var wreck_nodes := {}  # "x|y" -> MeshInstance3D (viewer only; mass shown by HUD)
 
 # ---- HUD ----
 var hud_status: Label
@@ -113,6 +115,8 @@ func _build_scene() -> void:
 
 	unit_root = Node3D.new()
 	add_child(unit_root)
+	wreck_root = Node3D.new()
+	add_child(wreck_root)
 	_build_hud()
 
 
@@ -192,6 +196,7 @@ func _on_world_info(d: Dictionary) -> void:
 		deposit_colors[int(f["id"])] = Color(str(f["color"]))
 	landing_site = Vector2i(int(d["landing_site"][0]), int(d["landing_site"][1]))
 	_clear_units()
+	_clear_wrecks()
 	_rebuild_terrain()
 
 
@@ -281,6 +286,40 @@ func _clear_units() -> void:
 	units.clear()
 
 
+func _clear_wrecks() -> void:
+	for key in wreck_nodes.keys():
+		wreck_nodes[key].queue_free()
+	wreck_nodes.clear()
+
+
+func _sync_wrecks(wrecks: Array) -> void:
+	var half := world_size / 2.0
+	var seen := {}
+	for w in wrecks:
+		var key := "%d|%d" % [int(w[0]), int(w[1])]
+		seen[key] = true
+		if not wreck_nodes.has(key):
+			var mesh := MeshInstance3D.new()
+			var box := BoxMesh.new()
+			box.size = Vector3(0.95, 0.3, 0.95)
+			mesh.mesh = box
+			var mat := StandardMaterial3D.new()
+			mat.albedo_color = Color(0.45, 0.10, 0.07)
+			mat.emission_enabled = true
+			mat.emission = Color(0.10, 0.02, 0.01)
+			mesh.material_override = mat
+			wreck_root.add_child(mesh)
+			wreck_nodes[key] = mesh
+		var h: float = float(heights[int(w[0])][int(w[1])])
+		wreck_nodes[key].position = Vector3(
+			int(w[0]) - half + 0.5, h * HEIGHT_SCALE - 0.6 + 0.35, int(w[1]) - half + 0.5
+		)
+	for key in wreck_nodes.keys():
+		if not seen.has(key):
+			wreck_nodes[key].queue_free()
+			wreck_nodes.erase(key)
+
+
 func _on_snapshot(d: Dictionary) -> void:
 	paused = bool(d.get("paused", false))
 	tps = float(d.get("tps", 10.0))
@@ -325,6 +364,7 @@ func _on_snapshot(d: Dictionary) -> void:
 	var ang: float = float(d.get("sun_angle_rad", 0.0))
 	sun.rotation = Vector3(-ang, 0.6, 0)
 
+	_sync_wrecks(d.get("wrecks", []))
 	_upd_hud(d)
 
 
@@ -357,8 +397,10 @@ func _upd_hud(d: Dictionary) -> void:
 	hud_status.text = "Von Viewer  |  tick %d  |  %s  |  %d tps  |  gateway %s" % [
 		int(d["tick"]), state_txt, int(tps), "online" if online else "OFFLINE"
 	]
-	hud_sun.text = "sun %3d%%    temp %d C" % [
-		int(round(100.0 * float(d["sun_flux"]))), int(round(float(d["temperature_c"])))
+	hud_sun.text = "sun %3d%%    temp %d C    wrecks %d" % [
+		int(round(100.0 * float(d["sun_flux"]))),
+		int(round(float(d["temperature_c"]))),
+		d.get("wrecks", []).size(),
 	]
 	var txt := ""
 	var stored: Dictionary = d["stored_kg"]
