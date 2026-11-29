@@ -55,18 +55,19 @@ trampolines (os error 4551), create the venv with `python -m venv .venv` and run
 
 ## Watch the simulation live (VIS milestone)
 
-Terminal 1 — the realtime gateway (world + one scripted drone by default):
+**Easiest (double-click)**: `start_von.bat` in the repo root — starts the gateway
+(minimized) and the viewer. Stop with `stop_von.bat` or by closing the gateway
+window. Works with Smart App Control ON: every binary in the chain is signed;
+the unsigned `dist/VonViewer.exe` export is not used by the launcher.
+
+Manual way:
 
 ```bash
+# terminal 1 — the realtime gateway (world + one scripted drone):
 .venv/Scripts/python.exe -m vnp_sim gateway --seed 42 --tps 10
+# terminal 2 — the viewer via the signed Godot editor:
+"C:/Users/User/Tools/godot/editor/Godot_v4.7.2-stable_win64.exe" --path client_godot
 ```
-
-Terminal 2 — the Godot viewer, one of:
-
-- **via the signed Godot editor** (works with Smart App Control ON):
-  `"C:\Users\User\Tools\godot\editor\Godot_v4.7.2-stable_win64.exe" --path client_godot`
-- **the exported exe** `dist/VonViewer.exe` (requires Smart App Control OFF or a
-  policy exception — it is unsigned; see `reports/STAGE-P1-VIS.md`)
 
 Camera: wheel zoom, RMB-drag orbit, MMB-drag pan, Q/E rotate. HUD buttons:
 Pause/Resume, Step (while paused), + Drone, Restart, speed cycling.
