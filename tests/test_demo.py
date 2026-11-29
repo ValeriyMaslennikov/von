@@ -4,6 +4,7 @@ import json
 
 from vnp_sim import __version__
 from vnp_sim.demo import run_demo
+from vnp_sim.world.state import WorldState
 
 
 def test_same_seed_identical_event_log(tmp_path) -> None:
@@ -43,8 +44,9 @@ def test_event_log_shape(tmp_path) -> None:
     assert manifest["ticks"] == 10
     assert manifest["event_log"] == "events.jsonl"
     assert manifest["settings_fingerprint"]
-    assert manifest["physics_version"] == "p1-planet-v1"
+    assert manifest["physics_version"] == WorldState.scenario_id
     assert manifest["agent_version"] == "none"
+    assert manifest["lineage_db"] == "lineage.db"
     for key in ("episode_id", "experiment_id", "scenario_id"):
         assert manifest[key]
 

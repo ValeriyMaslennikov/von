@@ -72,7 +72,7 @@ def test_mass_is_conserved_while_mining() -> None:
     w = _world(42)
     w.spawn_unit()
     _advance(w, 2000)
-    assert abs(w.mass_now_kg - w.initial_mass_kg) < 1e-2
+    assert abs(w.mass_balance_error) < 1e-6
 
 
 # ---------------- Scripted G0 ladder (VIS-T03, Gate-2 preview) ----------------
@@ -82,7 +82,16 @@ def test_scripted_drone_mines_on_golden_seed() -> None:
     _advance(w, 5000)
     unit = w.units["u-001"]
     assert unit.mined_total_kg > 0.0, "G0 drone never mined on the golden seed"
-    assert abs(w.mass_now_kg - w.initial_mass_kg) < 1e-2
+    assert abs(w.mass_balance_error) < 1e-6
+
+
+def test_gate2_mining_quota_on_golden_seed() -> None:
+    """Gate 2 (PLAN.md 7): scripted unit completes a mining quota."""
+    w = _world(42)
+    w.spawn_unit()
+    _advance(w, 4000)
+    assert sum(w.stored_kg.values()) >= 200.0, "quota not met within 4000 ticks"
+    assert abs(w.mass_balance_error) < 1e-6
 
 
 # ---------------- Death is irreversible (I-2) ----------------
