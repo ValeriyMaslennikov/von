@@ -344,6 +344,24 @@ without an owner-approved search (rule 9.4).
 22. Sims K. Evolving Virtual Creatures. SIGGRAPH 1994. https://doi.org/10.1145/192161.192167
 23. Stepney S. Towards origins of virtual artificial life: an overview. 2025. https://pmc.ncbi.nlm.nih.gov/articles/PMC12489504
 
+Additions from the owner-approved pre-implementation survey (2026-11-29; rule 9.4 satisfied —
+the search log and per-item evidence live in `docs/survey_2026-11.md`; all links accessed
+2026-11-29):
+
+24. Factorio Learning Environment — code repository (MIT, active; engineering-reuse donor).
+    https://github.com/JackHopkins/factorio-learning-environment
+25. electricsheephq/von-neumann-probe — MIT license confirmed 2026-11-26 (repository remains
+    documentation-only; supplements [8]). https://github.com/electricsheephq/von-neumann-probe
+26. HEAL dataset (public; dataset card carries no license — local use only, no redistribution).
+    https://huggingface.co/datasets/Trishna13/HEAL
+27. Hintze B. Self-Replicating Language Models. arXiv:2611.25839, 2026 (weight-level
+    self-replication; no physical production — baseline family for the LoRA stage).
+    https://arxiv.org/abs/2611.25839
+28. Dalek: A Constructive Agent Machine. arXiv:2609.03546, 2026 (theory; no embodied
+    benchmark). https://arxiv.org/abs/2609.03546 ; bounded software-package replication
+    audits: https://github.com/lhassa8/replicate ; third-party reimplementation of [3]
+    (MIT, concept reference only): https://github.com/vishalgattani/srrs
+
 Additional (from the spec's own bibliography, owner-provided, verify before citing in papers):
 NASA ALHAT (autonomous landing/hazard avoidance); NASA JPL MuSCAT (https://github.com/nasa/muscat);
 Stone S. "Growth, Not Speed" (Deep Time AI working manuscript — requires critical reading).

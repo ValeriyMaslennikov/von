@@ -135,7 +135,10 @@ tier doing routine ticks and the strong tier reserved for design/assembly decisi
 ### 3.3 Secrets & config hygiene
 
 `.env` (git-ignored) holds `LLM_API_KEY`, `LLM_BASE_URL`. Agents must never print keys, never
-write them into logs or the run corpus (corpus scrubbing is a P6 ticket DoD item).
+write them into logs or the run corpus (corpus scrubbing is a P6 ticket DoD item). The key must
+be a **standard pay-as-you-go API key** from the z.ai console — Coding Plan subscription keys are
+contractually limited to supported tools and cannot drive the simulation
+(docs/survey_2026-11.md §2.1).
 
 ---
 
@@ -233,8 +236,12 @@ Crossover / sexual reproduction — Phase 8 (MVP is asexual: clone + mutate by p
 
 - `BrainProvider.complete(messages, schema, tier) -> StructuredResult` with retries
   (tenacity), per-call usage/cost capture, and hard budget checks.
-- Structured outputs: pydantic schema → JSON Schema; cloud: strict JSON mode + repair loop;
-  local: llama.cpp grammar (GBNF/json-schema) — tiny models must be constrained, not trusted.
+- Structured outputs: pydantic schema → JSON Schema; cloud: Z.ai supports only `json_object`
+  (no `json_schema`/strict mode) → schema in system prompt + `json_object` + pydantic repair
+  loop (via instructor); local: llama.cpp built-in json-schema/GBNF grammars — tiny models
+  must be constrained, not trusted. Determinism: every local call pins `temperature: 0`
+  (greedy) or a fixed seed; the llama.cpp build id is recorded in every run manifest (replay
+  exactness is build-scoped).
 - **Zoo qualification bench (P4-T07)**: every candidate model passes a micro-task suite
   (navigate, mine, craft a part, answer a VKL query) before it may be referenced by a genome;
   scores stored → this is the parent's design space.
@@ -313,21 +320,22 @@ Crossover / sexual reproduction — Phase 8 (MVP is asexual: clone + mutate by p
 | Arrays, numeric models | **numpy** | All class-B/C physics models |
 | Contracts & schemas | **pydantic v2** (+ pydantic-settings) | Genome, observations, actions, protocol; generates JSON Schema for providers/client |
 | Tech-tree & graphs | **networkx** | Production DAG, topological order, grid pathfinding graphs, lineage trees |
-| LLM protocol (cloud) | **openai SDK** pointed at Z.ai OpenAI-compatible endpoint | GLM strong/cheap tiers; model IDs pinned in config — **verify current IDs in Z.ai docs at P4 start** |
+| LLM protocol (cloud) | **openai SDK** (pin `>=3,<4`) → `https://api.z.ai/api/paas/v4/` | Tiers pinned (survey 2026-11-29): strong `glm-5.3` (reasoning_effort=low), cheap `glm-5.3-flash`, free fallback `glm-4.7-flash`. **Standard pay-as-you-go API key only** — Coding Plan subscription keys cannot drive the sim. **Re-verify IDs at P4 start** (GLM-5.4 API launch pending) |
 | LLM protocol (local) | **llama.cpp `llama-server`** | Same OpenAI-compatible protocol for zoo models; subprocess supervisor in P4-T06 |
 | Structured output (local) | llama.cpp **GBNF / json-schema grammars** | Do not trust 0.5–4B models with free-form JSON |
+| Structured outputs (client) | **instructor** | Unified pydantic validation + retry/repair loop over both OpenAI-compatible backends (P4-T02/T03); owner-approved survey addition (2026-11-29) |
 | Retries / resilience | **tenacity** | Backoff, circuit-breaker-ish guards around API calls |
 | Logs | **structlog** → JSONL | Event log IS the run corpus — structured from day one |
 | Local DB | **SQLite** (stdlib) | Lineage DB, runs index. No Postgres/Redis/Kafka — overkill |
 | Analysis | **duckdb** or pandas + **parquet** | Notebook-friendly aggregates over JSONL/SQLite |
-| Survival stats | **lifelines** | Kaplan–Meier curves for survival metrics (spec §16.2) |
+| Survival stats | **lifelines** | Kaplan–Meier curves for survival metrics (spec §16.2); pins pandas<3 → run the analysis env on CPython 3.14 or hand-roll KM/log-rank — decide at P6 (survey §3 watch list) |
 | Stats tests | **scipy.stats**, statsmodels | Group comparisons in experiment reports |
 | Quick plots | **matplotlib** | Experiment report charts |
 | Gateway | **FastAPI + uvicorn + websockets** | Optional realtime transport; disabled in batch |
-| 3D client | **Godot 4** (GDScript) | Chosen by delegation; free, light, runs on any GPU/iGPU |
+| 3D client | **Godot 4** (GDScript; pin 4.7.2-stable, bump to 4.8 when stable) | Chosen by delegation; free, light, runs on any GPU/iGPU |
 | Env & tooling | **uv**, **ruff**, **pytest**, (+ **mypy** optional per ticket), **hypothesis** | Lint/format/property tests |
 | CI | **GitHub Actions** (private repo) | Lint + tests + determinism smoke |
-| Zoo downloads | **huggingface_hub** CLI | GGUF Q4 quants of: Qwen2.5/Qwen3 0.5–4B instruct, Llama-3.2 1B/3B, SmolLM2 360M/1.7B, Phi-3.5-mini, Gemma-2-2b (final list = bench survivors) |
+| Zoo downloads | **huggingface_hub** CLI (≥1.2, HF_TOKEN, ungated repos only) | GGUF Q4 quants of: Qwen3-4B-Instruct-2507, Gemma-4-E2B-it, SmolLM3-3B, Qwen3-1.7B / Qwen3.5-0.8B, Phi-4-mini (alt) — final list = bench survivors; roster per docs/survey_2026-11.md §1.2 (owner-approved 2026-11-29) |
 | Changelog | manual **CHANGELOG.md** (Keep-a-Changelog) | Release discipline (P0-T06) |
 
 **Explicitly NOT used** (documented so agents don't drift): ROS (no robots hardware), Unity/Unreal
@@ -442,7 +450,7 @@ complete and learnable before any LLM money is spent.
 | ID | Ticket | DoD | Size | Deps |
 |----|--------|-----|------|------|
 | P4-T01 | BrainProvider | one interface, two backends (cloud GLM via openai-SDK config; local llama-server subprocess); strong/cheap tiers; **pin current GLM model IDs from Z.ai docs** into config; unit tests with stubbed HTTP | M | P0-T03 |
-| P4-T02 | Structured outputs | pydantic action schemas → JSON Schema; cloud: strict JSON + repair loop; local: GBNF grammar; malformed-output counters | M | T01 |
+| P4-T02 | Structured outputs | pydantic action schemas → JSON Schema; cloud: `json_object` + schema-in-prompt + repair loop (instructor); local: llama.cpp json-schema/GBNF; malformed-output counters | M | T01 |
 | P4-T03 | Thought budget | per-call usage/cost capture; sim-compute credits charged to unit; `EPISODE_COST_CAP_USD` + monthly monitor enforced in code; real-$ logged per event | M | T01 |
 | P4-T04 | Decision cadence | decide every K ticks + on events; observation serializer with size budget; event-trigger table | M | T02 |
 | P4-T05 | Hallucination injector | `p_hallucination` knob + seeded mutation strategies applied pre-validation; fully logged (which output was perturbed) | S | T02 |
