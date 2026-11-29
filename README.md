@@ -44,10 +44,32 @@ Phase 0 (foundation) complete — Gate 0 in owner review. Phases per PLAN.md §7
 
 ```bash
 uv sync
-uv run python -m vnp_sim.demo --seed 42 --ticks 500   # prints the events sha256
+uv run python -m vnp_sim.demo --seed 42 --ticks 500   # headless: prints the events sha256
 uv run python -m vnp_sim.demo --seed 42 --ticks 500   # same seed → same sha256
-bash scripts/ci_local.sh                              # ruff + full test suite
+uv run pytest
 ```
+
+On machines where the Windows application-control policy blocks uv's venv
+trampolines (os error 4551), create the venv with `python -m venv .venv` and run
+`VIRTUAL_ENV=.venv uv sync --active`; then use `.venv/Scripts/python.exe -m …`.
+
+## Watch the simulation live (VIS milestone)
+
+Terminal 1 — the realtime gateway (world + one scripted drone by default):
+
+```bash
+.venv/Scripts/python.exe -m vnp_sim gateway --seed 42 --tps 10
+```
+
+Terminal 2 — the Godot viewer, one of:
+
+- **via the signed Godot editor** (works with Smart App Control ON):
+  `"C:\Users\User\Tools\godot\editor\Godot_v4.7.2-stable_win64.exe" --path client_godot`
+- **the exported exe** `dist/VonViewer.exe` (requires Smart App Control OFF or a
+  policy exception — it is unsigned; see `reports/STAGE-P1-VIS.md`)
+
+Camera: wheel zoom, RMB-drag orbit, MMB-drag pan, Q/E rotate. HUD buttons:
+Pause/Resume, Step (while paused), + Drone, Restart, speed cycling.
 
 ## Layout (PLAN.md §6)
 
