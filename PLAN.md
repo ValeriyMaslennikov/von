@@ -99,6 +99,7 @@ run corpus (P6), preregistration template (P6), release discipline (P0).
 | 12 | Code language | English (code, comments, internal docs); this plan and stage reports — Russian |
 | 13 | Owner supervision | Stage gates after each phase |
 | 14 | After MVP | Product course with 3D client; research program runs in parallel (§8) |
+| 15 | Early visual client | Owner (2026-11-29): wants a viewable Windows **.exe** before the full MVP. Milestone **VIS** (§7) pulls a gateway slice + a Godot viewer with a scripted drone demo ahead of full Phase 2. Client stays viewer+commands only (I-8); the sim stays the sole truth-owner; batch determinism corpus unaffected |
 
 ---
 
@@ -415,6 +416,20 @@ no `random`/`np.random` outside `core/rng.py` (CI grep); runs/ and zoo weights n
 
 **Gate 1**: 10k-tick headless run deterministic; snapshot round-trip identical; firewall tests
 red if any truth-write is simulated.
+
+### Phase VIS — Early visual viewer milestone (owner request, decision 15, 2026-11-29)
+
+Pulled ahead of full Phase 2 so the owner can watch the simulation as a Windows .exe.
+Closes *slices* of P2/P7 tickets early; the full tickets remain open.
+
+| ID | Ticket | DoD | Size | Deps |
+|----|--------|-----|------|------|
+| VIS-T01 | sim-gateway slice | FastAPI+WS on localhost: world_info once + snapshot stream + commands (pause/resume/step/restart/spawn/set_speed); realtime pacing lives OUTSIDE sim logic (I-5); corpus still written | S | P0 |
+| VIS-T02 | Godot viewer slice | Godot 4.7.2 project (compatibility renderer): terrain MultiMesh from world_info, day/night sun, drone meshes + HUD + command buttons; exported to `dist/VonViewer.exe` | M | VIS-T01, P1 |
+| VIS-T03 | Drone demo slice | Partial pull of P2-T02/T03/T04/T06: unit with energy/movement/mining + scripted G0 brain with **sensor-bounded** deposit knowledge (no full-map truth, spec §9.1); starvation → irreversible death (I-2) | M | P1 |
+
+Note: realtime-mode commands are not part of the deterministic batch corpus (invariant I-6
+scope); the corpus guarantee applies to batch/replay runs, which are unaffected.
 
 ### Phase 2 — Unit & survival
 
