@@ -100,6 +100,7 @@ run corpus (P6), preregistration template (P6), release discipline (P0).
 | 13 | Owner supervision | Stage gates after each phase |
 | 14 | After MVP | Product course with 3D client; research program runs in parallel (§8) |
 | 15 | Early visual client | Owner (2026-11-29): wants a viewable Windows **.exe** before the full MVP. Milestone **VIS** (§7) pulls a gateway slice + a Godot viewer with a scripted drone demo ahead of full Phase 2. Client stays viewer+commands only (I-8); the sim stays the sole truth-owner; batch determinism corpus unaffected |
+| 16 | Star-system scale first | Owner (2026-11-29): start from the star/planet scale per spec §0.1/§2.1/§2.2: **5–10 realistic stars** with planets, ships flying between them **by physical laws but class-C** ("без подробностей"); clicking a planet opens its map, zooming shows the robots (current surface sim). Approach: **gradual approximation**. Scope change vs I-7: the world is now a seeded universe of ~10 real nearby stars; surfaces are per-planet (generated lazily from the episode seed + planet id); only the **focused** planet's surface is simulated (others frozen); interstellar travel is a class-C brachistochrone **time-jump event** (duration/energy computed from real physics, no trajectory integration); probe resources stay on the planet where they were mined, the ship hold is a separate mass pool. Full orbital mechanics, propellant bookkeeping and multi-surface simultaneity remain post-MVP |
 
 ---
 
@@ -416,6 +417,26 @@ no `random`/`np.random` outside `core/rng.py` (CI grep); runs/ and zoo weights n
 
 **Gate 1**: 10k-tick headless run deterministic; snapshot round-trip identical; firewall tests
 red if any truth-write is simulated.
+
+### Phase ASTRO — Star-system scale layer (owner decision 16, 2026-11-29)
+
+Re-bases the simulation onto the spec's own lifecycle (§0.1: choose star → travel →
+explore → land → operate) at class-C fidelity (spec §11.3, §22). The P1/P2 surface
+sim becomes the per-planet zoom level.
+
+| ID | Ticket | DoD | Size | Deps |
+|----|--------|-----|------|------|
+| A-T01 | Star catalog + planets | ~10 real nearby stars (mass/luminosity/spectral/position); seeded planets per star with Kepler-III periods and equilibrium temperatures (real formulas, spec §2.1) | S | P0 |
+| A-T02 | Ship + travel physics | Ship state machine (ORBITING/TRANSIT/LANDED); class-C brachistochrone travel (duration, v_max, energy from real physics — spec §2.2); transit = time-jump event (spec §22) | M | A-T01 |
+| A-T03 | Per-planet surfaces | Surface = existing WorldState, seeded by (episode_seed, planet_id), lazy-built on focus; unfocused surfaces frozen; rover deploy/recall with planet-level mass export ledger | M | A-T02, P2 |
+| A-T04 | Gateway protocol v2 | universe_info (stars/planets/ephemeris), space/surface snapshot modes, commands travel_to/deploy/recall (+ existing surface commands) | M | A-T03 |
+| A-T05 | Star-map viewer | Godot: 3D star map (real positions/colors), selectable stars, orbit rings + moving planets (client-side ephemeris), ship with transit animation; click planet → surface view (existing scene) | M | A-T04 |
+| A-T06 | Tests + demo evidence | universe/travel/lifecycle tests; gateway ASGI E2E (deploy→mine→recall→travel→deploy on a new planet) | M | A-T05 |
+
+**Gate ASTRO**: owner can fly the ship between real stars in the viewer, open a
+planet's map, watch the rover work there, travel on and see a *different* generated
+surface; physics numbers (travel years, v_max, planet periods/temperatures) are
+computed, not decorative.
 
 ### Phase VIS — Early visual viewer milestone (owner request, decision 15, 2026-11-29)
 
