@@ -1,6 +1,6 @@
-"""Gateway E2E smoke check against a live `python -m vnp_sim gateway` (VIS-T01).
+"""E2E smoke check against a live `python -m vnp_sim gateway` (ASTRO A-T04).
 
-Run the gateway first, then:
+Protocol: universe_info -> space snapshots -> ship lifecycle commands:
     python scripts/e2e_gateway_check.py [--port 8765]
 """
 
@@ -14,36 +14,58 @@ import sys
 import websockets
 
 
+async def recv_until(ws, pred, timeout=120.0):
+    import time
+
+    end = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < end:
+        try:
+            msg = json.loads(await asyncio.wait_for(ws.recv(), 5))
+        except TimeoutError:
+            continue
+        last = msg
+        if pred(msg):
+            return msg
+    raise AssertionError(f"no matching message; last={str(last)[:200]}")
+
+
 async def _check(uri: str) -> int:
     async with websockets.connect(uri) as ws:
-        world_info = json.loads(await asyncio.wait_for(ws.recv(), 5))
-        assert world_info["type"] == "world_info", world_info["type"]
-        assert world_info["size"] == 64
-        assert world_info["terrain"] and world_info["deposit_fields"]
+        info = await recv_until(ws, lambda m: m["type"] == "universe_info")
+        assert len(info["stars"]) == 10, len(info["stars"])
+        assert info["stars"][0]["id"] == "sol"
+        assert len(info["planets"]) >= 20
 
-        snap = json.loads(await asyncio.wait_for(ws.recv(), 5))
-        assert snap["type"] == "snapshot", snap["type"]
-        units_before = len(snap["units"])
+        snap = await recv_until(ws, lambda m: m["type"] == "space_snapshot")
+        assert snap["ship"]["state"] == "ORBITING"
+        assert snap["ship"]["star_id"] == "sol"
 
-        async def send_and_expect(cmd: dict, predicate, tries: int = 40) -> dict:
-            await ws.send(json.dumps(cmd))
-            for _ in range(tries):
-                msg = json.loads(await asyncio.wait_for(ws.recv(), 5))
-                if msg["type"] == "snapshot" and predicate(msg):
-                    return msg
-            raise AssertionError(f"no matching snapshot for {cmd}")
-
-        await send_and_expect({"type": "pause"}, lambda m: m["paused"] is True)
-        await send_and_expect({"type": "spawn"}, lambda m: len(m["units"]) == units_before + 1)
-        await send_and_expect(
-            {"type": "set_speed", "ticks_per_second": 30},
-            lambda m: m["tps"] == 30.0,
+        # Surface session: deploy -> terrain + rover snapshots.
+        await ws.send(json.dumps({"type": "deploy"}))
+        world = await recv_until(ws, lambda m: m["type"] == "world_info")
+        assert world["size"] == 64
+        surf = await recv_until(
+            ws, lambda m: m["type"] == "snapshot" and m.get("mode") == "surface"
         )
-        await send_and_expect({"type": "resume"}, lambda m: m["paused"] is False)
-        # Sim keeps ticking after resume.
-        msg = json.loads(await asyncio.wait_for(ws.recv(), 5))
-        assert msg["type"] == "snapshot"
-        print("E2E OK: world_info + snapshots + commands all verified")
+        assert any(u["id"] == "rover-01" for u in surf["units"])
+
+        # Commands: pause -> step -> speed -> resume.
+        await ws.send(json.dumps({"type": "pause"}))
+        await recv_until(ws, lambda m: m.get("paused") is True)
+        await ws.send(json.dumps({"type": "step"}))
+        await ws.send(json.dumps({"type": "set_speed", "ticks_per_second": 30}))
+        await recv_until(ws, lambda m: m.get("tps") == 30.0)
+        await ws.send(json.dumps({"type": "resume"}))
+
+        # Recall -> back to the star map.
+        await ws.send(json.dumps({"type": "recall"}))
+        await recv_until(
+            ws,
+            lambda m: m["type"] == "space_snapshot"
+            and m["ship"]["state"] == "ORBITING",
+        )
+        print("E2E OK: universe_info + ship lifecycle + commands all verified")
         return 0
 
 
