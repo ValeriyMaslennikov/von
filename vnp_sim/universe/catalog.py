@@ -21,6 +21,7 @@ from vnp_sim.core.rng import RngRegistry, stream_seed
 
 # One sim tick = 1 minute (PLAN.md 4.2) -> minutes per Earth year.
 TICKS_PER_YEAR = 525_600
+AU_PER_LY = 63_241.077  # 1 light-year in astronomical units
 
 # Equilibrium-temperature albedo for airless rocky bodies (class-C constant).
 ALBEDO = 0.25

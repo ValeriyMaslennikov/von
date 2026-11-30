@@ -13,7 +13,7 @@ rem ---- 1) gateway: reuse if already running ----
 powershell -NoProfile -Command "try { Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8765/api/health -TimeoutSec 2 | Out-Null; exit 0 } catch { exit 1 }" >nul 2>&1
 if errorlevel 1 (
     echo Starting simulation gateway ...
-    start "vnp-sim gateway" /min "%PY%" -m vnp_sim gateway --seed 42 --tps 10
+    start "vnp-sim gateway" /min "%PY%" -m vnp_sim gateway --seed 42 --tps 20 --bots 3
     rem 5s warm-up (ping is used as the delay: portable even with Git on PATH)
     ping -n 6 127.0.0.1 >nul
 ) else (

@@ -26,6 +26,16 @@ def stream_seed(episode_seed: int, stream: str) -> int:
     return int.from_bytes(digest[:8], "big")
 
 
+def generator(seed: int) -> np.random.Generator:
+    """Standalone seeded generator (the ONLY factory allowed outside this module).
+
+    Used by consumers that need their own Generator instance (e.g. bot pilots)
+    rather than a shared named stream — still flows through this module, so the
+    CI gate (no `numpy.random` elsewhere) keeps invariant I-3 enforceable.
+    """
+    return np.random.default_rng(int(seed))
+
+
 class RngRegistry:
     """Named-stream seeded RNG registry (PLAN.md section 4.2).
 
