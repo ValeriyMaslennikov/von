@@ -1,24 +1,26 @@
-"""sim-gateway: FastAPI+WS realtime transport (ASTRO A-T04; VIS-T01 successor).
+"""sim-gateway: FastAPI+WS realtime transport (ASTRO v2; A-T04).
 
-Drives the multi-scale SimState (universe + focused surface, decision 16):
-- space mode: star map data once (`universe_info`), then `space_snapshot` at the
-  tick rate; while IN_TRANSIT the clock advances in warp strides so the flight
-  is real sim time (planets orbit visibly fast) — spec 8.1/22;
-- surface mode: the existing `world_info` + snapshot stream for the planet the
-  rover works on;
-- commands: pause/resume/step/restart/set_speed/spawn (surface only) plus the
-  ship lifecycle travel_to/deploy/recall.
+Drives the multi-scale SimState (universe + fleet + focused surface):
+- space mode: `universe_info` once, then `space_snapshot` (the whole fleet,
+  with per-ship transit data) at the tick rate; while any ship is IN_TRANSIT
+  the clock advances in adaptive warp strides so every flight resolves in
+  roughly half a minute of wall time while planets visibly orbit;
+- surface mode: `world_info` + surface snapshots for the VIEWED planet
+  (`view_planet` opens any planet's map; deploy auto-opens the landing site);
+- commands: pause/resume/step/restart/set_speed/spawn (surface), the manual
+  ship's travel_to/travel_to_planet/deploy/recall/build, spawn_bot, view_planet.
 
-Transport robustness (unchanged): per-client outbox + sender task; the tick
-loop never awaits sockets; a failing tick/command is logged and skipped.
-Batch determinism (I-6) is defined on demo runs; gateway runs write an
-observation corpus under runs/realtime/.
+Transport robustness: per-client outbox + sender task; the tick loop never
+awaits sockets; a failing tick/command is logged and skipped. Batch determinism
+(I-6) is defined on demo runs; gateway runs write an observation corpus under
+runs/realtime/.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,15 +32,18 @@ from pydantic import ValidationError
 
 from vnp_sim.core.events import EventBus, JsonlEventSink, SimEvent
 from vnp_sim.lineage.db import LineageRecorder
-from vnp_sim.protocol import PROTOCOL_VERSION, Command, UniverseInfo
-from vnp_sim.universe.catalog import SPECTRAL_COLOR_HEX, TICKS_PER_YEAR
-from vnp_sim.universe.sim import SHIP_ID, WARP_TICKS_PER_STEP, SimState
+from vnp_sim.protocol import PROTOCOL_VERSION, Command
+from vnp_sim.universe import sim as simmod
+from vnp_sim.universe.catalog import SPECTRAL_COLOR_HEX
+from vnp_sim.universe.sim import SimState
 from vnp_sim.world import deposits as deposits_mod
 
 DEFAULT_TPS = 10.0
 MIN_TPS = 0.5
 MAX_TPS = 60.0
-OUTBOX_MAX = 128
+OUTBOX_MAX = 256
+# Any transit resolves in ~this many gateway steps (wall seconds at 1 tps=1s).
+TRANSIT_STEPS_TARGET = 240
 
 log = structlog.get_logger("vnp_sim.gateway")
 
@@ -62,24 +67,52 @@ class Client:
 class SimSession:
     """Owns the multi-scale sim + corpus sinks; restart rebuilds everything."""
 
-    def __init__(self, *, seed: int, tps: float, runs_root: Path) -> None:
+    def __init__(
+        self,
+        *,
+        seed: int,
+        tps: float,
+        bots: int,
+        bot_module: str,
+        runs_root: Path,
+    ) -> None:
         self.tps = float(tps)
         self.paused = False
+        self.multiplier = 60.0  # sim minutes per gateway step (time slider)
+        self.view_planet: str | None = None
         self.runs_root = Path(runs_root) / "realtime"
         self.episode_id = f"rt-{seed}"
+        self._bot_module = bot_module
         self._sink: JsonlEventSink | None = None
         self._lineage: LineageRecorder | None = None
-        self._build(seed)
+        self._build(seed, bots, bot_module)
 
-    def _build(self, seed: int) -> None:
+    def _build(self, seed: int, bots: int, bot_module: str) -> None:
         self.seed = int(seed)
         self.bus = EventBus()
         self.sim = SimState.create(self.seed)
+        # All ships are autonomous probes (owner: this is a research
+        # instrument, not a game — no manually driven drones exist).
+        if bots > 0:
+            from vnp_sim.universe.bots import load_bot_class
+
+            bot_class = load_bot_class(bot_module)
+            for _ in range(bots):
+                try:
+                    self.sim.spawn_bot_ship(bot_class)
+                except RuntimeError:
+                    break
+        self.view_planet = None
         self._open_corpus()
 
     def restart(self, seed: int | None = None) -> None:
+        bots = sum(1 for s in self.sim.ships.values() if s.is_bot)
         self._close_corpus()
-        self._build(seed if seed is not None else self.seed)
+        self._build(
+            seed if seed is not None else self.seed,
+            bots=bots,
+            bot_module=self._bot_module,
+        )
         self.paused = False
 
     def _open_corpus(self) -> None:
@@ -124,7 +157,6 @@ class SimSession:
                 "a_au": p.a_au,
                 "period_years": p.period_years,
                 "phase0_rad": p.phase0_rad,
-                "orbit_r": round(p.a_au * 0.15, 4),
                 "radius_km": p.radius_km,
                 "temp_c": p.temp_c,
                 "resource_rich": p.resource_rich,
@@ -132,18 +164,22 @@ class SimSession:
             for planets in sim.planets_by_star.values()
             for p in planets
         )
-        return UniverseInfo(
-            home_star_id="sol",
-            stars=stars,  # type: ignore[arg-type]
-            planets=planets,  # type: ignore[arg-type]
-        ).model_dump_json()
+        return json.dumps(
+            {
+                "type": "universe_info",
+                "protocol_version": PROTOCOL_VERSION,
+                "home_star_id": "sol",
+                "stars": stars,
+                "planets": planets,
+            }
+        )
 
     def snapshot_msg(self) -> str:
         sim = self.sim
-        if sim.mode == "surface":
-            planet = sim._ship_planet()
-            star = sim.stars[sim.ship.star_id]
-            snap = sim.get_surface(sim.ship.planet_id).full_snapshot()
+        if self.view_planet is not None:
+            planet = sim.planet(self.view_planet)
+            star = sim.stars[planet.star_id]
+            snap = sim.get_surface(self.view_planet).full_snapshot()
             data = snap.model_dump()
             data.update(
                 {
@@ -158,37 +194,22 @@ class SimSession:
                 }
             )
             return json.dumps(data)
-        ship = sim.ship
-        transit = ship.transit
+        ships = tuple(s.to_view(sim.tick, sim) for s in sim.ships.values())
         return json.dumps(
             {
                 "type": "space_snapshot",
                 "protocol_version": PROTOCOL_VERSION,
                 "tick": sim.tick,
-                "years": round(sim.tick / TICKS_PER_YEAR, 3),
+                "years": round(sim.years, 4),
                 "paused": self.paused,
                 "tps": self.tps,
-                "ship": {
-                    "id": SHIP_ID,
-                    "state": ship.state,
-                    "star_id": ship.star_id,
-                    "planet_id": ship.planet_id,
-                    "hold_kg": round(ship.hold_kg, 3),
-                    "rover_available": ship.rover_available,
-                    "position": [round(v, 4) for v in sim.ship_position()],
-                    "transit_dist_ly": round(transit.dist_ly, 3) if transit else None,
-                    "transit_years": round(transit.duration_years, 2) if transit else None,
-                    "transit_v_max_kms": transit.v_max_kms if transit else None,
-                    "arrival_tick": ship.arrival_tick if transit else None,
-                },
+                "multiplier": self.multiplier,
+                "ships": ships,
             }
         )
 
-    def surface_world_info(self) -> str | None:
-        """Existing world_info payload for the focused surface (terrain build)."""
-        if self.sim.mode != "surface":
-            return None
-        world = self.sim.get_surface(self.sim.ship.planet_id)
+    def surface_world_info(self, planet_id: str) -> str:
+        world = self.sim.get_surface(planet_id)
         fields = [
             {
                 "id": f.id,
@@ -233,7 +254,6 @@ async def _client_sender(app: FastAPI, client: Client) -> None:
 
 
 def _publish_events(session: SimSession) -> None:
-    """Drain sim events into the bus at their exact ticks (corpus, spec 8.2)."""
     for payload in session.sim.drain_events():
         event = dict(payload)
         tick = int(event.pop("tick", session.sim.tick))
@@ -246,45 +266,66 @@ def _publish_events(session: SimSession) -> None:
 async def _apply_command(app: FastAPI, cmd: Command) -> None:
     session: SimSession = app.state.session
     sim = session.sim
-    mode_before = sim.mode
+    view_before = session.view_planet
     if cmd.type == "pause":
         session.paused = True
     elif cmd.type == "resume":
         session.paused = False
     elif cmd.type == "step":
         if session.paused:
-            sim.step(1)
+            sim.step(1, extra_active_planet=session.view_planet)
     elif cmd.type == "spawn":
-        if sim.mode != "surface":
-            _broadcast(app, json.dumps({"type": "error", "detail": "spawn requires surface mode"}))
+        if session.view_planet is None:
+            detail = {"type": "error", "detail": "spawn requires a surface view"}
+            _broadcast(app, json.dumps(detail))
         else:
-            sim.get_surface(sim.ship.planet_id).spawn_unit()
+            sim.get_surface(session.view_planet).spawn_unit()
     elif cmd.type == "set_speed":
         if cmd.ticks_per_second is not None:
             session.tps = min(max(float(cmd.ticks_per_second), MIN_TPS), MAX_TPS)
     elif cmd.type == "restart":
         session.restart(cmd.seed)
         _broadcast(app, session.universe_info())
-    elif cmd.type == "deploy":
-        sim.deploy()
-    elif cmd.type == "recall":
-        sim.recall()
+    elif cmd.type == "set_time_scale":
+        if cmd.multiplier is not None:
+            session.multiplier = min(max(1.0, float(cmd.multiplier)), 1e9)
     elif cmd.type == "travel_to":
-        if cmd.star_id is None:
-            _broadcast(app, json.dumps({"type": "error", "detail": "star_id required"}))
+        if cmd.star_id and cmd.ship_id in sim.ships:
+            sim.travel_to(cmd.ship_id, cmd.star_id)
+    elif cmd.type == "travel_to_planet":
+        if cmd.planet_id and cmd.ship_id in sim.ships:
+            sim.travel_to_planet(cmd.ship_id, cmd.planet_id)
+    elif cmd.type == "deploy":
+        if cmd.ship_id in sim.ships:
+            sim.deploy(cmd.ship_id)
+    elif cmd.type == "recall":
+        if cmd.ship_id in sim.ships:
+            sim.recall(cmd.ship_id)
+    elif cmd.type == "build":
+        if cmd.ship_id in sim.ships:
+            sim.build_child(cmd.ship_id)
+    elif cmd.type == "spawn_bot":
+        from vnp_sim.universe.bots import load_bot_class
+
+        try:
+            sim.spawn_bot_ship(load_bot_class(session._bot_module))
+        except RuntimeError:
+            _broadcast(app, json.dumps({"type": "error", "detail": "fleet limit reached"}))
+    elif cmd.type == "view_planet":
+        planet_id = cmd.planet_id
+        known = {p.id for ps in sim.planets_by_star.values() for p in ps}
+        if planet_id and planet_id not in known:
+            _broadcast(app, json.dumps({"type": "error", "detail": "unknown planet_id"}))
         else:
-            sim.travel_to(cmd.star_id)
+            session.view_planet = planet_id or None
     _publish_events(session)
-    # Surface entered: every client needs the terrain before surface snapshots.
-    if sim.mode == "surface" and mode_before != "surface":
-        info = session.surface_world_info()
-        if info:
-            _broadcast(app, info)
+    if session.view_planet != view_before and session.view_planet is not None:
+        _broadcast(app, session.surface_world_info(session.view_planet))
     _broadcast(app, session.snapshot_msg())
 
 
 async def _run_loop(app: FastAPI) -> None:
-    """Drive the sim; warp strides while in transit so flights take seconds."""
+    """Drive the sim; adaptive warp so every flight lasts ~half a minute."""
     while True:
         try:
             while not app.state.queue.empty():
@@ -293,8 +334,16 @@ async def _run_loop(app: FastAPI) -> None:
             session: SimSession = app.state.session
             if not session.paused:
                 sim = session.sim
-                stride = WARP_TICKS_PER_STEP if sim.ship.state == "TRANSIT" else 1
-                sim.step(stride)
+                remaining = sim.min_transit_remaining()
+                stride = max(1, int(session.multiplier))
+                if remaining is not None:
+                    # Never overshoot the next arrival (exact-arrival events).
+                    stride = min(stride, remaining)
+                if sim.any_ship_active():
+                    # Ships landed/idle-orbiting keep surfaces + bot polls live;
+                    # big strides would freeze them (class-C warp artifact).
+                    stride = min(stride, simmod.WARP_FAST_THRESHOLD)
+                sim.step(stride, extra_active_planet=session.view_planet)
                 _publish_events(session)
                 _broadcast(app, session.snapshot_msg())
         except Exception as exc:
@@ -307,11 +356,18 @@ def create_app(
     *,
     seed: int = 42,
     tps: float = DEFAULT_TPS,
+    bots: int = 3,
+    bot_module: str | None = None,
     runs_root: Path = Path("runs"),
 ) -> FastAPI:
     """Build the gateway app. Batch mode never imports this module."""
-    app = FastAPI(title="vnp-sim gateway", version="0.1.0")
-    app.state.session = SimSession(seed=seed, tps=tps, runs_root=runs_root)
+    if bot_module is None:
+        bot_module = os.environ.get("VNP_BOT_MODULE", "vnp_sim.universe.bots.demo_bot")
+    app = FastAPI(title="vnp-sim gateway", version="0.3.0")
+    session = SimSession(
+        seed=seed, tps=tps, bots=bots, bot_module=bot_module, runs_root=runs_root
+    )
+    app.state.session = session
     app.state.clients: set[Client] = set()
     app.state.queue: asyncio.Queue[Command] = asyncio.Queue()
 
@@ -332,12 +388,12 @@ def create_app(
         return {
             "ok": True,
             "tick": s.sim.tick,
-            "years": round(s.sim.tick / TICKS_PER_YEAR, 3),
-            "mode": s.sim.mode,
-            "ship_state": s.sim.ship.state,
-            "star": s.sim.ship.star_id,
-            "tps": s.tps,
+            "years": round(s.sim.years, 3),
+            "mode": "surface" if s.view_planet else "space",
+            "ships": len(s.sim.ships),
             "paused": s.paused,
+            "tps": s.tps,
+            "multiplier": s.multiplier,
             "clients": len(app.state.clients),
         }
 
@@ -349,12 +405,9 @@ def create_app(
         sender = asyncio.create_task(_client_sender(app, client))
         app.state.clients.add(client)
         client.offer(session.universe_info())
-        # A client joining mid-surface-session needs the terrain FIRST
-        # (world_info is otherwise only broadcast on deploy).
-        if session.sim.mode == "surface":
-            info = session.surface_world_info()
-            if info:
-                client.offer(info)
+        # A client joining mid-surface-view needs the terrain FIRST.
+        if session.view_planet is not None:
+            client.offer(session.surface_world_info(session.view_planet))
         client.offer(session.snapshot_msg())
         try:
             while True:
@@ -380,6 +433,8 @@ def run_gateway(
     port: int = 8765,
     seed: int = 42,
     tps: float = DEFAULT_TPS,
+    bots: int = 3,
+    bot_module: str | None = None,
     log_level: str = "INFO",
 ) -> None:
     """Console entry: `python -m vnp_sim gateway`."""
@@ -388,11 +443,11 @@ def run_gateway(
     import uvicorn
 
     logging.getLogger("uvicorn").setLevel(log_level.upper())
-    app = create_app(seed=seed, tps=tps)
-    print("vnp-sim gateway (ASTRO)")
+    app = create_app(seed=seed, tps=tps, bots=bots, bot_module=bot_module)
+    print("vnp-sim gateway (ASTRO v2)")
     print(f"  websocket : ws://{host}:{port}/ws")
     print(f"  health     : http://{host}:{port}/api/health")
-    print(f"  seed={seed} tps={tps} home=Sol")
+    print(f"  seed={seed} tps={tps} probes={bots} (autonomous)")
     print("  viewer     : start VonViewer (via start_von.bat)")
     # ws="wsproto": uvicorn's `websockets`-based impl drops client->server
     # frames with websockets>=17 (verified 2026-11-29); wsproto is stable here.
