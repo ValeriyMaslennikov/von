@@ -64,11 +64,93 @@ class ViewerSnapshot(_Frozen):
     stored_kg: dict[str, float]
     deposit_totals: tuple[tuple[int, float], ...]
     wrecks: tuple[tuple[int, int, float], ...] = ()  # (x, y, mass_kg)
+    # ASTRO: where this surface lives
+    star_name: str = ""
+    planet_name: str = ""
+    planet_id: str = ""
 
 
 class Command(_Frozen):
     """Client -> simulator command. The client commands; it never simulates (I-8)."""
 
-    type: Literal["pause", "resume", "step", "restart", "spawn", "set_speed"]
+    type: Literal[
+        "pause",
+        "resume",
+        "step",
+        "restart",
+        "spawn",
+        "set_speed",
+        # ASTRO (decision 16): star-scale lifecycle control
+        "travel_to",
+        "deploy",
+        "recall",
+    ]
     seed: int | None = None
     ticks_per_second: float | None = None
+    star_id: str | None = None
+
+
+class StarView(_Frozen):
+    """A real star for the map (static; positions in light-years)."""
+
+    id: str
+    name: str
+    spectral: str
+    color: str
+    mass_solar: float
+    luminosity_solar: float
+    distance_ly: float
+    position: tuple[float, float, float]
+
+
+class PlanetView(_Frozen):
+    """A seeded planet with client-renderable ephemeris (ASTRO A-T01)."""
+
+    id: str
+    star_id: str
+    name: str
+    a_au: float
+    period_years: float
+    phase0_rad: float
+    orbit_r: float  # display radius (AU -> map units; not to scale)
+    radius_km: float
+    temp_c: float
+    resource_rich: float
+
+
+class UniverseInfo(_Frozen):
+    """Sent once per universe: real stars + seeded planets + the ship."""
+
+    type: Literal["universe_info"] = "universe_info"
+    protocol_version: int = PROTOCOL_VERSION
+    home_star_id: str
+    stars: tuple[StarView, ...]
+    planets: tuple[PlanetView, ...]
+
+
+class ShipView(_Frozen):
+    """Live ship state for space-mode snapshots (ASTRO A-T02)."""
+
+    id: str
+    state: str  # ORBITING | TRANSIT | LANDED
+    star_id: str
+    planet_id: str
+    hold_kg: float
+    rover_available: bool
+    position: tuple[float, float, float]
+    transit_dist_ly: float | None = None
+    transit_years: float | None = None
+    transit_v_max_kms: float | None = None
+    arrival_tick: int | None = None
+
+
+class SpaceSnapshot(_Frozen):
+    """Space-mode snapshot: ship + time; planets' phases are client-computed."""
+
+    type: Literal["space_snapshot"] = "space_snapshot"
+    protocol_version: int = PROTOCOL_VERSION
+    tick: int
+    years: float
+    paused: bool
+    tps: float
+    ship: ShipView

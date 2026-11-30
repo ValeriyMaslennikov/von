@@ -106,6 +106,7 @@ class WorldState:
         self._spawn_counter = 0
         self._wreck_counter = 0
         self._spawned_bodies = 0
+        self._exported_kg = 0.0  # mass that left this surface (e.g. rover boarding)
         self._pending: list[dict[str, Any]] = []  # events raised outside advance()
         self._initial_mass_kg = float(self.deposit_abundance.sum())
 
@@ -601,7 +602,32 @@ class WorldState:
     @property
     def mass_balance_error(self) -> float:
         """Conservation residual: must stay ~0 forever (spec 17.1, I-1 tests)."""
-        return self.mass_now_kg - (self.initial_mass_kg + self.spawned_body_mass_kg)
+        return self.mass_now_kg - (
+            self.initial_mass_kg + self.spawned_body_mass_kg - self._exported_kg
+        )
+
+    def export_unit(self, unit_id: str) -> float:
+        """A LIVING unit leaves this surface (boards a ship) — A-T03.
+
+        Its cargo and body mass leave the planet's books via the export ledger
+        (spec 17.1: mass is never destroyed, only relocated). Returns the
+        exported cargo kg (the body boards the ship, whose hold tracks cargo).
+        """
+        unit = self.units[unit_id]
+        if not unit.alive:
+            raise ValueError(f"cannot export a dead unit: {unit_id}")
+        cargo_kg = unit.cargo_kg
+        self._exported_kg += cargo_kg + BODY_MASS_KG
+        del self.units[unit_id]
+        self._pending.append(
+            {
+                "event": "UNIT_EXPORTED",
+                "unit_id": unit_id,
+                "cargo_kg": round(cargo_kg, 3),
+                "body_mass_kg": BODY_MASS_KG,
+            }
+        )
+        return cargo_kg
 
     def truth_fingerprint(self) -> str:
         """sha256 over world TRUTH only (units excluded) — firewall tests use it."""
@@ -668,6 +694,7 @@ class WorldState:
             "spawn_counter": self._spawn_counter,
             "wreck_counter": self._wreck_counter,
             "spawned_bodies": self._spawned_bodies,
+            "exported_kg": self._exported_kg,
         }
 
     @classmethod
@@ -715,5 +742,6 @@ class WorldState:
         world._spawn_counter = int(data["spawn_counter"])
         world._wreck_counter = int(data["wreck_counter"])
         world._spawned_bodies = int(data["spawned_bodies"])
+        world._exported_kg = float(data.get("exported_kg", 0.0))
         world._pending = []
         return world
