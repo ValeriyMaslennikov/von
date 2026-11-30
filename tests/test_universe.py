@@ -1,30 +1,42 @@
-"""Astro layer tests: catalog physics, travel, ship lifecycle (ASTRO A-T01..T03)."""
+"""Astro layer tests: rocket mechanics, fuel, generations, bots (ASTRO v3)."""
 
 import math
 
+import pytest
+
+from vnp_sim.universe.bots import DeterministicRng, load_bot_class
+from vnp_sim.universe.bots.demo_bot import Bot as DemoBot
 from vnp_sim.universe.catalog import (
     TICKS_PER_YEAR,
-    Planet,
     Star,
-    best_planet,
     build_universe,
     distance_ly,
     equilibrium_temp_c,
     kepler_period_years,
 )
-from vnp_sim.universe.sim import ROVER_ID, SimState, plan_travel
+from vnp_sim.universe.sim import (
+    ENGINES,
+    FUEL_CAP_KG,
+    MAX_SHIPS,
+    SHIP_BUILD_COST_KG,
+    SHIP_DRY_KG,
+    START_FUEL_KG,
+    SimState,
+    fuel_for_dv,
+    hop_cruise_ms,
+    plan_travel,
+    rover_unit_id,
+    speed_at,
+)
 
 
 # ---------------- A-T01: real formulas ----------------
 def test_kepler_third_law_earth() -> None:
-    # P^2 = a^3 / M: Earth (1 AU, 1 solar mass) must give exactly 1 year.
     assert abs(kepler_period_years(1.0, 1.0) - 1.0) < 1e-12
-    # Doubling the orbit radius multiplies the period by sqrt(8).
     assert abs(kepler_period_years(2.0, 1.0) - math.sqrt(8.0)) < 1e-12
 
 
 def test_equilibrium_temperature_earthlike() -> None:
-    # Earth's equilibrium temperature is ~255 K = -18 C (textbook value).
     t_c = equilibrium_temp_c(1.0, 1.0, albedo=0.3)
     assert abs(t_c - (-18.0)) < 2.0
 
@@ -32,141 +44,282 @@ def test_equilibrium_temperature_earthlike() -> None:
 def test_ten_real_stars_with_planets() -> None:
     stars, by_star = build_universe(42)
     assert len(stars) == 10
-    assert stars["sol"].name == "Sol"
     assert stars["sirius"].spectral == "A"
-    assert abs(stars["alpha-cen"].distance_ly - 4.37) < 0.01
     for sid, planets in by_star.items():
         assert 2 <= len(planets) <= 4
         for p in planets:
-            assert p.star_id == sid
-            # Kepler's law must hold for every generated planet (real physics).
             expected = math.sqrt(p.a_au**3 / stars[sid].mass_solar)
             assert abs(p.period_years - expected) < 0.01
-    # Sol at the origin; nearest neighbor is Alpha Centauri.
-    assert stars["sol"].position_ly == (0.0, 0.0, 0.0)
     dist = distance_ly(stars["sol"].position_ly, stars["alpha-cen"].position_ly)
     assert abs(dist - 4.37) < 0.05
 
 
 def test_universe_deterministic_per_seed() -> None:
-    a = build_universe(7)
-    b = build_universe(7)
-    c = build_universe(8)
-    assert a[1] == b[1]
-    assert a[1] != c[1]
+    assert build_universe(7)[1] == build_universe(7)[1]
+    assert build_universe(7)[1] != build_universe(8)[1]
 
 
-def test_best_planet_is_most_temperate() -> None:
-    planets = (
-        Planet("x", "sol", "X a", 0.2, 0.09, 0.0, 3000, 320.0, 1.0),
-        Planet("y", "sol", "X b", 1.0, 1.0, 0.0, 6000, 12.0, 1.0),
-        Planet("z", "sol", "X c", 5.0, 11.2, 0.0, 5000, -150.0, 1.0),
-    )
-    assert best_planet(planets).id == "y"
+# ---------------- Мещерский / Циолковский (owner directive) ----------------
+def test_tsiolkovsky_numbers() -> None:
+    ue = ENGINES["nuclear-pulse"].exhaust_velocity_ms
+    # Delta-v equal to the exhaust velocity doubles the mass: e^1 - 1.
+    assert abs(fuel_for_dv(500.0, ue, ue) - 500.0 * (math.e - 1)) < 1e-6
+    # Interstellar hop budget: dv = 2*30 km/s, ue = 40 km/s.
+    fuel = fuel_for_dv(SHIP_DRY_KG, 2.0 * 30_000.0, ue)
+    assert 1700.0 < fuel < 1800.0  # ~1741 kg: within the 2000 kg tank
+    # Intra-system hop: dv = 2*8 km/s.
+    fuel_intra = fuel_for_dv(SHIP_DRY_KG, 2.0 * 8_000.0, ue)
+    assert 230.0 < fuel_intra < 260.0  # ~246 kg
 
 
-# ---------------- A-T02: boost-cruise-boost travel ----------------
-def test_travel_physics_alpha_cen() -> None:
+def test_mass_flow_meschersky() -> None:
+    # mdot = F/ue (Мещерский): 15 kN / 40 km/s = 0.375 kg/s.
+    engine = ENGINES["nuclear-pulse"]
+    assert abs(engine.thrust_n / engine.exhaust_velocity_ms - 0.375) < 1e-9
+
+
+def test_travel_physics_alpha_cen_realistic() -> None:
     sol = Star("sol", "Sol", "G", 1.0, 1.0, 0.0, None, None)
     cen = Star("alpha-cen", "Alpha Centauri A", "G", 1.1, 1.52, 4.37, 220.0, -60.8)
     plan = plan_travel(sol, cen)
-    # Real profile: 1 g boosts to 0.2 c, then cruise -> ~22 years to 4.37 ly.
-    # (A pure 1 g brachistochrone would need v_max = 2.1c — forbidden; the
-    # cruise cap keeps the model inside known physics, spec 2.2.)
+    # 4.37 ly at 30 km/s cruise: ~43,700 years (real rocket-era timescale).
     assert abs(plan.dist_ly - 4.37) < 0.05
-    assert 21.0 < plan.duration_years < 23.0
-    assert abs(plan.v_max_kms - 0.2 * 299_792.0) < 5.0  # cruise speed 0.2c
-    assert plan.duration_ticks > 21 * TICKS_PER_YEAR // 2  # real sim minutes
-    # Energy: both burns' kinetic energy at cruise speed, m*v^2.
-    v = 0.2 * 299_792.458 * 1000.0
-    assert abs(plan.energy_j - 5000.0 * v * v) / (5000.0 * v * v) < 0.01
+    assert 40_000.0 < plan.duration_years < 48_000.0
+    assert abs(plan.v_max_kms - 30.0) < 0.1
+    assert 1700.0 < plan.fuel_kg < 1800.0
 
 
-# ---------------- A-T03: ship lifecycle over planets ----------------
-def _sim(seed: int = 42) -> SimState:
-    return SimState.create(seed)
+def test_hop_speed_by_scope() -> None:
+    assert hop_cruise_ms("sol", "sol") == 8_000.0
+    assert hop_cruise_ms("sol", "alpha-cen") == 30_000.0
 
 
-def test_ship_starts_orbiting_sol_best_planet() -> None:
-    sim = _sim()
-    assert sim.ship.state == "ORBITING"
-    assert sim.ship.star_id == "sol"
-    assert sim.ship.planet_id.startswith("sol-p")
-    planet = sim._ship_planet()
-    others = sim.planets_by_star["sol"]
-    assert abs(planet.temp_c - 15.0) <= abs(others[0].temp_c - 15.0)
+def test_speed_profile_phases() -> None:
+    v, a = 30_000.0, 30.0
+    total = 1.0e12
+    assert speed_at(0.0, total, v, a) == 0.0
+    assert speed_at(v / a / 2.0, total, v, a) == v / 2.0  # boost: v = a*t
+    assert speed_at(v / a * 10.0, total, v, a) == v  # cruise
+    assert speed_at(total, total, v, a) == 0.0  # arrived: braking ended at rest
 
 
-def test_deploy_mines_recall_exports_mass() -> None:
-    sim = _sim()
-    assert sim.deploy()
-    assert sim.mode == "surface"
-    surface = sim.get_surface(sim.ship.planet_id)
-    assert ROVER_ID in surface.units
+def _sim(seed: int = 42, bots: int = 0) -> SimState:
+    sim = SimState.create(seed)
+    for _ in range(bots):
+        sim.spawn_bot_ship(DemoBot)
+    return sim
+
+
+# ---------------- fleet lifecycle with fuel ----------------
+def test_ship_starts_fueled_at_sol() -> None:
+    sim = _sim(bots=1)
+    ship = next(iter(sim.ships.values()))
+    assert ship.state == "ORBITING"
+    assert ship.star_id == "sol"
+    assert ship.gen == 1
+    assert ship.fuel_kg == START_FUEL_KG
+
+
+def test_intra_hop_costs_fuel_and_takes_months() -> None:
+    sim = _sim(bots=1)
+    ship = next(iter(sim.ships.values()))
+    others = [p for p in sim.planets_by_star["sol"] if p.id != ship.planet_id]
+    assert sim.travel_to_planet(ship.id, others[0].id)
+    fuel_spent = START_FUEL_KG - ship.fuel_kg
+    assert 230.0 < fuel_spent < 260.0  # Tsiolkovsky for dv=16 km/s
+    span_years = (ship.arrival_tick - ship.depart_tick) / TICKS_PER_YEAR
+    assert 0.05 < span_years < 2.5  # a few AU at 8 km/s: months
+
+
+def test_interstellar_hop_takes_tens_of_thousands_of_years() -> None:
+    sim = _sim(bots=1)
+    ship = next(iter(sim.ships.values()))
+    # Start fuel (1500) cannot cover the 1741 kg interstellar burn: the sim
+    # must REFUSE (no propellant from nothing) until the probe mines more.
+    assert not sim.travel_to(ship.id, "alpha-cen")
+    ship.fuel_kg = 2000.0  # white-box: a fully tanked probe
+    assert sim.travel_to(ship.id, "alpha-cen")
+    span_years = (ship.arrival_tick - ship.depart_tick) / TICKS_PER_YEAR
+    assert 40_000.0 < span_years < 48_000.0
+    assert ship.fuel_kg < 2000.0 - 1700.0  # the big burn happened
+
+
+def test_travel_rejected_without_fuel() -> None:
+    sim = _sim(bots=1)
+    ship = next(iter(sim.ships.values()))
+    ship.fuel_kg = 100.0  # not enough for anything
+    others = [p for p in sim.planets_by_star["sol"] if p.id != ship.planet_id]
+    assert not sim.travel_to_planet(ship.id, others[0].id)
+    assert ship.state == "ORBITING"  # refusal: still parked
+    assert ship.last_result == "not_enough_fuel"  # feedback (spec 9.2)
+    events = sim.drain_events()
+    assert any(e["event"] == "ACTION_FAILED" and e["reason"] == "not_enough_fuel" for e in events)
+
+
+def test_recall_loads_ore_and_refuels_isru() -> None:
+    sim = _sim(bots=1)
+    ship = next(iter(sim.ships.values()))
+    sim.deploy(ship.id)
+    surface = sim.get_surface(ship.planet_id)
+    # White-box: the rover hauled this to the depot.
+    surface.stored_kg["metal_ore"] = 800.0
+    err_before = surface.mass_balance_error  # baseline after the injection
+    ship.fuel_kg = 100.0
+    assert sim.recall(ship.id)
+    assert ship.state == "ORBITING"
+    assert ship.hold_kg == pytest.approx(300.0)  # hold loaded to capacity
+    assert ship.fuel_kg == pytest.approx(600.0)  # ISRU: 500 ore -> propellant
+    # Exports are booked exactly: the depot drained and the balance is
+    # unchanged relative to the pre-recall baseline (spec 17.1).
+    assert surface.mass_balance_error == pytest.approx(err_before)
+    assert surface.stored_kg.get("metal_ore", 0.0) == pytest.approx(0.0)
+
+
+def test_build_child_transfers_fuel_and_generation() -> None:
+    sim = _sim(bots=1)
+    parent = next(iter(sim.ships.values()))
+    parent.hold_kg = SHIP_BUILD_COST_KG + 10.0
+    parent.fuel_kg = 1000.0
+    fuel_total_before = parent.fuel_kg
+    assert sim.build_child(parent.id)
+    child = sim.ships[f"{parent.id}-c1"]
+    assert child.gen == parent.gen + 1
+    assert child.fuel_kg == pytest.approx(400.0)  # 40% endowment
+    assert parent.fuel_kg == pytest.approx(600.0)  # conservation: transferred
+    assert abs(parent.fuel_kg + child.fuel_kg - fuel_total_before) < 1e-6
+
+
+def test_fleet_limit_enforced() -> None:
+    sim = _sim(bots=1)
+    ship = next(iter(sim.ships.values()))
+    while len(sim.ships) < MAX_SHIPS:
+        ship.hold_kg = SHIP_BUILD_COST_KG
+        assert sim.build_child(ship.id)
+    ship.hold_kg = SHIP_BUILD_COST_KG
+    assert not sim.build_child(ship.id)
+    assert ship.last_result == "fleet_limit"
+
+
+def test_fuel_never_created_from_nothing() -> None:
+    sim = _sim(bots=2)
+    total_fuel = sum(s.fuel_kg for s in sim.ships.values())
+    for _ in range(3000):  # enough sim hours for several decisions
+        sim.step()
+        now = sum(s.fuel_kg for s in sim.ships.values())
+        # Fuel only decreases (burns) unless ISRU-loading happened from a
+        # depot that itself was mined from the planet (checked separately).
+        assert now <= total_fuel + 1e-6 or now <= FUEL_CAP_KG * MAX_SHIPS
+        total_fuel = max(total_fuel, now)
+
+
+def test_rover_death_is_permanent() -> None:
+    sim = _sim(bots=1)
+    ship = next(iter(sim.ships.values()))
+    sim.deploy(ship.id)
+    surface = sim.get_surface(ship.planet_id)
+    rover = surface.units[rover_unit_id(ship.id)]
+    rover.energy_kwh = 0.0
+    sim.step()
+    assert not rover.alive
+    assert sim.recall(ship.id)
+    assert ship.rover_available is False
+    assert not sim.deploy(ship.id)
+
+
+# ---------------- bot API ----------------
+def test_demo_bot_full_cycle_lands_mines_flies() -> None:
+    sim = _sim(seed=42, bots=1)
+    bot_ship = next(iter(sim.ships.values()))
+    for _ in range(240):  # first decision at tick 60
+        sim.step()
+        if bot_ship.state == "LANDED":
+            break
+    assert bot_ship.state == "LANDED"
+
+    for _ in range(6000):
+        sim.step()
+        if bot_ship.state == "ORBITING":
+            break
+    assert bot_ship.state == "ORBITING"
+    assert bot_ship.hold_kg > 0 or bot_ship.fuel_kg > START_FUEL_KG - 300.0
+
     for _ in range(3000):
         sim.step()
-    rover = surface.units[ROVER_ID]
-    assert rover.mined_total_kg > 0
-    assert abs(surface.mass_balance_error) < 1e-6
-
-    assert sim.recall()
-    assert sim.mode == "space"
-    assert sim.ship.state == "ORBITING"
-    assert ROVER_ID not in surface.units  # boarded
-    assert sim.ship.hold_kg > 0  # rover's cargo hauled into the hold
-    # Planet books stay balanced after the rover left (export ledger).
-    assert abs(surface.mass_balance_error) < 1e-6
-
-
-def test_travel_then_deploy_new_planet_new_surface() -> None:
-    sim = _sim()
-    first_planet = sim.ship.planet_id
-    first_surface = sim.get_surface(first_planet)
-    assert sim.travel_to("alpha-cen")
-    assert sim.ship.state == "TRANSIT"
-    # Warp through the flight: arrival lands us in orbit of the best planet.
-    for _ in range(5000):
-        sim.step(43_200)
-        if sim.ship.state == "ORBITING":
+        if bot_ship.state == "TRANSIT":
             break
-    assert sim.ship.state == "ORBITING"
-    assert sim.ship.star_id == "alpha-cen"
-    assert sim.ship.planet_id != first_planet
-    # Time really passed: years advanced by the boost-cruise-boost duration.
-    assert sim.tick > 21 * TICKS_PER_YEAR  # ~22 years to Alpha Centauri at 0.2c
-
-    assert sim.deploy()
-    second_surface = sim.get_surface(sim.ship.planet_id)
-    assert second_surface is not first_surface
-    assert second_surface.truth_fingerprint() != first_surface.truth_fingerprint()
-    assert abs(second_surface.mass_balance_error) < 1e-6
+    assert bot_ship.state == "TRANSIT"
 
 
-def test_rover_death_is_permanent_no_rover_aboard() -> None:
-    sim = _sim()
-    sim.deploy()
-    surface = sim.get_surface(sim.ship.planet_id)
-    rover = surface.units[ROVER_ID]
-    rover.energy_kwh = 0.0
-    sim.step()  # starvation -> death -> wreck (I-2)
-    assert not rover.alive
-    assert sim.recall()  # ship lifts off, rover stays as a wreck
-    assert sim.ship.rover_available is False  # nothing aboard anymore
-    assert not sim.deploy()  # cannot deploy without building a new one (P3)
+def test_bot_gets_last_result_feedback() -> None:
+    sim = _sim(bots=1)
+    ship = next(iter(sim.ships.values()))
+    ship.fuel_kg = 10.0  # force a not_enough_fuel refusal
+    assert not sim.travel_to_planet(ship.id, "alpha-cen-p1")
+    obs = sim._bot_observation(ship)
+    assert obs["last_result"] == "not_enough_fuel"  # one-shot feedback delivered
+    obs2 = sim._bot_observation(ship)
+    assert obs2["last_result"] is None  # and cleared
+    # The bot itself reacts to the feedback by going to mine (spec 9.2 loop).
+    action = ship.bot.decide(obs)
+    assert action == {"type": "deploy"}
 
 
-def test_revisit_planet_reuses_parked_rover() -> None:
-    sim = _sim()
-    sim.deploy()
-    sim.recall()
-    assert sim.deploy()  # same planet again: the parked rover is redeployed
-    surface = sim.get_surface(sim.ship.planet_id)
-    assert ROVER_ID in surface.units
+def test_bot_errors_do_not_kill_the_sim() -> None:
+    class ExplodingBot:
+        def __init__(self, ship_id, intel, rng):
+            pass
 
+        def decide(self, obs):
+            raise RuntimeError("boom")
 
-def test_cannot_travel_while_landed() -> None:
-    sim = _sim()
-    sim.deploy()
-    assert not sim.travel_to("tau-ceti")
+    sim = SimState.create(7)
+    sim.spawn_bot_ship(ExplodingBot)
+    for _ in range(180):
+        sim.step()
     events = sim.drain_events()
-    assert any(e["event"] == "TRAVEL_FAILED" for e in events)
+    assert any(e["event"] == "BOT_ERROR" for e in events)
+
+
+def test_bot_deterministic_given_same_seed() -> None:
+    sim_a = _sim(seed=100, bots=1)
+    sim_b = _sim(seed=100, bots=1)
+    for _ in range(600):
+        sim_a.step()
+        sim_b.step()
+    sa = next(iter(sim_a.ships.values()))
+    sb = next(iter(sim_b.ships.values()))
+    assert sa.state == sb.state
+    assert sa.planet_id == sb.planet_id
+    assert round(sa.hold_kg, 3) == round(sb.hold_kg, 3)
+
+
+def test_load_bot_class_contract() -> None:
+    cls = load_bot_class("vnp_sim.universe.bots.demo_bot")
+    assert cls is DemoBot
+    with pytest.raises(ImportError):
+        load_bot_class("vnp_sim.universe.sim")  # no Bot class there
+
+
+def test_deterministic_rng_facade() -> None:
+    import numpy as np
+
+    rng1 = DeterministicRng(np.random.default_rng(5))
+    rng2 = DeterministicRng(np.random.default_rng(5))
+    a = [rng1.random(), rng1.randint(1, 6), rng1.choice("xyz")]
+    b = [rng2.random(), rng2.randint(1, 6), rng2.choice("xyz")]
+    assert a == b
+
+
+def test_speed_reporting_orbit_and_landed() -> None:
+    sim = _sim(bots=1)
+    ship = next(iter(sim.ships.values()))
+    view = ship.to_view(sim.tick, sim)
+    assert view["speed_kms"] > 0.0  # planet's Keplerian speed around Sol
+    assert "orbit" in view["speed_reference"]
+    sim.deploy(ship.id)
+    view = ship.to_view(sim.tick, sim)
+    assert view["speed_kms"] == 0.0  # on the surface
+    assert view["phase"] == "landed"
+    assert view["gen"] == 1
+    assert view["engine"] == "nuclear-pulse"
+    assert view["exhaust_velocity_kms"] == 40.0

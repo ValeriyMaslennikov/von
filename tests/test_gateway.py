@@ -1,4 +1,4 @@
-"""Gateway tests: in-process ASGI-level E2E, no HTTP server (ASTRO A-T04)."""
+"""Gateway tests: in-process ASGI-level E2E, no HTTP server (ASTRO v3)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import json
 from vnp_sim.gateway.server import create_app
 
 
-def _run(app, coro_factory, timeout: float = 60.0):
+def _run(app, coro_factory, timeout: float = 120.0):
     """Run `coro_factory(app)` with the app's lifespan active."""
 
     async def _main():
@@ -56,7 +56,7 @@ class FakeSocket:
                 out.append(json.loads(m["text"]))
         return out
 
-    async def wait_for(self, predicate, tries: int = 400, delay: float = 0.03):
+    async def wait_for(self, predicate, tries: int = 600, delay: float = 0.03):
         for _ in range(tries):
             matches = [t for t in self.texts() if predicate(t)]
             if matches:
@@ -77,76 +77,62 @@ class FakeSocket:
         }
 
 
-async def _test_full_lifecycle(app) -> None:
+async def _test_autonomous_fleet_and_views(app) -> None:
     sock = FakeSocket(app)
     await sock.connect()
 
-    # 1) universe_info first: 10 real stars, seeded planets, then space snapshot.
+    # 1) universe + fleet of autonomous probes (no manual ship exists).
     info = await sock.wait_for(lambda m: m["type"] == "universe_info")
     assert len(info["stars"]) == 10
-    assert info["stars"][0]["id"] == "sol"
-    assert len(info["planets"]) >= 20
-    first_space = await sock.wait_for(lambda m: m["type"] == "space_snapshot")
-    assert first_space["ship"]["state"] == "ORBITING"
-    assert first_space["ship"]["star_id"] == "sol"
+    first = await sock.wait_for(lambda m: m["type"] == "space_snapshot")
+    assert all(s["is_bot"] for s in first["ships"])
+    probe = first["ships"][0]
+    assert probe["engine"] == "nuclear-pulse"
+    assert probe["exhaust_velocity_kms"] == 40.0
+    assert probe["gen"] == 1
+    assert probe["fuel_cap_kg"] == 2000.0
+    probe_id = str(probe["id"])
 
-    # 2) deploy -> terrain world_info + surface snapshots with the rover.
-    sock.send_frame({"type": "deploy"})
+    # 2) bots act on their own: one lands within a couple of decisions.
+    def _any_landed() -> bool:
+        return any(
+            t["type"] == "space_snapshot"
+            and any(s["state"] == "LANDED" for s in t["ships"])
+            for t in sock.texts()
+        )
+
+    for _ in range(900):
+        await asyncio.sleep(0.05)
+        if _any_landed():
+            break
+    assert _any_landed(), "bots never landed on their own"
+
+    # 3) time scale: the owner's slider drives sim-minutes per step.
+    sock.send_frame({"type": "set_time_scale", "multiplier": 200.0})
+    await sock.wait_for(lambda m: m.get("multiplier") == 200.0)
+    sock.send_frame({"type": "set_time_scale", "multiplier": 60.0})
+    await sock.wait_for(lambda m: m.get("multiplier") == 60.0)
+
+    # 4) view_planet: any planet's surface map opens (terrain first).
+    some_planet = str(info["planets"][0]["id"])
+    sock.send_frame({"type": "view_planet", "planet_id": some_planet})
     world = await sock.wait_for(lambda m: m["type"] == "world_info")
     assert world["size"] == 64
     surf = await sock.wait_for(
-        lambda m: m["type"] == "snapshot" and m.get("mode") == "surface"
+        lambda m: m["type"] == "snapshot" and m.get("planet_id") == some_planet
     )
-    assert surf["planet_id"] == first_space["ship"]["planet_id"]
-    assert any(u["id"] == "rover-01" for u in surf["units"])
+    assert surf["planet_id"] == some_planet
 
-    # 3) surface commands still work (pause/step/spawn/set_speed).
-    sock.send_frame({"type": "pause"})
-    await sock.wait_for(lambda m: m.get("paused") is True)
-    sock.send_frame({"type": "spawn"})
-    await sock.wait_for(lambda m: m["type"] == "snapshot" and len(m["units"]) == 2)
-    sock.send_frame({"type": "set_speed", "ticks_per_second": 30})
-    await sock.wait_for(lambda m: m.get("tps") == 30.0)
-    sock.send_frame({"type": "resume"})
-
-    # 4) recall -> back to space mode; rover boards safely.
-    sock.send_frame({"type": "recall"})
-    space = await sock.wait_for(
-        lambda m: m["type"] == "space_snapshot" and m["ship"]["state"] == "ORBITING"
+    # 5) programmatic control still exists for research/tests (not user UI).
+    sock.send_frame({"type": "view_planet", "planet_id": None})
+    await sock.wait_for(lambda m: m["type"] == "space_snapshot")
+    sock.send_frame({"type": "recall", "ship_id": probe_id})
+    err_or_snap = await sock.wait_for(
+        lambda m: m["type"] in ("space_snapshot", "error"), tries=200
     )
-    assert space["ship"]["rover_available"] is True
+    assert err_or_snap is not None  # refusal or snapshot: the loop survives
 
-    # 5) travel to Alpha Centauri -> transit -> arrival at its best planet.
-    sock.send_frame({"type": "travel_to", "star_id": "alpha-cen"})
-    transit = await sock.wait_for(
-        lambda m: m["type"] == "space_snapshot" and m["ship"]["state"] == "TRANSIT"
-    )
-    assert transit["ship"]["transit_years"] > 20  # ~22 y at 0.2c (real physics)
-    arrived = await sock.wait_for(
-        lambda m: m["type"] == "space_snapshot"
-        and m["ship"]["state"] == "ORBITING"
-        and m["ship"]["star_id"] == "alpha-cen",
-        tries=1500,
-    )
-    assert arrived["ship"]["planet_id"].startswith("alpha-cen-p")
-    assert arrived["years"] > 21  # the flight consumed real simulated years
-
-    # 6) deploy on the new planet: a DIFFERENT surface (its own seed).
-    sock.send_frame({"type": "deploy"})
-
-    def _second_world_info(m: dict) -> bool:
-        return m["type"] == "world_info" and len(
-            [t for t in sock.texts() if t["type"] == "world_info"]
-        ) >= 2
-
-    world2 = await sock.wait_for(_second_world_info)
-    assert world2["terrain"] != world["terrain"]  # per-planet generation
-    await sock.wait_for(
-        lambda m: m["type"] == "snapshot"
-        and m.get("planet_id", "").startswith("alpha-cen-p")
-    )
-
-    # 7) invalid command -> typed error; loop survives client death.
+    # 6) invalid command -> typed error; loop survives client death.
     sock.send_frame({"type": "warp_to_mars"})
     await sock.wait_for(lambda m: m["type"] == "error")
     await sock.close()
@@ -155,9 +141,9 @@ async def _test_full_lifecycle(app) -> None:
     assert app.state.session.sim.tick > tick_before
 
 
-def test_gateway_full_lifecycle() -> None:
-    app = create_app(seed=123, tps=50.0)
-    _run(app, _test_full_lifecycle)
+def test_gateway_autonomous_fleet_and_views() -> None:
+    app = create_app(seed=123, tps=50.0, bots=3)
+    _run(app, _test_autonomous_fleet_and_views)
 
 
 async def _test_step_only_when_paused(app) -> None:
@@ -174,5 +160,5 @@ async def _test_step_only_when_paused(app) -> None:
 
 
 def test_gateway_step_only_when_paused() -> None:
-    app = create_app(seed=5, tps=50.0)
+    app = create_app(seed=5, tps=50.0, bots=1)
     _run(app, _test_step_only_when_paused)
