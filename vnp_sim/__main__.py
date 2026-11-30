@@ -21,15 +21,12 @@ def main(argv: list[str] | None = None) -> int:
     if command == "gateway":
         parser = argparse.ArgumentParser(
             prog="python -m vnp_sim gateway",
-            description="Realtime viewer gateway (VIS-T01).",
+            description="Realtime multi-scale gateway (ASTRO A-T04).",
         )
         parser.add_argument("--host", default="127.0.0.1")
         parser.add_argument("--port", type=int, default=8765)
         parser.add_argument("--seed", type=int, default=42)
         parser.add_argument("--tps", type=float, default=10.0)
-        parser.add_argument(
-            "--no-drone", action="store_true", help="start with an empty world (no unit)"
-        )
         parser.add_argument("--log-level", default="info")
         args = parser.parse_args(rest)
 
@@ -40,7 +37,6 @@ def main(argv: list[str] | None = None) -> int:
             port=args.port,
             seed=args.seed,
             tps=args.tps,
-            drone=not args.no_drone,
             log_level=args.log_level,
         )
         return 0
