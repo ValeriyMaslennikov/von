@@ -3,6 +3,61 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — ASTRO v3: real rocket mechanics + observation UI (pending owner gate)
+
+### Added — physics the owner demanded (Мещерский/Циолковский)
+
+- Engines (`EngineSpec`): nuclear-pulse, ue = 40 km/s, thrust 15 kN; mass flow
+  ṁ = F/ue (Мещерский's equation family, spec 2.2).
+- Fuel per Tsiolkovsky: hop cost = (dry+cargo)·(e^(Δv/ue)−1); Δv = 2·v_cruise.
+  Intra-system hops (8 km/s) ~246 kg; interstellar (30 km/s) ~1741 kg — more
+  than the 1500 kg start tank: probes must MINE propellant (ISRU) before
+  leaving a star system. Refusal with one-shot `last_result` feedback
+  (`not_enough_fuel`, spec 9.2) instead of magic motion.
+- Realistic speeds and times: 8/30 km/s cruises (no more 0.2c); Alpha Centauri
+  = ~43,700 years; orbital speed = planet's Keplerian v★ + local circular v⊕;
+  flight phases (boost/cruise/braking) with honest v(t).
+- ISRU: `recall` converts the depot into fuel 1:1 (tank 2000 kg) and cargo
+  (300 kg); planet mass books stay balanced (tests).
+- Generations: every ship carries `gen`; `build` endows the child with 40% of
+  the parent's fuel (conservation); ids like probe-01-c1-c1.
+
+### Changed — research instrument, not a game (owner directive)
+
+- No manual ship: ALL probes are autonomous bots; travel/deploy/recall/build
+  remain wire commands (with `ship_id`) for research/tests, removed from the UI.
+- Time is reported in YEARS SINCE THE FIRST-GENERATION LAUNCH everywhere
+  (big counter, ETA, ages); flights of thousands of years are first-class.
+- Viewer v3: probe models (capsule hull + engine bell + fins + thrust flame),
+  smaller stars/planets, distance-scaled labels (constant screen size,
+  vertical stacking in clusters — no more pixel mush), time slider
+  (x1..x10^9, `set_time_scale`), collapsible info panel, click-a-probe info
+  card (generation, engine ue/thrust, speed+reference frame, fuel, mass,
+  children, ETA).
+- Planet map: the WHOLE surface as a Mercator projection (rows stretched by
+  latitude, poles clipped at ±84°) rendered as ONE Image texture (no
+  per-tile meshes at overview zoom); rover markers as dots (labels at zoom
+  >=3x), wrecks as dark dots; wheel zoom x1-40, drag pan; "3D" toggle for the
+  close-up surface view.
+
+### Docs
+
+- `docs/BOT_AGENT_BRIEF.md` v3: self-contained spec for the EXTERNAL bot agent
+  (fuel economics, last_result feedback, generations, updated mock harness —
+  verified against demo_bot: MOCK OK).
+- `docs/REVIEW-launch_vehicle.md`: review of the owner's launch_vehicle.cpp —
+  the Мещерский/Tsiolkovsky core is correct (class-B); three documented
+  simplifications (no (v_h,v_v) state, no centrifugal relief, no planet
+  rotation bonus); recommended fixes for its future use as the sim's real
+  ascent phase.
+
+### Tests
+
+- 91 passed, ruff clean: Tsiolkovsky numbers, mass flow, interstellar
+  duration/fuel bounds, fuel refusal + feedback, ISRU balances, fuel transfer
+  to children, generation numbering, bot cycle (lands→mines→flies), bot error
+  isolation, determinism, speed reporting per frame.
+
 ## [Unreleased] — Phase 2 + ASTRO (pending owner gates; becomes 0.0.3)
 
 ### Added — ASTRO: star-system scale (owner decision 16)
