@@ -3,9 +3,41 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
-## [Unreleased] — Phase 2 (pending owner Gate-2 approval; becomes 0.0.3)
+## [Unreleased] — Phase 2 + ASTRO (pending owner gates; becomes 0.0.3)
 
-### Added
+### Added — ASTRO: star-system scale (owner decision 16)
+
+- Star catalog (A-T01): 10 real nearby stars (Sol, Alpha Centauri A, Barnard's
+  Star, Wolf 359, Lalande 21185, Sirius A, Epsilon Eridani, Ross 128, Procyon A,
+  Tau Ceti) with real masses/luminosities/spectral classes; positions computed
+  from real RA/Dec + distance into cartesian light-years.
+- Seeded planets per star (2–4): Kepler-III periods `P = sqrt(a³/M)` and
+  radiative equilibrium temperatures `T = 278.6K·L^¼·(1-A)^¼/√a` — real
+  formulas, class-C (spec §2.1); deterministic per episode seed.
+- Ship + travel (A-T02): ship state machine ORBITING → TRANSIT → LANDED;
+  interstellar flight = 1 g boost + 0.2 c cruise + 1 g braking (a pure 1 g
+  brachistochrone would require v_max = 2.1 c to Alpha Centauri — forbidden by
+  physics; the cruise cap keeps the model honest, spec §2.2). Transit is a
+  time-jump event (spec §22): real simulated years pass, gateway warp-strides
+  through them (~1 month per step).
+- Per-planet surfaces (A-T03): the P1/P2 WorldState generated lazily from
+  (episode_seed, planet_id); unfocused surfaces frozen; rover deploy/recall
+  with a planet-level export ledger (mass stays balanced when the rover
+  boards, spec §17.1); ship hold is a separate mass pool.
+- Gateway v2 (A-T04): `universe_info` (stars/planets/ephemeris) once, space /
+  surface snapshot modes, commands travel_to/deploy/recall (+ existing surface
+  commands); clients joining mid-surface-session receive the terrain first.
+- Viewer (A-T05): 3D star map (real star colors by spectral class), click a
+  star to select (camera focus, orbit rings in the orbital plane, planets on
+  client-computed Kepler ephemerides), ship marker with live transit telemetry
+  (distance, speed, ETA), auto-switch to the surface scene on deploy.
+- Tests (A-T06): Kepler/equilibrium-temperature physics checks, travel-profile
+  numbers (22.04 y / 59,958 km/s to Alpha Centauri), full ship lifecycle over
+  two star systems, rover-death permanence (no rover aboard until a new one is
+  built — P3), per-planet surface distinctness, gateway ASGI E2E for the whole
+  cycle; `scripts/e2e_gateway_check.py` rewritten for the new protocol.
+
+### Added — Phase 2 (units, survival, death)
 
 - Unit body parts with wear/failure (P2-T01; spec 4.3): chassis/drill/manipulator/
   power/compute, per-part accumulated damage with one-shot `PART_FAILED` events;

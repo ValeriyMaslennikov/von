@@ -53,21 +53,26 @@ On machines where the Windows application-control policy blocks uv's venv
 trampolines (os error 4551), create the venv with `python -m venv .venv` and run
 `VIRTUAL_ENV=.venv uv sync --active`; then use `.venv/Scripts/python.exe -m …`.
 
-## Watch the simulation live (VIS milestone)
+## Watch the simulation live (ASTRO + VIS milestones)
 
 **Easiest (double-click)**: `start_von.bat` in the repo root — starts the gateway
-(minimized) and the viewer. Stop with `stop_von.bat` or by closing the gateway
-window. Works with Smart App Control ON: every binary in the chain is signed;
-the unsigned `dist/VonViewer.exe` export is not used by the launcher.
+(minimized) and the viewer. Stop with `stop_von.bat`. Works with Smart App
+Control ON: every binary in the chain is signed.
 
-Manual way:
+The viewer opens on the **star map** (owner decision 16): 10 real nearby stars
+with real masses/luminosities/positions, seeded Kepler-orbit planets.
 
-```bash
-# terminal 1 — the realtime gateway (world + one scripted drone):
-.venv/Scripts/python.exe -m vnp_sim gateway --seed 42 --tps 10
-# terminal 2 — the viewer via the signed Godot editor:
-"C:/Users/User/Tools/godot/editor/Godot_v4.7.2-stable_win64.exe" --path client_godot
-```
+- **LMB click a star** — select it (camera focuses; its planets and orbit rings
+  appear, moving on real ephemerides);
+- **`Travel to …` button** — brachistochrone flight: 1 g boosts + 0.2 c cruise
+  (real physics, class-C, spec §2.2). The flight consumes real simulated
+  years (warp-strided so it takes ~30 s of wall time);
+- **`Deploy rover`** — land on the current planet: the surface sim opens
+  (terrain, deposits, the rover mining); **`Recall`** returns to orbit, the
+  rover boards with its cargo.
+
+Camera: wheel zoom, RMB-drag orbit, MMB-drag pan, Q/E rotate. Every planet has
+its own generated surface (seeded by planet id).
 
 Camera: wheel zoom, RMB-drag orbit, MMB-drag pan, Q/E rotate. HUD buttons:
 Pause/Resume, Step (while paused), + Drone, Restart, speed cycling.
