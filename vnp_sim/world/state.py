@@ -606,6 +606,12 @@ class WorldState:
             self.initial_mass_kg + self.spawned_body_mass_kg - self._exported_kg
         )
 
+    def export_mass(self, kg: float) -> None:
+        """Mass that left this surface into a ship's hold (spec 17.1 ledger)."""
+        if kg < 0:
+            raise ValueError("negative export")
+        self._exported_kg += kg
+
     def export_unit(self, unit_id: str) -> float:
         """A LIVING unit leaves this surface (boards a ship) — A-T03.
 
