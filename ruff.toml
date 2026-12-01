@@ -16,3 +16,8 @@ select = [
 
 [lint.isort]
 known-first-party = ["vnp_sim"]
+
+[lint.per-file-ignores]
+# The external agent's bot carries Russian docstrings (their deliverable —
+# logic untouchable); RUF002/RUF003 flag Cyrillic as "ambiguous unicode".
+"vnp_sim/units/my_bot.py" = ["RUF002", "RUF003", "E501", "B905"]

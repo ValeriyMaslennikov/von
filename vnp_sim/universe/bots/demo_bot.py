@@ -1,27 +1,61 @@
 """Demo bot: a deliberately primitive pilot (to be REPLACED by external bots).
 
-Kept minimal on purpose — it exists so the system demonstrably works (ships
-fly planet-to-planet on real rocket fuel, mine, and build copies) while the
-real primitive bots are written by an external agent against
-docs/BOT_AGENT_BRIEF.md. This file is also the reference implementation of the
-Bot contract.
+Kept minimal on purpose — it exists so the system demonstrably works (probes
+fly Hohmann transfers with launch windows, land on real landing burns, mine,
+refuel via ISRU, and build copies) while the real primitive bots are written
+by an external agent against docs/BOT_AGENT_BRIEF.md. This file is also the
+reference implementation of the Bot contract.
 
-Strategy (no cleverness, deterministic, no rng use):
-- LANDED -> RECALL once the local depot holds >= 200 kg (ore + ISRU fuel load).
-- ORBITING + last feedback "not_enough_fuel" -> DEPLOY (mine propellant first).
-- ORBITING with enough hold AND fleet room -> BUILD a copy of ourselves.
-- ORBITING at a planet we have not harvested -> DEPLOY the rover.
-- Otherwise -> fly to the nearest unharvested planet (same star first, then
-  any star; ties broken by id for determinism).
+v3.1 economics (the agent brief has the same tables):
+- Hohmann hops: dv = dv1+dv2 between circular orbits; fuel = m*(e^(dv/ue)-1).
+- Landing costs LOSS_LANDING x v_orbit; ascent costs LOSS_ASCENT x v_orbit.
+- The bot estimates every cost from INTEL ALONE (star mass, a_au, radius_km)
+  — the sim still re-validates and refuses (last_result) if it is wrong.
+
+Strategy (deterministic, no rng): land -> mine until the depot covers the
+ascent + a refuel margin -> recall -> build a copy when possible -> hop to the
+nearest planet whose total trip cost fits the tank.
 """
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 DEPOT_TARGET_KG = 200.0
 BUILD_COST_KG = 240.0
 FLEET_LIMIT = 12
+
+# Physics constants mirrored from the brief (bots may hardcode these: they
+# are part of the published world rules, not secrets).
+G_MS2 = 6.674e-11
+SOLAR_MASS_KG = 1.989e30
+AU_M = 1.495978707e11
+PLANET_DENSITY_KG_M3 = 5500.0
+ORBIT_ALT_M = 500_000.0
+UE_MS = 40_000.0  # nuclear-pulse exhaust velocity
+LOSS_LANDING = 1.0
+LOSS_ASCENT = 1.3
+
+
+def _fuel_for(dry_kg: float, dv_ms: float) -> float:
+    return dry_kg * (math.expm1(dv_ms / UE_MS))
+
+
+def _v_orbit_ms(radius_km: float) -> float:
+    r_m = radius_km * 1000.0
+    m = (4.0 / 3.0) * math.pi * r_m**3 * PLANET_DENSITY_KG_M3
+    return math.sqrt(G_MS2 * m / (r_m + ORBIT_ALT_M))
+
+
+def _hohmann_dv(a1: float, a2: float, mu: float) -> float:
+    r1 = a1 * AU_M
+    r2 = a2 * AU_M
+    v1 = math.sqrt(mu / r1)
+    v2 = math.sqrt(mu / r2)
+    dv1 = v1 * abs(1.0 - math.sqrt(2.0 * r2 / (r1 + r2)))
+    dv2 = v2 * abs(1.0 - math.sqrt(2.0 * r1 / (r1 + r2)))
+    return dv1 + dv2
 
 
 class Bot:
@@ -31,27 +65,25 @@ class Bot:
         self.ship_id = ship_id
         self.rng = rng
         self.planets: list[dict] = intel["planets"]
+        self.star_mass: dict[str, float] = {
+            s["id"]: float(s["mass_solar"]) for s in intel["stars"]
+        }
         self.harvested: set[str] = set()
 
-    # -- helpers -------------------------------------------------------------
-    def _nearest_unharvested(self, obs: dict) -> dict | None:
-        ship = obs["ship"]
-        here = self._find_planet(ship["planet_id"])
-        if here is None:
-            return None
-        candidates = [p for p in self.planets if p["id"] not in self.harvested]
-        if not candidates:
-            # Every planet harvested once: re-visit them (they regenerate slow,
-            # but the fleet must keep moving — this is a demo, not a thesis).
-            candidates = self.planets
-        same_star = [p for p in candidates if p["star_id"] == ship["star_id"]]
+    # -- cost model (from intel alone; the sim re-validates) ----------------
+    def hop_fuel(self, p_from: dict, p_to: dict, dry_kg: float) -> float:
+        if p_from["star_id"] == p_to["star_id"]:
+            mu = G_MS2 * self.star_mass[p_from["star_id"]] * SOLAR_MASS_KG
+            dv = _hohmann_dv(float(p_from["a_au"]), float(p_to["a_au"]), mu)
+        else:
+            dv = 2.0 * (30_000.0 if p_from["star_id"] != p_to["star_id"] else 8_000.0)
+        return _fuel_for(dry_kg, dv)
 
-        def rank(p: dict) -> tuple[float, str]:
-            return (abs(p["a_au"] - here["a_au"]), p["id"])
+    def landing_fuel(self, planet: dict, dry_kg: float) -> float:
+        return _fuel_for(dry_kg, LOSS_LANDING * _v_orbit_ms(float(planet["radius_km"])))
 
-        pool = same_star or candidates
-        pool = sorted(pool, key=rank)
-        return pool[0] if pool else None
+    def ascent_fuel(self, planet: dict, dry_kg: float) -> float:
+        return _fuel_for(dry_kg, LOSS_ASCENT * _v_orbit_ms(float(planet["radius_km"])))
 
     def _find_planet(self, planet_id: str) -> dict | None:
         for p in self.planets:
@@ -63,31 +95,68 @@ class Bot:
     def decide(self, obs: dict) -> dict | None:
         ship = obs["ship"]
         state = ship["state"]
+        here = self._find_planet(ship["planet_id"])
+        dry = 500.0 + ship["hold_kg"]
+        land_here = self.landing_fuel(here, dry) if here else 1e9
+        ascend_here = self.ascent_fuel(here, dry) if here else 1e9
 
         if state == "LANDED":
-            if ship["depot_kg"] >= DEPOT_TARGET_KG:
+            # Recall when the depot covers the ascent burn + a margin. If the
+            # tank is low, mine longer: the hold drinks the first 300 kg of
+            # depot, so propellant needs the surplus above that.
+            if ship["fuel_kg"] < land_here + ascend_here + 100.0:
+                need = 300.0 + ascend_here + 100.0
+            else:
+                need = ascend_here + 100.0
+            if ship["depot_kg"] >= max(DEPOT_TARGET_KG, need):
                 return {"type": "recall"}
-            return None  # the rover keeps working; come back later
+            return None  # the rover keeps working
 
         if state != "ORBITING":
             return None  # in transit: nothing to decide
 
-        # The sim refused our last hop because the tanks are dry: go mine.
-        if obs.get("last_result") == "not_enough_fuel" and ship["rover_available"]:
-            return {"type": "deploy"}
+        # A refusal told us the tanks are too dry for the last move: land and
+        # mine propellant (ISRU) if the landing burn is still affordable.
+        if obs.get("last_result") == "not_enough_fuel":
+            if ship["rover_available"] and ship["fuel_kg"] >= land_here:
+                return {"type": "deploy"}
+            return None  # stranded in orbit: no fuel even to land (a real end)
 
-        # Build a copy when we can afford one AND the fleet has room (the sim
-        # enforces the cap; ships_total lets us avoid a livelock where a
-        # full-hold ship retries `build` forever and never flies).
-        if ship["hold_kg"] >= BUILD_COST_KG and obs.get("ships_total", 0) < FLEET_LIMIT:
+        # Claim an unharvested planet first (resources before travel).
+        planet_id = ship["planet_id"]
+        if planet_id not in self.harvested and ship["rover_available"]:
+            if ship["fuel_kg"] >= land_here:
+                self.harvested.add(planet_id)
+                return {"type": "deploy"}
+            return None  # cannot afford the landing burn: do not strand
+
+        # Nearest hop we can actually reach (keeping the landing burn there).
+        best = None
+        for target in sorted(
+            self.planets, key=lambda p: (abs(p["a_au"] - float(here["a_au"])), p["id"])
+        ):
+            if target["id"] == planet_id:
+                continue
+            hop = self.hop_fuel(here, target, dry)
+            land = self.landing_fuel(target, dry)
+            if ship["fuel_kg"] >= hop + land:
+                best = (target, hop + land)
+                break
+
+        # Build a copy only if we can still afford the next hop AFTER giving
+        # the child its 40% fuel endowment (never strand yourself to breed).
+        can_build = (
+            ship["hold_kg"] >= BUILD_COST_KG
+            and obs.get("ships_total", 0) < FLEET_LIMIT
+        )
+        if best is not None and can_build and ship["fuel_kg"] * 0.6 >= best[1]:
             return {"type": "build"}
-
-        planet = ship["planet_id"]
-        if planet not in self.harvested and ship["rover_available"]:
-            self.harvested.add(planet)
+        if best is not None:
+            return {"type": "travel_to_planet", "planet_id": best[0]["id"]}
+        if can_build:
+            return {"type": "build"}
+        # Nothing reachable and nothing to build: go back down and mine
+        # propellant for the big hop (probes do not idle when they can dig).
+        if ship["rover_available"] and ship["fuel_kg"] >= land_here:
             return {"type": "deploy"}
-
-        target = self._nearest_unharvested(obs)
-        if target is not None and target["id"] != planet:
-            return {"type": "travel_to_planet", "planet_id": target["id"]}
         return None

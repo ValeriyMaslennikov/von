@@ -17,16 +17,21 @@ from vnp_sim.universe.catalog import (
 from vnp_sim.universe.sim import (
     ENGINES,
     FUEL_CAP_KG,
+    LOSS_ASCENT,
+    LOSS_LANDING,
     MAX_SHIPS,
     SHIP_BUILD_COST_KG,
     SHIP_DRY_KG,
     START_FUEL_KG,
     SimState,
     fuel_for_dv,
+    hohmann,
     hop_cruise_ms,
+    low_orbit_speed_ms,
     plan_travel,
     rover_unit_id,
     speed_at,
+    star_mu,
 )
 
 
@@ -120,15 +125,90 @@ def test_ship_starts_fueled_at_sol() -> None:
     assert ship.fuel_kg == START_FUEL_KG
 
 
-def test_intra_hop_costs_fuel_and_takes_months() -> None:
+def test_landing_and_ascent_burn_fuel() -> None:
+    sim = _sim(bots=1)
+    ship = next(iter(sim.ships.values()))
+    planet = sim.planet(ship.planet_id)
+    land_fuel = fuel_for_dv(
+        SHIP_DRY_KG, LOSS_LANDING * low_orbit_speed_ms(planet),
+        ENGINES["nuclear-pulse"].exhaust_velocity_ms,
+    )
+    assert sim.deploy(ship.id)
+    assert ship.fuel_kg == pytest.approx(START_FUEL_KG - land_fuel, rel=1e-6)
+    events = sim.drain_events()
+    assert any(e["event"] == "LANDING_BURN" for e in events)
+
+    # White-box depot so the ascent is affordable after ISRU pumping.
+    surface = sim.get_surface(ship.planet_id)
+    surface.stored_kg["metal_ore"] = 1200.0
+    ship.fuel_kg = 10.0
+    ue = ENGINES["nuclear-pulse"].exhaust_velocity_ms
+    # Recall loads the HOLD first (cap 300), then the tanks; the ascent burn
+    # is computed on dry+cargo (you launch with the cargo aboard).
+    hold_load = 300.0
+    fuel_pumped = 1200.0 - hold_load
+    ascend_fuel = fuel_for_dv(SHIP_DRY_KG + hold_load, LOSS_ASCENT * low_orbit_speed_ms(planet), ue)
+    assert sim.recall(ship.id)
+    assert ship.hold_kg == pytest.approx(hold_load, rel=1e-6)
+    assert ship.fuel_kg == pytest.approx(10.0 + fuel_pumped - ascend_fuel, rel=1e-6)
+    events = sim.drain_events()
+    assert any(e["event"] == "ASCENT_BURN" for e in events)
+
+
+def test_recall_without_ascent_fuel_stays_landed() -> None:
+    sim = _sim(bots=1)
+    ship = next(iter(sim.ships.values()))
+    sim.deploy(ship.id)
+    surface = sim.get_surface(ship.planet_id)
+    # Fill the hold to its cap first, so the remainder goes to the tanks.
+    surface.stored_kg["metal_ore"] = 300.0 + 30.0
+    ship.fuel_kg = 0.0
+    ship.hold_kg = 0.0
+    assert not sim.recall(ship.id)
+    assert ship.state == "LANDED"  # still on the surface: no teleport to orbit
+    assert ship.last_result == "not_enough_fuel"
+    # Pump-before-ignition: hold full (300) and the 30 kg remainder IS in
+    # the tanks — but the ascent needs more, so the ship stays planetside.
+    assert ship.hold_kg == pytest.approx(300.0, rel=1e-6)
+    assert ship.fuel_kg == pytest.approx(30.0, rel=1e-6)
+
+
+def test_probe_can_strand_in_orbit_without_landing_fuel() -> None:
+    sim = _sim(bots=1)
+    ship = next(iter(sim.ships.values()))
+    ship.fuel_kg = 0.0
+    ship.hold_kg = 0.0
+    assert not sim.deploy(ship.id)  # cannot afford the landing burn
+    assert ship.state == "ORBITING"
+    assert ship.last_result == "not_enough_fuel"
+
+
+def test_hohmann_matches_textbook_earth_mars() -> None:
+    mu = star_mu(Star("sol", "Sol", "G", 1.0, 1.0, 0.0, None, None))
+    dv_ms, t_s = hohmann(1.0, 1.524, mu)
+    # Textbook values: dv ~ 5.6 km/s, transfer ~ 259 days (0.7087 y).
+    assert 5.4 < dv_ms / 1000.0 < 5.8
+    assert 255 < t_s / 86400.0 < 262
+
+
+def test_intra_hop_is_hohmann_with_window() -> None:
     sim = _sim(bots=1)
     ship = next(iter(sim.ships.values()))
     others = [p for p in sim.planets_by_star["sol"] if p.id != ship.planet_id]
     assert sim.travel_to_planet(ship.id, others[0].id)
-    fuel_spent = START_FUEL_KG - ship.fuel_kg
-    assert 230.0 < fuel_spent < 260.0  # Tsiolkovsky for dv=16 km/s
-    span_years = (ship.arrival_tick - ship.depart_tick) / TICKS_PER_YEAR
-    assert 0.05 < span_years < 2.5  # a few AU at 8 km/s: months
+    dep = sim.planet(ship.depart_planet_id)
+    tgt = sim.planet(others[0].id)
+    dv_ms, t_h_s = hohmann(dep.a_au, tgt.a_au, star_mu(sim.stars["sol"]))
+    expected_fuel = fuel_for_dv(SHIP_DRY_KG, dv_ms, ENGINES["nuclear-pulse"].exhaust_velocity_ms)
+    assert ship.fuel_kg == pytest.approx(START_FUEL_KG - expected_fuel, rel=1e-6)
+    # Duration = window wait + transfer time (exact closed form).
+    assert ship.wait_ticks >= 0
+    span_s = (ship.arrival_tick - ship.depart_tick) * 60.0
+    assert span_s >= t_h_s
+    assert span_s < t_h_s + 2.0 * (2 * math.pi) / abs(
+        math.sqrt(star_mu(sim.stars["sol"]) / (dep.a_au * 1.495978707e11) ** 3)
+        - math.sqrt(star_mu(sim.stars["sol"]) / (tgt.a_au * 1.495978707e11) ** 3)
+    )  # wait < one synodic period
 
 
 def test_interstellar_hop_takes_tens_of_thousands_of_years() -> None:
@@ -147,7 +227,7 @@ def test_interstellar_hop_takes_tens_of_thousands_of_years() -> None:
 def test_travel_rejected_without_fuel() -> None:
     sim = _sim(bots=1)
     ship = next(iter(sim.ships.values()))
-    ship.fuel_kg = 100.0  # not enough for anything
+    ship.fuel_kg = 5.0  # not enough for any burn
     others = [p for p in sim.planets_by_star["sol"] if p.id != ship.planet_id]
     assert not sim.travel_to_planet(ship.id, others[0].id)
     assert ship.state == "ORBITING"  # refusal: still parked
@@ -165,10 +245,15 @@ def test_recall_loads_ore_and_refuels_isru() -> None:
     surface.stored_kg["metal_ore"] = 800.0
     err_before = surface.mass_balance_error  # baseline after the injection
     ship.fuel_kg = 100.0
+    ue = ENGINES["nuclear-pulse"].exhaust_velocity_ms
+    planet = sim.planet(ship.planet_id)
+    ascend_fuel = fuel_for_dv(SHIP_DRY_KG + 300.0, LOSS_ASCENT * low_orbit_speed_ms(planet), ue)
     assert sim.recall(ship.id)
     assert ship.state == "ORBITING"
-    assert ship.hold_kg == pytest.approx(300.0)  # hold loaded to capacity
-    assert ship.fuel_kg == pytest.approx(600.0)  # ISRU: 500 ore -> propellant
+    assert ship.hold_kg == pytest.approx(300.0)  # hold loads first, to cap
+    # ISRU: the other 500 ore -> propellant, then the ascent burn is paid
+    # on dry+cargo mass (you launch with the cargo aboard).
+    assert ship.fuel_kg == pytest.approx(100.0 + 500.0 - ascend_fuel)
     # Exports are booked exactly: the depot drained and the balance is
     # unchanged relative to the pre-recall baseline (spec 17.1).
     assert surface.mass_balance_error == pytest.approx(err_before)
@@ -253,7 +338,8 @@ def test_demo_bot_full_cycle_lands_mines_flies() -> None:
 def test_bot_gets_last_result_feedback() -> None:
     sim = _sim(bots=1)
     ship = next(iter(sim.ships.values()))
-    ship.fuel_kg = 10.0  # force a not_enough_fuel refusal
+    # Enough to land (~116 kg), far from enough for an interstellar hop.
+    ship.fuel_kg = 200.0
     assert not sim.travel_to_planet(ship.id, "alpha-cen-p1")
     obs = sim._bot_observation(ship)
     assert obs["last_result"] == "not_enough_fuel"  # one-shot feedback delivered

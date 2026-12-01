@@ -46,11 +46,60 @@ from vnp_sim.universe.catalog import (
 
 # --- Physical constants (SI) ---
 G_MS2 = 6.674e-11
+SOLAR_MASS_KG = 1.989e30
 AU_M = 1.495978707e11
 LIGHT_YEAR_M = 9.4607e15
 YEAR_S = 3600.0 * 24.0 * 365.25
 PLANET_DENSITY_KG_M3 = 5500.0  # rocky-body assumption for local orbit speeds
 TICK_SECONDS = 60.0  # 1 tick = 1 sim minute (PLAN.md 4.2)
+# Landing burns kill the orbital velocity exactly (airless bodies, propulsive);
+# ascent pays gravity/steering losses on top (class-B margin consistent with
+# the owner's launch_vehicle.cpp integrator: real launches spend ~1.2-1.4x
+# the ideal orbital delta-v).
+LOSS_LANDING = 1.0
+LOSS_ASCENT = 1.3
+ORBIT_ALT_M = 500_000.0  # low parking orbit altitude for deploy/recall burns
+
+
+def star_mu(star: Star) -> float:
+    """Gravitational parameter of a star (SI, m^3/s^2)."""
+    return G_MS2 * star.mass_solar * SOLAR_MASS_KG
+
+
+def planet_mass_kg(planet: Planet) -> float:
+    """Rocky-body mass from radius (uniform density assumption, class-B)."""
+    r_m = planet.radius_km * 1000.0
+    return (4.0 / 3.0) * math.pi * r_m**3 * PLANET_DENSITY_KG_M3
+
+
+def low_orbit_speed_ms(planet: Planet) -> float:
+    """Circular speed of the ship's parking orbit around the planet."""
+    r_m = planet.radius_km * 1000.0 + ORBIT_ALT_M
+    return math.sqrt(G_MS2 * planet_mass_kg(planet) / r_m)
+
+
+def hohmann(a1_au: float, a2_au: float, mu: float) -> tuple[float, float]:
+    """Classic Hohmann transfer between circular orbits (real mechanics).
+
+    Returns (total_dv_ms, transfer_time_s). dv = departure burn + capture burn;
+    time = half the period of the transfer ellipse.
+    """
+    r1 = a1_au * AU_M
+    r2 = a2_au * AU_M
+    # Both burns are absolute: inward transfers slow down at departure and
+    # speed... no — they slow down at ARRIVAL circularization; either way a
+    # retrograde burn costs propellant exactly like a prograde one.
+    v1 = math.sqrt(mu / r1)
+    v2 = math.sqrt(mu / r2)
+    dv1 = v1 * abs(1.0 - math.sqrt(2.0 * r2 / (r1 + r2)))
+    dv2 = v2 * abs(1.0 - math.sqrt(2.0 * r1 / (r1 + r2)))
+    t_s = math.pi * math.sqrt(((r1 + r2) / 2.0) ** 3 / mu)
+    return dv1 + dv2, t_s
+
+
+def mean_motion_rad_s(a_au: float, mu: float) -> float:
+    """Keplerian angular rate of a circular orbit (rad/s)."""
+    return math.sqrt(mu / (a_au * AU_M) ** 3)
 
 
 @dataclass(frozen=True)
@@ -179,6 +228,7 @@ class Ship:
     depart_planet_id: str = ""
     depart_tick: int = 0
     arrival_tick: int = 0
+    wait_ticks: int = 0  # launch-window wait before the transfer burn
     hold_kg: float = 0.0
     fuel_kg: float = START_FUEL_KG
     rover_available: bool = True
@@ -198,6 +248,9 @@ class Ship:
             span = max(1, self.arrival_tick - self.depart_tick)
             progress = min(1.0, max(0.0, (tick - self.depart_tick) / span))
         speed_kms, speed_ref, phase = self._speed_kms(tick, sim)
+        in_window_wait = (
+            self.state == "TRANSIT" and tick - self.depart_tick < self.wait_ticks
+        )
         return {
             "id": self.id,
             "state": self.state,
@@ -208,6 +261,8 @@ class Ship:
             "depart_tick": self.depart_tick,
             "arrival_tick": self.arrival_tick,
             "progress": progress,
+            "wait_ticks": self.wait_ticks,
+            "in_window_wait": in_window_wait,
             "hold_kg": round(self.hold_kg, 2),
             "hold_cap_kg": HOLD_CAP_KG,
             "fuel_kg": round(self.fuel_kg, 1),
@@ -235,6 +290,18 @@ class Ship:
                 tgt_star = sim.planet(self.target_planet_id).star_id
             except KeyError:
                 return 0.0, "", ""
+            if tick - self.depart_tick < self.wait_ticks:
+                # Coasting in orbit, waiting for the Hohmann window: the ship
+                # shares its planet's Keplerian speed around the star.
+                dep = sim.planet(self.depart_planet_id)
+                v_star_ms = (
+                    2.0 * math.pi * dep.a_au * AU_M / (dep.period_years * YEAR_S)
+                )
+                return (
+                    v_star_ms / 1000.0,
+                    f"parking orbit of {dep.name}",
+                    "window wait",
+                )
             v = hop_cruise_ms(dep_star, tgt_star)
             a = engine.thrust_n / max(1.0, SHIP_DRY_KG + self.hold_kg + self.fuel_kg)
             total_s = (self.arrival_tick - self.depart_tick) * TICK_SECONDS
@@ -417,8 +484,35 @@ class SimState:
         return self.planet(ship.planet_id)
 
     # ---------------- ship actions (validated by the sim, firewall I-1) ----
+    def _window_wait_ticks(self, dep: Planet, tgt: Planet) -> int | None:
+        """Ticks until the Hohmann departure window opens (closed form).
+
+        The transfer burns at the departure planet's position and arrives
+        diametrically opposite (theta_dep + pi) after t_h; the target must sit
+        there at arrival, which fixes the required lead angle
+            lead_req = pi - n_tgt * t_h   (mod 2*pi).
+        The lead evolves at rate n_tgt - n_dep, so the wait is the first time
+        the current lead hits lead_req. Deterministic, O(1), no scanning.
+        Returns None when the orbits are near-degenerate (no window).
+        """
+        mu = star_mu(self.stars[dep.star_id])
+        _dv_ms, t_h_s = hohmann(dep.a_au, tgt.a_au, mu)
+        n_dep = mean_motion_rad_s(dep.a_au, mu)
+        n_tgt = mean_motion_rad_s(tgt.a_au, mu)
+        omega = n_tgt - n_dep
+        if abs(omega) < 1e-14:
+            return None
+        lead_req = (math.pi - n_tgt * t_h_s) % (2.0 * math.pi)
+        lead_now = (self.planet_angle(tgt) - self.planet_angle(dep)) % (2.0 * math.pi)
+        if omega > 0.0:
+            t_wait_s = ((lead_req - lead_now) % (2.0 * math.pi)) / omega
+        else:
+            t_wait_s = ((lead_now - lead_req) % (2.0 * math.pi)) / (-omega)
+        return max(0, int(t_wait_s / TICK_SECONDS))
+
     def travel_to_planet(self, ship_id: str, planet_id: str) -> bool:
-        """A hop under the real rocket equation: fuel is spent, or refusal."""
+        """A hop under real mechanics: Hohmann burn + capture (intra-system)
+        or boost-cruise-brake (interstellar). Fuel is spent, or refusal."""
         ship = self.ships[ship_id]
         if ship.state != "ORBITING":
             return self._fail(ship, "not_in_orbit")
@@ -428,13 +522,49 @@ class SimState:
             return self._fail(ship, "invalid_target")
         if planet_id == ship.planet_id:
             return self._fail(ship, "already_there")
-        from_pos = self.planet_pos_au(self._ship_planet(ship))
+        dep = self._ship_planet(ship)
+        engine = ship.engine
+        final_mass = SHIP_DRY_KG + ship.hold_kg
+
+        if dep.star_id == target.star_id:
+            # --- Intra-system: classic Hohmann between circular orbits ---
+            mu = star_mu(self.stars[dep.star_id])
+            dv_ms, t_h_s = hohmann(dep.a_au, target.a_au, mu)
+            wait_ticks = self._window_wait_ticks(dep, target)
+            if wait_ticks is None:
+                return self._fail(ship, "no_transfer_window")
+            fuel_req = fuel_for_dv(final_mass, dv_ms, engine.exhaust_velocity_ms)
+            if ship.fuel_kg + 1e-9 < fuel_req:
+                return self._fail(ship, "not_enough_fuel")
+            total_s = wait_ticks * TICK_SECONDS + t_h_s
+            duration_ticks = max(1, int(total_s / TICK_SECONDS))
+            ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
+            ship.state = "TRANSIT"
+            ship.depart_planet_id = dep.id
+            ship.target_planet_id = planet_id
+            ship.depart_tick = self.tick
+            ship.wait_ticks = wait_ticks
+            ship.arrival_tick = self.tick + duration_ticks
+            self._emit(
+                "SHIP_DEPARTED",
+                ship_id=ship_id,
+                from_planet=dep.id,
+                to_planet=planet_id,
+                duration_years=round(total_s / YEAR_S, 4),
+                duration_days=round(total_s / 86400.0, 2),
+                window_wait_days=round(wait_ticks * TICK_SECONDS / 86400.0, 1),
+                dv_kms=round(dv_ms / 1000.0, 2),
+                fuel_spent_kg=round(fuel_req, 1),
+                transfer="hohmann",
+            )
+            return True
+
+        # --- Interstellar: 1 g boosts + 0.2 c-capped cruise (class-C) ---
+        from_pos = self.planet_pos_au(dep)
         to_pos = self.planet_pos_au(target)
         dist_m = math.dist(from_pos, to_pos) * AU_M
-        v = hop_cruise_ms(self._ship_planet(ship).star_id, target.star_id)
-        engine = ship.engine
+        v = hop_cruise_ms(dep.star_id, target.star_id)
         dv = 2.0 * v
-        final_mass = SHIP_DRY_KG + ship.hold_kg
         fuel_req = fuel_for_dv(final_mass, dv, engine.exhaust_velocity_ms)
         if ship.fuel_kg + 1e-9 < fuel_req:
             return self._fail(ship, "not_enough_fuel")
@@ -443,21 +573,22 @@ class SimState:
         duration_ticks = max(1, int(total_s / TICK_SECONDS))
         ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
         ship.state = "TRANSIT"
-        ship.depart_planet_id = ship.planet_id
+        ship.depart_planet_id = dep.id
         ship.target_planet_id = planet_id
         ship.depart_tick = self.tick
+        ship.wait_ticks = 0
         ship.arrival_tick = self.tick + duration_ticks
-        years = total_s / YEAR_S
         self._emit(
             "SHIP_DEPARTED",
             ship_id=ship_id,
-            from_planet=ship.depart_planet_id,
+            from_planet=dep.id,
             to_planet=planet_id,
-            duration_years=round(years, 4),
+            duration_years=round(total_s / YEAR_S, 4),
             duration_days=round(total_s / 86400.0, 2),
             dist_au=round(dist_m / AU_M, 3),
             fuel_spent_kg=round(fuel_req, 1),
             cruise_kms=round(v / 1000.0, 1),
+            transfer="boost-cruise-brake",
         )
         return True
 
@@ -474,7 +605,12 @@ class SimState:
         return False
 
     def deploy(self, ship_id: str) -> bool:
-        """ORBITING -> LANDED; the rover starts working the surface (A-T03)."""
+        """ORBITING -> LANDED; the descent costs fuel (deorbit + landing burn).
+
+        Delta-v = LOSS_LANDING x low-orbit speed (airless body: the landing
+        burn must kill the orbital velocity; no aerobraking). Real mechanics,
+        the same family as the owner's launch_vehicle.cpp ascent integrator.
+        """
         ship = self.ships[ship_id]
         if ship.state != "ORBITING":
             return self._fail(ship, "not_in_orbit")
@@ -484,7 +620,21 @@ class SimState:
         rid = rover_unit_id(ship_id)
         if rid in surface.units and not surface.units[rid].alive:
             return self._fail(ship, "no_rover_aboard")
+        planet = self._ship_planet(ship)
+        dv_ms = LOSS_LANDING * low_orbit_speed_ms(planet)
+        fuel_req = fuel_for_dv(
+            SHIP_DRY_KG + ship.hold_kg, dv_ms, ship.engine.exhaust_velocity_ms
+        )
+        if ship.fuel_kg + 1e-9 < fuel_req:
+            return self._fail(ship, "not_enough_fuel")
+        ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
         ship.state = "LANDED"
+        self._emit(
+            "LANDING_BURN",
+            ship_id=ship_id,
+            dv_kms=round(dv_ms / 1000.0, 2),
+            fuel_spent_kg=round(fuel_req, 1),
+        )
         if rid not in surface.units:
             surface.spawn_unit(unit_id=rid)
             self._emit("ROVER_DEPLOYED", ship_id=ship_id, unit_id=rid, planet_id=ship.planet_id)
@@ -512,10 +662,11 @@ class SimState:
         else:
             ship.rover_available = False
             self._emit("ROVER_LOST", ship_id=ship_id, planet_id=ship.planet_id)
-        # 1) Cargo: depot ore -> hold (as before).
+        # 1) Cargo: depot ore -> hold.
         hold_load = self._take_from_depot(surface, HOLD_CAP_KG - ship.hold_kg)
         ship.hold_kg += hold_load
-        # 2) ISRU: depot ore -> propellant, 1:1 kg.
+        # 2) ISRU: depot ore -> propellant, pumped into the tanks BEFORE
+        #    ignition (you fill up on the surface, then launch).
         fuel_load = self._take_from_depot(surface, FUEL_CAP_KG - ship.fuel_kg)
         ship.fuel_kg += fuel_load
         if hold_load > 0 or fuel_load > 0:
@@ -526,7 +677,27 @@ class SimState:
                 ore_kg=round(hold_load, 3),
                 fuel_kg=round(fuel_load, 3),
             )
+        # 3) Ascent burn: delta-v = LOSS_ASCENT x low-orbit speed (gravity
+        #    and steering losses on top of the ideal orbital speed — the same
+        #    loss family the owner's launch_vehicle.cpp integrates step by
+        #    step for atmospheric ascents; airless bodies pay somewhat less).
+        planet = self._ship_planet(ship)
+        dv_ms = LOSS_ASCENT * low_orbit_speed_ms(planet)
+        fuel_req = fuel_for_dv(
+            SHIP_DRY_KG + ship.hold_kg, dv_ms, ship.engine.exhaust_velocity_ms
+        )
+        if ship.fuel_kg + 1e-9 < fuel_req:
+            # Not enough propellant even after pumping: stay LANDED, keep
+            # mining (the depot grows). No teleport to orbit, ever.
+            return self._fail(ship, "not_enough_fuel")
+        ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
         ship.state = "ORBITING"
+        self._emit(
+            "ASCENT_BURN",
+            ship_id=ship_id,
+            dv_kms=round(dv_ms / 1000.0, 2),
+            fuel_spent_kg=round(fuel_req, 1),
+        )
         self._emit("SHIP_ORBITING", ship_id=ship_id, planet_id=ship.planet_id)
         return True
 
@@ -681,6 +852,7 @@ class SimState:
         ship.star_id = target.star_id
         ship.planet_id = target.id
         ship.target_planet_id = ""
+        ship.wait_ticks = 0
         self._emit(
             "SHIP_ARRIVED",
             ship_id=ship.id,

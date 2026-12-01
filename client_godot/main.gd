@@ -1,18 +1,42 @@
 extends Node3D
-## Von Viewer v3 — Godot 4 client (ASTRO v3; ADR-002).
-## OBSERVATION-ONLY research instrument (owner: "это не компьютерная игрушка"):
-## the user never controls probes — bots fly, mine and replicate on their own.
-## Levels: galaxy (10 real stars) -> system (Kepler orbits) -> ship info card
-## (click a probe: generation, engine, speeds, fuel) -> planet map (the WHOLE
-## surface in Mercator projection with rover markers, zoomable per-tile) ->
-## optional 3D close-up of the same surface. All data from the gateway (I-8).
+## Von Viewer v4 — visual layer rewrite (2026-12-01 owner directive).
+## OBSERVATION-ONLY research instrument. Simulation logic, protocol and data
+## structures are UNCHANGED — this file only renders what the gateway sends.
+##
+## Design system:
+##   - one font (default), sizes 22/13/12/11; fixed pixel-space labels
+##   - palette: bg #05070d, text #e8eefc, secondary #9fb0d0, accents
+##     cyan #4fc3f7 (fuel), amber #ffb74d (cargo)
+##   - bodies: screenRadius = clamp(k*log(D/Dmin), minPx, maxPx); star >= 3x
+##     largest planet; probes are 10 px diamond markers (no spheres/halos)
+##   - galaxy stars: single style, size/color by spectral class only
+##   - labels: 2D overlay with collision boxes, priority hiding, aggregation
+##     ("N зондов"), leader lines; fixed 12 px, never scale with zoom
+##   - camera: auto-fit (content 70-85% of frame), smooth tweened transitions
 
 const WS_URL := "ws://127.0.0.1:8765/ws"
-const HEIGHT_SCALE := 3.0
-const PICK_RADIUS_PX := 30.0
 const TICKS_PER_YEAR := 525600.0
+const HEIGHT_SCALE := 3.0
+const PICK_RADIUS_PX := 26.0
 const TRAIL_LEN := 300
-const MAP_PX := 8  # mercator image: pixels per world cell (base zoom)
+const MAP_PX := 8
+
+const COL_TEXT := Color(0.91, 0.93, 0.99)
+const COL_SEC := Color(0.62, 0.69, 0.82)
+const COL_ORBIT := Color(0.35, 0.42, 0.56, 0.30)
+const COL_ORBIT_SEL := Color(0.55, 0.85, 1.0, 0.85)
+const COL_FUEL := Color(0.31, 0.76, 0.97)
+const COL_CARGO := Color(1.0, 0.72, 0.30)
+const COL_LEADER := Color(0.62, 0.69, 0.82, 0.42)
+
+# Spectral classes -> single galaxy style (color + fixed screen px).
+const SPECTRAL := {
+	"M": {"color": Color(1.0, 0.62, 0.50), "px": 12.0},
+	"K": {"color": Color(1.0, 0.75, 0.48), "px": 14.0},
+	"G": {"color": Color(1.0, 0.95, 0.72), "px": 16.0},
+	"F": {"color": Color(0.96, 0.97, 1.0), "px": 18.0},
+	"A": {"color": Color(0.74, 0.82, 1.0), "px": 20.0},
+}
 
 var peer: WebSocketPeer
 var retry_clock := 0.0
@@ -30,6 +54,7 @@ var sim_years := 0.0
 var multiplier := 60.0
 var paused := false
 var tps := 20.0
+var warping := false
 
 # ---- view state ----
 var view_level := "galaxy"
@@ -38,14 +63,17 @@ var surface_show_3d := false
 
 # ---- fleet ----
 var ships := {}
+var _fleet_sig := ""
 
-# ---- surface data ----
+# ---- surface ----
 var world_size := 64
 var heights: Array = []
 var terrain: Array = []
 var deposit_ids: Array = []
 var deposit_colors: Dictionary = {}
 var landing_site := Vector2i(32, 32)
+var _last_units := []
+var _last_wrecks := []
 
 # ---- nodes ----
 var sun: DirectionalLight3D
@@ -54,6 +82,8 @@ var space_root: Node3D
 var system_root: Node3D
 var fleet_root: Node3D
 var lines_root: Node3D
+var trails_mesh: MeshInstance3D
+var plans_mesh: MeshInstance3D
 var surface_root: Node3D
 var terrain_mmi: MultiMeshInstance3D
 var deposit_mmi: MultiMeshInstance3D
@@ -62,30 +92,35 @@ var unit_root: Node3D
 var units := {}
 var wreck_root: Node3D
 var wreck_nodes := {}
-var trails_mesh: MeshInstance3D
-var plans_mesh: MeshInstance3D
 
-# ---- HUD ----
+# ---- overlays / hud ----
+var overlay: Overlay
 var hud_root: CanvasLayer
 var hud_top: HBoxContainer
-var hud_box: VBoxContainer
+var hud_box: PanelContainer
+var fleet_box: PanelContainer
+var fleet_rows: VBoxContainer
 var hud_time: Label
+var hud_rate: Label
+var hud_warp: Label
 var hud_status: Label
 var hud_info: Label
-var hud_units: Label
 var hud_hint: Label
 var btn_pause: Button
-var btn_collapse: Button
 var btn_nav: Button
+var btn_map: Button
 var btn_map3d: Button
+var btn_collapse: Button
 var speed_slider: HSlider
 var slider_label: Label
-var panel_collapsed := false
+var panels_collapsed := false
+var _slider_synced := false
 
 # ---- mercator map ----
 var map_layer: CanvasLayer
 var map_panel: Control
 var map_texture: TextureRect
+var map_title: Label
 var map_markers: Node2D
 var map_img: Image
 var map_tex: ImageTexture
@@ -93,23 +128,174 @@ var map_zoom := 1.0
 var map_offset := Vector2.ZERO
 var map_dragging := false
 var merc_row_y := []
-var _last_units := []
-var _last_wrecks := []
+
+# ---- textures ----
+var tex_glow: ImageTexture
+var tex_diamond: ImageTexture
 
 # ---- camera ----
 var cam_yaw := -0.8
-var cam_pitch := 1.05
-var cam_dist := 34.0
+var cam_pitch := 1.0
+var cam_dist := 30.0
 var cam_target := Vector3.ZERO
 var orbiting := false
 var panning := false
+var cam_anim := {
+	"active": false, "t": 0.0, "dur": 0.7,
+	"ft": Vector3.ZERO, "tt": Vector3.ZERO, "fd": 30.0, "td": 30.0,
+}
 
-const GALAXY_DIST := 34.0
-var SYSTEM_DIST := 13.0
 
+# ===================== inner classes =====================
+
+## Fixed-pixel 2D overlay: collision-managed labels, leader lines, rings,
+## selection markers and the galaxy scale legend (req. 3.1-3.3, 6.1-6.2).
+class Overlay extends Control:
+	var font: Font
+	var items: Array = []
+	var lines: Array = []
+	var rings: Array = []
+	var legend: Dictionary = {}
+	var _pool: Array = []
+	var _placed: Array = []
+
+	func _init() -> void:
+		set_anchors_preset(Control.PRESET_FULL_RECT)
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+		font = ThemeDB.fallback_font
+
+	func clear_frame() -> void:
+		items = []
+		lines = []
+		rings = []
+		legend = {}
+		_placed = []
+
+	func add_label(text: String, pos: Vector2, prio: int, col: Color, r: float) -> void:
+		items.append({"t": text, "p": pos, "k": prio, "c": col, "r": r})
+
+	func add_line(a: Vector2, b: Vector2, col: Color) -> void:
+		lines.append({"a": a, "b": b, "c": col})
+
+	func add_ring(pos: Vector2, r: float, col: Color) -> void:
+		rings.append({"p": pos, "r": r, "c": col})
+
+	func set_legend(pos: Vector2, length_px: float, text: String) -> void:
+		legend = {"p": pos, "l": length_px, "t": text}
+
+	func _place() -> void:
+		items.sort_custom(func(a, b): return a["k"] < b["k"])
+		var boxes: Array[Rect2] = []
+		for it in items:
+			var sz: Vector2 = font.get_string_size(
+				it["t"], HORIZONTAL_ALIGNMENT_LEFT, -1, 12
+			)
+			var anchor: Vector2 = it["p"]
+			var r: float = it["r"]
+			var x0: float = anchor.x - sz.x * 0.5
+			var cands: Array[Vector2] = [
+				Vector2(x0, anchor.y - r - sz.y - 4.0),
+				Vector2(x0, anchor.y + r + 4.0),
+				Vector2(anchor.x - r - sz.x - 6.0, anchor.y - sz.y * 0.5),
+				Vector2(anchor.x + r + 6.0, anchor.y - sz.y * 0.5),
+				Vector2(x0 + 12.0, anchor.y - r - sz.y - 12.0),
+				Vector2(x0 - 12.0, anchor.y + r + 12.0),
+			]
+			var chosen: Vector2 = Vector2(0, 0)
+			var ok := false
+			for c in cands:
+				var rect := Rect2(c, sz)
+				var bad := false
+				for b in boxes:
+					if b.intersects(rect):
+						bad = true
+						break
+				if not bad:
+					chosen = c
+					ok = true
+					break
+			if not ok:
+				continue  # crowded out: this label is hidden entirely
+			boxes.append(Rect2(chosen, sz))
+			var leader := chosen.distance_to(anchor) > r + 10.0
+			_placed.append({
+				"t": it["t"], "x": chosen, "c": it["c"],
+				"anchor": anchor, "leader": leader,
+			})
+		var i := 0
+		for pl in _placed:
+			while _pool.size() <= i:
+				var l := Label.new()
+				l.add_theme_font_size_override("font_size", 12)
+				l.mouse_filter = Control.MOUSE_FILTER_IGNORE
+				add_child(l)
+				_pool.append(l)
+			var lab: Label = _pool[i]
+			lab.text = pl["t"]
+			lab.position = pl["x"]
+			lab.modulate = pl["c"]
+			lab.visible = true
+			i += 1
+		for j in range(i, _pool.size()):
+			_pool[j].visible = false
+
+	func apply() -> void:
+		_place()
+		queue_redraw()
+
+	func _draw() -> void:
+		for it in _placed:
+			if it["leader"]:
+				draw_line(it["anchor"], it["x"] + Vector2(0, 6), COL_LEADER, 1.0)
+		for rg in rings:
+			draw_arc(rg["p"], rg["r"], 0.0, TAU, 48, rg["c"], 1.5, true)
+		for ln in lines:
+			draw_line(ln["a"], ln["b"], ln["c"], 1.0)
+		if not legend.is_empty():
+			var p: Vector2 = legend["p"]
+			var l: float = legend["l"]
+			var c := Color(0.62, 0.69, 0.82, 0.8)
+			draw_line(p, p + Vector2(l, 0), c, 1.5)
+			draw_line(p, p + Vector2(0, -5), c, 1.0)
+			draw_line(p + Vector2(l, 0), p + Vector2(l, -5), c, 1.0)
+			draw_string(
+				font, p + Vector2(0, -10), legend["t"],
+				HORIZONTAL_ALIGNMENT_LEFT, -1, 12, c
+			)
+
+
+## Compact fuel/cargo bar for the fleet panel (req. 5.1).
+class MiniBar extends Control:
+	var frac := 0.0
+	var col := Color(0.31, 0.76, 0.97)
+
+	func _init() -> void:
+		custom_minimum_size = Vector2(56, 5)
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+
+	func set_data(f: float, c: Color) -> void:
+		frac = clampf(f, 0.0, 1.0)
+		col = c
+		queue_redraw()
+
+	func _draw() -> void:
+		draw_rect(Rect2(0, 0, size.x, size.y), Color(1, 1, 1, 0.10))
+		draw_rect(Rect2(1, 1, (size.x - 2) * frac, size.y - 2), col)
+
+
+# ===================== lifecycle =====================
 
 func _ready() -> void:
+	tex_glow = _make_glow_texture(128)
+	tex_diamond = _make_diamond_texture(16)
 	_build_scene()
+	_build_hud()
+	_build_map_layer()
+	overlay = Overlay.new()
+	var overlay_layer := CanvasLayer.new()
+	overlay_layer.layer = 3
+	overlay_layer.add_child(overlay)
+	add_child(overlay_layer)
 	_connect_ws()
 
 
@@ -117,21 +303,23 @@ func _process(delta: float) -> void:
 	if peer == null:
 		return
 	peer.poll()
-	var state := peer.get_ready_state()
-	if state == WebSocketPeer.STATE_OPEN:
+	var st := peer.get_ready_state()
+	if st == WebSocketPeer.STATE_OPEN:
 		while peer.get_available_packet_count() > 0:
 			_on_message(JSON.parse_string(peer.get_packet().get_string_from_utf8()))
 		retry_clock = 0.0
 		if mode == "space":
 			_navigate_keys(delta)
+			_update_cam_anim(delta)
 			_render_space()
-	elif state == WebSocketPeer.STATE_CLOSED:
+	elif st == WebSocketPeer.STATE_CLOSED:
 		retry_clock += delta
 		if retry_clock > 2.0:
 			_connect_ws()
 
 
-# ============ time formatting (owner: years since gen-1 launch) ============
+# ===================== time formatting =====================
+
 func fmt_years(y: float) -> String:
 	if y < 0.01:
 		return "%.1f д" % (y * 365.25)
@@ -144,27 +332,69 @@ func fmt_years(y: float) -> String:
 	return "%.2f млн лет" % (y / 1000000.0)
 
 
-func fmt_eta(ticks_left: float) -> String:
-	return fmt_years(ticks_left / TICKS_PER_YEAR)
-
-
 func _fmt_mult(m: float) -> String:
 	if m < 1000.0:
 		return "%d" % int(m)
 	if m < 1000000.0:
 		return "%d тыс." % (int(m) / 1000.0)
-	return "%d млн" % (int(m) / 1000000.0)
+	if m < 1000000000.0:
+		return "%d млн" % (int(m) / 1000000.0)
+	return "%.1f млрд" % (m / 1000000000.0)
 
 
-# ======================= scene =======================
+func _rate_per_sec() -> float:
+	# Sim years per one wall second at the current pace (the owner must see it).
+	return tps * multiplier / TICKS_PER_YEAR
+
+
+# ===================== procedural textures =====================
+
+func _make_glow_texture(size: int) -> ImageTexture:
+	var img := Image.create(size, size, false, Image.FORMAT_RGBA8)
+	var c := size / 2.0
+	for y in size:
+		for x in size:
+			var d := Vector2(x - c + 0.5, y - c + 0.5).length() / c
+			var a: float = clampf(1.0 - d, 0.0, 1.0)
+			a = a * a * a
+			img.set_pixel(x, y, Color(1, 1, 1, a))
+	return ImageTexture.create_from_image(img)
+
+
+func _make_diamond_texture(size: int) -> ImageTexture:
+	var img := Image.create(size, size, false, Image.FORMAT_RGBA8)
+	var c := (size - 1) / 2.0
+	for y in size:
+		for x in size:
+			var d := absf(x - c) + absf(y - c)
+			if d <= c - 1.0:
+				img.set_pixel(x, y, Color(1, 1, 1, 1))
+			elif d <= c + 0.5:
+				img.set_pixel(x, y, Color(0.4, 0.9, 1.0, 1))
+	return ImageTexture.create_from_image(img)
+
+
+func _make_vignette() -> ImageTexture:
+	var size := 256
+	var img := Image.create(size, size, false, Image.FORMAT_RGBA8)
+	var c := size / 2.0
+	for y in size:
+		for x in size:
+			var d := Vector2(x - c, y - c).length() / c
+			var a: float = clampf((d - 0.55) / 0.45, 0.0, 1.0) * 0.5
+			img.set_pixel(x, y, Color(0.01, 0.015, 0.04, a))
+	return ImageTexture.create_from_image(img)
+
+
+# ===================== scene =====================
 
 func _build_scene() -> void:
 	var world_env := WorldEnvironment.new()
 	var env := Environment.new()
 	env.background_mode = Environment.BG_COLOR
-	env.background_color = Color(0.004, 0.005, 0.016)
+	env.background_color = Color(0.02, 0.027, 0.05)
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
-	env.ambient_light_color = Color(0.22, 0.25, 0.38)
+	env.ambient_light_color = Color(0.24, 0.28, 0.40)
 	env.ambient_light_energy = 0.55
 	world_env.environment = env
 	add_child(world_env)
@@ -175,12 +405,14 @@ func _build_scene() -> void:
 	add_child(sun)
 
 	cam = Camera3D.new()
+	cam.fov = 60.0
 	add_child(cam)
 	cam.make_current()
 
 	space_root = Node3D.new()
 	add_child(space_root)
 	_build_starfield()
+	_build_nebulae()
 	system_root = Node3D.new()
 	space_root.add_child(system_root)
 	fleet_root = Node3D.new()
@@ -220,9 +452,18 @@ func _build_scene() -> void:
 	surface_root.add_child(wreck_root)
 	surface_root.visible = false
 
-	_build_hud()
-	_build_map_layer()
-	_set_camera(GALAXY_DIST, Vector3.ZERO)
+	# Vignette: the frame is not a bare black void (req. 7.1).
+	var v_layer := CanvasLayer.new()
+	v_layer.layer = 1
+	add_child(v_layer)
+	var v_rect := TextureRect.new()
+	v_rect.texture = _make_vignette()
+	v_rect.stretch_mode = TextureRect.STRETCH_SCALE
+	v_rect.set_anchors_preset(Control.PRESET_FULL_RECT)
+	v_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	v_layer.add_child(v_rect)
+
+	_set_camera(30.0, Vector3.ZERO, false)
 
 
 func _build_starfield() -> void:
@@ -231,18 +472,18 @@ func _build_starfield() -> void:
 	mm.transform_format = MultiMesh.TRANSFORM_3D
 	mm.use_colors = true
 	var quad := QuadMesh.new()
-	quad.size = Vector2(0.5, 0.5)
+	quad.size = Vector2(0.4, 0.4)
 	mm.mesh = quad
 	var n := 1500
 	mm.instance_count = n
 	var rng := RandomNumberGenerator.new()
-	rng.seed = 20261130
+	rng.seed = 20261201
 	for i in n:
 		var dir := Vector3(
 			rng.randf_range(-1, 1), rng.randf_range(-1, 1), rng.randf_range(-1, 1)
 		).normalized()
 		mm.set_instance_transform(i, Transform3D(Basis(), dir * rng.randf_range(260.0, 380.0)))
-		var shade := rng.randf_range(0.45, 1.0)
+		var shade := rng.randf_range(0.35, 0.85)
 		var tint := Color(1, 1, 1)
 		var pick := rng.randf()
 		if pick < 0.12:
@@ -260,19 +501,17 @@ func _build_starfield() -> void:
 	space_root.add_child(mmi)
 
 
-func _mk_glow(radius: float, color: Color, strength: float) -> MeshInstance3D:
-	var glow := MeshInstance3D.new()
-	var sphere := SphereMesh.new()
-	sphere.radius = radius
-	sphere.height = radius * 2.0
-	glow.mesh = sphere
-	var mat := StandardMaterial3D.new()
-	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
-	mat.albedo_color = Color(color.r, color.g, color.b, strength)
-	glow.material_override = mat
-	return glow
+func _build_nebulae() -> void:
+	# Two faint far-away glows so the scene does not look empty (req. 7.1).
+	for spec in [[Vector3(-70, 6, -55), Color(0.16, 0.28, 0.55), 55.0],
+			[Vector3(75, -10, -30), Color(0.42, 0.16, 0.38), 40.0]]:
+		var sp := Sprite3D.new()
+		sp.texture = tex_glow
+		sp.position = spec[0]
+		sp.modulate = Color(spec[1].r, spec[1].g, spec[1].b, 0.16)
+		sp.no_depth_test = true
+		sp.pixel_size = float(spec[2]) / 128.0
+		space_root.add_child(sp)
 
 
 func _line_material() -> StandardMaterial3D:
@@ -285,86 +524,140 @@ func _line_material() -> StandardMaterial3D:
 	return mat
 
 
-# ======================= HUD =======================
+func _panel_style() -> StyleBoxFlat:
+	var s := StyleBoxFlat.new()
+	s.bg_color = Color(0.045, 0.06, 0.105, 0.82)
+	s.set_corner_radius_all(8)
+	s.set_content_margin_all(10)
+	s.border_color = Color(0.30, 0.40, 0.60, 0.35)
+	s.set_border_width_all(1)
+	return s
+
+
+# ===================== HUD =====================
 
 func _build_hud() -> void:
 	hud_root = CanvasLayer.new()
-	hud_root.layer = 10  # above the map dimming layer (layer 5)
+	hud_root.layer = 10
 	add_child(hud_root)
 
 	hud_top = HBoxContainer.new()
 	hud_top.position = Vector2(12, 8)
-	hud_top.add_theme_constant_override("separation", 12)
+	hud_top.add_theme_constant_override("separation", 10)
 	hud_root.add_child(hud_top)
 
 	hud_time = Label.new()
 	hud_time.add_theme_font_size_override("font_size", 22)
-	hud_time.add_theme_color_override("font_color", Color(0.85, 0.95, 1.0))
+	hud_time.add_theme_color_override("font_color", COL_TEXT)
 	hud_time.text = "старт…"
 	hud_top.add_child(hud_time)
 
 	slider_label = Label.new()
-	slider_label.text = "×60"
+	slider_label.add_theme_font_size_override("font_size", 12)
+	slider_label.add_theme_color_override("font_color", COL_SEC)
+	slider_label.text = ""
 	hud_top.add_child(slider_label)
 
 	speed_slider = HSlider.new()
 	speed_slider.min_value = 0.0
-	speed_slider.max_value = 9.0
+	speed_slider.max_value = 11.0
 	speed_slider.step = 1.0
 	speed_slider.value = 2.0
-	speed_slider.custom_minimum_size = Vector2(220, 20)
+	speed_slider.custom_minimum_size = Vector2(190, 20)
 	speed_slider.value_changed.connect(_on_slider)
 	hud_top.add_child(speed_slider)
 
-	btn_pause = Button.new()
-	btn_pause.text = "Пауза"
-	btn_pause.pressed.connect(_on_pause_btn)
+	hud_warp = Label.new()
+	hud_warp.add_theme_font_size_override("font_size", 12)
+	hud_warp.add_theme_color_override("font_color", Color(1.0, 0.62, 0.35))
+	hud_warp.text = ""
+	hud_top.add_child(hud_warp)
+
+	btn_pause = _mk_button("Пауза", _on_pause_btn)
 	hud_top.add_child(btn_pause)
-
-	btn_nav = Button.new()
-	btn_nav.text = "Система"
-	btn_nav.pressed.connect(_on_nav_btn)
+	btn_nav = _mk_button("Система", _on_nav_btn)
 	hud_top.add_child(btn_nav)
-
-	btn_map3d = Button.new()
-	btn_map3d.text = "3D"
+	btn_map = _mk_button("Карта", _on_map_btn)
+	btn_map.visible = false
+	hud_top.add_child(btn_map)
+	btn_map3d = _mk_button("3D", _on_map3d_btn)
 	btn_map3d.visible = false
-	btn_map3d.pressed.connect(_on_map3d_btn)
 	hud_top.add_child(btn_map3d)
-
-	btn_collapse = Button.new()
-	btn_collapse.text = "Свернуть"
-	btn_collapse.pressed.connect(_on_collapse_btn)
+	btn_collapse = _mk_button("Свернуть", _on_collapse_btn)
 	hud_top.add_child(btn_collapse)
 
-	hud_box = VBoxContainer.new()
-	hud_box.position = Vector2(12, 44)
-	hud_box.add_theme_constant_override("separation", 4)
+	hud_box = PanelContainer.new()
+	hud_box.position = Vector2(12, 46)
+	hud_box.size = Vector2(330, 300)
+	hud_box.add_theme_stylebox_override("panel", _panel_style())
 	hud_root.add_child(hud_box)
-	hud_status = _mk_label(hud_box, "")
-	hud_info = _mk_label(hud_box, "")
-	hud_units = _mk_label(hud_box, "")
+	var lv := VBoxContainer.new()
+	lv.add_theme_constant_override("separation", 3)
+	hud_box.add_child(lv)
+	hud_status = _mk_label(lv, "", 13, COL_TEXT)
+	hud_info = _mk_label(lv, "", 12, COL_SEC)
+	hud_info.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	hud_info.custom_minimum_size = Vector2(300, 0)
+
+	fleet_box = PanelContainer.new()
+	fleet_box.position = Vector2(930, 46)
+	fleet_box.size = Vector2(320, 660)
+	fleet_box.add_theme_stylebox_override("panel", _panel_style())
+	hud_root.add_child(fleet_box)
+	var fv := VBoxContainer.new()
+	fv.add_theme_constant_override("separation", 4)
+	fleet_box.add_child(fv)
+	_mk_label(fv, "ФЛОТ", 13, COL_TEXT)
+	var scroll := ScrollContainer.new()
+	scroll.custom_minimum_size = Vector2(300, 600)
+	fv.add_child(scroll)
+	fleet_rows = VBoxContainer.new()
+	fleet_rows.add_theme_constant_override("separation", 2)
+	scroll.add_child(fleet_rows)
 
 	hud_hint = Label.new()
-	hud_hint.position = Vector2(12, 780)
+	hud_hint.add_theme_font_size_override("font_size", 12)
+	hud_hint.add_theme_color_override("font_color", COL_SEC)
+	hud_hint.position = Vector2(12, 782)
 	hud_hint.text = (
-		"ЛКМ: выбрать (звезду/планету/зонд) | колесо: зум | ПКМ: вращать |"
-		+ " СКМ/WASD: двигать | Q/E: поворот | Esc: назад"
+		"ЛКМ: выбрать · повторный клик по планете: карта | колесо: зум"
+		+ " | ПКМ: вращать | СКМ/WASD: двигать | Q/E: поворот | Esc: назад"
 	)
 	hud_root.add_child(hud_hint)
 
 
-func _mk_label(parent: Control, text: String) -> Label:
-	var label := Label.new()
-	label.text = text
-	parent.add_child(label)
-	return label
+func _mk_button(text: String, cb: Callable) -> Button:
+	var b := Button.new()
+	b.text = text
+	b.add_theme_font_size_override("font_size", 13)
+	b.pressed.connect(cb)
+	return b
+
+
+func _mk_label(parent: Control, text: String, size_px: int, col: Color) -> Label:
+	var l := Label.new()
+	l.text = text
+	l.add_theme_font_size_override("font_size", size_px)
+	l.add_theme_color_override("font_color", col)
+	parent.add_child(l)
+	return l
 
 
 func _on_slider(value: float) -> void:
 	var m: float = pow(10.0, value)
 	slider_label.text = "×%s" % _fmt_mult(m)
 	_send({"type": "set_time_scale", "multiplier": m})
+
+
+func _sync_slider_from_server(m: float) -> void:
+	if _slider_synced:
+		return
+	_slider_synced = true
+	speed_slider.value_changed.disconnect(_on_slider)
+	var v := log(m) / log(10.0)
+	speed_slider.value = clampf(v, 0.0, 11.0)
+	speed_slider.value_changed.connect(_on_slider)
+	slider_label.text = "×%s" % _fmt_mult(m)
 
 
 func _on_pause_btn() -> void:
@@ -374,10 +667,12 @@ func _on_pause_btn() -> void:
 func _on_nav_btn() -> void:
 	if mode != "space":
 		return
-	if view_level == "galaxy":
-		_switch_level("system")
-	else:
-		_switch_level("galaxy")
+	_switch_level("galaxy" if view_level == "system" else "system")
+
+
+func _on_map_btn() -> void:
+	if selected_planet != "":
+		_send({"type": "view_planet", "planet_id": selected_planet})
 
 
 func _on_map3d_btn() -> void:
@@ -387,188 +682,13 @@ func _on_map3d_btn() -> void:
 
 
 func _on_collapse_btn() -> void:
-	panel_collapsed = not panel_collapsed
-	hud_box.visible = not panel_collapsed
-	btn_collapse.text = "Развернуть" if panel_collapsed else "Свернуть"
+	panels_collapsed = not panels_collapsed
+	hud_box.visible = not panels_collapsed
+	fleet_box.visible = not panels_collapsed
+	btn_collapse.text = "Развернуть" if panels_collapsed else "Свернуть"
 
 
-# ======================= mercator map =======================
-
-func _build_map_layer() -> void:
-	map_layer = CanvasLayer.new()
-	map_layer.layer = 5
-	add_child(map_layer)
-	map_panel = Control.new()
-	map_panel.anchor_right = 1.0
-	map_panel.anchor_bottom = 1.0
-	map_panel.visible = false
-	map_panel.clip_contents = true
-	map_layer.add_child(map_panel)
-
-	var bg := ColorRect.new()
-	bg.color = Color(0.02, 0.03, 0.06, 0.94)
-	bg.anchor_right = 1.0
-	bg.anchor_bottom = 1.0
-	map_panel.add_child(bg)
-
-	map_texture = TextureRect.new()
-	map_texture.stretch_mode = TextureRect.STRETCH_KEEP
-	map_panel.add_child(map_texture)
-
-	map_markers = Node2D.new()
-	map_panel.add_child(map_markers)
-
-	var hint := Label.new()
-	hint.text = "Карта поверхности (Меркатор) | колесо: зум | ЛКМ-драг: пан | точки = роверы"
-	hint.position = Vector2(140, 34)
-	map_panel.add_child(hint)
-
-
-func _build_mercator() -> void:
-	"""Whole-surface Mercator image from the terrain grid (owner directive).
-
-	Optimization: one Image + one ImageTexture for the ENTIRE planet (no
-	per-tile meshes at overview zoom); the 3D close-up is a separate toggle.
-	"""
-	if heights.is_empty():
-		return
-	merc_row_y.clear()
-	var total_w := float(world_size)
-	var weights := []
-	var wsum := 0.0
-	for r in world_size:
-		var lat_top := 84.0 - (float(r) / total_w) * 168.0
-		var lat_bot := 84.0 - ((float(r) + 1.0) / total_w) * 168.0
-		var w: float = maxf(0.35, _merc_y(lat_top) - _merc_y(lat_bot))
-		weights.append(w)
-		wsum += w
-	var bands := []
-	var img_h := 0
-	for r in world_size:
-		var band: int = maxi(1, int(round(90.0 * weights[r] / wsum)))
-		bands.append(band)
-		img_h += band
-	var img_w := world_size * MAP_PX
-	var big_h := img_h * MAP_PX
-	map_img = Image.create(img_w, big_h, false, Image.FORMAT_RGB8)
-	var y := 0
-	for r in world_size:
-		merc_row_y.append((y + bands[r] * 0.5) * MAP_PX)
-		for yy in bands[r]:
-			for x in world_size:
-				var col := _map_cell_color(x, r)
-				for dx in MAP_PX:
-					for dy in MAP_PX:
-						var py: int = (y + yy) * MAP_PX + dy
-						if py < big_h:
-							map_img.set_pixel(x * MAP_PX + dx, py, col)
-		y += bands[r]
-	map_tex = ImageTexture.create_from_image(map_img)
-	map_texture.texture = map_tex
-	# Auto-fit: the whole planet fills the window at start (owner directive).
-	map_zoom = clampf(1140.0 / float(img_w), 1.0, 12.0)
-	map_offset = Vector2.ZERO
-	_layout_map()
-
-
-func _merc_y(lat_deg: float) -> float:
-	var rad := deg_to_rad(lat_deg)
-	return log(tan(PI / 4.0 + rad / 2.0))
-
-
-func _map_cell_color(x: int, y_row: int) -> Color:
-	var palette: Array = [
-		Color(0.55, 0.47, 0.33), Color(0.42, 0.38, 0.28),
-		Color(0.36, 0.36, 0.40), Color(0.16, 0.16, 0.20),
-	]
-	var bc: Color = palette[int(terrain[x][y_row])]
-	var shade: float = 0.6 + 0.55 * float(heights[x][y_row])
-	var col := Color(bc.r * shade, bc.g * shade, bc.b * shade)
-	var dep := int(deposit_ids[x][y_row])
-	if dep >= 0:
-		var dc: Color = deposit_colors.get(dep, Color.WHITE)
-		col = Color(
-			col.r * 0.45 + dc.r * 0.55,
-			col.g * 0.45 + dc.g * 0.55,
-			col.b * 0.45 + dc.b * 0.55,
-		)
-	return col
-
-
-func _layout_map() -> void:
-	if map_tex == null:
-		return
-	map_texture.scale = Vector2(map_zoom, map_zoom)
-	map_texture.position = Vector2(140, 60) + map_offset
-	var tex_size := map_tex.get_size() * map_zoom
-	map_offset.x = clamp(map_offset.x, -tex_size.x + 220.0, 1140.0 - 140.0)
-	map_offset.y = clamp(map_offset.y, -tex_size.y + 90.0, 720.0 - 60.0)
-	map_texture.position = Vector2(140, 60) + map_offset
-	map_markers.position = map_texture.position
-
-
-func _sync_map_markers(units_arr: Array, wrecks: Array) -> void:
-	if map_img == null or merc_row_y.size() < world_size:
-		return
-	for child in map_markers.get_children():
-		child.queue_free()
-	for u in units_arr:
-		var x := int(u["x"])
-		var y_row := int(u["y"])
-		var pos := Vector2(
-			(float(x) + 0.5) * MAP_PX * map_zoom,
-			merc_row_y[y_row] * map_zoom
-		)
-		var dot := ColorRect.new()
-		dot.color = Color(0.2, 0.9, 1.0) if bool(u["alive"]) else Color(0.9, 0.15, 0.1)
-		dot.size = Vector2(7, 7) * clamp(map_zoom, 1.0, 2.0)
-		dot.position = pos - dot.size * 0.5
-		map_markers.add_child(dot)
-		if map_zoom >= 3.0:
-			var lbl := Label.new()
-			lbl.text = "%s %d%%" % [
-				str(u["id"]),
-				int(100.0 * float(u["energy_kwh"]) / float(u["battery_kwh"])),
-			]
-			lbl.add_theme_font_size_override("font_size", 11)
-			lbl.position = pos + Vector2(6, -8)
-			map_markers.add_child(lbl)
-	for w in wrecks:
-		var pos := Vector2(
-			(float(w[0]) + 0.5) * MAP_PX * map_zoom,
-			merc_row_y[int(w[1])] * map_zoom
-		)
-		var dot := ColorRect.new()
-		dot.color = Color(0.75, 0.12, 0.08)
-		dot.size = Vector2(6, 6) * clamp(map_zoom, 1.0, 2.0)
-		dot.position = pos - dot.size * 0.5
-		map_markers.add_child(dot)
-
-
-func _apply_surface_layout() -> void:
-	map_panel.visible = mode == "surface" and not surface_show_3d
-	surface_root.visible = mode == "surface" and surface_show_3d
-	btn_map3d.visible = mode == "surface"
-
-
-func _map_input(event: InputEvent) -> void:
-	if event is InputEventMouseButton:
-		if event.button_index == MOUSE_BUTTON_WHEEL_UP:
-			map_zoom = clampf(map_zoom * 1.3, 1.0, 40.0)
-			_layout_map()
-			_sync_map_markers(_last_units, _last_wrecks)
-		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN:
-			map_zoom = clampf(map_zoom / 1.3, 1.0, 40.0)
-			_layout_map()
-			_sync_map_markers(_last_units, _last_wrecks)
-		elif event.button_index == MOUSE_BUTTON_LEFT:
-			map_dragging = event.pressed
-	elif event is InputEventMouseMotion and map_dragging:
-		map_offset += event.relative
-		_layout_map()
-
-
-# ======================= websocket =======================
+# ===================== websocket =====================
 
 func _connect_ws() -> void:
 	peer = WebSocketPeer.new()
@@ -605,25 +725,19 @@ func _switch_mode(new_mode: String) -> void:
 		return
 	mode = new_mode
 	space_root.visible = mode == "space"
+	overlay.visible = mode == "space"
 	_apply_surface_layout()
+	btn_map3d.visible = mode == "surface"
+	btn_map.visible = mode == "space" and selected_planet != ""
 	if mode == "space":
-		_set_camera(
-			SYSTEM_DIST if view_level == "system" else GALAXY_DIST, cam_target
-		)
 		sun.light_energy = 0.9
 	else:
 		surface_show_3d = false
 		btn_map3d.text = "3D"
-		_set_camera(58.0, Vector3.ZERO)
+		_set_camera(58.0, Vector3.ZERO, false)
 
 
-func _set_camera(dist: float, target: Vector3) -> void:
-	cam_dist = dist
-	cam_target = target
-	_update_cam_transform()
-
-
-# ======================= galaxy =======================
+# ===================== galaxy =====================
 
 func _on_universe_info(d: Dictionary) -> void:
 	for key in stars.keys():
@@ -633,104 +747,29 @@ func _on_universe_info(d: Dictionary) -> void:
 	all_planets.clear()
 	for s in d["stars"]:
 		var id: String = str(s["id"])
-		var color := Color(str(s["color"]))
+		var spec: Dictionary = SPECTRAL.get(str(s["spectral"]), SPECTRAL["G"])
 		var node := Node3D.new()
 		var pos: Array = s["position"]
 		node.position = Vector3(pos[0], pos[2], pos[1])
-		var mesh := MeshInstance3D.new()
-		var sphere := SphereMesh.new()
-		sphere.radius = 0.07 + 0.05 * sqrt(clamp(float(s["luminosity_solar"]), 0.001, 30.0))
-		sphere.height = sphere.radius * 2.0
-		mesh.mesh = sphere
-		var mat := StandardMaterial3D.new()
-		mat.albedo_color = color
-		mat.emission_enabled = true
-		mat.emission = color * 1.7
-		mesh.material_override = mat
-		node.add_child(mesh)
-		node.add_child(_mk_glow(sphere.radius * 2.2, color, 0.16))
-		var label := Label3D.new()
-		label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-		label.pixel_size = 0.012
-		label.modulate = Color(0.78, 0.85, 1.0, 0.9)
-		label.position = Vector3(0, sphere.radius + 0.4, 0)
-		label.text = "%s %s" % [str(s["name"]), str(s["spectral"])]
-		node.add_child(label)
+		var sp := Sprite3D.new()
+		sp.texture = tex_glow
+		sp.modulate = spec["color"]
+		sp.no_depth_test = true
+		sp.pixel_size = float(spec["px"]) / 128.0
+		node.add_child(sp)
 		space_root.add_child(node)
-		stars[id] = {"node": node, "label": label, "data": s}
+		stars[id] = {
+			"node": node, "sprite": sp, "data": s,
+			"color": spec["color"], "px": float(spec["px"]),
+		}
 		star_order.append(id)
 	for p in d["planets"]:
 		all_planets[str(p["id"])] = p
-	_select_star("sol")
+	_select_star("sol", false)
+	_fit_galaxy_camera(false)
 
 
-# ======================= system =======================
-
-func _select_star(star_id: String) -> void:
-	selected_star = star_id
-	selected_planet = ""
-	selected_ship = ""
-	for child in system_root.get_children():
-		child.queue_free()
-	planets.clear()
-	if star_id == "" or not stars.has(star_id):
-		return
-	var star_pos: Vector3 = stars[star_id]["node"].position
-	for pid in all_planets:
-		var p: Dictionary = all_planets[pid]
-		if str(p["star_id"]) != star_id:
-			continue
-		var orbit_r := _orbit_display_r(float(p["a_au"]))
-		var ring := MeshInstance3D.new()
-		var im := ImmediateMesh.new()
-		ring.mesh = im
-		im.surface_begin(Mesh.PRIMITIVE_LINE_STRIP)
-		im.surface_set_color(Color(0.55, 0.62, 0.82, 0.34))
-		for i in 130:
-			var ang := TAU * (i % 128) / 128.0
-			im.surface_add_vertex(
-				star_pos + Vector3(cos(ang) * orbit_r, 0, sin(ang) * orbit_r)
-			)
-		im.surface_end()
-		ring.material_override = _line_material()
-		system_root.add_child(ring)
-		var node := Node3D.new()
-		var mesh := MeshInstance3D.new()
-		var sphere := SphereMesh.new()
-		sphere.radius = 0.085 + 0.045 * (float(p["radius_km"]) / 6000.0)
-		sphere.height = sphere.radius * 2.0
-		mesh.mesh = sphere
-		var mat := StandardMaterial3D.new()
-		var tc: float = float(p["temp_c"])
-		if tc > 150.0:
-			mat.albedo_color = Color(0.92, 0.45, 0.22)
-		elif tc > -40.0:
-			mat.albedo_color = Color(0.34, 0.62, 0.86)
-		else:
-			mat.albedo_color = Color(0.74, 0.80, 0.94)
-		mat.emission_enabled = true
-		mat.emission = mat.albedo_color * 0.35
-		mesh.material_override = mat
-		node.add_child(mesh)
-		node.add_child(_mk_glow(sphere.radius * 1.8, mat.albedo_color, 0.2))
-		var label := Label3D.new()
-		label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-		label.pixel_size = 0.011
-		label.modulate = Color(0.85, 0.9, 1.0, 0.95)
-		label.position = Vector3(0, sphere.radius + 0.22, 0)
-		label.text = "%s %d°C" % [str(p["name"]), int(round(tc))]
-		node.add_child(label)
-		system_root.add_child(node)
-		planets[pid] = {"node": node, "label": label, "data": p}
-	var max_r := 3.0
-	for pid2 in all_planets:
-		var p2: Dictionary = all_planets[pid2]
-		if str(p2["star_id"]) == star_id:
-			max_r = max(max_r, _orbit_display_r(float(p2["a_au"])))
-	SYSTEM_DIST = clamp(2.3 * max_r, 8.0, 24.0)
-	cam_pitch = 0.95
-	_switch_level("system")
-
+# ===================== system =====================
 
 func _orbit_display_r(a_au: float) -> float:
 	return 1.1 + 1.35 * a_au
@@ -749,128 +788,226 @@ func _planet_display_pos(star_id: String, p: Dictionary, tick: float) -> Vector3
 	return star_pos + Vector3(cos(ang) * r, 0, sin(ang) * r)
 
 
-func _switch_level(level: String) -> void:
-	if view_level == level:
+func _select_star(star_id: String, animate := true) -> void:
+	selected_star = star_id
+	selected_planet = ""
+	selected_ship = ""
+	for child in system_root.get_children():
+		child.queue_free()
+	planets.clear()
+	btn_map.visible = false
+	if star_id == "" or not stars.has(star_id):
 		return
+	var star_pos: Vector3 = stars[star_id]["node"].position
+	var star_data: Dictionary = stars[star_id]["data"]
+	var star_spec: Dictionary = SPECTRAL.get(str(star_data["spectral"]), SPECTRAL["G"])
+	var star_sprite := Sprite3D.new()
+	star_sprite.texture = tex_glow
+	star_sprite.modulate = star_spec["color"]
+	star_sprite.no_depth_test = true
+	star_sprite.position = star_pos
+	system_root.add_child(star_sprite)
+	stars[star_id]["sys_sprite"] = star_sprite
+	for pid in all_planets:
+		var p: Dictionary = all_planets[pid]
+		if str(p["star_id"]) != star_id:
+			continue
+		var orbit_r := _orbit_display_r(float(p["a_au"]))
+		var ring := MeshInstance3D.new()
+		var im := ImmediateMesh.new()
+		ring.mesh = im
+		system_root.add_child(ring)
+		var node := Node3D.new()
+		var mesh := MeshInstance3D.new()
+		var sphere := SphereMesh.new()
+		sphere.radius = 0.1
+		sphere.height = 0.2
+		mesh.mesh = sphere
+		var mat := StandardMaterial3D.new()
+		var tc: float = float(p["temp_c"])
+		if tc > 150.0:
+			mat.albedo_color = Color(0.92, 0.45, 0.22)
+		elif tc > -40.0:
+			mat.albedo_color = Color(0.34, 0.62, 0.86)
+		else:
+			mat.albedo_color = Color(0.74, 0.80, 0.94)
+		mat.emission_enabled = true
+		mat.emission = mat.albedo_color * 0.25
+		mesh.material_override = mat
+		node.add_child(mesh)
+		system_root.add_child(node)
+		planets[pid] = {
+			"node": node, "mesh": mesh, "sphere": sphere,
+			"ring": ring, "orbit_r": orbit_r, "data": p,
+		}
+	for pid2 in planets:
+		_refresh_orbit(pid2)
+	system_root.visible = view_level == "system"
+	if animate:
+		_switch_level("system")
+
+
+func _refresh_orbit(pid: String) -> void:
+	# (Re)draw one planet's orbit ring; highlighted when selected (req. 4.3).
+	var info: Dictionary = planets[pid]
+	var star_pos: Vector3 = stars[selected_star]["node"].position
+	var orbit_r: float = info["orbit_r"]
+	var col := COL_ORBIT_SEL if pid == selected_planet else COL_ORBIT
+	var im: ImmediateMesh = info["ring"].mesh
+	im.clear_surfaces()
+	im.surface_begin(Mesh.PRIMITIVE_LINE_STRIP)
+	im.surface_set_color(col)
+	for i in 130:
+		var ang := TAU * (i % 128) / 128.0
+		im.surface_add_vertex(
+			star_pos + Vector3(cos(ang) * orbit_r, 0, sin(ang) * orbit_r)
+		)
+	im.surface_end()
+	info["ring"].material_override = _line_material()
+
+
+func _switch_level(level: String) -> void:
+	var was := view_level
 	view_level = level
 	btn_nav.text = "Система" if level == "galaxy" else "Галактика"
-	if level == "system":
-		if selected_star != "" and stars.has(selected_star):
-			_set_camera(SYSTEM_DIST, stars[selected_star]["node"].position)
-	else:
-		_set_camera(GALAXY_DIST, Vector3.ZERO)
-	for sid in stars:
-		var far: bool = view_level == "system" and sid != selected_star
-		stars[sid]["label"].visible = not far
+	system_root.visible = level == "system"
 	for sid in ships:
 		ships[sid]["trail"] = PackedVector3Array()
+	if level == "system" and selected_star != "" and stars.has(selected_star):
+		_fit_system_camera()
+	elif level == "galaxy":
+		_fit_galaxy_camera(was != "galaxy")
 
 
-# ======================= space rendering =======================
+# ===================== camera =====================
 
-func _on_space_snapshot(d: Dictionary) -> void:
-	sim_tick = int(d["tick"])
-	sim_years = float(d["years"])
-	paused = bool(d.get("paused", false))
-	tps = float(d.get("tps", 20.0))
-	multiplier = float(d.get("multiplier", 60.0))
-	btn_pause.text = "Продолжить" if paused else "Пауза"
-	hud_time.text = "Год %s" % fmt_years(sim_years)
-	_sync_fleet(d["ships"])
-	_upd_space_hud(d)
+func _tan_half_fov() -> float:
+	return tan(deg_to_rad(cam.fov * 0.5))
 
 
-func _sync_fleet(fleet: Array):
+func _fit_dist(world_r: float, screen_frac: float) -> float:
+	return world_r / (_tan_half_fov() * screen_frac)
+
+
+func _fit_galaxy_camera(animate := true) -> void:
+	var max_r := 4.0
+	for sid in stars:
+		var pos: Vector3 = stars[sid]["node"].position
+		max_r = maxf(max_r, pos.length())
+	_set_camera(_fit_dist(max_r + 1.5, 0.40), Vector3.ZERO, animate)
+
+
+func _fit_system_camera() -> void:
+	if selected_star == "" or not stars.has(selected_star):
+		return
+	var star_pos: Vector3 = stars[selected_star]["node"].position
+	var max_r := 2.0
+	for pid in planets:
+		max_r = maxf(max_r, float(planets[pid]["orbit_r"]))
+	var d := _fit_dist(max_r * 1.06, 0.37)
+	_set_camera(d, star_pos)
+
+
+func _set_camera(dist: float, target: Vector3, animate := true) -> void:
+	if not animate:
+		cam_dist = dist
+		cam_target = target
+		_update_cam_transform()
+		return
+	cam_anim = {
+		"active": true, "t": 0.0, "dur": 0.7,
+		"ft": cam_target, "tt": target, "fd": cam_dist, "td": dist,
+	}
+
+
+func _update_cam_anim(delta: float) -> void:
+	if not cam_anim["active"]:
+		return
+	var t: float = cam_anim["t"] + delta / float(cam_anim["dur"])
+	if t >= 1.0:
+		cam_target = cam_anim["tt"]
+		cam_dist = cam_anim["td"]
+		cam_anim["active"] = false
+		_update_cam_transform()
+		return
+	cam_anim["t"] = t
+	var e := smoothstep(0.0, 1.0, t)
+	cam_target = cam_anim["ft"] + (cam_anim["tt"] - cam_anim["ft"]) * e
+	cam_dist = cam_anim["fd"] + (cam_anim["td"] - cam_anim["fd"]) * e
+	_update_cam_transform()
+
+
+func _cam_dir() -> Vector3:
+	return Vector3(
+		cos(cam_pitch) * sin(cam_yaw), sin(cam_pitch), cos(cam_pitch) * cos(cam_yaw)
+	)
+
+
+func _update_cam_transform() -> void:
+	if cam == null:
+		return
+	cam.position = cam_target + _cam_dir() * cam_dist
+	cam.look_at(cam_target, Vector3.UP)
+
+
+# ===================== size model (req. 2.1-2.2) =====================
+
+func _px_per_world(dist: float) -> float:
+	var h := float(get_viewport().get_visible_rect().size.y)
+	return h / (2.0 * _tan_half_fov() * maxf(dist, 0.05))
+
+
+func _world_for_px(px: float, dist: float) -> float:
+	return px / _px_per_world(dist)
+
+
+func _body_px(k: float, dist: float, min_px: float, max_px: float) -> float:
+	# The one size function for all bodies: clamp(k*log(D/Dmin), min, max).
+	return clampf(k * log(maxf(dist, 1.0)), min_px, max_px)
+
+
+# ===================== fleet =====================
+
+func _human_name(sid: String) -> String:
+	# probe-03-c2-c1 -> Зонд-3.2.1
+	if not sid.begins_with("probe-"):
+		return sid
+	var parts := sid.substr(6).split("-c")
+	var out := "Зонд-" + str(int(parts[0]))
+	for i in range(1, parts.size()):
+		out += "." + str(int(parts[i]))
+	return out
+
+
+func _sync_fleet(fleet: Array) -> void:
 	var seen := {}
 	for sdata in fleet:
 		var sid := str(sdata["id"])
 		seen[sid] = true
 		if not ships.has(sid):
-			_mk_ship(sid, Color(str(sdata["color"])))
-		var entry: Dictionary = ships[sid]
-		entry["data"] = sdata
-		entry["label"].text = "%s·п%d" % [sid, int(sdata["gen"])]
+			var sp := Sprite3D.new()
+			sp.texture = tex_diamond
+			sp.no_depth_test = true
+			fleet_root.add_child(sp)
+			ships[sid] = {
+				"sprite": sp, "color": Color(str(sdata["color"])),
+				"trail": PackedVector3Array(), "data": {}, "scr": Vector2(-9999, -9999),
+			}
+		ships[sid]["data"] = sdata
 	for sid in ships.keys():
 		if not seen.has(sid):
-			ships[sid]["node"].queue_free()
+			ships[sid]["sprite"].queue_free()
 			ships.erase(sid)
 
 
-func _mk_ship(sid: String, color: Color) -> void:
-	"""A small probe model: hull capsule + engine bell + fins (no more boxes)."""
-	var node := Node3D.new()
-	var hull := MeshInstance3D.new()
-	var capsule := CapsuleMesh.new()
-	capsule.radius = 0.05
-	capsule.height = 0.34
-	hull.mesh = capsule
-	hull.rotation = Vector3(0, 0, PI / 2.0)
-	var hmat := StandardMaterial3D.new()
-	hmat.albedo_color = Color(0.82, 0.86, 0.92)
-	hmat.metallic = 0.6
-	hull.material_override = hmat
-	node.add_child(hull)
-
-	var stripe := MeshInstance3D.new()
-	var band := CylinderMesh.new()
-	band.top_radius = 0.052
-	band.bottom_radius = 0.052
-	band.height = 0.07
-	stripe.mesh = band
-	stripe.rotation = Vector3(0, 0, PI / 2.0)
-	stripe.position = Vector3(-0.04, 0, 0)
-	var smat := StandardMaterial3D.new()
-	smat.albedo_color = color
-	smat.emission_enabled = true
-	smat.emission = color * 0.8
-	stripe.material_override = smat
-	node.add_child(stripe)
-
-	var bell := MeshInstance3D.new()
-	var cone := CylinderMesh.new()
-	cone.top_radius = 0.035
-	cone.bottom_radius = 0.075
-	cone.height = 0.12
-	bell.mesh = cone
-	bell.rotation = Vector3(0, 0, PI / 2.0)
-	bell.position = Vector3(-0.22, 0, 0)
-	var bmat := StandardMaterial3D.new()
-	bmat.albedo_color = Color(0.25, 0.28, 0.34)
-	bmat.metallic = 0.8
-	bell.material_override = bmat
-	node.add_child(bell)
-
-	for fin_spec in [[Vector3(0, 1, 0), Vector3(0.1, 0.16, 0.012)], [Vector3(0, -1, 0), Vector3(0.1, 0.16, 0.012)], [Vector3(0, 0, 1), Vector3(0.1, 0.012, 0.16)], [Vector3(0, 0, -1), Vector3(0.1, 0.012, 0.16)]]:
-		var fin := MeshInstance3D.new()
-		var fbox := BoxMesh.new()
-		fbox.size = fin_spec[1]
-		fin.mesh = fbox
-		var dir: Vector3 = fin_spec[0]
-		fin.position = Vector3(-0.12, dir.y * 0.1, dir.z * 0.1)
-		fin.material_override = hmat
-		node.add_child(fin)
-
-	var flame := _mk_glow(0.09, Color(0.4, 0.75, 1.0), 0.9)
-	flame.position = Vector3(-0.3, 0, 0)
-	flame.visible = false
-	node.add_child(flame)
-
-	var glow := _mk_glow(0.14, color, 0.45)
-	node.add_child(glow)
-
-	var label := Label3D.new()
-	label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-	label.pixel_size = 0.008
-	label.modulate = Color(0.9, 0.95, 1.0, 0.95)
-	label.position = Vector3(0, 0.28, 0)
-	label.text = sid
-	node.add_child(label)
-
-	fleet_root.add_child(node)
-	ships[sid] = {
-		"node": node, "label": label, "flame": flame, "color": color,
-		"trail": PackedVector3Array(), "data": {},
-	}
+func _ship_color_for(sdata: Dictionary, base: Color) -> Color:
+	match str(sdata["state"]):
+		"LANDED":
+			return Color(1.0, 0.72, 0.30)
+		"TRANSIT":
+			return base
+		_:
+			return Color(0.55, 0.85, 0.75)
 
 
 func _planet_star(planet_id: String, fallback: String) -> String:
@@ -886,7 +1023,7 @@ func _ship_display_pos(sdata: Dictionary) -> Vector3:
 	var state := str(sdata["state"])
 	var star_id := str(sdata["star_id"])
 	if view_level == "galaxy":
-		if state == "TRANSIT":
+		if state == "TRANSIT" and not bool(sdata.get("in_window_wait", false)):
 			var from_star := _planet_star(str(sdata["depart_planet_id"]), star_id)
 			var to_star := _planet_star(str(sdata["target_planet_id"]), star_id)
 			if from_star != to_star and stars.has(from_star) and stars.has(to_star):
@@ -901,6 +1038,13 @@ func _ship_display_pos(sdata: Dictionary) -> Vector3:
 		if p.is_empty():
 			return Vector3.ZERO
 		return _planet_display_pos(str(p["star_id"]), p, sim_tick)
+	if state == "TRANSIT" and bool(sdata.get("in_window_wait", false)):
+		# Hohmann window wait: parked around the departure planet — the ship
+		# visibly rides that planet until the departure burn.
+		var wp: Dictionary = all_planets.get(str(sdata["depart_planet_id"]), {})
+		if wp.is_empty():
+			return Vector3.ZERO
+		return _planet_display_pos(str(wp["star_id"]), wp, sim_tick)
 	if state == "TRANSIT":
 		var dep_p: Dictionary = all_planets.get(str(sdata["depart_planet_id"]), {})
 		var tgt_p: Dictionary = all_planets.get(str(sdata["target_planet_id"]), {})
@@ -920,51 +1064,168 @@ func _ship_display_pos(sdata: Dictionary) -> Vector3:
 	return Vector3.ZERO
 
 
+# ===================== space render =====================
+
+func _on_space_snapshot(d: Dictionary) -> void:
+	sim_tick = int(d["tick"])
+	sim_years = float(d["years"])
+	paused = bool(d.get("paused", false))
+	tps = float(d.get("tps", 20.0))
+	multiplier = float(d.get("multiplier", 60.0))
+	warping = bool(d.get("warp", multiplier > 600.0))
+	_sync_slider_from_server(multiplier)
+	btn_pause.text = "Продолжить" if paused else "Пауза"
+	hud_time.text = "Год %s" % fmt_years(sim_years)
+	hud_warp.text = "⏩ варп · поверхности на паузе" if warping else ""
+	_sync_fleet(d["ships"])
+	_upd_space_hud(d)
+
+
+func _screen_pos_of(world: Vector3) -> Vector2:
+	if cam.is_position_behind(world):
+		return Vector2(-9999, -9999)
+	return cam.unproject_position(world)
+
+
 func _render_space() -> void:
+	overlay.clear_frame()
+	var cam_pos := cam.global_position
+	var vis_h := float(get_viewport().get_visible_rect().size.y)
+	# Planets: ephemerides + the one size formula.
 	for pid in planets:
 		var info: Dictionary = planets[pid]
-		info["node"].position = _planet_display_pos(selected_star, info["data"], sim_tick)
-	var cam_pos := cam.global_position
-	# Co-located ships stack their labels vertically (no pixel mush).
-	var stack_count := {}
+		var p: Dictionary = info["data"]
+		var pos := _planet_display_pos(selected_star, p, sim_tick)
+		info["node"].position = pos
+		var dist := cam_pos.distance_to(pos)
+		var kp: float = clampf(
+			1.5 + 0.9 * log(maxf(float(p["radius_km"]), 100.0) / 1800.0) / log(10.0),
+			1.5, 3.2
+		)
+		var px := _body_px(kp, dist, 4.5, 14.0)
+		var world_r := _world_for_px(px, dist)
+		info["sphere"].radius = world_r
+		info["sphere"].height = world_r * 2.0
+	# The star: 3-5x the largest planet.
+	if selected_star != "" and stars.has(selected_star):
+		var spos: Vector3 = stars[selected_star]["node"].position
+		var sdist := cam_pos.distance_to(spos)
+		var spx := _body_px(10.0, sdist, 14.0, 48.0)
+		var sworld := _world_for_px(spx, sdist)
+		var star_sprite: Sprite3D = stars[selected_star].get("sys_sprite", null)
+		if star_sprite != null:
+			star_sprite.position = spos
+			star_sprite.pixel_size = sworld * 2.0 / 128.0
+	# Ships: 10 px diamond markers + trails.
 	for sid in ships:
 		var entry: Dictionary = ships[sid]
-		var pos := _ship_display_pos(entry["data"])
-		var key := Vector2(round(pos.x * 20.0), round(pos.z * 20.0))
-		var idx: int = stack_count.get(key, 0)
-		stack_count[key] = idx + 1
-		entry["node"].position = pos
-		# Constant-ish screen size for ships and labels (owner: labels must
-		# shrink on approach, not merge into pixel mush).
+		var sdata: Dictionary = entry["data"]
+		var pos := _ship_display_pos(sdata)
+		entry["sprite"].position = pos
 		var dist := cam_pos.distance_to(pos)
-		var s: float = clampf(0.06 * dist, 0.9, 2.8)
-		entry["node"].scale = Vector3(s, s, s)
-		entry["label"].pixel_size = clamp(0.0009 * dist, 0.0025, 0.05)
-		entry["label"].visible = dist > 1.2 and dist < 120.0
-		entry["label"].position = Vector3(0, 0.3 + 0.14 * float(idx), 0)
-		var state := str(entry["data"].get("state", ""))
-		entry["flame"].visible = (
-			state == "TRANSIT" and str(entry["data"].get("phase", "")) != "cruise"
-		)
+		var world_d := _world_for_px(10.0, dist) * 2.0
+		entry["sprite"].pixel_size = world_d / 16.0
+		entry["sprite"].modulate = _ship_color_for(sdata, entry["color"])
+		entry["scr"] = _screen_pos_of(pos)
+		var state := str(sdata.get("state", ""))
 		if view_level == "system" and state != "":
 			var trail: PackedVector3Array = entry["trail"]
-			if trail.size() == 0 or trail[trail.size() - 1].distance_to(pos) > 0.005:
+			if trail.size() == 0 or trail[trail.size() - 1].distance_to(pos) > 0.004:
 				trail.append(pos)
 				while trail.size() > TRAIL_LEN:
 					trail.remove_at(0)
 				entry["trail"] = trail
-	for pid in planets:
-		var info: Dictionary = planets[pid]
-		var dist := cam_pos.distance_to(info["node"].position)
-		info["label"].pixel_size = clamp(0.0011 * dist, 0.003, 0.05)
-		info["label"].visible = dist > 1.0
-	for sid in stars:
-		var spos: Vector3 = stars[sid]["node"].position
-		var dist := cam_pos.distance_to(spos)
-		stars[sid]["label"].pixel_size = clamp(0.0012 * dist, 0.004, 0.05)
 	_draw_trails()
 	_draw_plans()
 	_draw_sun()
+	# Labels (req. 3): priority, collisions, aggregation.
+	if view_level == "galaxy":
+		for sid in star_order:
+			var st: Dictionary = stars[sid]
+			var scr := _screen_pos_of(st["node"].position)
+			if scr.x < -100:
+				continue
+			var prio := 1
+			var r := float(st["px"]) * 0.5 + 2.0
+			var col := COL_SEC
+			if sid == selected_star:
+				prio = 0
+				r += 6.0
+				col = COL_TEXT
+				overlay.add_ring(scr, r + 5.0, Color(0.55, 0.85, 1.0, 0.9))
+			var nm := "%s %s" % [str(st["data"]["name"]), str(st["data"]["spectral"])]
+			overlay.add_label(nm, scr, prio, col, r)
+		var px_per_world := _px_per_world(cam_dist)
+		overlay.set_legend(
+			Vector2(vis_h * 0.52, get_viewport().get_visible_rect().size.y - 40.0),
+			5.0 * px_per_world, "5 св. лет"
+		)
+	else:
+		for pid in planets:
+			var info: Dictionary = planets[pid]
+			var scr := _screen_pos_of(info["node"].position)
+			if scr.x < -100:
+				continue
+			var p: Dictionary = info["data"]
+			var prio := 2
+			var dist := cam_pos.distance_to(info["node"].position)
+			var kp: float = clampf(
+				1.5 + 0.9 * log(maxf(float(p["radius_km"]), 100.0) / 1800.0) / log(10.0),
+				1.5, 3.2
+			)
+			var r := _body_px(kp, dist, 4.5, 14.0) + 3.0
+			var col := COL_SEC
+			if pid == selected_planet:
+				prio = 0
+				col = COL_TEXT
+				overlay.add_ring(scr, r + 2.0, Color(0.55, 0.85, 1.0, 0.9))
+			var nm := "%s · %d°C" % [str(p["name"]), int(round(float(p["temp_c"])))]
+			overlay.add_label(nm, scr, prio, col, r)
+		# Cluster ships in screen space -> "N зондов" (req. 3.2).
+		var clusters: Array = []
+		var assigned := {}
+		for sid in ships:
+			if assigned.has(sid):
+				continue
+			var group := [sid]
+			assigned[sid] = true
+			var a_scr: Vector2 = ships[sid]["scr"]
+			for sid2 in ships:
+				if assigned.has(sid2):
+					continue
+				var b_scr: Vector2 = ships[sid2]["scr"]
+				if b_scr.x > -100 and a_scr.distance_to(b_scr) < 34.0:
+					group.append(sid2)
+					assigned[sid2] = true
+			clusters.append(group)
+		for group in clusters:
+			var anchor := Vector2.ZERO
+			var has_selected := false
+			for sid in group:
+				anchor += ships[sid]["scr"]
+				if sid == selected_ship:
+					has_selected = true
+			anchor /= float(group.size())
+			if group.size() == 1 or group.size() <= 3 or has_selected:
+				for sid in group:
+					var entry: Dictionary = ships[sid]
+					var sdata: Dictionary = entry["data"]
+					var prio := 3
+					var col := COL_SEC
+					if sid == selected_ship:
+						prio = 0
+						col = COL_TEXT
+						overlay.add_ring(entry["scr"], 8.0, Color(1.0, 0.72, 0.30, 0.95))
+					var glyph := "○"
+					match str(sdata["state"]):
+						"LANDED":
+							glyph = "⛏"
+						"TRANSIT":
+							glyph = "⏳" if bool(sdata.get("in_window_wait", false)) else "→"
+					overlay.add_label("%s %s" % [_human_name(sid), glyph], entry["scr"], prio, col, 7.0)
+			else:
+				overlay.add_label("%d зондов" % group.size(), anchor, 3, COL_SEC, 7.0)
+	overlay.apply()
 
 
 func _draw_trails() -> void:
@@ -981,7 +1242,7 @@ func _draw_trails() -> void:
 		var col: Color = entry["color"]
 		for i in trail.size():
 			var f := float(i) / float(trail.size())
-			im.surface_set_color(Color(col.r, col.g, col.b, 0.04 + 0.5 * f * f))
+			im.surface_set_color(Color(col.r, col.g, col.b, 0.03 + 0.4 * f * f))
 			im.surface_add_vertex(trail[i])
 		im.surface_end()
 
@@ -989,18 +1250,22 @@ func _draw_trails() -> void:
 func _draw_plans() -> void:
 	var im: ImmediateMesh = plans_mesh.mesh
 	im.clear_surfaces()
+	if view_level != "system":
+		return
 	for sid in ships:
 		var entry: Dictionary = ships[sid]
 		var sdata: Dictionary = entry["data"]
 		if str(sdata.get("state", "")) != "TRANSIT":
 			continue
-		var cur: Vector3 = entry["node"].position
+		if bool(sdata.get("in_window_wait", false)):
+			continue
+		var cur: Vector3 = entry["sprite"].position
 		var tgt_p: Dictionary = all_planets.get(str(sdata["target_planet_id"]), {})
 		if tgt_p.is_empty():
 			continue
 		var tgt_star := str(tgt_p["star_id"])
 		var aim: Vector3
-		if view_level == "system" and tgt_star != str(sdata["star_id"]):
+		if tgt_star != str(sdata["star_id"]):
 			var dep_star := _planet_star(str(sdata["depart_planet_id"]), str(sdata["star_id"]))
 			if not stars.has(dep_star) or not stars.has(tgt_star):
 				continue
@@ -1010,7 +1275,7 @@ func _draw_plans() -> void:
 			aim = _planet_display_pos(tgt_star, tgt_p, float(sdata["arrival_tick"]))
 		var col: Color = entry["color"]
 		im.surface_begin(Mesh.PRIMITIVE_LINE_STRIP)
-		im.surface_set_color(Color(col.r * 1.2, col.g * 1.2, col.b * 1.2, 0.8))
+		im.surface_set_color(Color(col.r, col.g, col.b, 0.7))
 		im.surface_add_vertex(cur)
 		im.surface_add_vertex(aim)
 		im.surface_end()
@@ -1026,62 +1291,58 @@ func _draw_sun() -> void:
 		sun.light_energy = 0.5
 
 
-# ======================= space HUD (fleet + ship card) =======================
+# ===================== space HUD =====================
 
 func _upd_space_hud(d: Dictionary) -> void:
+	var rate := _rate_per_sec()
+	slider_label.text = "×%s · 1 с ≈ %s" % [_fmt_mult(multiplier), fmt_years(rate)]
 	var level_txt := "ГАЛАКТИКА" if view_level == "galaxy" else "СИСТЕМА"
-	hud_status.text = "%s  |  ×%s  |  %s  |  зондов: %d" % [
-		level_txt, _fmt_mult(multiplier), "ПАУЗА" if paused else "идёт", len(d["ships"]),
+	hud_status.text = "%s · %s · зондов: %d" % [
+		level_txt, "ПАУЗА" if paused else "идёт", len(d["ships"]),
 	]
+	var lines := ""
 	if selected_star != "" and stars.has(selected_star):
 		var sel: Dictionary = stars[selected_star]["data"]
-		hud_status.text += "  |  звезда: %s (%s)" % [str(sel["name"]), str(sel["spectral"])]
+		lines += "звезда: %s (%s) · планет: %d\n" % [
+			str(sel["name"]), str(sel["spectral"]), _planets_of_count(selected_star),
+		]
 	if selected_planet != "" and all_planets.has(selected_planet):
 		var p: Dictionary = all_planets[selected_planet]
-		hud_status.text += "  |  планета: %s (%d°C)" % [
-			str(p["name"]), int(round(float(p["temp_c"])))
+		lines += "планета: %s\n  a = %.2f а.е. · T = %d°C · период %.2f г · ресурсы ×%.2f\n" % [
+			str(p["name"]), float(p["a_au"]), int(round(float(p["temp_c"]))),
+			float(p["period_years"]), float(p["resource_rich"]),
 		]
-
-	var lines := ""
+		lines += "повторный клик — карта поверхности"
 	if selected_ship != "" and ships.has(selected_ship):
-		lines += _ship_card(ships[selected_ship]["data"])
-	lines += "\nФлот:\n"
-	for sid in ships:
-		var sdata: Dictionary = ships[sid]["data"]
-		var detail := ""
-		match str(sdata["state"]):
-			"TRANSIT":
-				var left: float = float(sdata["arrival_tick"]) - sim_tick
-				detail = "в полёте, ETA %s" % fmt_eta(left)
-			"LANDED":
-				detail = "добыча на %s" % str(sdata["planet_id"])
-			"ORBITING":
-				detail = "орбита %s" % str(sdata["planet_id"])
-		lines += "  %s·п%d  топл %d/%d кг  груз %d кг  %s\n" % [
-			str(sdata["id"]), int(sdata["gen"]),
-			int(float(sdata["fuel_kg"])), int(float(sdata["fuel_cap_kg"])),
-			int(float(sdata["hold_kg"])), detail,
-		]
+		lines += "\n" + _ship_card(ships[selected_ship]["data"])
 	hud_info.text = lines
-	hud_units.text = ""
+	_update_fleet_panel(d["ships"])
+
+
+func _planets_of_count(star_id: String) -> int:
+	var n := 0
+	for pid in all_planets:
+		if str(all_planets[pid]["star_id"]) == star_id:
+			n += 1
+	return n
 
 
 func _ship_card(s: Dictionary) -> String:
-	"""Info card the owner asked for: click a probe -> everything about it."""
 	var eta := ""
 	if str(s["state"]) == "TRANSIT":
-		eta = "\nETA: %s (тик %d)" % [
-			fmt_eta(float(s["arrival_tick"]) - sim_tick), int(s["arrival_tick"])
-		]
+		if bool(s.get("in_window_wait", false)):
+			eta = "\n⏳ ждёт стартового окна"
+		else:
+			eta = "\nв полёте · ETA %s" % fmt_eta(float(s["arrival_tick"]) - sim_tick)
 	return (
-		"ЗОНД %s  [поколение %d]\n"
-		+ "двигатель: %s (ue=%s км/с, тяга %s кН)\n"
-		+ "скорость: %s км/с  [%s]\n"
+		"ЗОНД %s [поколение %d]\n"
+		+ "двигатель %s · ue %s км/с · тяга %s кН\n"
+		+ "скорость %s км/с [%s]\n"
 		+ "фаза: %s\n"
-		+ "топливо: %d/%d кг  |  груз: %d/%d кг  |  масса: %s кг\n"
-		+ "потомков построено: %d%s"
+		+ "топливо %d/%d · груз %d/%d кг · масса %s кг\n"
+		+ "потомков: %d%s"
 	) % [
-		str(s["id"]), int(s["gen"]),
+		_human_name(str(s["id"])), int(s["gen"]),
 		str(s["engine"]), str(s["exhaust_velocity_kms"]), str(s["thrust_kn"]),
 		str(s["speed_kms"]), str(s["speed_reference"]),
 		str(s["phase"]),
@@ -1091,7 +1352,132 @@ func _ship_card(s: Dictionary) -> String:
 	]
 
 
-# ======================= surface (mercator + 3D close-up) =======================
+func fmt_eta(ticks_left: float) -> String:
+	return fmt_years(ticks_left / TICKS_PER_YEAR)
+
+
+## Fleet panel: grouped by location, collapsible, bars, human names (req 5.1).
+func _update_fleet_panel(fleet: Array) -> void:
+	var sig := ""
+	for s in fleet:
+		sig += "%s|%s|%s|%d|%d;" % [
+			str(s["id"]), str(s["state"]), str(s["planet_id"]),
+			int(float(s["fuel_kg"])), int(float(s["hold_kg"])),
+		]
+	if sig == _fleet_sig:
+		return
+	_fleet_sig = sig
+	for child in fleet_rows.get_children():
+		child.queue_free()
+	var groups := {}
+	var order: Array = []
+	for s in fleet:
+		var loc: String = "в перелёте" if str(s["state"]) == "TRANSIT" else str(s["planet_id"])
+		if not groups.has(loc):
+			groups[loc] = []
+			order.append(loc)
+		groups[loc].append(s)
+	for loc in order:
+		var members: Array = groups[loc]
+		var loc_name: String = str(loc)
+		if loc != "в перелёте" and all_planets.has(loc):
+			loc_name = str(all_planets[loc]["name"])
+		var hb := Button.new()
+		hb.text = "▾  %s — %d" % [loc_name, members.size()]
+		hb.flat = true
+		hb.add_theme_font_size_override("font_size", 12)
+		hb.add_theme_color_override("font_color", COL_TEXT)
+		hb.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		fleet_rows.add_child(hb)
+		var rows_box := VBoxContainer.new()
+		rows_box.add_theme_constant_override("separation", 2)
+		fleet_rows.add_child(rows_box)
+		var expanded := {"v": true}
+		hb.pressed.connect(
+			func():
+				expanded["v"] = not expanded["v"]
+				hb.text = "%s  %s — %d" % [
+					"▴" if expanded["v"] else "▸", loc_name, members.size()
+				]
+				rows_box.visible = expanded["v"]
+		)
+		for s in members:
+			var row := HBoxContainer.new()
+			row.add_theme_constant_override("separation", 8)
+			rows_box.add_child(row)
+			var name_l := Label.new()
+			name_l.text = _human_name(str(s["id"]))
+			name_l.add_theme_font_size_override("font_size", 12)
+			name_l.add_theme_color_override("font_color", COL_SEC)
+			name_l.custom_minimum_size = Vector2(96, 0)
+			row.add_child(name_l)
+			var glyph := "○"
+			match str(s["state"]):
+				"LANDED":
+					glyph = "⛏"
+				"TRANSIT":
+					glyph = "⏳" if bool(s.get("in_window_wait", false)) else "→"
+			var st_l := Label.new()
+			st_l.text = glyph
+			st_l.add_theme_font_size_override("font_size", 12)
+			row.add_child(st_l)
+			var fb := MiniBar.new()
+			fb.set_data(
+				float(s["fuel_kg"]) / maxf(float(s["fuel_cap_kg"]), 1.0), COL_FUEL
+			)
+			row.add_child(fb)
+			var cb := MiniBar.new()
+			cb.set_data(
+				float(s["hold_kg"]) / maxf(float(s["hold_cap_kg"]), 1.0), COL_CARGO
+			)
+			row.add_child(cb)
+			var pct := Label.new()
+			pct.text = "%d/%d" % [int(float(s["fuel_kg"])), int(float(s["hold_kg"]))]
+			pct.add_theme_font_size_override("font_size", 11)
+			pct.add_theme_color_override("font_color", COL_SEC)
+			row.add_child(pct)
+
+
+# ===================== surface: mercator + 3D =====================
+
+func _build_map_layer() -> void:
+	map_layer = CanvasLayer.new()
+	map_layer.layer = 5
+	add_child(map_layer)
+	map_panel = Control.new()
+	map_panel.anchor_right = 1.0
+	map_panel.anchor_bottom = 1.0
+	map_panel.visible = false
+	map_panel.clip_contents = true
+	map_layer.add_child(map_panel)
+	var bg := ColorRect.new()
+	bg.color = Color(0.02, 0.03, 0.06, 0.94)
+	bg.anchor_right = 1.0
+	bg.anchor_bottom = 1.0
+	bg.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	map_panel.add_child(bg)
+	map_title = Label.new()
+	map_title.add_theme_font_size_override("font_size", 14)
+	map_title.add_theme_color_override("font_color", COL_TEXT)
+	map_title.position = Vector2(140, 34)
+	map_panel.add_child(map_title)
+	map_texture = TextureRect.new()
+	map_texture.stretch_mode = TextureRect.STRETCH_KEEP
+	map_panel.add_child(map_texture)
+	map_markers = Node2D.new()
+	map_panel.add_child(map_markers)
+	var hint := Label.new()
+	hint.add_theme_font_size_override("font_size", 12)
+	hint.add_theme_color_override("font_color", COL_SEC)
+	hint.position = Vector2(140, 762)
+	hint.text = "колесо: зум · ЛКМ-драг: пан · точки: роверы · тёмные: обломки"
+	map_panel.add_child(hint)
+
+
+func _apply_surface_layout() -> void:
+	map_panel.visible = mode == "surface" and not surface_show_3d
+	surface_root.visible = mode == "surface" and surface_show_3d
+
 
 func _on_world_info(d: Dictionary) -> void:
 	world_size = int(d["size"])
@@ -1176,6 +1562,121 @@ func _rebuild_terrain() -> void:
 	)
 
 
+func _build_mercator() -> void:
+	if heights.is_empty():
+		return
+	merc_row_y.clear()
+	var total_w := float(world_size)
+	var weights := []
+	var wsum := 0.0
+	for r in world_size:
+		var lat_top := 84.0 - (float(r) / total_w) * 168.0
+		var lat_bot := 84.0 - ((float(r) + 1.0) / total_w) * 168.0
+		var w := maxf(0.35, _merc_y(lat_top) - _merc_y(lat_bot))
+		weights.append(w)
+		wsum += w
+	var bands := []
+	var img_h := 0
+	for r in world_size:
+		var band := maxi(1, int(round(90.0 * weights[r] / wsum)))
+		bands.append(band)
+		img_h += band
+	var img_w := world_size * MAP_PX
+	var big_h := img_h * MAP_PX
+	map_img = Image.create(img_w, big_h, false, Image.FORMAT_RGB8)
+	var y := 0
+	for r in world_size:
+		merc_row_y.append((y + bands[r] * 0.5) * MAP_PX)
+		for yy in bands[r]:
+			for x in world_size:
+				var col := _map_cell_color(x, r)
+				for dx in MAP_PX:
+					for dy in MAP_PX:
+						var py: int = (y + yy) * MAP_PX + dy
+						if py < big_h:
+							map_img.set_pixel(x * MAP_PX + dx, py, col)
+		y += bands[r]
+	map_tex = ImageTexture.create_from_image(map_img)
+	map_texture.texture = map_tex
+	map_zoom = clampf(1140.0 / float(img_w), 1.0, 12.0)
+	map_offset = Vector2.ZERO
+	_layout_map()
+
+
+func _merc_y(lat_deg: float) -> float:
+	var rad := deg_to_rad(lat_deg)
+	return log(tan(PI / 4.0 + rad / 2.0))
+
+
+func _map_cell_color(x: int, y_row: int) -> Color:
+	var palette: Array = [
+		Color(0.55, 0.47, 0.33), Color(0.42, 0.38, 0.28),
+		Color(0.36, 0.36, 0.40), Color(0.16, 0.16, 0.20),
+	]
+	var bc: Color = palette[int(terrain[x][y_row])]
+	var shade: float = 0.6 + 0.55 * float(heights[x][y_row])
+	var col := Color(bc.r * shade, bc.g * shade, bc.b * shade)
+	var dep := int(deposit_ids[x][y_row])
+	if dep >= 0:
+		var dc: Color = deposit_colors.get(dep, Color.WHITE)
+		col = Color(
+			col.r * 0.45 + dc.r * 0.55,
+			col.g * 0.45 + dc.g * 0.55,
+			col.b * 0.45 + dc.b * 0.55,
+		)
+	return col
+
+
+func _layout_map() -> void:
+	if map_tex == null:
+		return
+	map_texture.scale = Vector2(map_zoom, map_zoom)
+	var tex_size := map_tex.get_size() * map_zoom
+	map_offset.x = clampf(map_offset.x, -tex_size.x + 240.0, 1140.0 - 140.0)
+	map_offset.y = clampf(map_offset.y, -tex_size.y + 100.0, 740.0 - 60.0)
+	map_texture.position = Vector2(140, 60) + map_offset
+	map_markers.position = map_texture.position
+
+
+func _sync_map_markers(units_arr: Array, wrecks: Array) -> void:
+	if map_img == null or merc_row_y.size() < world_size:
+		return
+	for child in map_markers.get_children():
+		child.queue_free()
+	for u in units_arr:
+		var x := int(u["x"])
+		var y_row := int(u["y"])
+		var pos := Vector2(
+			(float(x) + 0.5) * MAP_PX * map_zoom, merc_row_y[y_row] * map_zoom
+		)
+		var dot := ColorRect.new()
+		dot.color = Color(0.2, 0.9, 1.0) if bool(u["alive"]) else Color(0.9, 0.15, 0.1)
+		var ds: float = 9.0 * clampf(map_zoom, 1.0, 2.2)
+		dot.size = Vector2(ds, ds)
+		dot.position = pos - dot.size * 0.5
+		map_markers.add_child(dot)
+		if map_zoom >= 2.0:
+			var lbl := Label.new()
+			lbl.text = "%s %d%%" % [
+				_human_name(str(u["id"])),
+				int(100.0 * float(u["energy_kwh"]) / float(u["battery_kwh"])),
+			]
+			lbl.add_theme_font_size_override("font_size", 11)
+			lbl.add_theme_color_override("font_color", Color(0.9, 0.97, 1.0))
+			lbl.position = pos + Vector2(7, -9)
+			map_markers.add_child(lbl)
+	for w in wrecks:
+		var pos := Vector2(
+			(float(w[0]) + 0.5) * MAP_PX * map_zoom, merc_row_y[int(w[1])] * map_zoom
+		)
+		var dot := ColorRect.new()
+		dot.color = Color(0.75, 0.12, 0.08)
+		var ds2: float = 7.0 * clampf(map_zoom, 1.0, 2.2)
+		dot.size = Vector2(ds2, ds2)
+		dot.position = pos - dot.size * 0.5
+		map_markers.add_child(dot)
+
+
 func _on_snapshot(d: Dictionary) -> void:
 	if heights.is_empty():
 		return
@@ -1183,6 +1684,12 @@ func _on_snapshot(d: Dictionary) -> void:
 	tps = float(d.get("tps", 20.0))
 	multiplier = float(d.get("multiplier", 60.0))
 	btn_pause.text = "Продолжить" if paused else "Пауза"
+	hud_time.text = "Год %s" % fmt_years(float(d["tick"]) / TICKS_PER_YEAR)
+	hud_status.text = "%s — %s · %s" % [
+		str(d.get("star_name", "")), str(d.get("planet_name", "")),
+		"ПАУЗА" if paused else "идёт",
+	]
+	map_title.text = "%s — карта поверхности" % str(d.get("planet_name", ""))
 	_last_units = d["units"]
 	_last_wrecks = d.get("wrecks", [])
 	if not surface_show_3d:
@@ -1228,14 +1735,6 @@ func _on_snapshot(d: Dictionary) -> void:
 	sun.rotation = Vector3(-ang, 0.6, 0)
 	sun.position = Vector3(0, 30, 0)
 	_sync_wrecks(d.get("wrecks", []))
-	_upd_surface_hud(d)
-
-
-func _upd_surface_hud(d: Dictionary) -> void:
-	hud_status.text = "%s — %s  |  %s  |  ×%s" % [
-		str(d.get("star_name", "")), str(d.get("planet_name", "")),
-		"ПАУЗА" if paused else "идёт", _fmt_mult(multiplier),
-	]
 	var txt := ""
 	var stored: Dictionary = d["stored_kg"]
 	var kinds := stored.keys()
@@ -1245,12 +1744,11 @@ func _upd_surface_hud(d: Dictionary) -> void:
 	txt += "\n"
 	for u in d["units"]:
 		var epct := int(round(100.0 * float(u["energy_kwh"]) / float(u["battery_kwh"])))
-		txt += "%s  %-9s  E %3d%%   груз %3.0f/%3.0f кг   добыто %4.0f кг\n" % [
+		txt += "%s · %-9s · E %d%% · груз %.0f/%.0f кг · добыто %.0f кг\n" % [
 			str(u["id"]), str(u["state"]), epct, float(u["cargo_kg"]),
 			float(u["cargo_cap_kg"]), float(u["mined_total_kg"]),
 		]
 	hud_info.text = txt
-	hud_units.text = ""
 
 
 func _clear_units() -> void:
@@ -1316,7 +1814,7 @@ func _mk_unit(uid: String) -> void:
 	units[uid] = {"node": node, "mat": mat, "label": label}
 
 
-# ======================= input =======================
+# ===================== input =====================
 
 func _navigate_keys(delta: float) -> void:
 	var speed := cam_dist * 0.9 * delta
@@ -1337,6 +1835,7 @@ func _navigate_keys(delta: float) -> void:
 		cam_target += right * speed
 		moved = true
 	if moved:
+		cam_anim["active"] = false
 		_update_cam_transform()
 
 
@@ -1347,19 +1846,19 @@ func _unhandled_input(event: InputEvent) -> void:
 		if event.button_index == MOUSE_BUTTON_LEFT and event.pressed:
 			if mode == "space":
 				_pick_at(event.position)
-		elif event.button_index == MOUSE_BUTTON_WHEEL_UP:
-			if mode == "space":
-				cam_dist = clampf(cam_dist * 0.88, 1.2, 420.0)
-				_update_cam_transform()
-		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN:
-			if mode == "space":
-				cam_dist = clampf(cam_dist * 1.14, 1.2, 420.0)
-				_update_cam_transform()
+		elif event.button_index == MOUSE_BUTTON_WHEEL_UP and mode == "space":
+			cam_dist = clampf(cam_dist * 0.88, 1.2, 420.0)
+			cam_anim["active"] = false
+			_update_cam_transform()
+		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN and mode == "space":
+			cam_dist = clampf(cam_dist * 1.14, 1.2, 420.0)
+			_update_cam_transform()
 		elif event.button_index == MOUSE_BUTTON_RIGHT:
 			orbiting = event.pressed
 		elif event.button_index == MOUSE_BUTTON_MIDDLE:
 			panning = event.pressed
 	elif event is InputEventMouseMotion and (orbiting or panning) and mode == "space":
+		cam_anim["active"] = false
 		if orbiting:
 			cam_yaw -= event.relative.x * 0.006
 			cam_pitch = clampf(cam_pitch + event.relative.y * 0.005, 0.05, 1.5)
@@ -1390,35 +1889,52 @@ func _unhandled_input(event: InputEvent) -> void:
 				_switch_level("galaxy")
 
 
+func _map_input(event: InputEvent) -> void:
+	if event is InputEventMouseButton:
+		if event.button_index == MOUSE_BUTTON_WHEEL_UP:
+			map_zoom = clampf(map_zoom * 1.3, 1.0, 40.0)
+			_layout_map()
+			_sync_map_markers(_last_units, _last_wrecks)
+		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN:
+			map_zoom = clampf(map_zoom / 1.3, 1.0, 40.0)
+			_layout_map()
+			_sync_map_markers(_last_units, _last_wrecks)
+		elif event.button_index == MOUSE_BUTTON_LEFT:
+			map_dragging = event.pressed
+	elif event is InputEventMouseMotion and map_dragging:
+		map_offset += event.relative
+		_layout_map()
+
+
 func _pick_at(screen_pos: Vector2) -> void:
-	"""Select: ships first (info card), then planets, then stars."""
+	# Ships -> planets -> stars, by projected screen distance.
 	var best := ""
 	var best_kind := ""
 	var best_dist := PICK_RADIUS_PX
 	for sid in ships:
-		var pos: Vector3 = ships[sid]["node"].position
-		if cam.is_position_behind(pos):
+		var scr: Vector2 = ships[sid].get("scr", Vector2(-9999, -9999))
+		if scr.x < -100:
 			continue
-		var d: float = cam.unproject_position(pos).distance_to(screen_pos)
+		var d: float = scr.distance_to(screen_pos)
 		if d < best_dist:
 			best = sid
 			best_kind = "ship"
 			best_dist = d
 	if view_level == "system":
 		for pid in planets:
-			var ppos: Vector3 = planets[pid]["node"].position
-			if cam.is_position_behind(ppos):
+			var scr := _screen_pos_of(planets[pid]["node"].position)
+			if scr.x < -100:
 				continue
-			var d: float = cam.unproject_position(ppos).distance_to(screen_pos)
+			var d: float = scr.distance_to(screen_pos)
 			if d < best_dist:
 				best = pid
 				best_kind = "planet"
 				best_dist = d
 	for sid in star_order:
-		var pos: Vector3 = stars[sid]["node"].position
-		if cam.is_position_behind(pos):
+		var scr := _screen_pos_of(stars[sid]["node"].position)
+		if scr.x < -100:
 			continue
-		var d: float = cam.unproject_position(pos).distance_to(screen_pos)
+		var d: float = scr.distance_to(screen_pos)
 		if d < best_dist:
 			best = sid
 			best_kind = "star"
@@ -1426,24 +1942,18 @@ func _pick_at(screen_pos: Vector2) -> void:
 	if best_kind == "ship":
 		selected_ship = best
 	elif best_kind == "planet":
-		selected_planet = best
-		selected_ship = ""
+		if selected_planet == best:
+			# Second click on the selected planet -> open its surface map.
+			_send({"type": "view_planet", "planet_id": best})
+		else:
+			selected_planet = best
+			selected_ship = ""
+			btn_map.visible = true
+			btn_map.text = "Карта: %s" % str(all_planets[best]["name"])
+			_refresh_orbit(best)
 	elif best_kind == "star":
 		selected_ship = ""
 		if view_level == "system" and best == selected_star:
 			_switch_level("galaxy")
 		else:
 			_select_star(best)
-
-
-func _cam_dir() -> Vector3:
-	return Vector3(
-		cos(cam_pitch) * sin(cam_yaw), sin(cam_pitch), cos(cam_pitch) * cos(cam_yaw)
-	)
-
-
-func _update_cam_transform() -> void:
-	if cam == null:
-		return
-	cam.position = cam_target + _cam_dir() * cam_dist
-	cam.look_at(cam_target, Vector3.UP)

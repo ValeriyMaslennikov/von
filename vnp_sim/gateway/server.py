@@ -339,10 +339,12 @@ async def _run_loop(app: FastAPI) -> None:
                 if remaining is not None:
                     # Never overshoot the next arrival (exact-arrival events).
                     stride = min(stride, remaining)
-                if sim.any_ship_active():
-                    # Ships landed/idle-orbiting keep surfaces + bot polls live;
-                    # big strides would freeze them (class-C warp artifact).
-                    stride = min(stride, simmod.WARP_FAST_THRESHOLD)
+                # Owner directive (2026-12-01): the time slider must reach
+                # millions of years per second, so the multiplier is honored
+                # in full. Above WARP_FAST_THRESHOLD the sim itself switches
+                # to fast warp (surfaces/bot polls pause — documented class-C
+                # artifact; the viewer shows a warp notice). At research pace
+                # (multiplier <= threshold) everything stays live as before.
                 sim.step(stride, extra_active_planet=session.view_planet)
                 _publish_events(session)
                 _broadcast(app, session.snapshot_msg())
@@ -394,6 +396,7 @@ def create_app(
             "paused": s.paused,
             "tps": s.tps,
             "multiplier": s.multiplier,
+            "warp": s.multiplier > simmod.WARP_FAST_THRESHOLD,
             "clients": len(app.state.clients),
         }
 
