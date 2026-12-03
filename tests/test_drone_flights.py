@@ -34,14 +34,27 @@ def _seed_depot(sim: SimState, planet_id: str, kg: float = 3000.0) -> None:
     surface.stored_kg["silicates"] = kg
 
 
-def _refuel_full(sim: SimState, planet_id: str, unit_id: str, ticks: int = 3000) -> float:
-    """Run the G0 loop until the tank stops changing; returns the fuel."""
+def _refuel_full(sim: SimState, planet_id: str, unit_id: str, ticks: int = 20000) -> float:
+    """Run the G0 loop until the tank stops changing; returns the fuel.
+
+    The ISRU plant throttles to the survival reserve at night (bug fix
+    2026-12-03), so short plateaus are normal; the loop ends only after a
+    full day-night cycle without progress (or when the tank is full).
+    """
     seen = -1.0
+    stall = 0
+    unit = sim.get_surface(planet_id).units[unit_id]
     for _ in range(ticks):
         sim.step(1, extra_active_planet=planet_id)
         unit = sim.get_surface(planet_id).units[unit_id]
+        if unit.fuel_kg >= unit.fuel_cap_kg - 1e-6:
+            return unit.fuel_kg
         if abs(unit.fuel_kg - seen) < 1e-9:
-            break
+            stall += 1
+            if stall > 1440:  # a full day-night cycle with no progress
+                break
+        else:
+            stall = 0
         seen = unit.fuel_kg
     return sim.get_surface(planet_id).units[unit_id].fuel_kg
 

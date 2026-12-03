@@ -1133,20 +1133,33 @@ class SimState:
             return self._fail(ship, "no_rover_aboard")
         surface = self.get_surface(ship.planet_id)
         rid = rover_unit_id(ship_id)
-        rover_away = ship.rover_planet_id not in ("", ship.planet_id)
-        if rover_away:
+        # DRONE-F: the rover is an independent craft and it can DIE on its own
+        # (energy starvation, a failed part). A dead rover is LOST wherever it
+        # lies -- the wreck keeps its body mass (I-2) -- and the bus fabricates
+        # a replacement on this landing: the probe is a self-replicating
+        # factory, the same ledger path as the first deploy. Before this rule a
+        # single rover accident permanently grounded a healthy starship.
+        if ship.rover_planet_id not in ("", ship.planet_id):
             away = self.get_surface(ship.rover_planet_id)
             rover = away.units.get(rid)
-            if rover is not None and not rover.alive:
-                # The rover craft died where it was dispatched: it is lost.
-                ship.rover_available = False
-                lost_on, ship.rover_planet_id = ship.rover_planet_id, ""
-                self._emit("ROVER_LOST", ship_id=ship_id, planet_id=lost_on)
-                return self._fail(ship, "no_rover_aboard")
+            in_flight = rid in self.drone_flights
+            lost = (rover is not None and not rover.alive) or (
+                rover is None and not in_flight
+            )
+            if lost:
+                self._emit(
+                    "ROVER_LOST", ship_id=ship_id, planet_id=ship.rover_planet_id
+                )
+                ship.rover_planet_id = ""
         else:
             rover = surface.units.get(rid)
+            if rover is not None and not rover.alive and ship.rover_planet_id:
+                # The bus believed its rover was working here: report the loss
+                # once. A known loss (rover_planet_id already "") stays silent.
+                self._emit("ROVER_LOST", ship_id=ship_id, planet_id=ship.planet_id)
             if rover is not None and not rover.alive:
-                return self._fail(ship, "no_rover_aboard")
+                ship.rover_planet_id = ""
+        rover_away = ship.rover_planet_id not in ("", ship.planet_id)
         planet = self._ship_planet(ship)
         dv_ms = LOSS_LANDING * low_orbit_speed_ms(planet)
         fuel_req = fuel_for_dv(ship.dry_kg + ship.hold_kg, dv_ms, ship.ue_ms)
@@ -1161,19 +1174,26 @@ class SimState:
             dv_kms=round(dv_ms / 1000.0, 2),
             fuel_spent_kg=round(fuel_req, 1),
         )
-        if rover_away:
+        if rover_away or rid in self.drone_flights:
+            # The rover works on another planet -- or is IN FLIGHT toward this
+            # one (a duplicate fabrication here would collide with the import
+            # at arrival). The bus lands alone either way.
             self._emit(
                 "ROVER_AWAY",
                 ship_id=ship_id,
                 unit_id=rid,
                 rover_planet_id=ship.rover_planet_id,
             )
-        elif rid in surface.units:
+        elif rid in surface.units and surface.units[rid].alive:
             ship.rover_planet_id = ship.planet_id
             self._emit(
                 "ROVER_REDEPLOYED", ship_id=ship_id, unit_id=rid, planet_id=ship.planet_id
             )
         else:
+            if rid in surface.units:
+                # A dead corpse on this planet: drop the stale entry (the mass
+                # is already in the wreck, the corpse carries nothing).
+                del surface.units[rid]
             ship.rover_planet_id = ship.planet_id
             surface.spawn_unit(unit_id=rid)
             # The bus tops the rover's tank up from its own before landing ops
@@ -1233,15 +1253,28 @@ class SimState:
             ship.rover_planet_id = ""  # the rover is aboard again
             self._emit("ROVER_RECALLED", ship_id=ship_id, unit_id=rid)
         elif ship.rover_planet_id not in ("", ship.planet_id):
-            # Working on another planet of this system: it stays there.
-            self._emit(
-                "ROVER_AWAY",
-                ship_id=ship_id,
-                unit_id=rid,
-                rover_planet_id=ship.rover_planet_id,
-            )
+            away = self.get_surface(ship.rover_planet_id)
+            away_rover = away.units.get(rid)
+            if away_rover is not None and not away_rover.alive:
+                # The rover craft died where it worked: it is lost, and the
+                # next deploy will fabricate a replacement (see deploy()).
+                self._emit(
+                    "ROVER_LOST", ship_id=ship_id, planet_id=ship.rover_planet_id
+                )
+                ship.rover_planet_id = ""
+            else:
+                # Working on another planet of this system: it stays there.
+                self._emit(
+                    "ROVER_AWAY",
+                    ship_id=ship_id,
+                    unit_id=rid,
+                    rover_planet_id=ship.rover_planet_id,
+                )
         else:
-            ship.rover_available = False
+            # The rover died on this planet (or was never aboard): the loss is
+            # reported once, and the NEXT LANDING FABRICATES A REPLACEMENT
+            # (the probe is a self-replicating factory). rover_available stays
+            # True -- a rover accident must not permanently ground the ship.
             ship.rover_planet_id = ""
             self._emit("ROVER_LOST", ship_id=ship_id, planet_id=ship.planet_id)
         # 1) Cargo: depot ore -> hold.

@@ -442,6 +442,8 @@ class Bot:
         self.polls += 1
         ship = o["ship"]
         prev = self.prev
+        if ship.get("rover"):
+            self.no_rover = False        # ровер жив: снимаем залипший отказ
         if self.birth is None:
             self._assign_role(o)
         if ship["planet"] and ship["planet"] not in self.visited:
@@ -697,8 +699,20 @@ class Bot:
         hold, fuel = ship["hold"], ship["fuel"]
         rover = ship["rover"] and not self.no_rover
         can_build = o["ships_total"] < FLEET_LIMIT and hold >= BUILD_COST_KG
+        # Bug fix (2026-12-03): a downgraded pioneer may go back to its star
+        # target when the tank geometry allows the flight again (a bigger
+        # tank, a lighter hold). Before this, the first-generation downgrade
+        # was permanent and the fleet never expanded past the home system.
+        if (self.role == "local" and self.target_star
+                and ship["star"] != self.target_star
+                and self._star_flight_possible(o)):
+            self.role = "pioneer"
         pioneer = self.role == "pioneer"
-        if pioneer and (not self._star_flight_possible(o) or self._launch_planet(o) is None):
+        # Демотируем ТОЛЬКО когда перелёт физически не влезает в бак. Раньше
+        # здесь также проверялся _launch_planet(o) is None — то есть «сейчас не
+        # по карману», и пионера понижали за простое отсутствие топлива: он
+        # никогда не копил на старт, и флот навсегда оставался в своей системе.
+        if pioneer and not self._star_flight_possible(o):
             self.role, pioneer = "local", False       # до другой звезды так не долететь
         # 1) стройка: копия — самый быстрый рост флота. Первопроходец перед стартом не
         #    строит (копит топливо), кроме случая, когда руда в трюме мешает старту.
@@ -878,8 +892,21 @@ class Bot:
         fleet_full = o["ships_total"] >= FLEET_LIMIT
         if pioneer:
             ore_want = 0.0                        # первопроходцу руда — балласт
-            h_launch = max(0.0, hold_cap - BUILD_COST_KG) if filled else hold
-            f_target = self._star_cost(h_launch) * self.margin + EPS_KG
+            # Точная цена старта — из меню среды: симулятор считает её по
+            # Циолковского для ФАКТИЧЕСКИХ сухой массы и трюма (баг-фикс
+            # 2026-12-03: своя оценка занижала стоимость — при полном флоте
+            # груз не сбросить стройкой, и баку не хватало считаных кг,
+            # пионер замирал с полным баком и нулевой целью на складе).
+            prices = []
+            for p in self.by_star.get(self.target_star, []):
+                t = self.targets.get(p["id"])
+                if t is not None and t["inter"]:
+                    prices.append(t["fuel"])
+            if prices:
+                f_target = min(prices) * self.margin + EPS_KG
+            else:
+                h_launch = max(0.0, hold_cap - BUILD_COST_KG) if filled else hold
+                f_target = self._star_cost(h_launch) * self.margin + EPS_KG
         else:
             ore_want = 0.0 if fleet_full else max(0.0, BUILD_COST_KG - hold)
             will_build = (not fleet_full) and (ore_want > 0.0 or hold >= BUILD_COST_KG)

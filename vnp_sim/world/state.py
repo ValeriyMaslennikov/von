@@ -83,6 +83,13 @@ SALVAGE_TICKS = 25
 SALVAGE_COST_KWH = 0.06
 SALVAGE_OP_CAP_KG = 60.0
 
+# ISRU power gate (bug fix, 2026-12-03): the propellant plant may spend this
+# tick's solar income and may draw the battery down to the SAME survival
+# reserve the rover brain uses for going home (25% of the pack). Drawing past
+# the reserve killed rovers outright (energy_starvation) the first night they
+# synthesized fuel -- the fleet lost its miners and froze.
+REFUEL_RESERVE_KWH = 0.25 * BATTERY_KWH
+
 
 class WorldState:
     """Mutable world truth + action executor. Mutated only inside sim/world/."""
@@ -531,8 +538,12 @@ class WorldState:
         if want_kg <= 0.0:
             self._complete_refuel(unit, events)
             return
-        # Power gate: convert only what the battery can pay for now.
-        affordable_kg = unit.energy_kwh / DRONE_REFUEL_KWH_PER_KG
+        # Power gate: the plant may draw the battery down to the survival
+        # reserve -- never past it. Past the reserve the rover dies of
+        # energy_starvation the same night and the fleet loses its miner.
+        affordable_kg = (
+            max(0.0, unit.energy_kwh - REFUEL_RESERVE_KWH) / DRONE_REFUEL_KWH_PER_KG
+        )
         converted = min(want_kg, max(0.0, affordable_kg))
         if converted <= 1e-9:
             unit.action_ticks_left += 1  # stall: waiting for daylight
@@ -778,8 +789,16 @@ class WorldState:
         books either). Deposit beliefs are planet-local, so the brain is asked
         to forget them (spec 6.2 beliefs bug guard).
         """
-        if unit.id in self.units:
-            raise ValueError(f"duplicate unit id on arrival: {unit.id}")
+        existing = self.units.get(unit.id)
+        if existing is not None:
+            if existing.alive:
+                raise ValueError(f"duplicate unit id on arrival: {unit.id}")
+            # A DEAD corpse with the same id: this is the replacement rover
+            # the ship fabricated after the loss, arriving to the planet where
+            # the old rover died. The corpse's body mass is already inside the
+            # wreck; the dict entry is stale bookkeeping -- replace it.
+            # (Bug fix 2026-12-03: the stale corpse used to crash the arrival.)
+            del self.units[unit.id]
         if not unit.alive:
             raise ValueError(f"cannot import a dead unit: {unit.id}")
         unit.fuel_kg = max(0.0, float(fuel_kg))

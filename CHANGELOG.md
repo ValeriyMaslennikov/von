@@ -3,6 +3,54 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — interstellar probe check (2026-12-03): the fleet now actually leaves Sol
+
+Headless verification demanded by the owner («могут ли зонды перелетать в
+другие системы?»): `scripts/interstellar_probe_check.py` — phase A proves the
+physics (a fuelling probe flies Sol -> Alpha Centauri, boost-cruise-brake,
+~43,700 years, arrival confirmed), phase B lets the bot fleet decide on its
+own. Result after the fixes below: probe-02-c1 departed Sol at year 1,331 and
+ARRIVED at Barnard's p3 at year 60,556 (stars visited: sol, barnard).
+
+### Fixed — the rover economy was a deadlock chain (each link blocked interstellar expansion)
+
+- **ISRU plant drained the battery to death**: `_tick_refuel` computed the
+  affordable conversion from the WHOLE battery, so a fresh rover synthesizing
+  fuel at night converted its own last joule and died `energy_starvation`
+  with zero output. The plant now draws the battery only down to the same
+  25% survival reserve the rover brain uses for going home
+  (`REFUEL_RESERVE_KWH`); it stalls at the reserve and resumes at dawn.
+- **A dead rover grounded its ship forever**: a corpse on the ship's own
+  planet made every `deploy` refuse `no_rover_aboard`, and a corpse found
+  away flipped `rover_available=False` permanently. Now a dead rover is
+  LOST wherever it lies (wreck keeps the mass, I-2 unchanged) and the bus —
+  a self-replicating factory — fabricates a replacement on the next landing
+  (same ledger path as the first deploy). A rover IN FLIGHT is never reported
+  lost and never duplicated.
+- **Stale corpse crashed the replacement's arrival**: `import_unit` raised on
+  any same-id entry; a fabricated rover flying to the planet where its
+  predecessor died hit the stale corpse. Arrival now replaces a DEAD same-id
+  entry (the corpse's mass is already in the wreck); a LIVING duplicate still
+  raises.
+- **Pioneers demoted for being poor**: `my_bot` downgraded a pioneer to
+  `local` whenever the launch planet was not affordable YET
+  (`_launch_planet is None`), so nobody ever accumulated the flight fuel; the
+  downgrade was also permanent. Demotion now happens only when the flight
+  physically cannot fit the tank (`_star_flight_possible`), a downgraded
+  pioneer re-promotes when the geometry allows again, and the fuel target is
+  priced from the environment hop menu (the bot's own estimate ignored the
+  real evolved dry mass — it fell 14 kg short and froze with a full tank).
+- The `no_rover` latch clears once the pilot sees its live rover again.
+
+### Known follow-ups (not blockers)
+
+- Rover power parts still fail after weeks of cold-night work (spec thermal
+  wear); the ship-replacement cycle keeps mining alive, but a repair/parts
+  economy would stop the churn.
+- The rover brain re-learns unreachable deposit cells when it re-enters
+  sensor range (`unreachable` refusal flood: ~400k events per long run);
+  blacklisting should survive the belief-forgetting rule.
+
 ## [Unreleased] — PHYS stage 3: engine resource + burn overheating (pending owner gate)
 
 Portion 2 of the physics instruction (`улучшение физики.md`), after DRONE-F +

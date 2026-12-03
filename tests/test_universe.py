@@ -318,6 +318,10 @@ def test_fuel_never_created_from_nothing() -> None:
 
 
 def test_rover_death_is_permanent() -> None:
+    """I-2: the dead rover unit is never resurrected -- but the probe is a
+    self-replicating factory: on the next landing it fabricates a REPLACEMENT
+    rover instead of staying grounded forever (bug fix 2026-12-03: a rover
+    accident used to strand a healthy starship permanently)."""
     sim = _sim(bots=1)
     ship = next(iter(sim.ships.values()))
     sim.deploy(ship.id)
@@ -325,10 +329,13 @@ def test_rover_death_is_permanent() -> None:
     rover = surface.units[rover_unit_id(ship.id)]
     rover.energy_kwh = 0.0
     sim.step()
-    assert not rover.alive
+    assert not rover.alive  # the unit itself is dead for good (I-2)
     assert sim.recall(ship.id)
-    assert ship.rover_available is False
-    assert not sim.deploy(ship.id)
+    assert any(e["event"] == "ROVER_LOST" for e in sim.drain_events())
+    assert sim.deploy(ship.id)  # the loss no longer grounds the ship
+    replacement = surface.units[rover_unit_id(ship.id)]
+    assert replacement.alive and replacement is not rover
+    assert any(e["event"] == "ROVER_DEPLOYED" for e in sim.drain_events())
 
 
 # ---------------- bot API ----------------

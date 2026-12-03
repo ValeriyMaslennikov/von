@@ -53,13 +53,23 @@ def _seed_depot(sim: SimState, planet_id: str, kg: float = 3000.0) -> None:
     surface.stored_kg["silicates"] = kg
 
 
-def _refuel_full(sim: SimState, planet_id: str, unit_id: str, ticks: int = 3000) -> float:
+def _refuel_full(sim: SimState, planet_id: str, unit_id: str, ticks: int = 20000) -> float:
+    """Same contract as test_drone_flights._refuel_full: tolerate ISRU night
+    stalls (the plant throttles to the survival reserve) and stop after a full
+    day-night cycle without progress."""
     seen = -1.0
+    stall = 0
     for _ in range(ticks):
         sim.step(1, extra_active_planet=planet_id)
         fuel = sim.get_surface(planet_id).units[unit_id].fuel_kg
+        if fuel >= sim.get_surface(planet_id).units[unit_id].fuel_cap_kg - 1e-6:
+            return fuel
         if abs(fuel - seen) < 1e-9:
-            break
+            stall += 1
+            if stall > 1440:
+                break
+        else:
+            stall = 0
         seen = fuel
     return sim.get_surface(planet_id).units[unit_id].fuel_kg
 
