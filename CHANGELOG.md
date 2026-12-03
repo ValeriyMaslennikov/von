@@ -3,6 +3,34 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — galaxy conquest check: capture of the 10-star neighborhood is impossible under current rules (2026-12-03)
+
+Owner directive: run the fleet until it captures the whole multi-star system
+— or prove it impossible and say why. Script: `scripts/galaxy_conquest_check.py`,
+report: [reports/GALAXY_CONQUEST.md](reports/GALAXY_CONQUEST.md).
+
+**Result: 2/10 stars in ~117 kyr (sol + Barnard, arrived year 59,909). NOT
+CAPTURED.** Root causes (all empirical, seed 42):
+
+- star-assignment gaps: only depth-1 children become pioneers; the
+  `s_birth − r_est − 1` heuristic duplicates stars (Sirius ×2) and skips
+  3–4 of 9 (Lalande, Ross 128, Procyon — nobody's target, deterministically);
+- fleet limit 12 with immortal ships = no builds after year ~30, no second
+  wave (grandchildren are always `local`), so the skipped stars can never be
+  reached — and the Barnard colonizer cannot reproduce (global limit is full
+  of Sol ships);
+- the Sol fuel commons: pioneers need dry×3.48×margin ≈ 2200–3800 kg; 11
+  ships share 4 planetary depots and every recall drains them; after 117 kyr
+  the pioneers hold 159–1530 kg (19,034 `not_enough_fuel` refusals); only the
+  leanest design (575.7 kg dry) ever launched; cargo lock (fleet full, no
+  jettison action) permanently heavies the pioneers;
+- the calendar: nuclear-pulse cruise 30 km/s = 10,000 yr/ly (43.7–119 kyr per
+  flight); fusion never unlocked (`tech_level=2`).
+
+Not causes: flight physics (the Sol→Barnard flight is exact Tsiolkovsky),
+rover economy (zero cold deaths, repairs flowing), the unreachable flood
+(1,672 one-shot learning refusals per 117 kyr vs ~400k before the fix).
+
 ## [Unreleased] — rover economy follow-ups + PHYS stage 5/6 portion (2026-12-03)
 
 Owner directive: fix the two known follow-ups (rovers dying of cold power
