@@ -1049,7 +1049,19 @@ class Bot:
             if not (isinstance(pid, str) and pid in self.planet_ids and pid != ship["planet"]):
                 return None
             dest = self.by_id[pid]
-            cost = self._cost_of(dest["id"], ship["hold"], dest["star"] != ship["star"])
+            # Фикс 2026-12-03, итерация 2 (галактика не захватывалась: Barnard
+            # без зонда 200 тыс. лет): вердикт меню t["ok"] — это ЦИТАТА СРЕДЫ
+            # (топливо ≥ ступенчатый билет + посадочный резерв). Требовать
+            # сверху ещё и price×margin+EPS — значит ветировать перелёт на
+            # границе: зонд с 700.4 кг против билета 699.7 кг предлагал вылет
+            # каждый опрос и сам же его отклонял (не хватало 0.3 кг до
+            # собственного порога), а ветка добычи не выполнялась — ветка
+            # вылета возвращалась первой. Симулятор всё равно перепроверит
+            # топливо: отказ вернётся not_enough_fuel и вырастит margin.
+            t = self.targets.get(pid)
+            if t is not None and t["ok"]:
+                return {"type": "travel_to_planet", "planet_id": pid}
+            cost = self._cost_of(pid, ship["hold"], dest["star"] != ship["star"])
             if ship["fuel"] + 1e-9 < cost * self.margin + EPS_KG:
                 return None                         # топлива заведомо нет — не долбим невыполнимое
             return {"type": "travel_to_planet", "planet_id": pid}

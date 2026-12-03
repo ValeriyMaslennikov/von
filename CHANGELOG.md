@@ -38,6 +38,22 @@ Owner directive: «лимит флота нужно увеличить, проб
   `staged_ship_pays_less_for_the_same_interstellar_hop`,
   `jettison_vents_hold_honestly`, `star_assignment_covers_every_catalog_star`.
 
+### Result — GALAXY CAPTURED at year 60,274 (all 10 catalog stars)
+
+Long headless run (seed 42, 3 roots, chunked runner
+`scripts/galaxy_conquest_chunk.py` with pickled state): the colonization wave
+departs Sol within ~1 kyr on 594-kg staged tickets, fusion unlocks
+(tech_level 3) and settles the far stars, the last probe reaches Barnard at
+y60,274 — 139 kyr before the 200 kyr ceiling. Full report:
+[reports/GALAXY_CONQUEST.md](reports/GALAXY_CONQUEST.md).
+
+- Zero `not_enough_fuel` refusals across the whole run (was 19,034) after
+  the follow-up bot fix: the bot's action validator demanded
+  `price × margin + EPS` on TOP of the environment's menu verdict, so a
+  probe holding 700.4 kg against a 699.7 kg ticket proposed the flight every
+  poll and vetoed it itself forever. The menu verdict is now trusted (the
+  sim still re-validates; a refusal would come back as honest feedback).
+
 ## [Unreleased] — galaxy conquest check: capture of the 10-star neighborhood is impossible under current rules (2026-12-03)
 
 Owner directive: run the fleet until it captures the whole multi-star system
