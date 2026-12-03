@@ -147,11 +147,19 @@ def fuel_for_dv(final_mass_kg: float, dv_ms: float, ue_ms: float) -> float:
 
 
 def staged_delta_v_kms(dry_kg: float, fuel_kg: float, stages: int, ue_kms: float) -> float:
-    """Total Δv budget of a staged ship (km/s).
+    """Total Δv budget of a staged ship (km/s) -- SEQUENTIAL model.
 
-    Each module carries an equal share of propellant; every module but the last
-    also sheds its own structural mass when emptied. One stage reproduces the
-    textbook equation, so v3 numbers are untouched.
+    PHYS stage 4 (owner directive "не создавай фиктивную физику"): a stage
+    first burns its propellant share (Tsiolkovsky on the CURRENT stack), and
+    only then sheds its own structural mass. Jettison leaves at the ship's
+    own velocity: it carries no momentum, so it must NOT enter the rocket
+    equation -- it only lightens the stack for the NEXT burn. (The pre-stage-4
+    draft folded `jettison` into the burn's mass ratio, which credited the
+    craft with Δv from dropping inert mass -- a fictitious impulse.)
+
+    Every module but the last sheds dry/n when emptied; the last module is
+    the bus and keeps its structure. n = 1 collapses to the textbook equation
+    ue*ln((dry+fuel)/dry), exactly what the v3 tests assert.
     """
     import math
 
@@ -163,17 +171,69 @@ def staged_delta_v_kms(dry_kg: float, fuel_kg: float, stages: int, ue_kms: float
     mass = dry_kg + fuel_kg
     dv = 0.0
     for j in range(n):
+        if mass <= 0.0:
+            break
         burn = min(per_fuel, mass)
         if burn <= 0.0:
             break
-        # The last module is the bus: its structure stays with the payload.
-        jettison = 0.0 if j == n - 1 else min(per_struct, mass - burn)
-        dry_left = mass - burn - jettison
-        if dry_left <= 0.0:
-            break
-        dv += ue_kms * math.log(mass / dry_left)
-        mass = dry_left
+        # The burn: propellant leaves at -ue; Tsiolkovsky on the stack.
+        dv += ue_kms * math.log(mass / (mass - burn))
+        mass -= burn
+        # The shed: the emptied module drops its structure AT SHIP VELOCITY.
+        # Mass for the next stage, no momentum of its own.
+        if j < n - 1:
+            mass -= min(per_struct, mass)
     return dv
+
+
+def staged_fuel_for_dv(
+    final_mass_kg: float, dv_ms: float, ue_ms: float, stages: int
+) -> float:
+    """Propellant needed to BUY dv_ms with a staged stack (inverse model).
+
+    The forward model is `staged_delta_v_kms(final_mass, F, stages, ue)`: it is
+    monotone increasing in F, so the ticket price is found by bisection. With
+    one stage this reduces EXACTLY to `fuel_for_dv(final_mass, dv, ue)` (same
+    algebra: ue*ln((m+F)/m) = dv  <=>  F = m*(e^(dv/ue)-1)), so every
+    pre-existing single-stage number is untouched.
+
+    Why this belongs in the flight model (PHYS stage 4, spec §7 "При отделении
+    ступени её масса ... исключается из расчёта"): the sim used to CHARGE for
+    hops by the non-staged equation even for a 5-module stack, so a designed
+    multi-stage probe paid for its staging without ever getting the benefit --
+    staging was cosmetic. Charging by the staged inverse makes the designed
+    structure real: a 5-stage ticket costs ~2.5x less propellant than the
+    same-dv single stage (the shed modules stop being carried as dead mass).
+
+    Landing/ascent burns stay on the non-staged equation: the modules are
+    already gone by then, and the ledger keeps the full dry mass, which makes
+    those burns conservative (they overpay, never underpay).
+    """
+    import math
+
+    n = max(1, int(stages))
+    if dv_ms <= 0.0 or final_mass_kg <= 0.0:
+        return 0.0
+    if n == 1:
+        return fuel_for_dv(final_mass_kg, dv_ms, ue_ms)
+    ue_kms = ue_ms / 1_000.0
+    dv_kms = dv_ms / 1_000.0
+    hi = max(1.0, final_mass_kg)
+    # Expand the bracket until it covers the request (monotone forward model).
+    for _ in range(200):
+        if staged_delta_v_kms(final_mass_kg, hi, n, ue_kms) >= dv_kms:
+            break
+        hi *= 2.0
+    else:
+        return float("inf")  # no finite stack reaches dv with this drive
+    lo = 0.0
+    for _ in range(80):  # 80 halvings: exact to float precision
+        mid = 0.5 * (lo + hi)
+        if staged_delta_v_kms(final_mass_kg, mid, n, ue_kms) < dv_kms:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
 
 
 def hop_duration_s(dist_m: float, v_ms: float, accel_ms2: float) -> float:
@@ -207,5 +267,6 @@ __all__ = [
     "hop_duration_s",
     "hop_dv_ms",
     "staged_delta_v_kms",
+    "staged_fuel_for_dv",
     "ue_degradation_factor",
 ]

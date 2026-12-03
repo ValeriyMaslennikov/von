@@ -39,8 +39,8 @@ ALL_STARS = (
     "sol", "alpha-cen", "barnard", "wolf-359", "lalande",
     "sirius", "eps-eri", "ross-128", "procyon", "tau-ceti",
 )
-YEAR_CAP = 125_000.0
-WALL_CAP_S = 8.6 * 60.0
+YEAR_CAP = 200_000.0
+WALL_CAP_S = 45.0 * 60.0
 STRIDE = 48_000_000  # ~91 sim-years per stride
 
 
@@ -143,8 +143,8 @@ def main() -> int:
         )
     print("\nFleet (diagnostic roles from the pilots):")
     for s in sim.ships.values():
-        role = getattr(s.bot, "role", "?")
-        tgt = getattr(s.bot, "target_star", None)
+        role = getattr(s.bot, "role", "?") or "?"
+        tgt = getattr(s.bot, "target_star", None) or "-"
         g = s.genome
         print(
             f"  {s.id:18s} gen={s.gen} {s.state:8s} star={s.star_id:9s} "

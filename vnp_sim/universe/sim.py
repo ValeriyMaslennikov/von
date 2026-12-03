@@ -70,6 +70,7 @@ from vnp_sim.universe.propulsion import (
     burn_time_s,
     engine,
     staged_delta_v_kms,
+    staged_fuel_for_dv,
     ue_degradation_factor,
 )
 from vnp_sim.universe.propulsion import ENGINES as ENGINE_ROSTER
@@ -148,7 +149,11 @@ FUEL_CAP_KG = 2000.0
 SHIP_BUILD_COST_KG = 240.0  # ore from the hold
 CHILD_FUEL_SHARE = 0.4  # parent endows a child with 40% of its propellant
 START_FUEL_KG = 1500.0  # first generation launches fully fueled
-MAX_SHIPS = 12
+# Owner directive 2026-12-03: 12 slots dead-locked reproduction (3 roots + 9
+# children -> builds stop, grandchildren never exist, half the catalog stars
+# never get a probe). 24 slots give the colonization wave redundant coverage
+# of the 10-star neighborhood (see reports/GALAXY_CONQUEST.md).
+MAX_SHIPS = 24
 INTRA_CRUISE_MS = 8_000.0  # hops within a star system: months
 INTER_CRUISE_MS = 30_000.0  # star-to-star: tens of thousands of years
 # PHYS-V2: per-drive interstellar cruise caps (you must be able to brake with
@@ -755,7 +760,12 @@ class SimState:
             wait_ticks = self._window_wait_ticks(dep, target)
             if wait_ticks is None:
                 return self._fail(ship, "no_transfer_window")
-            fuel_req = fuel_for_dv(final_mass, dv_ms, ship.ue_ms)
+            # PHYS stage 4: the stack pays by the STAGED inverse -- a designed
+            # multi-module probe sheds spent modules instead of hauling them
+            # as dead mass. stages == 1 reduces to the textbook equation.
+            fuel_req = staged_fuel_for_dv(
+                final_mass, dv_ms, ship.ue_ms, ship.stages
+            )
             if ship.fuel_kg + 1e-9 < fuel_req + landing_fuel:
                 return self._fail(ship, "not_enough_fuel")
             total_s = wait_ticks * TICK_SECONDS + t_h_s
@@ -789,7 +799,10 @@ class SimState:
         dist_m = math.dist(from_pos, to_pos) * AU_M
         v = hop_cruise_ms(dep.star_id, target.star_id, ship.engine_name)
         dv = 2.0 * v
-        fuel_req = fuel_for_dv(final_mass, dv, ship.ue_ms)
+        # PHYS stage 4: interstellar ticket priced by the staged inverse too
+        # (see the intra-system branch); the landing reserve below stays on
+        # the non-staged equation, which is conservative for the bus.
+        fuel_req = staged_fuel_for_dv(final_mass, dv, ship.ue_ms, ship.stages)
         if ship.fuel_kg + 1e-9 < fuel_req + landing_fuel:
             return self._fail(ship, "not_enough_fuel")
         accel = engine.thrust_n / (final_mass + fuel_req)
@@ -1320,6 +1333,38 @@ class SimState:
         """Move up to want_kg out of the depot (proportional across kinds)."""
         return surface.draw_depot(want_kg)
 
+    def jettison(self, ship_id: str, kg: float | None = None) -> bool:
+        """Drop hold cargo overboard (owner bug 2026-12-03: the cargo lock).
+
+        A pioneer with a hold full of ore and a full fleet used to deadlock
+        forever: no build slot to unload the ore into, no action to drop the
+        ballast, and an interstellar ticket priced for dry + cargo that never
+        fit the tank. Now the pilot may vent cargo.
+
+        Honest ledger: the mass LEAVES the books -- vented ore disperses into
+        space (or mixes into the regolith on the surface) and is not delivered
+        to any depot. It is not 'free mass destruction' for gain: the ship pays
+        the mining work and the propellant it burned to lift that ore, and the
+        cargo is simply gone. Only a real mass-dump, never an ore->fuel trick.
+        """
+        ship = self.ships[ship_id]
+        if ship.state not in ("ORBITING", "LANDED"):
+            return self._fail(ship, "not_in_orbit")
+        try:
+            want = ship.hold_kg if kg is None else min(
+                max(0.0, float(kg)), ship.hold_kg
+            )
+        except (TypeError, ValueError):
+            return self._fail(ship, "invalid_target")
+        if want <= 1e-9:
+            return self._fail(ship, "nothing_to_jettison")
+        ship.hold_kg -= want
+        self._emit(
+            "CARGO_JETTISONED", ship_id=ship_id, kg=round(want, 3),
+            state=ship.state,
+        )
+        return True
+
     def build_child(self, ship_id: str, design: dict[str, Any] | None = None) -> bool:
         """ORBITING + hold >= cost -> a child probe with a MUTATED genome.
 
@@ -1427,7 +1472,13 @@ class SimState:
                     dv_ms, t_h_s = hohmann(here.a_au, tgt.a_au, mu)
                     wait = self._window_wait_ticks(here, tgt) or 0
                     total_s = wait * TICK_SECONDS + t_h_s
-                fuel_req = fuel_for_dv(dry, dv_ms, ship.ue_ms)
+                # PHYS stage 4: menu prices match what travel_to_planet
+                # charges (staged inverse for the hop, textbook equation for
+                # the landing reserve) -- a menu the wallet cannot disagree
+                # with.
+                fuel_req = staged_fuel_for_dv(
+                    dry, dv_ms, ship.ue_ms, ship.stages
+                )
                 # Reserve the deorbit burn at the target: a hop must leave the
                 # ship able to land, not merely to arrive in orbit.
                 land_req = fuel_for_dv(
@@ -1604,6 +1655,10 @@ class SimState:
                 # level (firewall I-1: bots propose, the world decides).
                 design = action.get("design")
                 self.build_child(ship.id, design=design if isinstance(design, dict) else None)
+            elif atype == "jettison":
+                # Owner bug 2026-12-03: vent cargo that strands the probe.
+                # The sim clamps the amount and keeps the ledger honest.
+                self.jettison(ship.id, action.get("kg"))
             else:
                 self._emit("BOT_ERROR", ship_id=ship.id, error=f"unknown action type: {atype}")
 

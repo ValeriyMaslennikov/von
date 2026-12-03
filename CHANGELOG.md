@@ -3,6 +3,41 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — fleet limit 24, honest staged fuel spend, jettison (2026-12-03, portion 4)
+
+Owner directive: «лимит флота нужно увеличить, пробуй еще раз, фикси баги,
+продолжай улучшать физику». Roadmap: docs/PHYSICS_ROADMAP.md §3c.
+
+### Fixed — the three root causes of the failed galaxy conquest
+
+- **Fleet limit 12 → 24** (`MAX_SHIPS`/`FLEET_LIMIT`): 12 slots dead-locked
+  reproduction (immortal ships fill them by year ~30; builds stop; no second
+  wave).
+- **Star assignment rewritten** (`my_bot._assign_role`): every child of any
+  depth is a pioneer with target `birth_idx % N`; for depth-1 children the
+  index is `(root_idx + k − 1)` — independent of build order and of the
+  root-count estimate that used to drift (3 catalog stars had no probe at
+  all). Grandchildren born at a colonized star are the SECOND WAVE aimed at
+  other stars; duplicates are redundancy.
+- **Cargo lock fixed with a `jettison` action** (sim + bot): a pioneer with a
+  full hold and a full fleet used to deadlock forever. The vented mass leaves
+  the books honestly (no depot teleport; the mining/lifting cost stays paid).
+  New refusal `nothing_to_jettison`.
+
+### Fixed — fictitious physics in the staged Δv model (PHYS stage 4)
+
+- `staged_delta_v_kms` credited Δv for DROPPED INERT MASS (it folded the
+  shedded structure into the burn's mass ratio). Jettison leaves at ship
+  velocity: no momentum. New sequential model: burn first (Tsiolkovsky on the
+  current stack), shed after; n=1 reduces to the textbook equation exactly.
+- Hops and the bot's target menu now CHARGE by the staged inverse
+  (`staged_fuel_for_dv`): a 5-stage 533 kg probe pays ~594 kg for the
+  60 km/s interstellar ticket instead of 1856 kg — staging is load-bearing,
+  not cosmetic. Landing/ascent burns stay on the textbook (conservative).
+- Tests: `staged_fuel_inverse_matches_textbook_for_one_stage`,
+  `staged_ship_pays_less_for_the_same_interstellar_hop`,
+  `jettison_vents_hold_honestly`, `star_assignment_covers_every_catalog_star`.
+
 ## [Unreleased] — galaxy conquest check: capture of the 10-star neighborhood is impossible under current rules (2026-12-03)
 
 Owner directive: run the fleet until it captures the whole multi-star system
