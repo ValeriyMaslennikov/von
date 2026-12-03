@@ -30,7 +30,7 @@ WARP_FAST_THRESHOLD freeze surfaces (class-C warp artifact, documented).
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from vnp_sim.core.rng import RngRegistry, generator, stream_seed
@@ -42,6 +42,22 @@ from vnp_sim.universe.catalog import (
     best_planet,
     build_universe,
     distance_ly,
+)
+from vnp_sim.universe.genome import (
+    TRAIT_KEYS,
+    Genome,
+    best_genome,
+    fitness,
+    tech_level,
+)
+from vnp_sim.universe.propulsion import (
+    CRUISE_CAP_MS,
+    Engine,
+)
+from vnp_sim.universe.propulsion import ENGINES as ENGINE_ROSTER
+from vnp_sim.universe.propulsion import (
+    engine,
+    staged_delta_v_kms,
 )
 
 # --- Physical constants (SI) ---
@@ -102,20 +118,13 @@ def mean_motion_rad_s(a_au: float, mu: float) -> float:
     return math.sqrt(mu / (a_au * AU_M) ** 3)
 
 
-@dataclass(frozen=True)
-class EngineSpec:
-    """A propulsion unit. Мещерский: m dv/dt = F - losses; mdot = F/ue."""
+# PHYS-V2: EngineSpec is now a real alias of propulsion.Engine, so the roster
+# (chemical, NTP, pulse, fusion) lives in exactly one place and every consumer
+# gets the same cruise_ms()/thrust_kn behaviour. The old import surface
+# (`from vnp_sim.universe.sim import ENGINES, EngineSpec`) is preserved.
+EngineSpec = Engine
 
-    name: str
-    exhaust_velocity_ms: float  # ue (rocket equation exponent scale)
-    thrust_n: float  # F
-
-
-ENGINES: dict[str, EngineSpec] = {
-    # Nuclear pulse (Orion-family): ue ~ 40 km/s is the documented range for
-    # small fission-pulse units; thrust sized for a ~500 kg probe (3 g).
-    "nuclear-pulse": EngineSpec("nuclear-pulse", 40_000.0, 15_000.0),
-}
+ENGINES: dict[str, EngineSpec] = dict(ENGINE_ROSTER)
 
 # --- Ship + travel economy ---
 SHIP_ID = "vnp-01"
@@ -128,9 +137,23 @@ START_FUEL_KG = 1500.0  # first generation launches fully fueled
 MAX_SHIPS = 12
 INTRA_CRUISE_MS = 8_000.0  # hops within a star system: months
 INTER_CRUISE_MS = 30_000.0  # star-to-star: tens of thousands of years
+# PHYS-V2: per-drive interstellar cruise caps (you must be able to brake with
+# the propellant you kept, so cruise scales with ue).
+ENGINE_CRUISE_MS = dict(CRUISE_CAP_MS)
 
 DECIDE_EVERY_TICKS = 60  # bot poll cadence (1 sim hour)
-WARP_FAST_THRESHOLD = 600  # strides above this freeze surfaces (documented)
+WARP_FAST_THRESHOLD = 600  # strides above this take the bounded-work path
+# Owner directive 2026-12-01: warp must NOT stop the simulation. These cap how
+# much work a single huge stride is allowed to do, so millions of years per
+# second stay cheap while bots keep deciding and rovers keep digging.
+WARP_MAX_DECIDE_ROUNDS = 8
+WARP_MAX_SURFACE_STEPS = 16
+# A rover is a tick-wise state machine (energy gates every action, path
+# following is stepwise), so warp cannot multiply its production by dt — it has
+# to sub-step. This is how many ticks of real rover work one surface step is
+# allowed to do: enough for a full mine -> return -> unload cycle, so the depot
+# actually grows at high warp instead of crawling at 1 tick per 25 000.
+WARP_MAX_SURFACE_TICKS = 6_000
 
 ROVER_BODY_MASS_KG = 300.0  # must equal units.unit.BODY_MASS_KG
 
@@ -154,9 +177,15 @@ def fuel_for_dv(final_mass_kg: float, dv_ms: float, ue_ms: float) -> float:
     return final_mass_kg * (math.expm1(dv_ms / ue_ms))
 
 
-def hop_cruise_ms(dep_star_id: str, tgt_star_id: str) -> float:
-    """Cruise speed: slower inside a system, faster between stars."""
-    return INTER_CRUISE_MS if dep_star_id != tgt_star_id else INTRA_CRUISE_MS
+def hop_cruise_ms(dep_star_id: str, tgt_star_id: str, engine_name: str = "nuclear-pulse") -> float:
+    """Cruise speed: slower inside a system, capped by the drive between stars.
+
+    PHYS-V2: the interstellar cap is per engine family (fusion cruises far
+    faster than a pulse drive), which is what finally lets a probe leave Sol.
+    """
+    if dep_star_id == tgt_star_id:
+        return INTRA_CRUISE_MS
+    return ENGINE_CRUISE_MS.get(engine_name, INTER_CRUISE_MS)
 
 
 def hop_duration_s(dist_m: float, v_ms: float, accel_ms2: float) -> float:
@@ -191,12 +220,12 @@ class TravelPlan:
     fuel_kg: float
 
 
-def plan_travel(from_star: Star, to_star: Star) -> TravelPlan:
+def plan_travel(from_star: Star, to_star: Star, engine_name: str = "nuclear-pulse") -> TravelPlan:
     """Interstellar transfer numbers under the real rocket equation."""
-    engine = ENGINES["nuclear-pulse"]
+    eng = ENGINES[engine_name]
     dist_m = distance_ly(from_star.position_ly, to_star.position_ly) * LIGHT_YEAR_M
-    v = hop_cruise_ms(from_star.id, to_star.id)
-    total_s = hop_duration_s(dist_m, v, engine.thrust_n / SHIP_DRY_KG)
+    v = eng.cruise_ms(True)
+    total_s = hop_duration_s(dist_m, v, eng.thrust_n / SHIP_DRY_KG)
     years = total_s / YEAR_S
     return TravelPlan(
         from_star_id=from_star.id,
@@ -205,7 +234,7 @@ def plan_travel(from_star: Star, to_star: Star) -> TravelPlan:
         duration_ticks=max(1, int(years * TICKS_PER_YEAR)),
         duration_years=years,
         v_max_kms=round(v / 1000.0, 1),
-        fuel_kg=fuel_for_dv(SHIP_DRY_KG, 2.0 * v, engine.exhaust_velocity_ms),
+        fuel_kg=fuel_for_dv(SHIP_DRY_KG, 2.0 * v, eng.exhaust_velocity_ms),
     )
 
 
@@ -215,6 +244,11 @@ class Ship:
 
     Propellant (fuel_kg) is spent per Tsiolkovsky on every hop and refilled
     from mined ore on recall (ISRU). Generation (gen) counts lineage depth.
+
+    EVO-V1: every probe carries a GENOME (engine, stages, mass split, traits).
+    A child inherits a mutated copy, so generation N+1 is a different vehicle
+    and a different pilot policy — that is the von Neumann evolution loop.
+    Tank and bay sizes are per-ship now (they come from the genome).
     """
 
     id: str
@@ -235,12 +269,39 @@ class Ship:
     children: int = 0
     last_result: str | None = None  # one-shot action feedback (spec 9.2)
     engine_name: str = "nuclear-pulse"
+    genome: Genome = None  # type: ignore[assignment]  # set by spawn_ship
+    dry_kg: float = SHIP_DRY_KG
+    fuel_cap_kg: float = FUEL_CAP_KG
+    hold_cap_kg: float = HOLD_CAP_KG
+    stages: int = 1
+    hops: int = 0
+    visited_stars: tuple[str, ...] = ()
     bot: Any = None
     bot_class: Any = None
 
+    def __post_init__(self) -> None:
+        if self.genome is None:
+            self.genome = Genome.seed_genome()
+        if not self.visited_stars:
+            self.visited_stars = (self.star_id,)
+
     @property
     def engine(self) -> EngineSpec:
-        return ENGINES[self.engine_name]
+        return ENGINES.get(self.engine_name, ENGINES["nuclear-pulse"])
+
+    @property
+    def ue_ms(self) -> float:
+        return self.engine.exhaust_velocity_ms
+
+    @property
+    def thrust_n(self) -> float:
+        return self.engine.thrust_n
+
+    def dv_budget_kms(self) -> float:
+        """Staged Δv the ship could spend with everything it carries now."""
+        return staged_delta_v_kms(
+            self.dry_kg + self.hold_kg, self.fuel_kg, self.stages, self.ue_ms / 1_000.0
+        )
 
     def to_view(self, tick: int, sim: SimState) -> dict[str, Any]:
         progress = None
@@ -264,21 +325,26 @@ class Ship:
             "wait_ticks": self.wait_ticks,
             "in_window_wait": in_window_wait,
             "hold_kg": round(self.hold_kg, 2),
-            "hold_cap_kg": HOLD_CAP_KG,
+            "hold_cap_kg": round(self.hold_cap_kg, 2),
             "fuel_kg": round(self.fuel_kg, 1),
-            "fuel_cap_kg": FUEL_CAP_KG,
+            "fuel_cap_kg": round(self.fuel_cap_kg, 1),
             "rover_available": self.rover_available,
             "is_bot": self.is_bot,
             "children": self.children,
             "gen": self.gen,
             "color": self.color,
             "engine": self.engine_name,
+            "stages": self.stages,
+            "dry_kg": round(self.dry_kg, 1),
             "exhaust_velocity_kms": round(self.engine.exhaust_velocity_ms / 1000.0, 1),
             "thrust_kn": round(self.engine.thrust_n / 1000.0, 1),
+            "dv_budget_kms": round(self.dv_budget_kms(), 1),
             "speed_kms": round(speed_kms, 2),
             "speed_reference": speed_ref,
             "phase": phase,
-            "mass_kg": round(SHIP_DRY_KG + self.hold_kg + self.fuel_kg, 1),
+            "mass_kg": round(self.dry_kg + self.hold_kg + self.fuel_kg, 1),
+            "traits": self.genome.traits,
+            "tech": tech_level(sim),
         }
 
     def _speed_kms(self, tick: int, sim: SimState) -> tuple[float, str, str]:
@@ -302,8 +368,8 @@ class Ship:
                     f"parking orbit of {dep.name}",
                     "window wait",
                 )
-            v = hop_cruise_ms(dep_star, tgt_star)
-            a = engine.thrust_n / max(1.0, SHIP_DRY_KG + self.hold_kg + self.fuel_kg)
+            v = hop_cruise_ms(dep_star, tgt_star, self.engine_name)
+            a = engine.thrust_n / max(1.0, self.dry_kg + self.hold_kg + self.fuel_kg)
             total_s = (self.arrival_tick - self.depart_tick) * TICK_SECONDS
             t_since = (tick - self.depart_tick) * TICK_SECONDS
             spd = speed_at(t_since, total_s, v, a)
@@ -426,6 +492,7 @@ class SimState:
         bot_class: Any = None,
         gen: int = 1,
         fuel_kg: float = START_FUEL_KG,
+        genome: Genome | None = None,
     ) -> Ship:
         if ship_id in self.ships:
             raise ValueError(f"duplicate ship id: {ship_id}")
@@ -438,19 +505,37 @@ class SimState:
             planet_id=planet_id,
             color=SHIP_COLORS[self._spawn_counter % len(SHIP_COLORS)],
             gen=gen,
-            fuel_kg=min(FUEL_CAP_KG, max(0.0, fuel_kg)),
         )
+        # EVO-V1: the genome defines the vehicle. Generation 1 uses the seed
+        # genome, which reproduces the v3 numbers exactly (500 kg dry, 2 t
+        # tanks, 300 kg bay, single stage, nuclear-pulse).
+        ship.genome = (genome or Genome.seed_genome()).clamp_to_tech(tech_level(self))
+        ship.engine_name = ship.genome.engine_name
+        ship.stages = ship.genome.stages
+        ship.dry_kg = ship.genome.dry_kg
+        ship.fuel_cap_kg = ship.genome.fuel_cap_kg
+        ship.hold_cap_kg = ship.genome.hold_cap_kg
+        ship.fuel_kg = min(ship.fuel_cap_kg, max(0.0, fuel_kg))
         self._spawn_counter += 1
         if bot_class is not None:
             ship.bot_class = bot_class
             gen_rng = generator(stream_seed(self.seed, f"bot:{ship_id}"))
             from vnp_sim.universe.bots import DeterministicRng
 
-            ship.bot = bot_class(
-                ship_id=ship_id,
-                intel=self._intel,
-                rng=DeterministicRng(gen_rng),
-            )
+            try:
+                ship.bot = bot_class(
+                    ship_id=ship_id,
+                    intel=self._intel,
+                    rng=DeterministicRng(gen_rng),
+                    genome=ship.genome,
+                )
+            except TypeError:
+                # Pre-EVO bot: still valid, it just cannot see its own genome.
+                ship.bot = bot_class(
+                    ship_id=ship_id,
+                    intel=self._intel,
+                    rng=DeterministicRng(gen_rng),
+                )
         self.ships[ship_id] = ship
         self._emit(
             "SHIP_SPAWNED", ship_id=ship_id, star_id=star_id, planet_id=planet_id, gen=gen
@@ -524,7 +609,13 @@ class SimState:
             return self._fail(ship, "already_there")
         dep = self._ship_planet(ship)
         engine = ship.engine
-        final_mass = SHIP_DRY_KG + ship.hold_kg
+        final_mass = ship.dry_kg + ship.hold_kg
+        # A trip must leave the ship able to DEORBIT at the destination, not
+        # just to reach it: a probe that arrives in orbit with no landing fuel
+        # is stranded (it can mine nothing and can neither build nor leave).
+        landing_fuel = fuel_for_dv(
+            final_mass, LOSS_LANDING * low_orbit_speed_ms(target), engine.exhaust_velocity_ms
+        )
 
         if dep.star_id == target.star_id:
             # --- Intra-system: classic Hohmann between circular orbits ---
@@ -534,7 +625,7 @@ class SimState:
             if wait_ticks is None:
                 return self._fail(ship, "no_transfer_window")
             fuel_req = fuel_for_dv(final_mass, dv_ms, engine.exhaust_velocity_ms)
-            if ship.fuel_kg + 1e-9 < fuel_req:
+            if ship.fuel_kg + 1e-9 < fuel_req + landing_fuel:
                 return self._fail(ship, "not_enough_fuel")
             total_s = wait_ticks * TICK_SECONDS + t_h_s
             duration_ticks = max(1, int(total_s / TICK_SECONDS))
@@ -563,10 +654,10 @@ class SimState:
         from_pos = self.planet_pos_au(dep)
         to_pos = self.planet_pos_au(target)
         dist_m = math.dist(from_pos, to_pos) * AU_M
-        v = hop_cruise_ms(dep.star_id, target.star_id)
+        v = hop_cruise_ms(dep.star_id, target.star_id, ship.engine_name)
         dv = 2.0 * v
         fuel_req = fuel_for_dv(final_mass, dv, engine.exhaust_velocity_ms)
-        if ship.fuel_kg + 1e-9 < fuel_req:
+        if ship.fuel_kg + 1e-9 < fuel_req + landing_fuel:
             return self._fail(ship, "not_enough_fuel")
         accel = engine.thrust_n / (final_mass + fuel_req)
         total_s = hop_duration_s(dist_m, v, accel)
@@ -623,7 +714,7 @@ class SimState:
         planet = self._ship_planet(ship)
         dv_ms = LOSS_LANDING * low_orbit_speed_ms(planet)
         fuel_req = fuel_for_dv(
-            SHIP_DRY_KG + ship.hold_kg, dv_ms, ship.engine.exhaust_velocity_ms
+            ship.dry_kg + ship.hold_kg, dv_ms, ship.engine.exhaust_velocity_ms
         )
         if ship.fuel_kg + 1e-9 < fuel_req:
             return self._fail(ship, "not_enough_fuel")
@@ -663,11 +754,11 @@ class SimState:
             ship.rover_available = False
             self._emit("ROVER_LOST", ship_id=ship_id, planet_id=ship.planet_id)
         # 1) Cargo: depot ore -> hold.
-        hold_load = self._take_from_depot(surface, HOLD_CAP_KG - ship.hold_kg)
+        hold_load = self._take_from_depot(surface, ship.hold_cap_kg - ship.hold_kg)
         ship.hold_kg += hold_load
         # 2) ISRU: depot ore -> propellant, pumped into the tanks BEFORE
         #    ignition (you fill up on the surface, then launch).
-        fuel_load = self._take_from_depot(surface, FUEL_CAP_KG - ship.fuel_kg)
+        fuel_load = self._take_from_depot(surface, ship.fuel_cap_kg - ship.fuel_kg)
         ship.fuel_kg += fuel_load
         if hold_load > 0 or fuel_load > 0:
             surface.export_mass(hold_load + fuel_load)
@@ -684,7 +775,7 @@ class SimState:
         planet = self._ship_planet(ship)
         dv_ms = LOSS_ASCENT * low_orbit_speed_ms(planet)
         fuel_req = fuel_for_dv(
-            SHIP_DRY_KG + ship.hold_kg, dv_ms, ship.engine.exhaust_velocity_ms
+            ship.dry_kg + ship.hold_kg, dv_ms, ship.engine.exhaust_velocity_ms
         )
         if ship.fuel_kg + 1e-9 < fuel_req:
             # Not enough propellant even after pumping: stay LANDED, keep
@@ -717,8 +808,14 @@ class SimState:
                 break
         return take
 
-    def build_child(self, ship_id: str) -> bool:
-        """ORBITING + hold >= cost -> a child ship (a copy) in the same orbit."""
+    def build_child(self, ship_id: str, design: dict[str, Any] | None = None) -> bool:
+        """ORBITING + hold >= cost -> a child probe with a MUTATED genome.
+
+        EVO-V1: the child is not a photocopy. Its blueprint (drive family,
+        stage count, mass split) and its behaviour traits are a bounded
+        mutation of the parent's, capped by the technology the fleet has
+        actually earned (tech_level). Propellant is transferred, never created.
+        """
         ship = self.ships[ship_id]
         if ship.state != "ORBITING":
             return self._fail(ship, "not_in_orbit")
@@ -727,10 +824,37 @@ class SimState:
         if len(self.ships) >= MAX_SHIPS:
             return self._fail(ship, "fleet_limit")
         ship.hold_kg -= SHIP_BUILD_COST_KG
-        child_fuel = ship.fuel_kg * CHILD_FUEL_SHARE  # fuel conservation: transferred
-        ship.fuel_kg -= child_fuel
         ship.children += 1
         child_id = f"{ship.id}-c{ship.children}"
+        from vnp_sim.universe.bots import DeterministicRng
+
+        mut_rng = DeterministicRng(generator(stream_seed(self.seed, f"genome:{child_id}")))
+        # A pilot may steer the blueprint; replication noise is applied on top,
+        # so even a designed child is not an exact copy (that is the evolution).
+        base = self.apply_design(ship, design) if design else ship.genome
+        child_genome = base.mutate(mut_rng, tech_level(self))
+        # Fuel: the 40% endowment, then a viability top-up. A child that cannot
+        # even afford the deorbit burn is a permanently dead fleet slot (it can
+        # neither mine nor build from orbit), so the parent feeds it up to at
+        # least its own landing cost. Conservation holds: this is transferred,
+        # never created, and capped by the parent's remaining tank.
+        child_fuel = ship.fuel_kg * CHILD_FUEL_SHARE
+        try:
+            planet = self.planet(ship.planet_id)
+            v_orb = low_orbit_speed_ms(planet)
+            need_land = fuel_for_dv(
+                child_genome.dry_kg, LOSS_LANDING * v_orb, child_genome.ue_kms * 1000.0
+            )
+            # Reserve the parent's own landing fuel: the top-up may never strand
+            # the builder to feed the child.
+            parent_keep = fuel_for_dv(ship.dry_kg, LOSS_LANDING * v_orb, ship.engine.exhaust_velocity_ms)
+            spare = max(0.0, ship.fuel_kg - child_fuel - parent_keep)
+            headroom = min(spare, child_genome.fuel_cap_kg - child_fuel, need_land - child_fuel)
+            if headroom > 0.0:
+                child_fuel += headroom
+        except KeyError:
+            pass
+        ship.fuel_kg -= child_fuel
         self.spawn_ship(
             child_id,
             ship.star_id,
@@ -739,6 +863,7 @@ class SimState:
             bot_class=ship.bot_class,
             gen=ship.gen + 1,
             fuel_kg=child_fuel,
+            genome=child_genome,
         )
         self._emit(
             "SHIP_BUILT",
@@ -747,10 +872,74 @@ class SimState:
             cost_kg=SHIP_BUILD_COST_KG,
             child_fuel_kg=round(child_fuel, 1),
             child_gen=ship.gen + 1,
+            parent_genome=ship.genome.as_dict(),
+            child_genome=child_genome.as_dict(),
+            evolved=(child_genome.as_dict() != ship.genome.as_dict()),
         )
         return True
 
     # ---------------- bot runner (external pilots are untrusted code) -------
+    def reachable_targets(self, ship: Ship) -> list[dict[str, Any]]:
+        """Pre-computed hop menu: what this ship can actually afford, and why.
+
+        This is the environment half of the bot API (owner directive
+        2026-12-01): an external agent should not have to re-derive the rocket
+        equation to decide where to fly. Every candidate is scored with the
+        ship's own staged Δv budget; `affordable` is the sim's verdict, so the
+        bot can plan around real physics instead of guessing.
+        """
+        here = self.planet(ship.planet_id)
+        dry = ship.dry_kg + ship.hold_kg
+        out: list[dict[str, Any]] = []
+        for p in self._intel["planets"]:
+            pid = str(p["id"])
+            if pid == ship.planet_id:
+                continue
+            tgt = self.planet(pid)
+            inter = tgt.star_id != here.star_id
+            try:
+                from_pos = self.planet_pos_au(here)
+                to_pos = self.planet_pos_au(tgt)
+                dist_m = math.dist(from_pos, to_pos) * AU_M
+                v = hop_cruise_ms(here.star_id, tgt.star_id, ship.engine_name)
+                if inter:
+                    dv_ms = 2.0 * v
+                    wait = 0
+                    total_s = hop_duration_s(
+                        dist_m, v, ship.thrust_n / (dry + ship.fuel_kg)
+                    )
+                else:
+                    mu = star_mu(self.stars[here.star_id])
+                    dv_ms, t_h_s = hohmann(here.a_au, tgt.a_au, mu)
+                    wait = self._window_wait_ticks(here, tgt) or 0
+                    total_s = wait * TICK_SECONDS + t_h_s
+                fuel_req = fuel_for_dv(dry, dv_ms, ship.ue_ms)
+                # Reserve the deorbit burn at the target: a hop must leave the
+                # ship able to land, not merely to arrive in orbit.
+                land_req = fuel_for_dv(
+                    dry, LOSS_LANDING * low_orbit_speed_ms(tgt), ship.ue_ms
+                )
+                fuel_req += land_req
+            except (KeyError, ValueError, OverflowError):
+                continue
+            years = total_s / YEAR_S
+            out.append(
+                {
+                    "planet_id": pid,
+                    "star_id": p["star_id"],
+                    "name": p["name"],
+                    "interstellar": inter,
+                    "dist_ly": round(dist_m / LIGHT_YEAR_M, 3),
+                    "dv_kms": round(dv_ms / 1000.0, 2),
+                    "fuel_kg": round(fuel_req, 1),
+                    "years": round(years, 2),
+                    "window_wait_days": round(wait * TICK_SECONDS / 86400.0, 1),
+                    "affordable": ship.fuel_kg + 1e-9 >= fuel_req,
+                }
+            )
+        out.sort(key=lambda t: (not t["affordable"], t["years"], t["planet_id"]))
+        return out
+
     def _bot_observation(self, ship: Ship) -> dict[str, Any]:
         depot_kg = 0.0
         if ship.state == "LANDED":
@@ -758,6 +947,22 @@ class SimState:
             depot_kg = sum(surface.stored_kg.values())
         last_result = ship.last_result
         ship.last_result = None  # one-shot feedback, delivered exactly once
+        tech = tech_level(self)
+        # --- Surface-access budget (bot API, owner directive f) -------------
+        # The pilot cannot see planet radii, so the sim tells it what a landing
+        # and an ascent would cost right now. Without this a heavy child born
+        # with a low-ue drive keeps proposing deploys it can never pay for.
+        landing_fuel = ascent_fuel = None
+        can_land = can_ascend = None
+        if ship.state in ("ORBITING", "LANDED"):
+            planet = self._ship_planet(ship)
+            v_orb = low_orbit_speed_ms(planet)
+            ue = ship.engine.exhaust_velocity_ms
+            landing_fuel = fuel_for_dv(ship.dry_kg + ship.hold_kg, LOSS_LANDING * v_orb, ue)
+            # Ascent is quoted worst-case: return with a full cargo bay aboard.
+            ascent_fuel = fuel_for_dv(ship.dry_kg + ship.hold_cap_kg, LOSS_ASCENT * v_orb, ue)
+            can_land = ship.fuel_kg + 1e-9 >= landing_fuel
+            can_ascend = ship.fuel_kg + 1e-9 >= ascent_fuel
         return {
             "tick": self.tick,
             "years": self.years,
@@ -768,15 +973,40 @@ class SimState:
                 "planet_id": ship.planet_id,
                 "target_planet_id": ship.target_planet_id,
                 "hold_kg": round(ship.hold_kg, 3),
-                "hold_cap_kg": HOLD_CAP_KG,
+                "hold_cap_kg": round(ship.hold_cap_kg, 3),
                 "fuel_kg": round(ship.fuel_kg, 3),
-                "fuel_cap_kg": FUEL_CAP_KG,
+                "fuel_cap_kg": round(ship.fuel_cap_kg, 3),
                 "rover_available": ship.rover_available,
                 "depot_kg": round(depot_kg, 3),
                 "children": ship.children,
                 "gen": ship.gen,
                 "engine": ship.engine_name,
+                "hops": ship.hops,
+                "visited_stars": list(ship.visited_stars),
+                "dv_budget_kms": round(ship.dv_budget_kms(), 2),
+                "landing_fuel_kg": None if landing_fuel is None else round(landing_fuel, 1),
+                "ascent_fuel_kg": None if ascent_fuel is None else round(ascent_fuel, 1),
+                "can_land": can_land,
+                "can_ascend": can_ascend,
             },
+            # --- EVO-V1: the design channel (bot may propose a child build) ---
+            "genome": ship.genome.as_dict(),
+            "tech_level": tech,
+            "tech_unlocked": {
+                "chemical": 0 <= tech,
+                "nuclear-thermal": 1 <= tech,
+                "nuclear-pulse": 2 <= tech,
+                "fusion": 3 <= tech,
+            },
+            "design_limits": {
+                "stages": [1, 5],
+                "dry_kg": [380.0, 1400.0],
+                "fuel_frac": [0.35, 1.6],
+                "hold_frac": [0.35, 2.0],
+            },
+            # --- environment menu, scored with THIS ship's physics ---
+            "targets": self.reachable_targets(ship) if ship.state == "ORBITING" else [],
+            "fleet": [s.to_view(self.tick, self) for s in self.ships.values()],
             "ships_total": len(self.ships),
             "last_result": last_result,
         }
@@ -806,15 +1036,61 @@ class SimState:
             elif atype == "recall":
                 self.recall(ship.id)
             elif atype == "build":
-                self.build_child(ship.id)
+                # EVO-V1: the pilot may propose the child's blueprint. The sim
+                # validates every field and clamps it to the earned technology
+                # level (firewall I-1: bots propose, the world decides).
+                design = action.get("design")
+                self.build_child(ship.id, design=design if isinstance(design, dict) else None)
             else:
                 self._emit("BOT_ERROR", ship_id=ship.id, error=f"unknown action type: {atype}")
+
+    def apply_design(self, ship: Ship, design: dict[str, Any]) -> Genome:
+        """Clamp a bot-proposed child blueprint into legal, buildable bounds."""
+        g = ship.genome
+        tech = tech_level(self)
+        name = str(design.get("engine", g.engine_name))
+        if name not in ENGINES or engine(name).tier > tech:
+            name = g.engine_name  # unbuildable drive: keep the parent's
+        try:
+            stages = int(design.get("stages", g.stages))
+        except (TypeError, ValueError):
+            stages = g.stages
+        try:
+            dry = float(design.get("dry_kg", g.dry_kg))
+        except (TypeError, ValueError):
+            dry = g.dry_kg
+        try:
+            fuel_frac = float(design.get("fuel_frac", g.fuel_frac))
+        except (TypeError, ValueError):
+            fuel_frac = g.fuel_frac
+        try:
+            hold_frac = float(design.get("hold_frac", g.hold_frac))
+        except (TypeError, ValueError):
+            hold_frac = g.hold_frac
+        traits = dict(g.traits)
+        raw_traits = design.get("traits")
+        if isinstance(raw_traits, dict):
+            for k in TRAIT_KEYS:
+                if k in raw_traits:
+                    try:
+                        traits[k] = min(1.0, max(0.0, float(raw_traits[k])))
+                    except (TypeError, ValueError):
+                        pass
+        return replace(
+            g,
+            engine_name=name,
+            stages=max(1, min(5, stages)),
+            dry_kg=max(380.0, min(1400.0, dry)),
+            fuel_frac=max(0.35, min(1.6, fuel_frac)),
+            hold_frac=max(0.35, min(2.0, hold_frac)),
+            traits=traits,
+        ).clamp_to_tech(tech)
 
     # ---------------- ticking ----------------
     def step(self, ticks: int = 1, extra_active_planet: str | None = None) -> None:
         """Advance the clock; arrivals always, surfaces/bots when not warping."""
         if ticks > WARP_FAST_THRESHOLD:
-            self._step_fast(ticks)
+            self._step_fast(ticks, extra_active_planet)
             return
         for _ in range(ticks):
             self.tick += 1
@@ -827,24 +1103,75 @@ class SimState:
             if extra_active_planet:
                 active.add(extra_active_planet)
             for pid in sorted(active):
-                for payload in self.get_surface(pid).advance(self.tick):
-                    self.pending.append(payload)
+                self._advance_surface(pid, 1, self.tick)
 
-    def _step_fast(self, ticks: int) -> None:
-        """Interstellar warp: bulk clock + arrivals only (surfaces frozen)."""
+    def _advance_surface(self, planet_id: str, n_ticks: int, end_tick: int) -> None:
+        """Run n_ticks of rover work ending at end_tick (the warp sub-step).
+
+        The rover state machine cannot be integrated analytically (energy gates
+        each action, path following is stepwise, the mining rng is drawn per
+        completed op), so warp sub-steps it: n_ticks real ticks of work, ending
+        on the tick the environment should be sampled at. n_ticks = 1 is exactly
+        the per-tick slow path.
+        """
+        surface = self.get_surface(planet_id)
+        start = max(0, end_tick - max(1, int(n_ticks)) + 1)
+        for t in range(start, end_tick + 1):
+            for payload in surface.advance(t):
+                self.pending.append(payload)
+
+    def _step_fast(self, ticks: int, extra_active_planet: str | None = None) -> None:
+        """Warp stride: flights AND bot logic keep running (owner directive).
+
+        EVO-V2 (2026-12-01): the v3 warp froze surfaces and never polled a bot,
+        so at high speed the fleet stopped evolving and probes sat idle on
+        planets forever. Now the stride is split into bounded work units:
+
+          - every arrival in the stride is still resolved exactly (the flight
+            simulation is never approximated);
+          - bots are polled on a coarsened grid, at most WARP_MAX_DECIDE_ROUNDS
+            times per call, so a million-year step costs a bounded number of
+            decisions instead of one per sim hour;
+          - active surfaces advance a proportional number of steps, bounded by
+            MAX_SURFACE_TICKS, so mining/rover life keeps pace with sim-time
+            even at huge multipliers.
+        """
         target = self.tick + ticks
+        if target <= self.tick:
+            return
+        decide_every = max(
+            DECIDE_EVERY_TICKS, ticks // max(1, WARP_MAX_DECIDE_ROUNDS)
+        )
+        surface_every = max(decide_every, ticks // max(1, WARP_MAX_SURFACE_STEPS))
+        next_decide = ((self.tick // decide_every) + 1) * decide_every
+        next_surface = ((self.tick // surface_every) + 1) * surface_every
         while self.tick < target:
-            next_arrival = min(
-                (s.arrival_tick for s in self.ships.values() if s.state == "TRANSIT"),
-                default=target,
-            )
-            if next_arrival > target:
-                self.tick = target
-                break
-            self.tick = next_arrival
+            arrivals = [
+                s.arrival_tick
+                for s in self.ships.values()
+                if s.state == "TRANSIT" and s.arrival_tick > self.tick
+            ]
+            jump = min(target, next_decide, next_surface, *(arrivals or [target]))
+            self.tick = jump
             for ship in self.ships.values():
                 if ship.state == "TRANSIT" and self.tick >= ship.arrival_tick:
                     self._arrive(ship)
+            if self.tick >= next_decide:
+                self._run_bot_decisions()
+                next_decide = ((self.tick // decide_every) + 1) * decide_every
+            if self.tick >= next_surface:
+                active = {
+                    s.planet_id for s in self.ships.values() if s.state == "LANDED"
+                }
+                if extra_active_planet:
+                    active.add(extra_active_planet)
+                # Sub-step the rover state machine: one surface step carries up
+                # to WARP_MAX_SURFACE_TICKS ticks of real work, so the depot
+                # grows with sim-time instead of stalling (owner directive d).
+                n_ticks = min(max(1, surface_every), WARP_MAX_SURFACE_TICKS)
+                for pid in sorted(active):
+                    self._advance_surface(pid, n_ticks, self.tick)
+                next_surface = ((self.tick // surface_every) + 1) * surface_every
 
     def _arrive(self, ship: Ship) -> None:
         target = self.planet(ship.target_planet_id)
@@ -853,12 +1180,22 @@ class SimState:
         ship.planet_id = target.id
         ship.target_planet_id = ""
         ship.wait_ticks = 0
+        ship.hops += 1
+        if target.star_id not in ship.visited_stars:
+            ship.visited_stars = tuple(ship.visited_stars) + (target.star_id,)
+        try:
+            inter = self.planet(ship.depart_planet_id).star_id != target.star_id
+        except KeyError:
+            inter = False
         self._emit(
             "SHIP_ARRIVED",
             ship_id=ship.id,
             planet_id=target.id,
             star_id=target.star_id,
             gen=ship.gen,
+            hops=ship.hops,
+            stars_visited=len(ship.visited_stars),
+            interstellar=inter,
         )
 
     def _emit(self, event: str, **data: Any) -> None:
@@ -869,6 +1206,37 @@ class SimState:
         return out
 
     # ---------------- display helpers (viewer/gateway) ----------------
+    def evolution_report(self) -> dict[str, Any]:
+        """Lineage state for the viewer / an external agent's selection loop.
+
+        `best` is the genome of the fittest living probe: an agent that wants to
+        run its own evolution over the API reads this, mutates it on its side
+        and hands the result back through the build action's `design`.
+        """
+        ranked = sorted(self.ships.values(), key=fitness, reverse=True)
+        best = best_genome(self)
+        return {
+            "tick": self.tick,
+            "years": round(self.years, 3),
+            "tech_level": tech_level(self),
+            "generations": max((s.gen for s in self.ships.values()), default=1),
+            "stars_reached": sorted({sid for s in self.ships.values() for sid in s.visited_stars}),
+            "engines": sorted({s.engine_name for s in self.ships.values()}),
+            "best": best.as_dict() if best else None,
+            "lineage": [
+                {
+                    "id": s.id,
+                    "gen": s.gen,
+                    "fitness": round(fitness(s), 2),
+                    "hops": s.hops,
+                    "stars": len(s.visited_stars),
+                    "children": s.children,
+                    "genome": s.genome.as_dict(),
+                }
+                for s in ranked[:8]
+            ],
+        }
+
     def any_transit(self) -> bool:
         return any(s.state == "TRANSIT" for s in self.ships.values())
 

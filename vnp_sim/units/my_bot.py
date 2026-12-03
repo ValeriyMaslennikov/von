@@ -50,6 +50,61 @@ EPS_KG = 1.0                   # абсолютный запас сверх ра
 _K_SYS = math.exp(2.0 * CRUISE_SYS_KMS / UE_KMS) - 1.0     # ≈ 0.4918
 _K_STAR = math.exp(2.0 * CRUISE_STAR_KMS / UE_KMS) - 1.0   # ≈ 3.4817
 
+# --- EVO-V1: физика берётся из наблюдения, а не из этих констант ---
+# Зонд поколения 1 летает на nuclear-pulse, поэтому константы выше остаются
+# значением по умолчанию. Потомок может родиться с другим двигателем и другой
+# схемой ступеней — тогда стоимость перелёта считается по ЕГО у.
+CRUISE_STAR_BY_ENGINE = {
+    "chemical": 12.0,
+    "nuclear-thermal": 25.0,
+    "nuclear-pulse": 30.0,
+    "fusion": 120.0,
+}
+# Приоритет эволюции: насколько ценен каждый следующий двигатель.
+ENGINE_DESIREE = {"fusion": 3, "nuclear-pulse": 2, "nuclear-thermal": 1, "chemical": 0}
+# Двигатель по умолчанию (поколение 1), если наблюдение ничего не сказало.
+DEFAULT_ENGINE = "nuclear-pulse"
+
+
+def _k_cost(dv_kms, ue_kms):
+    """Множитель Циолковского (m_fuel/m_final) для бюджет Δv при данной у."""
+    ue = _num(ue_kms, UE_KMS) or UE_KMS
+    if ue <= 0.0:
+        return float("inf")
+    try:
+        return math.exp(max(0.0, _num(dv_kms)) / ue) - 1.0
+    except OverflowError:
+        return float("inf")
+
+
+# Скорость истечения по семейству двигателя (км/с) — для оценки ЧУЖОГО
+# чертежа: у ребёнка может быть другой двигатель, чем у этого зонда.
+UE_BY_ENGINE = {
+    "chemical": 4.4,
+    "nuclear-thermal": 9.2,
+    "nuclear-pulse": 40.0,
+    "fusion": 110.0,
+}
+
+
+def _ue_of(engine_name):
+    """ue (км/с) двигателя по имени; неизвестный — как у nuclear-pulse."""
+    return UE_BY_ENGINE.get(str(engine_name), UE_KMS)
+
+
+# Двигатели по возрастанию у (для пессимистичной оценки потомка).
+_ENGINE_BY_UE = ("chemical", "nuclear-thermal", "nuclear-pulse", "fusion")
+
+
+def _worse_engine(engine_name):
+    """Двигатель на одну ступень ниже по у (не ниже chemical)."""
+    name = str(engine_name)
+    if name not in _ENGINE_BY_UE:
+        return "chemical"
+    i = _ENGINE_BY_UE.index(name)
+    return _ENGINE_BY_UE[max(0, i - 1)]
+
+
 FAILURES = ("not_in_orbit", "not_landed", "already_there", "invalid_target",
             "not_enough_fuel", "not_enough_mass", "fleet_limit", "no_rover_aboard")
 
@@ -83,9 +138,29 @@ def max_cargo_for_star(margin):
 
 
 class Bot:
-    def __init__(self, ship_id: str, intel: dict, rng) -> None:
+    def __init__(self, ship_id: str, intel: dict, rng, genome=None) -> None:
         self.ship_id = str(ship_id)
         self.rng = rng  # единственный допустимый источник случайности; используется только для race_cut
+        # EVO-V1: собственный чертёж корабля. Симулятор передаёт его сюда (и в
+        # каждое наблюдение); если бота запустили без генома — работаем с
+        # константами поколения 1, поведение не меняется.
+        self.genome0 = genome if isinstance(genome, dict) else {}
+        self.ue = _num(self.genome0.get("exhaust_velocity_kms"), UE_KMS) or UE_KMS
+        self.dry = _num(self.genome0.get("dry_kg"), DRY_KG) or DRY_KG
+        self.stages = max(1, int(_num(self.genome0.get("stages"), 1) or 1))
+        self.cruise_star = CRUISE_STAR_BY_ENGINE.get(
+            str(self.genome0.get("engine", "")), CRUISE_STAR_KMS
+        )
+        self.tech = 2                # открытое технологическое поколение флота
+        self.targets = {}            # planet_id -> оценка перелёта из наблюдения
+        # EVO-V1: чертёж потомка. Симулятор присылает design_limits и
+        # tech_unlocked в каждом опросе; без них — консервативные границы v3.
+        self.design_limits = {
+            "stages": [1, 5], "dry_kg": [380.0, 1400.0],
+            "fuel_frac": [0.35, 1.6], "hold_frac": [0.35, 2.0],
+        }
+        self.tech_unlocked = {"chemical": True, "nuclear-thermal": True,
+                              "nuclear-pulse": True, "fusion": False}
         # память корабля (живёт, пока жив этот экземпляр) — заводим до разбора данных,
         # чтобы конструктор не мог упасть: любой мусор в id/intel даёт безопасные значения
         self.birth = None            # снимок первого опроса
@@ -124,6 +199,48 @@ class Bot:
                 self.star_pos, self.star_ly, self.star_ids = {}, {}, []
 
     # --- Карта и идентификаторы ---
+
+    # --- Стоимость перелёта для ЭТОГО корабля (EVO-V1) ---
+    # hop_cost/star_cost выше описывают зонд поколения 1. Реальный зонд может
+    # унаследовать другой двигатель, число ступеней и массу, поэтому класс
+    # считает множители по бортовому чертежу, а не по константам модуля.
+    def _k_sys(self):
+        return _k_cost(2.0 * CRUISE_SYS_KMS, self.ue)
+
+    def _k_star(self):
+        return _k_cost(2.0 * self.cruise_star, self.ue)
+
+    def _hop_cost(self, hold_kg):
+        return (self.dry + max(0.0, hold_kg)) * self._k_sys()
+
+    def _star_cost(self, hold_kg):
+        return (self.dry + max(0.0, hold_kg)) * self._k_star()
+
+    def _max_cargo(self, margin):
+        """Груз, с которым межзвёздный перелёт влезает в полный бак."""
+        k = self._k_star()
+        if k <= 0.0 or k == float("inf"):
+            return 0.0
+        return self.genome0.get("fuel_cap_kg", FUEL_CAP_KG) / (margin * k) - self.dry
+
+    def _cost_of(self, pid, hold_kg, inter):
+        """Топливо на перелёт: сначала вердикт среды (меню целей), потом оценка.
+
+        Среда считает бюджет по ступенчатому Циолковскому иWindow-ожиданию,
+        поэтому её цифра точнее бортовой оценки; своя формула остаётся
+        запасным вариантом для старых версий протокола без поля targets.
+        """
+        t = self.targets.get(pid)
+        if t is not None and t["fuel"] != float("inf"):
+            return t["fuel"]
+        return (self._star_cost if inter else self._hop_cost)(hold_kg)
+
+    def _affordable(self, pid, hold_kg, inter, fuel):
+        """Влезает ли перелёт в бак: по меню среды или по своей оценке."""
+        t = self.targets.get(pid)
+        if t is not None:
+            return t["ok"]
+        return fuel + 1e-9 >= self._cost_of(pid, hold_kg, inter) * self.margin + EPS_KG
 
     def _load_intel(self, intel):
         self.planets = []
@@ -218,7 +335,51 @@ class Bot:
             "rover": bool(s.get("rover_available", True)),
             "gen": max(1, int(_num(s.get("gen"), 1.0))),
             "children": max(0, int(_num(s.get("children")))),
+            "engine": str(s.get("engine", "")) or str(self.genome0.get("engine", "")),
+            "dv_budget": _num(s.get("dv_budget_kms"), -1.0),
+            "hops": max(0, int(_num(s.get("hops")))),
+            # Бюджет посадки/взлёта от среды (бот API): у бота нет радиусов
+            # планет, поэтому цена высадки и подъёма приходит в наблюдении.
+            "landing_fuel": _num(s.get("landing_fuel_kg"), -1.0),
+            "ascent_fuel": _num(s.get("ascent_fuel_kg"), -1.0),
+            "can_land": s.get("can_land"),
+            "can_ascend": s.get("can_ascend"),
         }
+        # EVO-V1: чертёж приходит в каждом опросе — обновляем физику, чтобы
+        # стоимость перелёта считалась по фактическому двигателю и ступеням,
+        # а не по константам поколения 1.
+        g = obs.get("genome") if isinstance(obs, dict) else None
+        if isinstance(g, dict):
+            self.genome0 = g
+            self.ue = _num(g.get("exhaust_velocity_kms"), self.ue) or self.ue
+            self.dry = _num(g.get("dry_kg"), self.dry) or self.dry
+            self.stages = max(1, int(_num(g.get("stages"), self.stages) or self.stages))
+            self.cruise_star = CRUISE_STAR_BY_ENGINE.get(
+                str(g.get("engine", ship["engine"])), self.cruise_star
+            )
+        if isinstance(obs, dict):
+            self.tech = max(0, int(_num(obs.get("tech_level"), self.tech)))
+            # Лимиты чертежа и открытые двигатели — из наблюдения; без них
+            # остаются значения протокола v3 (фолбэк не должен падать).
+            lim = obs.get("design_limits")
+            if isinstance(lim, dict):
+                self.design_limits = lim
+            unlock = obs.get("tech_unlocked")
+            if isinstance(unlock, dict):
+                self.tech_unlocked = unlock
+        # Меню целей от среды: «куда реально хватит топлива» (EVO-V1).
+        menu = obs.get("targets") if isinstance(obs, dict) else None
+        if isinstance(menu, list):
+            for t in menu:
+                if isinstance(t, dict) and isinstance(t.get("planet_id"), str):
+                    self.targets[t["planet_id"]] = {
+                        "dv": _num(t.get("dv_kms"), 0.0),
+                        "fuel": _num(t.get("fuel_kg"), float("inf")),
+                        "years": _num(t.get("years"), 0.0),
+                        "inter": bool(t.get("interstellar")),
+                        "ok": bool(t.get("affordable")),
+                        "star": str(t.get("star_id", "")),
+                    }
         return {
             "tick": int(_num(obs.get("tick"))) if isinstance(obs, dict) else 0,
             "ships_total": max(0, int(_num(obs.get("ships_total"), 1.0))) if isinstance(obs, dict) else 1,
@@ -446,6 +607,35 @@ class Bot:
 
     # --- В орбите ---
 
+    def _endowment_ok(self, o):
+        """Хватит ли топлива, которое уйдёт потомку (40%), чтобы он жил.
+
+        Ребёнок рождается в орбите и должен хотя бы сесть, чтобы копать и
+        заправиться. Если 40% бака родителя не покрывают посадку+взлёт его
+        чертежа, стройка производит мёртвый груз — сначала копим топливо.
+        """
+        fuel = o["ship"]["fuel"]
+        if fuel <= 0.0:
+            return False
+        design = self._child_design(o)
+        ue_child = _ue_of(design["engine"])
+        landing = o["ship"].get("landing_fuel")
+        mass_now = self.dry + o["ship"]["hold"]
+        if landing is not None and landing > 0.0 and mass_now > 0.0 and ue_child > 0.0:
+            k_land_parent = landing / mass_now
+            k_child = math.expm1(math.log1p(k_land_parent) * (self.ue or UE_KMS) / ue_child)
+        else:
+            k_child = self._k_sys()
+        need = design["dry_kg"] * 2.0 * k_child * 1.25
+        # Родитель отдаёт 40% бака и доливает до живучести (симулятор гарантирует,
+        # что ребёнок сядет), но обязан оставить себе топливо на посадку.
+        endowment = CHILD_FUEL_SHARE * fuel
+        parent_keep = landing if landing and landing > 0 else self._hop_cost(o["ship"]["hold"])
+        # Safety factor: the parent must keep enough to land AND ascend (or at
+        # least land + margin) after all top-ups. A mother that can't even land
+        # is a wasted fleet slot.
+        return endowment >= need and (fuel - max(0.0, need - endowment)) >= 1.5 * parent_keep
+
     def _when_orbiting(self, o):
         self.land_poll, self.stall_ref = None, None
         ship = o["ship"]
@@ -453,21 +643,29 @@ class Bot:
         rover = ship["rover"] and not self.no_rover
         can_build = o["ships_total"] < FLEET_LIMIT and hold >= BUILD_COST_KG
         pioneer = self.role == "pioneer"
-        if pioneer and (not self._star_flight_possible(o) or self._launch_planet() is None):
+        if pioneer and (not self._star_flight_possible(o) or self._launch_planet(o) is None):
             self.role, pioneer = "local", False       # до другой звезды так не долететь
         # 1) стройка: копия — самый быстрый рост флота. Первопроходец перед стартом не
         #    строит (копит топливо), кроме случая, когда руда в трюме мешает старту.
-        if can_build and (not pioneer or hold > max_cargo_for_star(self.margin)):
-            return {"type": "build"}
-        # 2) после not_enough_fuel — копать: руда со склада через recall попадает в бак
+        #    EVO-V1: при каждой стройке предлагается новый чертёж, чтобы
+        #    поколение N+1 отличалось от N (двигатель, ступени, масса, traits).
+        #    Топливо родителя должно покрыть жизнеспособного потомка (40% бака).
+        if (can_build and (not pioneer or hold > self._max_cargo(self.margin))
+                and self._endowment_ok(o)):
+            return {"type": "build", "design": self._child_design(o)}
+        # 2) после not_enough_fuel — копать: руда со склада через recall попадает в бак.
+        #    Высадка стоит топлива: если его нет даже на посадку, копать нечего —
+        #    не долбим невыполнимое (иначе зонд вечно спамит отказами).
         if self.fuel_blocked:
-            if rover:
+            if rover and ship.get("can_land") is not False:
                 return {"type": "deploy"}
             self.fuel_blocked = False                 # копать нечем: остаёмся с тем, что есть
-        # 3) первопроходец: старт, пока хватает топлива; иначе — копить здесь или на более богатой планете
+        # 3) первопроходец: старт, когда есть цель, на которую хватает топлива
+        #    (с учётом торможения/посадки — вердикт среды в меню целей).
         if pioneer:
-            if fuel >= star_cost(hold) * self.margin + EPS_KG:
-                return {"type": "travel_to_planet", "planet_id": self._launch_planet()}
+            launch = self._launch_planet(o)
+            if launch is not None:
+                return {"type": "travel_to_planet", "planet_id": launch}
             if rover:
                 hop = self._hop_candidate(o, mine_only=True)
                 if hop is not None and fuel >= self._hop_budget(hold, rover):
@@ -484,26 +682,122 @@ class Bot:
             return {"type": "deploy"}
         return None
 
-    def _launch_planet(self):
-        """Богатейшая планета звезды-цели (если она не отклонена отказами)."""
-        best = None
+    # --- EVO-V1: предложение чертёжа потомка ---
+
+    def _child_design(self, o):
+        """Составить чертёж для build-действия (EVO-V1).
+
+        Что даёт перелёт к другой звезде — это бюджет Δv, а он считается по
+        ступенчатому Циолковскому: каждая отстреленная ступень снимает свою
+        конструкционную массу, поэтому 3..5 ступеней дают почти вдвое больше Δv
+        при том же топливе. Отсюда приоритеты:
+
+          mother / pioneer / colonizer → Δv: худой корпус, полный бак, максимум
+              ступеней, самый продвинутый из ОТКРЫТЫХ двигателей;
+          local (остаётся в системе)  → грузоподъёмность: высокий hold_frac.
+
+        Двигатель выбирается только из tech_unlocked: симулятор всё равно
+        клампит чертёж к заработанному технологическому уровню (firewall I-1),
+        но просить невыполнимое бессмысленно.
+        """
+        g = self.genome0 if isinstance(self.genome0, dict) else {}
+        lim = self.design_limits
+        unlock = self.tech_unlocked
+        # Двигатель: берём самый желанный из открытых.
+        best_engine = None
+        best_pri = -1
+        for name in ("fusion", "nuclear-pulse", "nuclear-thermal", "chemical"):
+            if unlock.get(name) and ENGINE_DESIREE.get(name, -1) > best_pri:
+                best_pri = ENGINE_DESIREE.get(name, -1)
+                best_engine = name
+        engine = best_engine or g.get("engine", DEFAULT_ENGINE)
+        dry_lo, dry_hi = lim.get("dry_kg", [380.0, 1400.0])
+        stages_lo, stages_hi = lim.get("stages", [1, 5])
+        fuel_lo, fuel_hi = lim.get("fuel_frac", [0.35, 1.6])
+        hold_lo, hold_hi = lim.get("hold_frac", [0.35, 2.0])
+        own_stages = max(stages_lo, int(_num(g.get("stages"), 1) or 1))
+        if self.role == "local":
+            # Грузовик своей системы: Δv почти не нужен, важен трюм.
+            dry = round(dry_lo + 0.5 * (dry_hi - dry_lo), 1)
+            stages = own_stages
+            fuel = round(fuel_lo + 0.3 * (fuel_hi - fuel_lo), 2)
+            hold = round(hold_lo + 0.7 * (hold_hi - hold_lo), 2)
+        else:
+            # Матка растит будущих первопроходцев, первопроходец летит сам,
+            # колонист оставляет запасной вариант — всем нужен максимум Δv.
+            lean = 0.15 if self.role == "pioneer" else 0.25
+            dry = round(dry_lo + lean * (dry_hi - dry_lo), 1)
+            stages = stages_hi
+            fuel = round(fuel_hi, 2)
+            hold = round(hold_lo + 0.2 * (hold_hi - hold_lo), 2)
+        traits = dict(g.get("traits", {}))
+        # Первопроходец выбирает межзвёздную цель — ему нужны смелость и напор.
+        if self.role == "pioneer":
+            traits["boldness"] = max(traits.get("boldness", 0.5), 0.7)
+            traits["drive"] = max(traits.get("drive", 0.5), 0.8)
+        # --- Не печатать заведомо мёртвого потомка -------------------------
+        # Ребёнок получает CHILD_FUEL_SHARE топлива родителя. Если его сухая
+        # масса слишком велика для его двигателя, он родится в орбите без
+        # топлива даже на посадку и навсегда займёт слот флота. Оцениваем
+        # цену посадки на кг из наблюдения (landing_fuel / текущая масса) и
+        # ужимаем dry так, чтобы хватило на посадку + один взлёт.
+        fuel_now = o["ship"]["fuel"]
+        landing = o["ship"].get("landing_fuel")
+        mass_now = self.dry + o["ship"]["hold"]
+        if fuel_now > 0.0 and landing is not None and landing > 0.0 and mass_now > 0.0:
+            k_land_parent = landing / mass_now          # кг топлива на кг массы
+            ue_parent = self.ue or UE_KMS
+            ue_child = _ue_of(engine)
+            if ue_child > 0.0 and k_land_parent > 0.0:
+                # k = expm1(dv/ue); dv фиксирован планетой, поэтому
+                # k_child = expm1( ln(1+k_parent) * ue_parent / ue_child )
+                k_child = math.expm1(math.log1p(k_land_parent) * ue_parent / ue_child)
+                budget = CHILD_FUEL_SHARE * fuel_now
+                # посадка + один взлёт (с запасом 1.25 на груз и потери)
+                dry_max = budget / max(1e-9, 2.0 * k_child * 1.25)
+                dry = round(min(dry, max(dry_lo, dry_max)), 1)
+        return {
+            "engine": engine,
+            "stages": stages,
+            "dry_kg": dry,
+            "fuel_frac": fuel,
+            "hold_frac": hold,
+            "traits": {k: round(min(1.0, max(0.0, v)), 3) for k, v in traits.items()},
+        }
+
+    def _launch_planet(self, o=None):
+        """Богатейшая планета звезды-цели, на которую реально хватит топлива.
+
+        Отказ отклоняет цель (bad_targets); при наличии меню целей (EVO-V1)
+        планета считается пригодной только если среда сказала affordable — это
+        уже включает торможение/посадку, поэтому корабль не прилетит в орбиту
+        без топлива на высадку.
+        """
+        ship = o["ship"] if isinstance(o, dict) else None
+        best, best_key = None, None
         for p in self.by_star.get(self.target_star, []):
             if self.bad_targets.get(p["id"], 0) >= 2:
                 continue
-            if best is None or (-p["rich"], p["id"]) < (-best["rich"], best["id"]):
-                best = p
+            if ship is not None and not self._affordable(
+                p["id"], ship["hold"], True, ship["fuel"]
+            ):
+                continue
+            key = (-p["rich"], p["id"])
+            if best_key is None or key < best_key:
+                best, best_key = p, key
         return best["id"] if best else None
 
     def _star_flight_possible(self, o):
         """Влезает ли межзвёздный перелёт в бак при известных правилах recall/стройки."""
-        cap = o["ship"]["fuel_cap"]
+        ship = o["ship"]
+        cap = ship["fuel_cap"]
         if self.rule in (RULE_HOLD_FIRST, RULE_INDEPENDENT):
             if self.build_costs_fuel is True:
                 return False       # трюм будет забит рудой, а стройка заберёт 40% бака
-            if (o["ships_total"] >= FLEET_LIMIT and o["ship"]["hold"] > max_cargo_for_star(self.margin)):
+            if (o["ships_total"] >= FLEET_LIMIT and ship["hold"] > self._max_cargo(self.margin)):
                 return False       # руду из трюма не сбросить: строить некуда
-            return star_cost(HOLD_CAP_KG - BUILD_COST_KG) * self.margin + EPS_KG <= cap
-        return star_cost(o["ship"]["hold"]) * self.margin + EPS_KG <= cap
+            return self._star_cost(ship["hold_cap"] - BUILD_COST_KG) * self.margin + EPS_KG <= cap
+        return self._star_cost(ship["hold"]) * self.margin + EPS_KG <= cap
 
     # --- План: сколько копать и куда лететь ---
 
@@ -518,15 +812,15 @@ class Bot:
         fleet_full = o["ships_total"] >= FLEET_LIMIT
         if pioneer:
             ore_want = 0.0                        # первопроходцу руда — балласт
-            h_launch = max(0.0, HOLD_CAP_KG - BUILD_COST_KG) if filled else hold
-            f_target = star_cost(h_launch) * self.margin + EPS_KG
+            h_launch = max(0.0, hold_cap - BUILD_COST_KG) if filled else hold
+            f_target = self._star_cost(h_launch) * self.margin + EPS_KG
         else:
             ore_want = 0.0 if fleet_full else max(0.0, BUILD_COST_KG - hold)
             will_build = (not fleet_full) and (ore_want > 0.0 or hold >= BUILD_COST_KG)
             h_after = max(0.0, hold + ore_want - BUILD_COST_KG) if will_build else hold + ore_want
             hop = self._hop_candidate(o)
-            reserve = hop_cost(0.0) + EPS_KG if (ship["rover"] and not self.no_rover) else 0.0
-            need_hop = hop_cost(h_after) * self.margin + EPS_KG + reserve if hop is not None else 0.0
+            reserve = self._hop_cost(0.0) + EPS_KG if (ship["rover"] and not self.no_rover) else 0.0
+            need_hop = self._hop_cost(h_after) * self.margin + EPS_KG + reserve if hop is not None else 0.0
             f_target = max(MIN_FUEL_KG, need_hop)
             if will_build and self.build_costs_fuel is not False:
                 f_target /= (1.0 - CHILD_FUEL_SHARE)      # 40% бака уйдёт потомку
@@ -573,7 +867,7 @@ class Bot:
 
     def _hop_budget(self, hold, rover):
         """Сколько топлива должно быть в баке, чтобы предлагать перелёт (с запасом на ещё один)."""
-        return hop_cost(hold) * self.margin + EPS_KG + (hop_cost(0.0) + EPS_KG if rover else 0.0)
+        return self._hop_cost(hold) * self.margin + EPS_KG + (self._hop_cost(0.0) + EPS_KG if rover else 0.0)
 
     # --- Страховка ---
 
@@ -590,18 +884,29 @@ class Bot:
             if not (isinstance(pid, str) and pid in self.planet_ids and pid != ship["planet"]):
                 return None
             dest = self.by_id[pid]
-            cost = (hop_cost if dest["star"] == ship["star"] else star_cost)(ship["hold"])
+            cost = self._cost_of(dest["id"], ship["hold"], dest["star"] != ship["star"])
             if ship["fuel"] + 1e-9 < cost * self.margin + EPS_KG:
                 return None                         # топлива заведомо нет — не долбим невыполнимое
             return {"type": "travel_to_planet", "planet_id": pid}
         if kind == "deploy":
-            return {"type": "deploy"} if state == "ORBITING" and rover else None
+            if state != "ORBITING" or not rover:
+                return None
+            if ship.get("can_land") is False:
+                return None                         # посадка не по карману: не предлагаем
+            return {"type": "deploy"}
         if kind == "recall":
+            # Взлёт проверяет симулятор по ФАКТИЧЕСКОМУ грузу (ascent_fuel_kg —
+            # худший случай с полным трюмом, им нельзя блокировать частичный
+            # взлёт: это мёртвая блокировка на бедной планете).
             return {"type": "recall"} if state == "LANDED" else None
         if kind == "build":
             if (state == "ORBITING" and ship["hold"] + 1e-9 >= BUILD_COST_KG
                     and o["ships_total"] < FLEET_LIMIT):
-                return {"type": "build"}
+                out = {"type": "build"}
+                d = action.get("design")
+                if isinstance(d, dict):
+                    out["design"] = d
+                return out
         return None
 
     def _safe_fallback(self, obs):
@@ -621,7 +926,7 @@ class Bot:
         here_a = self.by_id[here]["a"] if here in self.by_id else 0.0
         pool = [p["id"] for p in self.by_star.get(str(ship.get("star_id")), []) if p["id"] != here]
         pool.sort(key=lambda pid: (abs(self.by_id[pid]["a"] - here_a), pid))
-        if pool and _num(ship.get("fuel_kg")) >= 3.0 * hop_cost(0.0):
+        if pool and _num(ship.get("fuel_kg")) >= 3.0 * self._hop_cost(0.0):
             return {"type": "travel_to_planet", "planet_id": pool[0]}
         return None
 

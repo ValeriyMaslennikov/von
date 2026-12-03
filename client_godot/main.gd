@@ -55,6 +55,16 @@ var multiplier := 60.0
 var paused := false
 var tps := 20.0
 var warping := false
+# Local time interpolation: the gateway pushes ~tps snapshots per wall second,
+# so at a high multiplier the raw tick jumps in big steps. The viewer renders
+# one snapshot interval behind, interpolating between the previous and the
+# current tick -> orbits and flight paths stay smooth instead of polygonal.
+var render_tick := 0.0
+var _tick_from := 0.0
+var _tick_to := 0.0
+var _snap_wall := 0.0
+var _snap_interval := 0.05
+var _ticks_per_snap := 1.0
 
 # ---- view state ----
 var view_level := "galaxy"
@@ -140,6 +150,7 @@ var cam_dist := 30.0
 var cam_target := Vector3.ZERO
 var orbiting := false
 var panning := false
+var _cam_dirty := false
 var cam_anim := {
 	"active": false, "t": 0.0, "dur": 0.7,
 	"ft": Vector3.ZERO, "tt": Vector3.ZERO, "fd": 30.0, "td": 30.0,
@@ -309,9 +320,20 @@ func _process(delta: float) -> void:
 			_on_message(JSON.parse_string(peer.get_packet().get_string_from_utf8()))
 		retry_clock = 0.0
 		if mode == "space":
+			# Glide the render clock smoothly toward the latest tick using
+			# wall-clock time; never snap forward — that is what made orbits
+			# and flight paths look jagged at high warp.
+			var alpha := 0.0
+			if _snap_interval > 0.001:
+				var now_s := Time.get_ticks_msec() / 1000.0
+				alpha = clampf((now_s - _snap_wall) / _snap_interval, 0.0, 1.0)
+			render_tick = _tick_from + (_tick_to - _tick_from) * alpha
 			_navigate_keys(delta)
 			_update_cam_anim(delta)
 			_render_space()
+		elif mode == "surface" and surface_show_3d:
+			_navigate_keys(delta)
+			_update_cam_anim(delta)
 	elif st == WebSocketPeer.STATE_CLOSED:
 		retry_clock += delta
 		if retry_clock > 2.0:
@@ -355,8 +377,12 @@ func _make_glow_texture(size: int) -> ImageTexture:
 	for y in size:
 		for x in size:
 			var d := Vector2(x - c + 0.5, y - c + 0.5).length() / c
+			# Tight core with a short falloff — avoids the "dust cloud" halo.
 			var a: float = clampf(1.0 - d, 0.0, 1.0)
-			a = a * a * a
+			a = pow(a, 5.0)
+			# Keep a small bright center so stars remain readable.
+			if d < 0.08:
+				a = maxf(a, 0.95)
 			img.set_pixel(x, y, Color(1, 1, 1, a))
 	return ImageTexture.create_from_image(img)
 
@@ -503,12 +529,12 @@ func _build_starfield() -> void:
 
 func _build_nebulae() -> void:
 	# Two faint far-away glows so the scene does not look empty (req. 7.1).
-	for spec in [[Vector3(-70, 6, -55), Color(0.16, 0.28, 0.55), 55.0],
-			[Vector3(75, -10, -30), Color(0.42, 0.16, 0.38), 40.0]]:
+	for spec in [[Vector3(-70, 6, -55), Color(0.16, 0.28, 0.55), 28.0],
+			[Vector3(75, -10, -30), Color(0.42, 0.16, 0.38), 20.0]]:
 		var sp := Sprite3D.new()
 		sp.texture = tex_glow
 		sp.position = spec[0]
-		sp.modulate = Color(spec[1].r, spec[1].g, spec[1].b, 0.16)
+		sp.modulate = Color(spec[1].r, spec[1].g, spec[1].b, 0.06)
 		sp.no_depth_test = true
 		sp.pixel_size = float(spec[2]) / 128.0
 		space_root.add_child(sp)
@@ -600,8 +626,14 @@ func _build_hud() -> void:
 	hud_info.custom_minimum_size = Vector2(300, 0)
 
 	fleet_box = PanelContainer.new()
-	fleet_box.position = Vector2(930, 46)
-	fleet_box.size = Vector2(320, 660)
+	fleet_box.anchor_left = 1.0
+	fleet_box.anchor_right = 1.0
+	fleet_box.anchor_top = 0.0
+	fleet_box.anchor_bottom = 1.0
+	fleet_box.offset_left = -332
+	fleet_box.offset_right = -12
+	fleet_box.offset_top = 46
+	fleet_box.offset_bottom = -12
 	fleet_box.add_theme_stylebox_override("panel", _panel_style())
 	hud_root.add_child(fleet_box)
 	var fv := VBoxContainer.new()
@@ -609,21 +641,33 @@ func _build_hud() -> void:
 	fleet_box.add_child(fv)
 	_mk_label(fv, "ФЛОТ", 13, COL_TEXT)
 	var scroll := ScrollContainer.new()
-	scroll.custom_minimum_size = Vector2(300, 600)
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	scroll.custom_minimum_size = Vector2(300, 0)
 	fv.add_child(scroll)
 	fleet_rows = VBoxContainer.new()
+	fleet_rows.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	fleet_rows.add_theme_constant_override("separation", 2)
 	scroll.add_child(fleet_rows)
 
 	hud_hint = Label.new()
 	hud_hint.add_theme_font_size_override("font_size", 12)
 	hud_hint.add_theme_color_override("font_color", COL_SEC)
-	hud_hint.position = Vector2(12, 782)
+	hud_hint.anchor_left = 0.0
+	hud_hint.anchor_top = 1.0
+	hud_hint.anchor_right = 0.0
+	hud_hint.anchor_bottom = 1.0
+	hud_hint.offset_left = 12
+	hud_hint.offset_top = -24
+	hud_hint.offset_right = 1200
+	hud_hint.offset_bottom = -6
 	hud_hint.text = (
 		"ЛКМ: выбрать · повторный клик по планете: карта | колесо: зум"
-		+ " | ПКМ: вращать | СКМ/WASD: двигать | Q/E: поворот | Esc: назад"
+		+ " | ПКМ: вращать | СКМ/WASD: двигать | Space/Shift: вверх/вниз | Q/E: поворот | Esc: назад"
 	)
 	hud_root.add_child(hud_hint)
+
+	get_viewport().size_changed.connect(_on_viewport_size_changed)
+	_on_viewport_size_changed()
 
 
 func _mk_button(text: String, cb: Callable) -> Button:
@@ -641,6 +685,20 @@ func _mk_label(parent: Control, text: String, size_px: int, col: Color) -> Label
 	l.add_theme_color_override("font_color", col)
 	parent.add_child(l)
 	return l
+
+
+## Keeps the HUD anchored to the real window size (fullscreen / resize).
+func _on_viewport_size_changed() -> void:
+	var vp := get_viewport().get_visible_rect().size
+	# The info/fleet panels use anchors and follow the window automatically;
+	# the map title and hint are absolutely positioned, so move them here.
+	if map_title != null:
+		map_title.position = Vector2(140, 34)
+	if map_panel != null:
+		for ch in map_panel.get_children():
+			if ch is Label and ch != map_title:
+				ch.position = Vector2(140, vp.y - 44.0)
+	_layout_map()
 
 
 func _on_slider(value: float) -> void:
@@ -979,25 +1037,133 @@ func _human_name(sid: String) -> String:
 	return out
 
 
+## Selects a ship from the fleet panel (or a 3D click).
+func _select_ship(sid: String) -> void:
+	selected_ship = sid
+	# The fleet panel rebuilds on the next snapshot; force a redraw now.
+	_fleet_sig = ""
+
+
 func _sync_fleet(fleet: Array) -> void:
 	var seen := {}
 	for sdata in fleet:
 		var sid := str(sdata["id"])
 		seen[sid] = true
 		if not ships.has(sid):
-			var sp := Sprite3D.new()
-			sp.texture = tex_diamond
-			sp.no_depth_test = true
-			fleet_root.add_child(sp)
-			ships[sid] = {
-				"sprite": sp, "color": Color(str(sdata["color"])),
-				"trail": PackedVector3Array(), "data": {}, "scr": Vector2(-9999, -9999),
-			}
+			var model := _mk_ship_model(Color(str(sdata["color"])))
+			ships[sid] = model
+			ships[sid]["color"] = Color(str(sdata["color"]))
+			ships[sid]["trail"] = PackedVector3Array()
+			ships[sid]["data"] = {}
+			ships[sid]["scr"] = Vector2(-9999, -9999)
+			ships[sid]["shown"] = Vector3.ZERO
 		ships[sid]["data"] = sdata
 	for sid in ships.keys():
 		if not seen.has(sid):
-			ships[sid]["sprite"].queue_free()
+			ships[sid]["node"].queue_free()
 			ships.erase(sid)
+
+
+## A probe rendered as a small 3D model (capsule hull + engine bell + fins +
+## a coloured fleet stripe), NOT a flat diamond sprite: the owner asked for a
+## readable vehicle silhouette. Constant SCREEN size is kept by scaling the
+## model from the camera distance every frame (see _render_space).
+func _mk_ship_model(col: Color) -> Dictionary:
+	var node := Node3D.new()
+
+	var hull_mat := StandardMaterial3D.new()
+	hull_mat.albedo_color = Color(0.78, 0.82, 0.90)
+	hull_mat.metallic = 0.55
+	hull_mat.roughness = 0.42
+	var stripe_mat := StandardMaterial3D.new()
+	stripe_mat.albedo_color = col
+	stripe_mat.emission_enabled = true
+	stripe_mat.emission = col * 0.55
+	var bell_mat := StandardMaterial3D.new()
+	bell_mat.albedo_color = Color(0.34, 0.36, 0.42)
+	bell_mat.metallic = 0.8
+	bell_mat.roughness = 0.3
+	var flame_mat := StandardMaterial3D.new()
+	flame_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	flame_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	flame_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	flame_mat.albedo_color = Color(1.0, 0.62, 0.22, 0.85)
+	flame_mat.emission_enabled = true
+	flame_mat.emission = Color(1.0, 0.55, 0.18)
+
+	# Hull: capsule laid along +Z so look_at-style aiming reads naturally.
+	var hull := MeshInstance3D.new()
+	var hull_mesh := CapsuleMesh.new()
+	hull_mesh.radius = 0.28
+	hull_mesh.height = 1.35
+	hull_mesh.radial_segments = 12
+	hull_mesh.rings = 5
+	hull.mesh = hull_mesh
+	hull.rotation_degrees = Vector3(90, 0, 0)
+	hull.material_override = hull_mat
+	node.add_child(hull)
+
+	# Fleet stripe around the mid-hull (identifies the lineage at a glance).
+	var band := MeshInstance3D.new()
+	var band_mesh := CylinderMesh.new()
+	band_mesh.top_radius = 0.30
+	band_mesh.bottom_radius = 0.30
+	band_mesh.height = 0.22
+	band_mesh.radial_segments = 12
+	band.mesh = band_mesh
+	band.rotation_degrees = Vector3(90, 0, 0)
+	band.position = Vector3(0, 0, 0.18)
+	band.material_override = stripe_mat
+	node.add_child(band)
+
+	# Engine bell at the stern (-Z).
+	var bell := MeshInstance3D.new()
+	var bell_mesh := CylinderMesh.new()
+	bell_mesh.top_radius = 0.12
+	bell_mesh.bottom_radius = 0.30
+	bell_mesh.height = 0.42
+	bell_mesh.radial_segments = 10
+	bell.mesh = bell_mesh
+	bell.rotation_degrees = Vector3(-90, 0, 0)
+	bell.position = Vector3(0, 0, -0.78)
+	bell.material_override = bell_mat
+	node.add_child(bell)
+
+	# Three stabiliser fins.
+	for k in 3:
+		var fin := MeshInstance3D.new()
+		var fin_mesh := BoxMesh.new()
+		fin_mesh.size = Vector3(0.06, 0.42, 0.34)
+		fin.mesh = fin_mesh
+		var ang := TAU * float(k) / 3.0
+		fin.position = Vector3(cos(ang) * 0.26, sin(ang) * 0.26, -0.58)
+		fin.rotation = Vector3(0, 0, ang)
+		fin.material_override = stripe_mat
+		node.add_child(fin)
+
+	# Thrust flame — visible only while boosting/braking. Godot has no
+	# ConeMesh primitive, so a cylinder collapsed to a point forms the cone.
+	var flame := MeshInstance3D.new()
+	var flame_mesh := CylinderMesh.new()
+	flame_mesh.top_radius = 0.0
+	flame_mesh.bottom_radius = 0.24
+	flame_mesh.height = 1.1
+	flame_mesh.radial_segments = 10
+	flame.mesh = flame_mesh
+	flame.rotation_degrees = Vector3(90, 0, 0)
+	flame.position = Vector3(0, 0, -1.42)
+	flame.material_override = flame_mat
+	flame.visible = false
+	node.add_child(flame)
+
+	fleet_root.add_child(node)
+	return {
+		"node": node, "hull": hull_mat, "stripe": stripe_mat,
+		# "flame" must be the MeshInstance3D node, not its material: the
+		# renderer toggles .visible on it every frame.
+		"flame": flame,
+	}
+
 
 
 func _ship_color_for(sdata: Dictionary, base: Color) -> Color:
@@ -1029,7 +1195,7 @@ func _ship_display_pos(sdata: Dictionary) -> Vector3:
 			if from_star != to_star and stars.has(from_star) and stars.has(to_star):
 				var a: Vector3 = stars[from_star]["node"].position
 				var b: Vector3 = stars[to_star]["node"].position
-				return a.lerp(b, float(sdata.get("progress", 0.0)))
+				return a.lerp(b, _ship_progress(sdata))
 		if stars.has(star_id):
 			return stars[star_id]["node"].position
 		return Vector3.ZERO
@@ -1037,14 +1203,14 @@ func _ship_display_pos(sdata: Dictionary) -> Vector3:
 		var p: Dictionary = all_planets.get(str(sdata["planet_id"]), {})
 		if p.is_empty():
 			return Vector3.ZERO
-		return _planet_display_pos(str(p["star_id"]), p, sim_tick)
+		return _planet_display_pos(str(p["star_id"]), p, render_tick)
 	if state == "TRANSIT" and bool(sdata.get("in_window_wait", false)):
 		# Hohmann window wait: parked around the departure planet — the ship
 		# visibly rides that planet until the departure burn.
 		var wp: Dictionary = all_planets.get(str(sdata["depart_planet_id"]), {})
 		if wp.is_empty():
 			return Vector3.ZERO
-		return _planet_display_pos(str(wp["star_id"]), wp, sim_tick)
+		return _planet_display_pos(str(wp["star_id"]), wp, render_tick)
 	if state == "TRANSIT":
 		var dep_p: Dictionary = all_planets.get(str(sdata["depart_planet_id"]), {})
 		var tgt_p: Dictionary = all_planets.get(str(sdata["target_planet_id"]), {})
@@ -1056,17 +1222,44 @@ func _ship_display_pos(sdata: Dictionary) -> Vector3:
 			if stars.has(dep_star) and stars.has(tgt_star):
 				var a: Vector3 = stars[dep_star]["node"].position
 				var b: Vector3 = stars[tgt_star]["node"].position
-				return a + (b - a).normalized() * (1.0 + 8.0 * float(sdata.get("progress", 0.0)))
+				return a + (b - a).normalized() * (1.0 + 8.0 * _ship_progress(sdata))
 			return Vector3.ZERO
 		var from_pos := _planet_display_pos(dep_star, dep_p, float(sdata["depart_tick"]))
 		var to_pos := _planet_display_pos(tgt_star, tgt_p, float(sdata["arrival_tick"]))
-		return from_pos.lerp(to_pos, float(sdata.get("progress", 0.0)))
+		return from_pos.lerp(to_pos, _ship_progress(sdata))
 	return Vector3.ZERO
+
+
+## Flight progress derived from the interpolated render clock rather than the
+## discrete snapshot field: at a high time multiplier the server value jumps in
+## big steps, which is what makes the drawn path look polygonal.
+func _ship_progress(sdata: Dictionary) -> float:
+	var dt := float(sdata.get("depart_tick", 0.0))
+	var at := float(sdata.get("arrival_tick", 0.0))
+	if at > dt:
+		return clampf((render_tick - dt) / (at - dt), 0.0, 1.0)
+	return clampf(float(sdata.get("progress", 0.0)), 0.0, 1.0)
 
 
 # ===================== space render =====================
 
 func _on_space_snapshot(d: Dictionary) -> void:
+	var now := float(Time.get_ticks_msec()) / 1000.0
+	var dt_wall := now - _snap_wall
+	if _snap_wall > 0.0 and dt_wall > 0.01 and dt_wall < 2.0:
+		_snap_interval = lerpf(_snap_interval, dt_wall, 0.25)
+	_snap_wall = now
+	var new_tick := float(int(d["tick"]))
+	var step := new_tick - _tick_to
+	if step > 0.0:
+		_ticks_per_snap = step
+	elif _ticks_per_snap <= 0.0:
+		_ticks_per_snap = 1.0
+	# The glide segment starts where the interpolated clock actually is and is
+	# retargeted to the fresh tick. Snapping render_tick to sim_tick here is
+	# exactly what used to make orbits/trajectories polygonal at high warp.
+	_tick_from = render_tick if render_tick > 0.0 else new_tick
+	_tick_to = new_tick
 	sim_tick = int(d["tick"])
 	sim_years = float(d["years"])
 	paused = bool(d.get("paused", false))
@@ -1091,47 +1284,85 @@ func _render_space() -> void:
 	overlay.clear_frame()
 	var cam_pos := cam.global_position
 	var vis_h := float(get_viewport().get_visible_rect().size.y)
+	# Stars keep a constant SCREEN size (px from spectral class), so zooming
+	# out never lets the glow sprites pile up into a "dust cloud".
+	for sid in star_order:
+		var st: Dictionary = stars[sid]
+		var spos: Vector3 = st["node"].position
+		var sdist := cam_pos.distance_to(spos)
+		var swd := _world_for_px(float(st["px"]), sdist) * 2.0
+		st["sprite"].pixel_size = swd / 128.0
+		if sid == selected_star:
+			var sys_sp: Sprite3D = st.get("sys_sprite", null)
+			if sys_sp != null:
+				sys_sp.position = spos
+				sys_sp.pixel_size = swd / 128.0
 	# Planets: ephemerides + the one size formula.
 	for pid in planets:
 		var info: Dictionary = planets[pid]
 		var p: Dictionary = info["data"]
-		var pos := _planet_display_pos(selected_star, p, sim_tick)
+		var pos := _planet_display_pos(selected_star, p, render_tick)
 		info["node"].position = pos
 		var dist := cam_pos.distance_to(pos)
 		var kp: float = clampf(
 			1.5 + 0.9 * log(maxf(float(p["radius_km"]), 100.0) / 1800.0) / log(10.0),
 			1.5, 3.2
 		)
-		var px := _body_px(kp, dist, 4.5, 14.0)
+		var px := _body_px(kp, dist, 4.5, 12.0)
 		var world_r := _world_for_px(px, dist)
 		info["sphere"].radius = world_r
 		info["sphere"].height = world_r * 2.0
 	# The star: 3-5x the largest planet.
 	if selected_star != "" and stars.has(selected_star):
-		var spos: Vector3 = stars[selected_star]["node"].position
-		var sdist := cam_pos.distance_to(spos)
-		var spx := _body_px(10.0, sdist, 14.0, 48.0)
-		var sworld := _world_for_px(spx, sdist)
+		var spos2: Vector3 = stars[selected_star]["node"].position
+		var sdist2 := cam_pos.distance_to(spos2)
+		var spx := _body_px(10.0, sdist2, 14.0, 34.0)
+		var sworld := _world_for_px(spx, sdist2)
 		var star_sprite: Sprite3D = stars[selected_star].get("sys_sprite", null)
 		if star_sprite != null:
-			star_sprite.position = spos
+			star_sprite.position = spos2
 			star_sprite.pixel_size = sworld * 2.0 / 128.0
-	# Ships: 10 px diamond markers + trails.
+	# Ships: 3D model, constant screen size, oriented along motion.
 	for sid in ships:
 		var entry: Dictionary = ships[sid]
 		var sdata: Dictionary = entry["data"]
 		var pos := _ship_display_pos(sdata)
-		entry["sprite"].position = pos
-		var dist := cam_pos.distance_to(pos)
-		var world_d := _world_for_px(10.0, dist) * 2.0
-		entry["sprite"].pixel_size = world_d / 16.0
-		entry["sprite"].modulate = _ship_color_for(sdata, entry["color"])
-		entry["scr"] = _screen_pos_of(pos)
+		var prev: Vector3 = entry.get("prev_pos", pos)
+		var vel: Vector3 = pos - prev
+		# render_tick already interpolates between snapshots, so no extra
+		# position damping is needed (damping cut corners and added lag).
+		var target: Vector3 = pos
+		entry["prev_pos"] = pos
+
+		var node: Node3D = entry["node"]
+		node.position = target
+		var dist := cam_pos.distance_to(target)
+		# Keep the model roughly constant on screen (~16 px tall hull).
+		var world_h := _world_for_px(16.0, dist)
+		var sc := world_h / 1.35
+		node.scale = Vector3.ONE * clampf(sc, 0.002, 2.5)
+
+		# Aim the hull along the movement. look_at() points -Z at the target,
+		# while the model's nose is +Z, so the node is flipped afterwards.
+		if vel.length_squared() > 0.0000000001:
+			node.look_at(target + vel.normalized(), Vector3.UP)
+			node.rotate_object_local(Vector3.UP, PI)
+
 		var state := str(sdata.get("state", ""))
+		var phase := str(sdata.get("phase", ""))
+		entry["flame"].visible = state == "TRANSIT" and phase in ["boost", "braking"]
+		var col := _ship_color_for(sdata, entry["color"])
+		entry["stripe"].albedo_color = col
+		entry["stripe"].emission = col * 0.55
+		entry["scr"] = _screen_pos_of(target)
+
 		if view_level == "system" and state != "":
 			var trail: PackedVector3Array = entry["trail"]
-			if trail.size() == 0 or trail[trail.size() - 1].distance_to(pos) > 0.004:
-				trail.append(pos)
+			# Record the smoothed point; decimate by distance so high-speed
+			# snapshots don't flood the trail with collinear segments.
+			var min_seg: float = maxf(cam_dist * 0.002, 0.003)
+			if trail.size() == 0 or trail[trail.size() - 1].distance_to(target) > min_seg:
+				trail.append(target)
 				while trail.size() > TRAIL_LEN:
 					trail.remove_at(0)
 				entry["trail"] = trail
@@ -1238,13 +1469,42 @@ func _draw_trails() -> void:
 		var trail: PackedVector3Array = entry["trail"]
 		if trail.size() < 2:
 			continue
+		# Subdivide the recorded points with a Catmull-Rom spline so the path
+		# reads as a smooth curve even when snapshots arrive far apart (high
+		# time multiplier = large world steps between points).
+		var smooth_pts := _catmull_rom(trail, 6)
 		im.surface_begin(Mesh.PRIMITIVE_LINE_STRIP)
 		var col: Color = entry["color"]
-		for i in trail.size():
-			var f := float(i) / float(trail.size())
-			im.surface_set_color(Color(col.r, col.g, col.b, 0.03 + 0.4 * f * f))
-			im.surface_add_vertex(trail[i])
+		for i in smooth_pts.size():
+			var f := float(i) / float(maxi(smooth_pts.size() - 1, 1))
+			im.surface_set_color(Color(col.r, col.g, col.b, 0.05 + 0.45 * f * f))
+			im.surface_add_vertex(smooth_pts[i])
 		im.surface_end()
+
+
+## Catmull-Rom resampling of a polyline into a smooth curve.
+func _catmull_rom(pts: PackedVector3Array, subdiv: int) -> PackedVector3Array:
+	var out := PackedVector3Array()
+	if pts.size() < 3:
+		return pts
+	for i in pts.size() - 1:
+		var p0: Vector3 = pts[maxi(i - 1, 0)]
+		var p1: Vector3 = pts[i]
+		var p2: Vector3 = pts[i + 1]
+		var p3: Vector3 = pts[mini(i + 2, pts.size() - 1)]
+		for s in subdiv:
+			var t := float(s) / float(subdiv)
+			var t2 := t * t
+			var t3 := t2 * t
+			var v := 0.5 * (
+				(2.0 * p1)
+				+ (-p0 + p2) * t
+				+ (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+				+ (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3
+			)
+			out.append(v)
+	out.append(pts[pts.size() - 1])
+	return out
 
 
 func _draw_plans() -> void:
@@ -1259,7 +1519,7 @@ func _draw_plans() -> void:
 			continue
 		if bool(sdata.get("in_window_wait", false)):
 			continue
-		var cur: Vector3 = entry["sprite"].position
+		var cur: Vector3 = entry["node"].position
 		var tgt_p: Dictionary = all_planets.get(str(sdata["target_planet_id"]), {})
 		if tgt_p.is_empty():
 			continue
@@ -1402,11 +1662,23 @@ func _update_fleet_panel(fleet: Array) -> void:
 				rows_box.visible = expanded["v"]
 		)
 		for s in members:
+			var sid := str(s["id"])
 			var row := HBoxContainer.new()
 			row.add_theme_constant_override("separation", 8)
+			# Clickable row: docked probes share their host body's screen point
+			# and can never win a 3D click, so the panel is how you select them.
+			row.mouse_filter = Control.MOUSE_FILTER_STOP
+			if sid == selected_ship:
+				row.modulate = Color(0.65, 0.85, 1.0)
+			row.gui_input.connect(
+				func(ev: InputEvent) -> void:
+					if ev is InputEventMouseButton and ev.pressed \
+							and ev.button_index == MOUSE_BUTTON_LEFT:
+						_select_ship(sid)
+			)
 			rows_box.add_child(row)
 			var name_l := Label.new()
-			name_l.text = _human_name(str(s["id"]))
+			name_l.text = _human_name(sid)
 			name_l.add_theme_font_size_override("font_size", 12)
 			name_l.add_theme_color_override("font_color", COL_SEC)
 			name_l.custom_minimum_size = Vector2(96, 0)
@@ -1598,7 +1870,8 @@ func _build_mercator() -> void:
 		y += bands[r]
 	map_tex = ImageTexture.create_from_image(map_img)
 	map_texture.texture = map_tex
-	map_zoom = clampf(1140.0 / float(img_w), 1.0, 12.0)
+	var vp := get_viewport().get_visible_rect().size
+	map_zoom = clampf((vp.x - 160.0) / float(img_w), 1.0, 12.0)
 	map_offset = Vector2.ZERO
 	_layout_map()
 
@@ -1630,12 +1903,16 @@ func _map_cell_color(x: int, y_row: int) -> Color:
 func _layout_map() -> void:
 	if map_tex == null:
 		return
+	var vp := get_viewport().get_visible_rect().size
+	var origin := Vector2(140, 60)
+	var avail := vp - origin - Vector2(20, 20)
 	map_texture.scale = Vector2(map_zoom, map_zoom)
 	var tex_size := map_tex.get_size() * map_zoom
-	map_offset.x = clampf(map_offset.x, -tex_size.x + 240.0, 1140.0 - 140.0)
-	map_offset.y = clampf(map_offset.y, -tex_size.y + 100.0, 740.0 - 60.0)
-	map_texture.position = Vector2(140, 60) + map_offset
-	map_markers.position = map_texture.position
+	# Clamp panning so the map always covers the visible area.
+	map_offset.x = clampf(map_offset.x, maxf(avail.x - tex_size.x, 0.0) * -1.0, 0.0)
+	map_offset.y = clampf(map_offset.y, maxf(avail.y - tex_size.y, 0.0) * -1.0, 0.0)
+	map_texture.position = origin + map_offset
+	map_markers.position = origin + map_offset
 
 
 func _sync_map_markers(units_arr: Array, wrecks: Array) -> void:
@@ -1834,30 +2111,47 @@ func _navigate_keys(delta: float) -> void:
 	if Input.is_physical_key_pressed(KEY_D) or Input.is_physical_key_pressed(KEY_RIGHT):
 		cam_target += right * speed
 		moved = true
+	# Vertical movement: Space = up, Shift = down (requested by owner).
+	if Input.is_physical_key_pressed(KEY_SPACE):
+		cam_target.y += speed
+		moved = true
+	if Input.is_physical_key_pressed(KEY_SHIFT):
+		cam_target.y -= speed
+		moved = true
 	if moved:
 		cam_anim["active"] = false
 		_update_cam_transform()
 
 
 func _unhandled_input(event: InputEvent) -> void:
+	# Surface 2D map: its own pan/zoom, nothing else reaches the camera.
 	if mode == "surface" and not surface_show_3d and map_panel.visible:
 		_map_input(event)
+		if event is InputEventMouseButton and event.button_index in [
+				MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN, MOUSE_BUTTON_LEFT]:
+			get_viewport().set_input_as_handled()
+		if event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
+			_send({"type": "view_planet", "planet_id": null})
+		return
+	# True when the 3D camera (orbit/pan/zoom keys) should respond.
+	var cam_live := mode == "space" or (mode == "surface" and surface_show_3d)
 	if event is InputEventMouseButton:
 		if event.button_index == MOUSE_BUTTON_LEFT and event.pressed:
 			if mode == "space":
 				_pick_at(event.position)
-		elif event.button_index == MOUSE_BUTTON_WHEEL_UP and mode == "space":
+		elif event.button_index == MOUSE_BUTTON_WHEEL_UP and cam_live:
 			cam_dist = clampf(cam_dist * 0.88, 1.2, 420.0)
 			cam_anim["active"] = false
 			_update_cam_transform()
-		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN and mode == "space":
+		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN and cam_live:
 			cam_dist = clampf(cam_dist * 1.14, 1.2, 420.0)
+			cam_anim["active"] = false
 			_update_cam_transform()
-		elif event.button_index == MOUSE_BUTTON_RIGHT:
+		elif event.button_index == MOUSE_BUTTON_RIGHT and cam_live:
 			orbiting = event.pressed
-		elif event.button_index == MOUSE_BUTTON_MIDDLE:
+		elif event.button_index == MOUSE_BUTTON_MIDDLE and cam_live:
 			panning = event.pressed
-	elif event is InputEventMouseMotion and (orbiting or panning) and mode == "space":
+	elif event is InputEventMouseMotion and (orbiting or panning) and cam_live:
 		cam_anim["active"] = false
 		if orbiting:
 			cam_yaw -= event.relative.x * 0.006
@@ -1871,13 +2165,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			cam_target += fwd * event.relative.y * scale
 		_update_cam_transform()
 	elif event is InputEventKey and event.pressed:
-		if event.keycode == KEY_Q:
-			cam_yaw += 0.06
-			_update_cam_transform()
-		elif event.keycode == KEY_E:
-			cam_yaw -= 0.06
-			_update_cam_transform()
-		elif event.keycode == KEY_ESCAPE:
+		if event.keycode == KEY_ESCAPE:
 			if mode == "surface":
 				if surface_show_3d:
 					surface_show_3d = false
@@ -1887,6 +2175,14 @@ func _unhandled_input(event: InputEvent) -> void:
 					_send({"type": "view_planet", "planet_id": null})
 			elif view_level == "system":
 				_switch_level("galaxy")
+		elif cam_live:
+			# Q/E rotate the camera around the target (single key press).
+			if event.keycode == KEY_Q:
+				cam_yaw += 0.06
+				_update_cam_transform()
+			elif event.keycode == KEY_E:
+				cam_yaw -= 0.06
+				_update_cam_transform()
 
 
 func _map_input(event: InputEvent) -> void:
@@ -1907,19 +2203,14 @@ func _map_input(event: InputEvent) -> void:
 
 
 func _pick_at(screen_pos: Vector2) -> void:
-	# Ships -> planets -> stars, by projected screen distance.
+	# Planets (system view) → stars → ships, by projected screen distance.
+	# Planets and stars are tested FIRST: a docked or parked probe is drawn at
+	# the same screen point as its host body, so a plain distance sort let the
+	# probe steal every click on planets and stars.
 	var best := ""
 	var best_kind := ""
 	var best_dist := PICK_RADIUS_PX
-	for sid in ships:
-		var scr: Vector2 = ships[sid].get("scr", Vector2(-9999, -9999))
-		if scr.x < -100:
-			continue
-		var d: float = scr.distance_to(screen_pos)
-		if d < best_dist:
-			best = sid
-			best_kind = "ship"
-			best_dist = d
+	# 1) planets — only visible in system view.
 	if view_level == "system":
 		for pid in planets:
 			var scr := _screen_pos_of(planets[pid]["node"].position)
@@ -1930,6 +2221,7 @@ func _pick_at(screen_pos: Vector2) -> void:
 				best = pid
 				best_kind = "planet"
 				best_dist = d
+	# 2) stars — always checked before ships.
 	for sid in star_order:
 		var scr := _screen_pos_of(stars[sid]["node"].position)
 		if scr.x < -100:
@@ -1939,15 +2231,30 @@ func _pick_at(screen_pos: Vector2) -> void:
 			best = sid
 			best_kind = "star"
 			best_dist = d
+	# 3) ships — only "free-flying" ones.  A probe merged with its host body
+	#    (ORBITING, LANDED, or window-wait) never beats that body because the
+	#    body was already checked above.
+	for sid in ships:
+		var scr: Vector2 = ships[sid].get("scr", Vector2(-9999, -9999))
+		if scr.x < -100:
+			continue
+		var state := str(ships[sid]["data"].get("state", ""))
+		if state in ["ORBITING", "LANDED"]:
+			continue  # visually merged with host → body wins, use fleet panel.
+		var d: float = scr.distance_to(screen_pos)
+		if d < best_dist:
+			best = sid
+			best_kind = "ship"
+			best_dist = d
 	if best_kind == "ship":
-		selected_ship = best
+		_select_ship(best)
 	elif best_kind == "planet":
+		selected_ship = ""
 		if selected_planet == best:
 			# Second click on the selected planet -> open its surface map.
 			_send({"type": "view_planet", "planet_id": best})
 		else:
 			selected_planet = best
-			selected_ship = ""
 			btn_map.visible = true
 			btn_map.text = "Карта: %s" % str(all_planets[best]["name"])
 			_refresh_orbit(best)
@@ -1957,3 +2264,4 @@ func _pick_at(screen_pos: Vector2) -> void:
 			_switch_level("galaxy")
 		else:
 			_select_star(best)
+

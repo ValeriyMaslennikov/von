@@ -59,9 +59,21 @@ def _hohmann_dv(a1: float, a2: float, mu: float) -> float:
 
 
 class Bot:
-    """Reference pilot implementing the Bot contract (see the agent brief)."""
+    """Reference pilot implementing the Bot contract (see the agent brief).
 
-    def __init__(self, ship_id: str, intel: dict, rng: Any) -> None:
+    v4: receives the ship's genome in `__init__` and the full target menu in
+    each `decide()` call. The agent may inspect genome traits (boldness, drive)
+    to steer decisions. An external agent can also call the sim's apply_design
+    to reconfigure the child's blueprint before build.
+    """
+
+    def __init__(
+        self,
+        ship_id: str,
+        intel: dict,
+        rng: Any,
+        genome: dict | None = None,
+    ) -> None:
         self.ship_id = ship_id
         self.rng = rng
         self.planets: list[dict] = intel["planets"]
@@ -69,6 +81,7 @@ class Bot:
             s["id"]: float(s["mass_solar"]) for s in intel["stars"]
         }
         self.harvested: set[str] = set()
+        self.genome = genome or {}  # may be absent on pre-EVO bots
 
     # -- cost model (from intel alone; the sim re-validates) ----------------
     def hop_fuel(self, p_from: dict, p_to: dict, dry_kg: float) -> float:

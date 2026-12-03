@@ -33,7 +33,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument(
             "--bot-module",
             default=None,
-            help="bot module (default: VNP_BOT_MODULE env or vnp_sim.bots.demo_bot)",
+            help="bot module (default: VNP_BOT_MODULE env or vnp_sim.units.my_bot)",
         )
         parser.add_argument("--log-level", default="info")
         args = parser.parse_args(rest)

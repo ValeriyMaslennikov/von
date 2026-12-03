@@ -364,7 +364,9 @@ def create_app(
 ) -> FastAPI:
     """Build the gateway app. Batch mode never imports this module."""
     if bot_module is None:
-        bot_module = os.environ.get("VNP_BOT_MODULE", "vnp_sim.universe.bots.demo_bot")
+        # Owner directive 2026-12-01: the real pilot is my_bot (the demo bot is
+        # a contract reference only). Override with VNP_BOT_MODULE / --bot-module.
+        bot_module = os.environ.get("VNP_BOT_MODULE", "vnp_sim.units.my_bot")
     app = FastAPI(title="vnp-sim gateway", version="0.3.0")
     session = SimSession(
         seed=seed, tps=tps, bots=bots, bot_module=bot_module, runs_root=runs_root

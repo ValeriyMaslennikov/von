@@ -48,7 +48,7 @@ class DeterministicRng:
         self._gen.shuffle(seq)
 
 
-def load_bot_class(module_name: str = "vnp_sim.bots.demo_bot") -> Callable[..., Any]:
+def load_bot_class(module_name: str = "vnp_sim.units.my_bot") -> Callable[..., Any]:
     """Import a bot module and validate its Bot class (fail fast, clear error)."""
     module = importlib.import_module(module_name)
     bot_class = getattr(module, "Bot", None)
