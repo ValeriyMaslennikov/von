@@ -14,7 +14,10 @@ from __future__ import annotations
 from pydantic import BaseModel, ConfigDict
 
 # MVP body parts (spec 4.3 ComponentState, reduced; P3-T01 grows this).
-PART_NAMES = ("chassis", "drill", "manipulator", "power", "compute")
+# PHYS stage 3 (§6): the drive is a real part now -- hop burns accumulate
+# engine wear (resource) and hot-soak wear, and a failed engine grounds the
+# craft (no interplanetary hops until repair arrives with PHYS stage 6).
+PART_NAMES = ("chassis", "engine", "drill", "manipulator", "power", "compute")
 
 # Part -> which capability it gates (checked by the world, not by agents).
 CRITICAL_PARTS = ("power", "compute")  # failure of these = death (spec 10.3)

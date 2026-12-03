@@ -8,8 +8,10 @@ the parts catalog until P2-T01/P3-T01 build it properly.
 
 from __future__ import annotations
 
+from vnp_sim.engineering.drone import build_research_drone
 from vnp_sim.units.actions import AnyAction, action_from_dict
 from vnp_sim.units.parts import PART_NAMES, PartState
+from vnp_sim.universe.propulsion import ENGINES
 
 # --- Body constants (catalog stub until P2-T01/P3-T01) ---
 BODY_MASS_KG = 300.0  # full dry mass; becomes a wreck on death (mass conserved)
@@ -34,6 +36,46 @@ DRONE_REFUEL_KG_PER_TICK = 2.0
 DRONE_REFUEL_KWH_PER_KG = 0.02
 # Launch/landing burns stress the structure (chassis wear per burn event).
 DRONE_BURN_WEAR = 0.002
+
+# --- PHYS stage 3: the drone drive is a real engine with a resource (§6) ---
+# Wear per hop is priced by the dv it delivers (pulse-plate/chamber fatigue);
+# DRONE_BURN_WEAR stays the CHASSIS structural share of the same burn event.
+DRONE_ENGINE_WEAR_PER_DV_KMS = 2e-4
+# A worn drive is less efficient: -10% ue once the engine part is at wear 1.0,
+# linear from wear 0.5 (chamber erosion degrades Isp gradually, §6).
+DRONE_UE_LOSS_MAX = 0.10
+
+# --- PHYS stage 3: burn overheating (§13, lumped-capacity class-C model) ---
+# The bus is one thermal node: burn heat soaks into the structure, radiators
+# shed it afterwards. Jet power itself is NOT modelled (the exhaust carries
+# it away; a first-principles number for a nuclear drive would vaporize any
+# structure) -- instead the soak is priced per kilogram of propellant burned,
+# calibrated so the dearest intra-Sol hop (46 km/s, ~650 kg) overheats the
+# reference bus ~65-70 K above the surface ambient: hours above the tightest
+# component limit, i.e. real accelerated wear (§13 consequences).
+DRONE_BURN_SOAK_J_PER_KG = 22_500.0
+DRONE_BUS_CP_J_K = BODY_MASS_KG * 700.0  # 210 kJ/K: Al/Ti structural mix
+# Radiators of the reference assembly reject (Stefan-Boltzmann, both sides):
+REF_DRONE = build_research_drone()
+REF_RAD_AREA_M2 = sum(
+    c.area_m2 for c in REF_DRONE.components if c.kind == "radiator"
+)
+DRONE_COOL_POWER_W = round(
+    2.0 * 0.92 * 5.670374419e-8 * REF_RAD_AREA_M2 * 300.0**4, 1
+)
+# 1 tick = 1 sim minute (sim.TICK_SECONDS); dT per tick from P*dt/C.
+DRONE_COOL_K_PER_TICK = DRONE_COOL_POWER_W * 60.0 / DRONE_BUS_CP_J_K
+# Overheating starts at the tightest component limit of the reference build
+# (the battery's 45 C) -- a test pins the equality, so designs and physics
+# cannot drift apart silently (same practice as the dry-mass/tank pins).
+DRONE_HOT_CLAMP_C = float(REF_DRONE.temperature_clamp_c()[1])
+# While above the clamp these parts take accelerated wear per tick.
+DRONE_HOT_WEAR_PER_TICK = 5e-5
+DRONE_HOT_WEAR_PARTS = ("chassis", "engine", "power")
+# Cruise heaters: a powered bus never soaks below the coldest component's
+# limit in transit (spacecraft thermal control; keeps arrivals out of the
+# deep-cold regime the surface night-wear constant was never tuned for).
+DRONE_COOL_FLOOR_C = float(REF_DRONE.temperature_clamp_c()[0])
 
 # --- Energy costs (kWh) ---
 MOVE_COST_PER_TILE = 0.015
@@ -83,6 +125,11 @@ class Unit:
         self.engine_name = DRONE_ENGINE_NAME
         self.hops = 0  # completed interplanetary hops
 
+        # PHYS stage 3: bus temperature of the lumped thermal node (deg C).
+        # Burn soaks raise it; radiators pull it back (world.advance per tick,
+        # sim resolves the transit cooldown exactly at arrival).
+        self.temp_c = 20.0
+
         # Energy bookkeeping (firewall conservation test reads these).
         self.energy_in_kwh = 0.0
         self.energy_out_kwh = 0.0
@@ -118,6 +165,23 @@ class Unit:
             return
         self.parts[name] = part.model_copy(update={"wear": min(1.0, part.wear + amount)})
 
+    # --- PHYS stage 3: the worn drive flies worse (§6 потери эффективности) ---
+    @property
+    def effective_ue_ms(self) -> float:
+        """Exhaust velocity after chamber erosion: nominal, then -10% at wear 1."""
+        eng = ENGINES.get(self.engine_name)
+        base = eng.exhaust_velocity_ms if eng is not None else 0.0
+        if base <= 0.0:
+            return 0.0
+        wear = self.parts["engine"].wear
+        x = (wear - 0.5) / 0.5
+        return base * (1.0 - DRONE_UE_LOSS_MAX * min(1.0, max(0.0, x)))
+
+    @property
+    def engine_worn_out(self) -> bool:
+        """A failed engine part grounds the craft (hops refused)."""
+        return self.parts["engine"].failed or self.parts["engine"].wear >= 1.0
+
     # --- Save/load ---
     def to_dict(self) -> dict:
         return {
@@ -144,6 +208,7 @@ class Unit:
             "fuel_cap_kg": self.fuel_cap_kg,
             "engine_name": self.engine_name,
             "hops": self.hops,
+            "temp_c": round(self.temp_c, 3),
             "energy_in_kwh": self.energy_in_kwh,
             "energy_out_kwh": self.energy_out_kwh,
         }
@@ -158,6 +223,9 @@ class Unit:
         unit.mined_total_kg = data["mined_total_kg"]
         unit.salvaged_total_kg = data.get("salvaged_total_kg", 0.0)
         unit.parts = {name: PartState.model_validate(p) for name, p in data["parts"].items()}
+        # A save from before PHYS stage 3 has no engine part: fill it pristine.
+        for missing in (n for n in PART_NAMES if n not in unit.parts):
+            unit.parts[missing] = PartState(name=missing)
         unit.queue = [action_from_dict(a) for a in data["queue"]]
         unit.current = action_from_dict(data["current"]) if data["current"] else None
         unit.action_ticks_left = data["action_ticks_left"]
@@ -170,6 +238,7 @@ class Unit:
         unit.fuel_cap_kg = float(data.get("fuel_cap_kg", DRONE_FUEL_CAP_KG))
         unit.engine_name = str(data.get("engine_name", DRONE_ENGINE_NAME))
         unit.hops = int(data.get("hops", 0))
+        unit.temp_c = float(data.get("temp_c", 20.0))
         unit.energy_in_kwh = data["energy_in_kwh"]
         unit.energy_out_kwh = data["energy_out_kwh"]
         return unit

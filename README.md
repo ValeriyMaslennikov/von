@@ -72,9 +72,7 @@ with real masses/luminosities/positions, seeded Kepler-orbit planets.
   rover boards with its cargo.
 
 Camera: wheel zoom, RMB-drag orbit, MMB-drag pan, Q/E rotate. Every planet has
-its own generated surface (seeded by planet id).
-
-Camera: wheel zoom, RMB-drag orbit, MMB-drag pan, Q/E rotate. HUD buttons:
+its own generated surface (seeded by planet id). HUD buttons:
 Pause/Resume, Step (while paused), + Drone, Restart, speed cycling.
 
 **Drones fly between planets (DRONE-F, 2026-12)**: every drone (a ship's rover
@@ -85,6 +83,14 @@ equation (ascent + Hohmann + landing). On the surface view press
 flight appear as orange markers. The bot pilots dispatch their rovers
 to richer planets autonomously. Physics and staged plan:
 [docs/PHYSICS_ROADMAP.md](docs/PHYSICS_ROADMAP.md).
+
+**Engines wear out and burns overheat (PHYS stage 3, 2026-12)**: every drive
+has a rated operating time — ships bank burn hours and lose efficiency past
+half the resource (old probes fly shorter hops); drones take engine wear per
+hop and a worn-out drive grounds the craft (`engine_worn_out`). Burns soak
+heat into the bus: radiators cool it back down, and the hours spent above the
+tightest component limit wear the craft faster — daytime departures of heavy
+hops are the damaging ones.
 
 ## Layout (PLAN.md §6)
 

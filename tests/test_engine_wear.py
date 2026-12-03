@@ -1,0 +1,386 @@
+"""PHYS stage 3 tests: engine resource (§6) and burn overheating (§13).
+
+The drive is a real engine now: ships bank burn seconds and lose efficiency
+past half the rated resource; drones take engine-part wear per hop, refuse to
+fly when the drive is worn out, and pay real thermal consequences for their
+burns (heat soak -> hours above the tightest component limit -> accelerated
+wear). Fresh engines are exact: every pre-existing number holds at zero hours.
+"""
+
+import math
+
+import pytest
+
+from vnp_sim.engineering.assembly import Assembly
+from vnp_sim.engineering.components import (
+    ComponentSpec,
+    radiator_capacity_w,
+    tank_component,
+)
+from vnp_sim.engineering.drone import build_research_drone
+from vnp_sim.engineering.materials import material
+from vnp_sim.units.unit import (
+    BODY_MASS_KG,
+    DRONE_BURN_SOAK_J_PER_KG,
+    DRONE_BUS_CP_J_K,
+    DRONE_COOL_K_PER_TICK,
+    DRONE_COOL_POWER_W,
+    DRONE_ENGINE_WEAR_PER_DV_KMS,
+    DRONE_FUEL_CAP_KG,
+    DRONE_HOT_CLAMP_C,
+    DRONE_HOT_WEAR_PARTS,
+    DRONE_HOT_WEAR_PER_TICK,
+    DRONE_UE_LOSS_MAX,
+)
+from vnp_sim.universe.propulsion import (
+    ENGINES,
+    UE_LOSS_MAX,
+    burn_time_s,
+    fuel_for_dv,
+    ue_degradation_factor,
+)
+from vnp_sim.universe.sim import (
+    LOSS_ASCENT,
+    LOSS_LANDING,
+    SimState,
+    low_orbit_speed_ms,
+)
+
+
+def _seed_depot(sim: SimState, planet_id: str, kg: float = 3000.0) -> None:
+    surface = sim.get_surface(planet_id)
+    surface.stored_kg["ore"] = kg
+    surface.stored_kg["silicates"] = kg
+
+
+def _refuel_full(sim: SimState, planet_id: str, unit_id: str, ticks: int = 3000) -> float:
+    seen = -1.0
+    for _ in range(ticks):
+        sim.step(1, extra_active_planet=planet_id)
+        fuel = sim.get_surface(planet_id).units[unit_id].fuel_kg
+        if abs(fuel - seen) < 1e-9:
+            break
+        seen = fuel
+    return sim.get_surface(planet_id).units[unit_id].fuel_kg
+
+
+# ---------------- the resource model itself (§6) ----------------
+def test_degradation_factor_is_exact_at_the_knots() -> None:
+    rated = ENGINES["nuclear-pulse"].rated_burn_s
+    assert ue_degradation_factor(0.0, rated) == 1.0
+    assert ue_degradation_factor(0.5 * rated, rated) == pytest.approx(1.0)
+    assert ue_degradation_factor(1.5 * rated, rated) == pytest.approx(1.0 - UE_LOSS_MAX)
+    # Saturates: no infinite decay for an ancient drive.
+    assert ue_degradation_factor(10.0 * rated, rated) == pytest.approx(1.0 - UE_LOSS_MAX)
+    # Degenerate resource never divides by zero.
+    assert ue_degradation_factor(1e9, 0.0) == 1.0
+
+
+def test_burn_time_s_is_impulse_over_thrust() -> None:
+    # t = dv * m0 / F: 10 km/s on 1100 kg at 15 kN.
+    assert burn_time_s(10_000.0, 15_000.0, 1_100.0) == pytest.approx(
+        10_000.0 * 1_100.0 / 15_000.0
+    )
+    assert burn_time_s(10_000.0, 0.0, 1_100.0) == 0.0
+
+
+def test_ship_burn_hours_accumulate_on_every_burn() -> None:
+    sim = SimState.create(42)
+    sim.spawn_ship("probe-1", "sol", "sol-p1", is_bot=False)
+    ship = sim.ships["probe-1"]
+    ue_nom = ENGINES["nuclear-pulse"].exhaust_velocity_ms
+    assert ship.engine_s == 0.0 and ship.ue_ms == pytest.approx(ue_nom)
+    stack = ship.dry_kg + ship.hold_kg
+    planet = sim.planet(ship.planet_id)
+    dv_land = LOSS_LANDING * low_orbit_speed_ms(planet)
+    dv_asc = LOSS_ASCENT * low_orbit_speed_ms(planet)
+    # The ignition mass counts the propellant ABOUT to burn (Tsiolkovsky);
+    # fuel moves to the rover tank are a fuel line, not engine hours.
+    t_land = dv_land * (stack + fuel_for_dv(stack, dv_land, ue_nom)) / ship.thrust_n
+    t_asc = dv_asc * (stack + fuel_for_dv(stack, dv_asc, ue_nom)) / ship.thrust_n
+    assert sim.deploy("probe-1") is True  # landing burn
+    assert ship.engine_s == pytest.approx(t_land)
+    assert sim.recall("probe-1") is True  # ascent burn on top
+    assert ship.engine_s == pytest.approx(t_land + t_asc)
+    assert ship.engine_hours > 0.0
+
+
+def test_worn_ship_drive_pays_more_for_the_same_hop() -> None:
+    sim = SimState.create(42)
+    sim.spawn_ship("probe-2", "sol", "sol-p1", is_bot=False)
+    ship = sim.ships["probe-2"]
+    dry = ship.dry_kg + ship.hold_kg
+    dv = 10_000.0
+    fresh = ship.dv_budget_kms()
+    # Push the drive past its resource: same tank, less delta-v, pricier burns.
+    ship.engine_s = 1.5 * ship.engine.rated_burn_s
+    worn = ship.dv_budget_kms()
+    assert worn < fresh
+    ue_nom = ENGINES["nuclear-pulse"].exhaust_velocity_ms
+    assert fuel_for_dv(dry, dv, ship.ue_ms) > fuel_for_dv(dry, dv, ue_nom)
+
+
+# ---------------- drone engine wear (§6) ----------------
+def test_drone_hop_refused_when_engine_is_worn_out() -> None:
+    sim = SimState.create(42)
+    src, dst = "sol-p1", "sol-p2"
+    unit = sim.spawn_drone(src)
+    unit.fuel_kg = DRONE_FUEL_CAP_KG
+    part = unit.parts["engine"]
+    unit.parts["engine"] = part.model_copy(update={"wear": 1.0, "failed": True})
+    assert unit.engine_worn_out is True
+    assert sim.drone_travel_to_planet(src, unit.id, dst) is False
+    assert unit.last_result == "engine_worn_out"
+    failed = [e for e in sim.drain_events() if e["event"] == "ACTION_FAILED"]
+    assert failed and failed[0]["reason"] == "engine_worn_out"
+    # No menu either: a grounded craft has nothing to choose from.
+    assert sim.drone_hop_menu(src, unit.id) == []
+
+
+def test_drone_effective_ue_degrades_with_engine_wear() -> None:
+    sim = SimState.create(42)
+    unit = sim.spawn_drone("sol-p1")
+    ue_nom = ENGINES["nuclear-pulse"].exhaust_velocity_ms
+    assert unit.effective_ue_ms == pytest.approx(ue_nom)
+    part = unit.parts["engine"]
+    unit.parts["engine"] = part.model_copy(update={"wear": 0.5})
+    assert unit.effective_ue_ms == pytest.approx(ue_nom)
+    unit.parts["engine"] = part.model_copy(update={"wear": 0.75})
+    assert unit.effective_ue_ms == pytest.approx(ue_nom * (1.0 - 0.5 * DRONE_UE_LOSS_MAX))
+    unit.parts["engine"] = part.model_copy(update={"wear": 1.0})
+    assert unit.effective_ue_ms == pytest.approx(ue_nom * (1.0 - DRONE_UE_LOSS_MAX))
+
+
+def test_drone_hop_prices_with_the_degraded_ue() -> None:
+    sim = SimState.create(42)
+    dep = sim.planet("sol-p1")
+    tgt = sim.planet("sol-p2")
+    unit = sim.spawn_drone("sol-p1")
+    fresh = sim.drone_hop_plan(dep, tgt, unit)
+    part = unit.parts["engine"]
+    unit.parts["engine"] = part.model_copy(update={"wear": 0.9})
+    worn = sim.drone_hop_plan(dep, tgt, unit)
+    assert fresh is not None and worn is not None
+    assert worn.fuel_kg > fresh.fuel_kg
+
+
+def test_drone_hop_banks_engine_wear_and_soaks_heat() -> None:
+    sim = SimState.create(42)
+    src, dst = "sol-p1", "sol-p2"
+    unit = sim.spawn_drone(src)
+    _seed_depot(sim, src)
+    _refuel_full(sim, src, unit.id)
+    _unload_to_depot(sim, src, unit)  # fly light (the G0 loop mined on the way)
+    unit.cargo["ore"] = 25.0
+    # The bus tracks the heated envelope (floor..ambient), so the departure
+    # temperature is whatever the pad loop left it at: capture it directly.
+    t_before = unit.temp_c
+    assert sim.drone_travel_to_planet(src, unit.id, dst) is True
+    plan = sim.drone_hop_plan(sim.planet(src), sim.planet(dst), unit)
+    flight = sim.drone_flights[unit.id]
+    # Departure burns soaked the ascent+transfer heat into the bus.
+    burned_departure_kg = plan.fuel_ascent_kg + plan.fuel_transfer_kg
+    soak_k = burned_departure_kg * DRONE_BURN_SOAK_J_PER_KG / DRONE_BUS_CP_J_K
+    assert flight.temp_depart_c == pytest.approx(t_before + soak_k, abs=2.0)
+    assert flight.temp_depart_c > t_before + 40.0  # a real heat spike
+    # Engine wear priced by the delivered dv (+ any hot soak on the drive).
+    dv_kms = plan.dv_ascent_kms + plan.dv_transfer_kms + plan.dv_landing_kms
+    assert unit.parts["engine"].wear >= DRONE_ENGINE_WEAR_PER_DV_KMS * dv_kms
+    assert unit.parts["engine"].wear <= DRONE_ENGINE_WEAR_PER_DV_KMS * dv_kms + 0.01
+    # The arrival is resolved exactly: cooled to the cruise floor, plus the
+    # landing burn's own soak (months of coast -> decay ~ 0).
+    while sim.drone_flights:
+        sim.step(5000, extra_active_planet=src)
+    arrived = sim.get_surface(dst).units[unit.id]
+    landing_k = flight.temp_landing_kg * DRONE_BURN_SOAK_J_PER_KG / DRONE_BUS_CP_J_K
+    floor = build_research_drone().temperature_clamp_c()[0]
+    assert arrived.temp_c == pytest.approx(floor + landing_k, abs=2.0)
+
+
+def _unload_to_depot(sim: SimState, planet_id: str, unit) -> None:
+    """Park the mined cargo at the depot (ledger-exact manual unload)."""
+    surface = sim.get_surface(planet_id)
+    for kind, kg in sorted(unit.cargo.items()):
+        surface.stored_kg[kind] = surface.stored_kg.get(kind, 0.0) + kg
+    unit.cargo.clear()
+
+
+def test_hot_soak_wear_is_priced_by_the_hours_above_the_clamp() -> None:
+    sim = SimState.create(42)
+    src, dst = "sol-p1", "sol-p2"
+    unit = sim.spawn_drone(src)
+    _seed_depot(sim, src)
+    _refuel_full(sim, src, unit.id)
+    # A daytime departure: ambient near its maximum (-10 C), so the ~60 K
+    # spike pushes the bus above the 45 C clamp for a while. Noon is the tick
+    # congruent to 360 mod 1440 -- walk there one tick at a time (a big warp
+    # stride would leave the surface's own clock behind sim's).
+    while sim.tick % 1440 != 360:
+        sim.step(1, extra_active_planet=src)
+    assert sim.get_surface(src).temperature_c == pytest.approx(-10.0)
+    _unload_to_depot(sim, src, unit)  # fly light: the G0 loop mined on the way
+    unit.temp_c = sim.get_surface(src).temperature_c
+    before = {p: unit.parts[p].wear for p in DRONE_HOT_WEAR_PARTS}
+    assert sim.drone_travel_to_planet(src, unit.id, dst) is True
+    plan = sim.drone_hop_plan(sim.planet(src), sim.planet(dst), unit)
+    peak = unit.temp_c
+    excess = max(0.0, peak - DRONE_HOT_CLAMP_C)
+    hot = DRONE_HOT_WEAR_PER_TICK * excess / DRONE_COOL_K_PER_TICK
+    dv_kms = plan.dv_ascent_kms + plan.dv_transfer_kms + plan.dv_landing_kms
+
+    def tol(x):
+        return pytest.approx(x, abs=x * 0.05 + 1e-9)
+
+    # chassis: burn wear + hot soak; engine: dv wear + hot soak; power: hot only.
+    assert unit.parts["chassis"].wear - before["chassis"] == tol(0.002 + hot)
+    assert unit.parts["engine"].wear - before["engine"] == tol(
+        DRONE_ENGINE_WEAR_PER_DV_KMS * dv_kms + hot
+    )
+    assert unit.parts["power"].wear - before["power"] == tol(hot)
+    assert excess > 0.0 and hot > 0.0  # warm-ground departures really overheat
+
+
+# ---------------- surface thermal loop (§13) ----------------
+def test_hop_fuel_split_matches_the_forward_burn_sequence() -> None:
+    """The backward-telescoped shares equal the forward per-burn consumptions.
+
+    Independent check: starting from the loaded stack, each burn consumes
+    m_before*(1 - e^(-dv/ue)); the three forward consumptions must sum to the
+    telescoped total and match the plan's shares (the heat attribution and
+    the wear pricing both hang off these shares).
+    """
+    from vnp_sim.universe.sim import hohmann, star_mu
+
+    sim = SimState.create(42)
+    dep, tgt = sim.planet("sol-p1"), sim.planet("sol-p2")
+    unit = sim.spawn_drone("sol-p1")
+    plan = sim.drone_hop_plan(dep, tgt, unit)
+    ue = ENGINES["nuclear-pulse"].exhaust_velocity_ms
+    m1 = BODY_MASS_KG
+    dv_asc = LOSS_ASCENT * low_orbit_speed_ms(dep)
+    dv_land = LOSS_LANDING * low_orbit_speed_ms(tgt)
+    dv_hoh, _ = hohmann(dep.a_au, tgt.a_au, star_mu(sim.stars["sol"]))
+    big_m = m1 + plan.fuel_kg  # the stack at the pad
+    f_asc = big_m * (1.0 - math.exp(-dv_asc / ue))
+    f_hoh = (big_m - f_asc) * (1.0 - math.exp(-dv_hoh / ue))
+    f_land = (big_m - f_asc - f_hoh) * (1.0 - math.exp(-dv_land / ue))
+    assert plan.fuel_ascent_kg == pytest.approx(f_asc, rel=1e-9)
+    assert plan.fuel_transfer_kg == pytest.approx(f_hoh, rel=1e-9)
+    assert plan.fuel_landing_kg == pytest.approx(f_land, rel=1e-9)
+    assert f_asc + f_hoh + f_land == pytest.approx(plan.fuel_kg, rel=1e-9)
+    # The ascent burns the heaviest stack: its share is the DV-smallest burn
+    # but NOT the cheapest in propellant if evaluated at m1 (the old bug).
+    assert plan.fuel_ascent_kg > m1 * math.expm1(dv_asc / ue)
+
+
+def test_surface_cools_hot_bus_and_wears_it_while_above_the_clamp() -> None:
+    sim = SimState.create(42)
+    pid = "sol-p1"
+    surface = sim.get_surface(pid)
+    unit = sim.spawn_drone(pid)
+    unit.temp_c = 80.0
+    temps = []
+    for _ in range(1200):
+        surface.advance(surface.tick + 1)
+        temps.append(unit.temp_c)
+    # The bus cooled from 80 C down into the heated envelope (floor -20 C;
+    # the pad target is max(floor, ambient) in [-20, -10]).
+    assert temps[0] > temps[-1]
+    assert temps[-1] == pytest.approx(-20.0, abs=0.5)
+    # It took hot-soak wear on the way down (started 35 K above the clamp).
+    assert unit.parts["chassis"].wear > 0.0
+    # No new wear once below the clamp: the last 100 ticks are wear-free.
+    chassis = unit.parts["chassis"].wear
+    for _ in range(100):
+        surface.advance(surface.tick + 1)
+    assert unit.parts["chassis"].wear == pytest.approx(chassis, abs=1e-12)
+
+
+def test_thermal_constants_come_from_the_reference_assembly() -> None:
+    ref = build_research_drone()
+    _lo, hi = ref.temperature_clamp_c()
+    assert DRONE_HOT_CLAMP_C == pytest.approx(hi)
+    rad_area = sum(c.area_m2 for c in ref.components if c.kind == "radiator")
+    assert DRONE_COOL_POWER_W == pytest.approx(radiator_capacity_w(rad_area), rel=1e-3)
+    assert DRONE_BUS_CP_J_K == pytest.approx(300.0 * 700.0)
+    # Sanity: the dearest hop must actually overheat the bus in warm weather.
+    soak = 650.0 * DRONE_BURN_SOAK_J_PER_KG / DRONE_BUS_CP_J_K
+    assert soak > 60.0  # ~65 K over ambient: past the 45 C clamp on warm ground
+
+
+# ---------------- mission compatibility (§5, stage 2 cont.) ----------------
+def _drone_without(kind: str) -> Assembly:
+    ref = build_research_drone()
+    comps = [c for c in ref.components if c.kind != kind]
+    # Keep the mass budget closed: hand the freed mass to the hull.
+    delta = ref.dry_mass_kg - sum(c.mass_kg for c in comps)
+    comps = [
+        (
+            ComponentSpec(
+                cid=c.cid, kind=c.kind, label=c.label, material=c.material,
+                mass_kg=c.mass_kg + delta, power_draw_w=c.power_draw_w,
+                heat_w=c.heat_w, temp_min_c=c.temp_min_c, temp_max_c=c.temp_max_c,
+                thrust_n=c.thrust_n, exhaust_velocity_ms=c.exhaust_velocity_ms,
+                propellant_capacity_kg=c.propellant_capacity_kg,
+                rated_pressure_mpa=c.rated_pressure_mpa, area_m2=c.area_m2,
+                efficiency=c.efficiency, capacity_kwh=c.capacity_kwh,
+                cargo_cap_kg=c.cargo_cap_kg, extra=dict(c.extra),
+            )
+            if c.kind == "hull"
+            else c
+        )
+        for c in comps
+    ]
+    return Assembly(
+        name="stripped-drone",
+        components=comps,
+        mission_dv_kms=ref.mission_dv_kms,
+        propellant_kg=ref.propellant_kg,
+        extra_checks=dict(ref.extra_checks),
+    )
+
+
+def test_reference_drone_carries_antenna_and_heat_shield() -> None:
+    ref = build_research_drone()
+    kinds = {c.kind for c in ref.components}
+    assert "antenna" in kinds and "heatshield" in kinds
+    assert ref.validate() == []
+    # The pinned craft numbers survive the new components (hull closes budget).
+    assert ref.dry_mass_kg == pytest.approx(300.0)
+    assert ref.propellant_capacity_kg == pytest.approx(800.0)
+
+
+def test_validator_demands_heat_shield_for_landing_missions() -> None:
+    v = _drone_without("heatshield").validate()
+    codes = {x.code for x in v}
+    assert "no_heatshield" in codes
+
+
+def test_validator_demands_antenna_for_comms() -> None:
+    v = _drone_without("antenna").validate()
+    assert {x.code for x in v} >= {"no_antenna"}
+
+
+def test_validator_demands_star_tracker_for_interstellar() -> None:
+    ref = build_research_drone()
+    stripped = Assembly(
+        name="deep-space",
+        components=ref.components,
+        mission_dv_kms=ref.mission_dv_kms,
+        propellant_kg=ref.propellant_kg,
+        extra_checks={"interstellar": True, "landing": False, "comms": False},
+    )
+    assert {x.code for x in stripped.validate()} >= {"no_sensor"}
+
+
+def test_compatibility_flags_default_off_for_legacy_designs() -> None:
+    """A plain tank+frame assembly (no flags) validates without new demands."""
+    a = Assembly(
+        name="bare",
+        components=[
+            tank_component("t", 100.0, 1.0, material("Ti-6Al-4V")),
+        ],
+        mission_dv_kms=0.0,
+    )
+    codes = {x.code for x in a.validate()}
+    assert "no_heatshield" not in codes and "no_antenna" not in codes

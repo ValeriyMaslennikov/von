@@ -32,8 +32,6 @@ def main() -> int:
     errs: list[tuple[int, object]] = []
     builds = 0
     arrivals: list[tuple[int, str, str]] = []
-    decides = 0
-    last_positions: dict[str, tuple[float, float]] = {}
     moved = 0
 
     for n in range(strides):

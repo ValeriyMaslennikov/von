@@ -100,6 +100,7 @@ class UnitView(_Frozen):
     cargo_cap_kg: float
     fuel_kg: float = 0.0  # DRONE-F: own propellant (ISRU-fed, hop budget)
     fuel_cap_kg: float = 0.0
+    temp_c: float = 20.0  # PHYS stage 3: bus temperature of the thermal node
     wear: float
     state: str
     mined_total_kg: float

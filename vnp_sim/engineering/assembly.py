@@ -32,6 +32,16 @@ REQUIRED_KINDS: tuple[Kind, ...] = (
 DUTY_AVIONICS = 1.0
 DUTY_PAYLOAD = 0.35
 
+# Compatibility requirements (§5 "совместимость компонентов"): mission flags
+# in `extra_checks` demand specific component kinds. The validator turns a
+# missing pairing into a machine-readable violation, so an incompatible build
+# cannot be assembled (PHYS stage 2 cont.).
+MISSION_REQUIREMENTS: dict[str, Kind] = {
+    "landing": "heatshield",  # the mission ends on a surface
+    "comms": "antenna",  # the craft talks to its bus/fleet
+    "interstellar": "sensor",  # the mission leaves the home system
+}
+
 
 @dataclass(frozen=True)
 class Violation:
@@ -98,11 +108,26 @@ class Assembly:
     def validate(self) -> list[Violation]:
         out: list[Violation] = []
         out += self._check_subsystems()
+        out += self._check_mission_compatibility()
         out += self._check_masses()
         out += self._check_power()
         out += self._check_thermal()
         out += self._check_tank_walls()
         out += self._check_delta_v()
+        return out
+
+    def _check_mission_compatibility(self) -> list[Violation]:
+        """Mission flags demand their component pairings (§5, PHYS 2 cont.)."""
+        have = {c.kind for c in self.components}
+        out: list[Violation] = []
+        for flag, kind in MISSION_REQUIREMENTS.items():
+            if self.extra_checks.get(flag) and kind not in have:
+                out.append(
+                    Violation(
+                        f"no_{kind}",
+                        f"mission flag '{flag}' requires a {kind} component",
+                    )
+                )
         return out
 
     def _check_subsystems(self) -> list[Violation]:

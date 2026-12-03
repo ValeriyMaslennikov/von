@@ -37,35 +37,56 @@ async def _check(uri: str) -> int:
         assert info["stars"][0]["id"] == "sol"
         assert len(info["planets"]) >= 20
 
-        snap = await recv_until(ws, lambda m: m["type"] == "space_snapshot")
-        assert snap["ship"]["state"] == "ORBITING"
-        assert snap["ship"]["star_id"] == "sol"
+        # ASTRO v3: every probe is a bot, the fleet snapshot is a LIST and
+        # lifecycle commands take an explicit ship_id. The sim runs live at an
+        # adaptive warp, so wait for a probe that happens to be orbiting Sol
+        # instead of asserting on the very first snapshot.
+        def _orbiting_sol(m: dict) -> bool:
+            if m.get("type") != "space_snapshot":
+                return False
+            return any(
+                s["star_id"] == "sol" and s["state"] == "ORBITING" for s in m["ships"]
+            )
 
-        # Surface session: deploy -> terrain + rover snapshots.
-        await ws.send(json.dumps({"type": "deploy"}))
+        snap = await recv_until(ws, _orbiting_sol)
+        ship = next(s for s in snap["ships"] if s["star_id"] == "sol" and s["state"] == "ORBITING")
+        sid = ship["id"]
+
+        # Freeze the sim so the pilot's own decisions cannot race the check.
+        await ws.send(json.dumps({"type": "pause"}))
+        await recv_until(ws, lambda m: m.get("paused") is True)
+
+        # Deploy / recall lifecycle, stepped manually while paused.
+        await ws.send(json.dumps({"type": "deploy", "ship_id": sid}))
+        await ws.send(json.dumps({"type": "step"}))
+        await recv_until(
+            ws,
+            lambda m: m["type"] == "space_snapshot"
+            and any(s["id"] == sid and s["state"] == "LANDED" for s in m["ships"]),
+        )
+        await ws.send(json.dumps({"type": "recall", "ship_id": sid}))
+        await ws.send(json.dumps({"type": "step"}))
+        await recv_until(
+            ws,
+            lambda m: m["type"] == "space_snapshot"
+            and any(s["id"] == sid and s["state"] == "ORBITING" for s in m["ships"]),
+        )
+
+        # Surface view: open a planet map, see its terrain and its drones.
+        await ws.send(json.dumps({"type": "view_planet", "planet_id": "sol-p1"}))
         world = await recv_until(ws, lambda m: m["type"] == "world_info")
         assert world["size"] == 64
         surf = await recv_until(
             ws, lambda m: m["type"] == "snapshot" and m.get("mode") == "surface"
         )
-        assert any(u["id"] == "rover-01" for u in surf["units"])
+        assert "hop_menus" in surf  # DRONE-F: sim-priced menus for the viewer
 
-        # Commands: pause -> step -> speed -> resume.
-        await ws.send(json.dumps({"type": "pause"}))
-        await recv_until(ws, lambda m: m.get("paused") is True)
-        await ws.send(json.dumps({"type": "step"}))
+        # Commands: step -> speed -> resume; leave the fleet running.
         await ws.send(json.dumps({"type": "set_speed", "ticks_per_second": 30}))
         await recv_until(ws, lambda m: m.get("tps") == 30.0)
         await ws.send(json.dumps({"type": "resume"}))
 
-        # Recall -> back to the star map.
-        await ws.send(json.dumps({"type": "recall"}))
-        await recv_until(
-            ws,
-            lambda m: m["type"] == "space_snapshot"
-            and m["ship"]["state"] == "ORBITING",
-        )
-        print("E2E OK: universe_info + ship lifecycle + commands all verified")
+        print("E2E OK: universe_info + fleet snapshot + ship lifecycle + commands")
         return 0
 
 

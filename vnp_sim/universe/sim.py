@@ -36,9 +36,17 @@ from typing import Any
 from vnp_sim.core.rng import RngRegistry, generator, stream_seed
 from vnp_sim.units.unit import (
     BODY_MASS_KG,
+    DRONE_BURN_SOAK_J_PER_KG,
     DRONE_BURN_WEAR,
+    DRONE_BUS_CP_J_K,
+    DRONE_COOL_FLOOR_C,
+    DRONE_COOL_K_PER_TICK,
     DRONE_ENGINE_NAME,
+    DRONE_ENGINE_WEAR_PER_DV_KMS,
     DRONE_FUEL_CAP_KG,
+    DRONE_HOT_CLAMP_C,
+    DRONE_HOT_WEAR_PARTS,
+    DRONE_HOT_WEAR_PER_TICK,
 )
 from vnp_sim.universe.catalog import (
     AU_PER_LY,
@@ -59,8 +67,10 @@ from vnp_sim.universe.genome import (
 from vnp_sim.universe.propulsion import (
     CRUISE_CAP_MS,
     Engine,
+    burn_time_s,
     engine,
     staged_delta_v_kms,
+    ue_degradation_factor,
 )
 from vnp_sim.universe.propulsion import ENGINES as ENGINE_ROSTER
 
@@ -255,7 +265,12 @@ def plan_travel(from_star: Star, to_star: Star, engine_name: str = "nuclear-puls
 
 @dataclass(frozen=True)
 class DroneHopPlan:
-    """Physics numbers of one drone hop (all SI unless suffixed)."""
+    """Physics numbers of one drone hop (all SI unless suffixed).
+
+    PHYS stage 3: the propellant is split per burn (ascent / transfer /
+    landing, the exact telescoped sequence) -- the split prices the heat each
+    burn soaks into the bus and keeps the per-burn accounting auditable.
+    """
 
     from_planet_id: str
     to_planet_id: str
@@ -263,9 +278,12 @@ class DroneHopPlan:
     dv_transfer_kms: float
     dv_landing_kms: float
     fuel_kg: float
-    wait_ticks: int
-    duration_ticks: int
-    duration_days: float
+    fuel_ascent_kg: float = 0.0
+    fuel_transfer_kg: float = 0.0
+    fuel_landing_kg: float = 0.0
+    wait_ticks: int = 0
+    duration_ticks: int = 1
+    duration_days: float = 0.0
 
 
 @dataclass
@@ -289,6 +307,10 @@ class DroneFlight:
     dv_ascent_kms: float
     dv_transfer_kms: float
     dv_landing_kms: float
+    # PHYS stage 3: bus temperature right after the departure burns (deg C);
+    # the transit cooldown to the cruise-heater floor is resolved at arrival.
+    temp_depart_c: float = 20.0
+    temp_landing_kg: float = 0.0  # landing-burn propellant (arrival heat price)
     is_rover_of: str = ""  # ship id when this unit is a ship's rover
 
     def to_view(self, tick: int) -> dict[str, Any]:
@@ -356,6 +378,7 @@ class Ship:
     hold_cap_kg: float = HOLD_CAP_KG
     stages: int = 1
     hops: int = 0
+    engine_s: float = 0.0  # PHYS stage 3: cumulative seconds of thrust (§6)
     visited_stars: tuple[str, ...] = ()
     bot: Any = None
     bot_class: Any = None
@@ -372,7 +395,29 @@ class Ship:
 
     @property
     def ue_ms(self) -> float:
-        return self.engine.exhaust_velocity_ms
+        """Effective exhaust velocity: nominal, degraded by engine hours (§6).
+
+        A drive past 50% of its rated operating time loses efficiency (linear
+        to -8% at 150%); all fuel pricing and the dv budget use THIS value,
+        so an old engine honestly flies shorter hops on the same tank.
+        """
+        nominal = self.engine.exhaust_velocity_ms
+        return nominal * ue_degradation_factor(self.engine_s, self.engine.rated_burn_s)
+
+    @property
+    def engine_hours(self) -> float:
+        """Cumulative burn time in hours (telemetry for pilots/viewers)."""
+        return self.engine_s / 3600.0
+
+    def burn_time_s(self, dv_ms: float, fuel_burned_kg: float) -> float:
+        """Impulsive-burn duration at ignition mass; ALSO banks the engine hours.
+
+        t = dv * m0 / F with m0 = dry + hold + propellant (class-C constant
+        start mass). The ship's engine accumulates the returned seconds.
+        """
+        t = burn_time_s(dv_ms, self.thrust_n, self.dry_kg + self.hold_kg + fuel_burned_kg)
+        self.engine_s += t
+        return t
 
     @property
     def thrust_n(self) -> float:
@@ -418,6 +463,9 @@ class Ship:
             "stages": self.stages,
             "dry_kg": round(self.dry_kg, 1),
             "exhaust_velocity_kms": round(self.engine.exhaust_velocity_ms / 1000.0, 1),
+            "ue_effective_kms": round(self.ue_ms / 1000.0, 2),
+            "engine_hours": round(self.engine_hours, 2),
+            "engine_rated_hours": round(self.engine.rated_burn_s / 3600.0, 1),
             "thrust_kn": round(self.engine.thrust_n / 1000.0, 1),
             "dv_budget_kms": round(self.dv_budget_kms(), 1),
             "speed_kms": round(speed_kms, 2),
@@ -697,7 +745,7 @@ class SimState:
         # just to reach it: a probe that arrives in orbit with no landing fuel
         # is stranded (it can mine nothing and can neither build nor leave).
         landing_fuel = fuel_for_dv(
-            final_mass, LOSS_LANDING * low_orbit_speed_ms(target), engine.exhaust_velocity_ms
+            final_mass, LOSS_LANDING * low_orbit_speed_ms(target), ship.ue_ms
         )
 
         if dep.star_id == target.star_id:
@@ -707,12 +755,14 @@ class SimState:
             wait_ticks = self._window_wait_ticks(dep, target)
             if wait_ticks is None:
                 return self._fail(ship, "no_transfer_window")
-            fuel_req = fuel_for_dv(final_mass, dv_ms, engine.exhaust_velocity_ms)
+            fuel_req = fuel_for_dv(final_mass, dv_ms, ship.ue_ms)
             if ship.fuel_kg + 1e-9 < fuel_req + landing_fuel:
                 return self._fail(ship, "not_enough_fuel")
             total_s = wait_ticks * TICK_SECONDS + t_h_s
             duration_ticks = max(1, int(total_s / TICK_SECONDS))
             ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
+            # PHYS stage 3: the departure burn runs on the ship's own drive.
+            ship.burn_time_s(dv_ms, fuel_req)
             ship.state = "TRANSIT"
             ship.depart_planet_id = dep.id
             ship.target_planet_id = planet_id
@@ -739,13 +789,15 @@ class SimState:
         dist_m = math.dist(from_pos, to_pos) * AU_M
         v = hop_cruise_ms(dep.star_id, target.star_id, ship.engine_name)
         dv = 2.0 * v
-        fuel_req = fuel_for_dv(final_mass, dv, engine.exhaust_velocity_ms)
+        fuel_req = fuel_for_dv(final_mass, dv, ship.ue_ms)
         if ship.fuel_kg + 1e-9 < fuel_req + landing_fuel:
             return self._fail(ship, "not_enough_fuel")
         accel = engine.thrust_n / (final_mass + fuel_req)
         total_s = hop_duration_s(dist_m, v, accel)
         duration_ticks = max(1, int(total_s / TICK_SECONDS))
         ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
+        # PHYS stage 3: boost + brake both run this drive (dv = out and back).
+        ship.burn_time_s(dv, fuel_req)
         ship.state = "TRANSIT"
         ship.depart_planet_id = dep.id
         ship.target_planet_id = planet_id
@@ -782,11 +834,13 @@ class SimState:
         with m1 = body + cargo (the residual when the tanks run dry). Summing
         three separate e^(dv_i/ue)-1 terms would UNDERCHARGE the flight (a
         per-burn-residual mistake); the telescoped form is the exact sequential
-        sum (verified in tests/test_engineering.py).
+        sum (verified in tests/test_engineering.py). The per-burn shares are
+        the same sequence evaluated one burn at a time.
         Returns None when the transfer window never opens (degenerate orbits).
         """
         eng = ENGINES.get(getattr(unit, "engine_name", ""), ENGINES[DRONE_ENGINE_NAME])
-        ue = eng.exhaust_velocity_ms
+        # PHYS stage 3: a worn drive pays MORE (effective ue, §6).
+        ue = getattr(unit, "effective_ue_ms", None) or eng.exhaust_velocity_ms
         final_mass = BODY_MASS_KG + unit.cargo_kg
         dv_asc = LOSS_ASCENT * low_orbit_speed_ms(dep)
         dv_land = LOSS_LANDING * low_orbit_speed_ms(tgt)
@@ -798,6 +852,20 @@ class SimState:
         dv_total_ms = dv_asc + dv_hoh_ms + dv_land
         try:
             fuel = fuel_for_dv(final_mass, dv_total_ms, ue)
+            # Per-burn split: each burn's propellant is the mass AT ITS
+            # IGNITION times (e^(dv/ue)-1). The ignition masses are known from
+            # the END of the flight backward (the last burn ends exactly at
+            # m1, the one before it at m1*e^(dv_land/ue), ...), so the true
+            # shares are the telescoped backward chain:
+            #   f_land = m1*(e^xl-1), f_hoh = m1*e^xl*(e^xh-1),
+            #   f_asc  = m1*e^(xl+xh)*(e^xa-1)   (sum == fuel, exactly).
+            # Evaluating the chain forward with m1 as the first residual would
+            # understate the ascent share (it burns the heaviest stack).
+            f_land = final_mass * math.expm1(dv_land / ue)
+            m = final_mass * math.exp(dv_land / ue)
+            f_hoh = m * math.expm1(dv_hoh_ms / ue)
+            m *= math.exp(dv_hoh_ms / ue)
+            f_asc = m * math.expm1(dv_asc / ue)
         except OverflowError:
             return None
         total_s = wait * TICK_SECONDS + t_h_s
@@ -808,6 +876,9 @@ class SimState:
             dv_transfer_kms=round(dv_hoh_ms / 1000.0, 2),
             dv_landing_kms=round(dv_land / 1000.0, 2),
             fuel_kg=fuel,
+            fuel_ascent_kg=f_asc,
+            fuel_transfer_kg=f_hoh,
+            fuel_landing_kg=f_land,
             wait_ticks=wait,
             duration_ticks=max(1, int(total_s / TICK_SECONDS)),
             duration_days=round(total_s / 86400.0, 2),
@@ -834,6 +905,12 @@ class SimState:
             return False
         if unit is None or not unit.alive:
             self._emit("ACTION_FAILED", unit_id=unit_id, reason="no_such_drone")
+            return False
+        if getattr(unit, "engine_worn_out", False):
+            # PHYS stage 3 (§6): a failed drive is a grounded craft. The rover
+            # can still drive and mine; it just cannot fly between planets.
+            unit.last_result = "engine_worn_out"
+            self._emit("ACTION_FAILED", unit_id=unit_id, reason="engine_worn_out")
             return False
         if unit_id in self.drone_flights:
             unit.last_result = "drone_in_flight"
@@ -867,6 +944,28 @@ class SimState:
         fuel_left = max(0.0, unit.fuel_kg - plan.fuel_kg)
         # The launch/landing burns stress the chassis (class-C wear event).
         surface._apply_wear(unit, "chassis", DRONE_BURN_WEAR, surface._pending)
+        # PHYS stage 3 (§6): the drive itself takes its resource wear, priced
+        # by the dv the hop delivers (pulse-plate / chamber fatigue).
+        dv_total_kms = (
+            plan.dv_ascent_kms + plan.dv_transfer_kms + plan.dv_landing_kms
+        )
+        surface._apply_wear(
+            unit,
+            "engine",
+            DRONE_ENGINE_WEAR_PER_DV_KMS * dv_total_kms,
+            surface._pending,
+        )
+        # PHYS stage 3 (§13): ascent + departure burns soak heat into the bus
+        # (lumped node). The hours above the tightest component limit wear the
+        # hot parts -- priced exactly here from the radiator cool rate, because
+        # the unit leaves the surface's tick loop for the coast.
+        heat_j = (plan.fuel_ascent_kg + plan.fuel_transfer_kg) * DRONE_BURN_SOAK_J_PER_KG
+        unit.temp_c += heat_j / DRONE_BUS_CP_J_K
+        if unit.temp_c > DRONE_HOT_CLAMP_C:
+            hot_ticks = (unit.temp_c - DRONE_HOT_CLAMP_C) / DRONE_COOL_K_PER_TICK
+            hot_wear = DRONE_HOT_WEAR_PER_TICK * hot_ticks
+            for part in DRONE_HOT_WEAR_PARTS:
+                surface._apply_wear(unit, part, hot_wear, surface._pending)
         surface.export_unit(unit_id)  # body + cargo leave the origin's books
         unit.fuel_kg = fuel_left
         unit.hops += 1
@@ -894,6 +993,8 @@ class SimState:
             dv_ascent_kms=plan.dv_ascent_kms,
             dv_transfer_kms=plan.dv_transfer_kms,
             dv_landing_kms=plan.dv_landing_kms,
+            temp_depart_c=unit.temp_c,
+            temp_landing_kg=plan.fuel_landing_kg,
             is_rover_of=ship_id if is_rover else "",
         )
         self._emit(
@@ -910,6 +1011,8 @@ class SimState:
             fuel_spent_kg=round(plan.fuel_kg, 1),
             fuel_left_kg=round(fuel_left, 1),
             cargo_kg=round(unit.cargo_kg, 1),
+            peak_temp_c=round(unit.temp_c, 1),
+            engine_wear=round(unit.parts["engine"].wear, 4),
             is_rover_of=ship_id if is_rover else "",
         )
         return True
@@ -925,6 +1028,8 @@ class SimState:
         unit = surface.units.get(unit_id)
         if unit is None or not unit.alive:
             return []
+        if getattr(unit, "engine_worn_out", False):
+            return []  # a grounded craft has no hop menu (PHYS stage 3)
         dep = self.planet(planet_id)
         out: list[dict[str, Any]] = []
         for p in self.planets_by_star[dep.star_id]:
@@ -969,8 +1074,20 @@ class SimState:
         return [f.to_view(self.tick) for f in self.drone_flights.values()]
 
     def _drone_arrive(self, flight: DroneFlight) -> None:
-        """Resolve a drone hop: the unit is reborn on the target surface."""
+        """Resolve a drone hop: the unit is reborn on the target surface.
+
+        PHYS stage 3 (§13): during the coast the radiators pull the bus down
+        to the cruise-heater floor (exact exponential in the transit ticks);
+        the landing burn then soaks its own heat in.
+        """
         del self.drone_flights[flight.unit_id]
+        # Exact transit cooldown: T = floor + (T_depart - floor) * k^n.
+        n = max(0, flight.arrival_tick - flight.depart_tick)
+        decay = (1.0 - min(0.999, DRONE_COOL_K_PER_TICK)) ** n
+        t_arr = DRONE_COOL_FLOOR_C + (flight.temp_depart_c - DRONE_COOL_FLOOR_C) * decay
+        # The landing burn adds its own soak (priced by its propellant).
+        t_arr += flight.temp_landing_kg * DRONE_BURN_SOAK_J_PER_KG / DRONE_BUS_CP_J_K
+        flight.unit.temp_c = t_arr
         surface = self.get_surface(flight.to_planet_id)
         surface.import_unit(flight.unit, flight.fuel_left_kg)
         # Import/arrival events must reach the corpus even when the target
@@ -1032,12 +1149,11 @@ class SimState:
                 return self._fail(ship, "no_rover_aboard")
         planet = self._ship_planet(ship)
         dv_ms = LOSS_LANDING * low_orbit_speed_ms(planet)
-        fuel_req = fuel_for_dv(
-            ship.dry_kg + ship.hold_kg, dv_ms, ship.engine.exhaust_velocity_ms
-        )
+        fuel_req = fuel_for_dv(ship.dry_kg + ship.hold_kg, dv_ms, ship.ue_ms)
         if ship.fuel_kg + 1e-9 < fuel_req:
             return self._fail(ship, "not_enough_fuel")
         ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
+        ship.burn_time_s(dv_ms, fuel_req)  # PHYS stage 3: landing-burn hours
         ship.state = "LANDED"
         self._emit(
             "LANDING_BURN",
@@ -1066,7 +1182,7 @@ class SimState:
             reserve = fuel_for_dv(
                 ship.dry_kg + ship.hold_kg,
                 LOSS_ASCENT * low_orbit_speed_ms(planet),
-                ship.engine.exhaust_velocity_ms,
+                ship.ue_ms,
             )
             grant = max(0.0, min(DRONE_FUEL_CAP_KG, ship.fuel_kg - reserve))
             ship.fuel_kg -= grant
@@ -1149,14 +1265,13 @@ class SimState:
         #    step for atmospheric ascents; airless bodies pay somewhat less).
         planet = self._ship_planet(ship)
         dv_ms = LOSS_ASCENT * low_orbit_speed_ms(planet)
-        fuel_req = fuel_for_dv(
-            ship.dry_kg + ship.hold_kg, dv_ms, ship.engine.exhaust_velocity_ms
-        )
+        fuel_req = fuel_for_dv(ship.dry_kg + ship.hold_kg, dv_ms, ship.ue_ms)
         if ship.fuel_kg + 1e-9 < fuel_req:
             # Not enough propellant even after pumping: stay LANDED, keep
             # mining (the depot grows). No teleport to orbit, ever.
             return self._fail(ship, "not_enough_fuel")
         ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
+        ship.burn_time_s(dv_ms, fuel_req)  # PHYS stage 3: ascent-burn hours
         ship.state = "ORBITING"
         self._emit(
             "ASCENT_BURN",
@@ -1212,7 +1327,7 @@ class SimState:
             # Reserve the parent's own landing fuel: the top-up may never strand
             # the builder to feed the child.
             parent_keep = fuel_for_dv(
-                ship.dry_kg, LOSS_LANDING * v_orb, ship.engine.exhaust_velocity_ms
+                ship.dry_kg, LOSS_LANDING * v_orb, ship.ue_ms
             )
             spare = max(0.0, ship.fuel_kg - child_fuel - parent_keep)
             headroom = min(spare, child_genome.fuel_cap_kg - child_fuel, need_land - child_fuel)
@@ -1331,6 +1446,11 @@ class SimState:
                         "fuel_cap_kg": round(rover_unit.fuel_cap_kg, 1),
                         "cargo_kg": round(rover_unit.cargo_kg, 1),
                         "depot_kg": round(sum(rover_surface.stored_kg.values()), 1),
+                        # PHYS stage 3: a grounded rover (worn drive) must not
+                        # be offered hops -- and the pilot must know why.
+                        "engine_worn": bool(rover_unit.engine_worn_out),
+                        "engine_wear": round(rover_unit.parts["engine"].wear, 4),
+                        "temp_c": round(rover_unit.temp_c, 1),
                         "hops": self.drone_hop_menu(ship.rover_planet_id, rover_unit.id),
                     }
             except KeyError:
@@ -1344,7 +1464,7 @@ class SimState:
         if ship.state in ("ORBITING", "LANDED"):
             planet = self._ship_planet(ship)
             v_orb = low_orbit_speed_ms(planet)
-            ue = ship.engine.exhaust_velocity_ms
+            ue = ship.ue_ms  # effective: an old drive pays more (PHYS stage 3)
             landing_fuel = fuel_for_dv(ship.dry_kg + ship.hold_kg, LOSS_LANDING * v_orb, ue)
             # Ascent is quoted worst-case: return with a full cargo bay aboard.
             ascent_fuel = fuel_for_dv(ship.dry_kg + ship.hold_cap_kg, LOSS_ASCENT * v_orb, ue)
@@ -1370,6 +1490,9 @@ class SimState:
                 "children": ship.children,
                 "gen": ship.gen,
                 "engine": ship.engine_name,
+                "engine_hours": round(ship.engine_hours, 2),
+                "engine_rated_hours": round(ship.engine.rated_burn_s / 3600.0, 1),
+                "ue_effective_kms": round(ship.ue_ms / 1000.0, 2),
                 "hops": ship.hops,
                 "visited_stars": list(ship.visited_stars),
                 "dv_budget_kms": round(ship.dv_budget_kms(), 2),

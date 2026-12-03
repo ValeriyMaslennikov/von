@@ -17,8 +17,10 @@ from __future__ import annotations
 from vnp_sim.engineering.assembly import Assembly
 from vnp_sim.engineering.components import (
     ComponentSpec,
+    antenna_component,
     battery_component,
     engine_component,
+    heat_shield_component,
     radiator_component,
     solar_component,
     tank_component,
@@ -33,7 +35,13 @@ DRONE_TOTAL_DRY_KG = 300.0  # == units.unit.BODY_MASS_KG
 
 
 def build_research_drone() -> Assembly:
-    """The standard research drone: mine, refuel, hop between planets."""
+    """The standard research drone: mine, refuel, hop between planets.
+
+    PHYS stage 2 cont.: the mission is declared (`extra_checks`) and the
+    validator enforces its component pairings -- landing demands a heat
+    shield, fleet comms demand an antenna. The hull frame still closes the
+    mass budget, so the pinned 300 kg dry mass holds.
+    """
     tank = tank_component(
         "d-tank", DRONE_PROPPELLANT_KG, DRONE_TANK_PRESSURE_MPA, material("Ti-6Al-4V")
     )
@@ -43,6 +51,8 @@ def build_research_drone() -> Assembly:
         solar_component("d-solar", 3.0, 0.40, 12.0),
         battery_component("d-battery", 12.0, 24.0),
         radiator_component("d-radiator", 0.5, 8.0),
+        antenna_component("d-antenna", 4.0),
+        heat_shield_component("d-shield", 12.0),
         ComponentSpec(
             cid="d-computer", kind="computer", label="avionics + fault management",
             material=material("SiC-ceramic"), mass_kg=10.0,
@@ -76,4 +86,5 @@ def build_research_drone() -> Assembly:
         mission_dv_kms=DRONE_MISSION_DV_KMS,
         propellant_kg=DRONE_PROPPELLANT_KG,
         payload_kg=0.0,  # the design mission flies light (honest tank range)
+        extra_checks={"landing": True, "comms": True, "interstellar": False},
     )

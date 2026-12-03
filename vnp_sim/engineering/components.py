@@ -22,7 +22,8 @@ from vnp_sim.universe.propulsion import ENGINES, Engine
 
 Kind = Literal[
     "hull", "engine", "tank", "solar", "battery", "radiator", "computer",
-    "drill", "manipulator", "cargo", "payload",
+    "drill", "manipulator", "cargo", "payload", "antenna", "sensor",
+    "heatshield",
 ]
 
 # Design margins (engineering practice, class-B constants).
@@ -151,6 +152,63 @@ def radiator_component(cid: str, area_m2: float, mass_kg: float) -> ComponentSpe
         area_m2=area_m2,
         temp_min_c=-120.0,
         temp_max_c=60.0,
+    )
+
+
+def antenna_component(cid: str, mass_kg: float, gain_dbi: float = 6.0) -> ComponentSpec:
+    """Comms antenna (PHYS stage 2 cont., §3.6): the dispatch/telemetry link.
+
+    A craft that must talk to its bus/fleet (rover dispatch, drone_send) needs
+    one; the validator enforces it via `extra_checks["comms"]`.
+    """
+    return ComponentSpec(
+        cid=cid,
+        kind="antenna",
+        label=f"antenna {gain_dbi:.0f} dBi",
+        material=material("PEEK-polymer"),
+        mass_kg=mass_kg,
+        power_draw_w=8.0,
+        heat_w=5.0,
+        temp_min_c=-40.0,
+        temp_max_c=85.0,
+        extra={"gain_dbi": gain_dbi},
+    )
+
+
+def star_tracker_component(cid: str, mass_kg: float) -> ComponentSpec:
+    """Star tracker (§3.5): optical navigation for interstellar missions.
+
+    Required (validator, `extra_checks["interstellar"]`) when the mission dv
+    leaves the home system: dead-reckoning over light-years is not navigation.
+    """
+    return ComponentSpec(
+        cid=cid,
+        kind="sensor",
+        label="star tracker",
+        material=material("Glass-borosilicate"),
+        mass_kg=mass_kg,
+        power_draw_w=5.0,
+        heat_w=3.0,
+        temp_min_c=-30.0,
+        temp_max_c=50.0,
+    )
+
+
+def heat_shield_component(cid: str, mass_kg: float) -> ComponentSpec:
+    """Entry/landing heat protection (§3.1 теплозащита).
+
+    Required (validator, `extra_checks["landing"]`) for craft whose mission
+    ends on a surface: the landing-burn soak and the pad environment must not
+    reach the pressure vessel. SiC face + insulator backing.
+    """
+    return ComponentSpec(
+        cid=cid,
+        kind="heatshield",
+        label="heat shield (SiC face)",
+        material=material("SiC-ceramic"),
+        mass_kg=mass_kg,
+        temp_min_c=-100.0,
+        temp_max_c=1_600.0,
     )
 
 

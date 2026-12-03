@@ -43,6 +43,11 @@ from vnp_sim.units.unit import (
     BATTERY_KWH,
     BODY_MASS_KG,
     CARGO_CAP_KG,
+    DRONE_COOL_FLOOR_C,
+    DRONE_COOL_K_PER_TICK,
+    DRONE_HOT_CLAMP_C,
+    DRONE_HOT_WEAR_PARTS,
+    DRONE_HOT_WEAR_PER_TICK,
     DRONE_REFUEL_KG_PER_TICK,
     DRONE_REFUEL_KWH_PER_KG,
     IDLE_DRAIN_PER_TICK,
@@ -129,6 +134,8 @@ class WorldState:
         if uid in self.units:
             raise ValueError(f"duplicate unit id: {uid}")
         unit = Unit(uid, self.landing_site[0], self.landing_site[1], ScriptedBrain())
+        # PHYS stage 3: the bus starts soaked to the local environment.
+        unit.temp_c = self.temperature_c
         self.units[uid] = unit
         self._pending.append(
             {"event": "UNIT_SPAWNED", "unit_id": uid, "x": unit.x, "y": unit.y}
@@ -147,6 +154,7 @@ class WorldState:
             cargo_cap_kg=CARGO_CAP_KG,
             fuel_kg=round(unit.fuel_kg, 3),
             fuel_cap_kg=round(unit.fuel_cap_kg, 3),
+            temp_c=round(unit.temp_c, 2),
             wear=round(unit.wear, 6),
             state=unit.state_label,
             mined_total_kg=round(unit.mined_total_kg, 6),
@@ -234,6 +242,21 @@ class WorldState:
                 self._apply_wear(unit, "power", THERMAL_WEAR_PER_TICK, events)
             if unit.energy_kwh <= 0.0:
                 self._die(unit, "energy_starvation", events)
+                continue  # a corpse no longer thermally cycles
+
+            # PHYS stage 3 (§13): the bus is a lumped thermal node. Radiators
+            # pull it toward the environment; while it is hotter than the
+            # tightest component limit, the hot soak wears parts faster.
+            # (Cruise floor kept in sim: in flight the heaters hold the floor.)
+            target_c = max(DRONE_COOL_FLOOR_C, self.temperature_c)
+            gap_c = target_c - unit.temp_c
+            step_c = max(-DRONE_COOL_K_PER_TICK, min(DRONE_COOL_K_PER_TICK, gap_c))
+            unit.temp_c += step_c
+            if unit.temp_c > DRONE_HOT_CLAMP_C:
+                for part in DRONE_HOT_WEAR_PARTS:
+                    self._apply_wear(
+                        unit, part, DRONE_HOT_WEAR_PER_TICK, events
+                    )
 
         # Part failures may kill critical parts (spec 10.3: D_power or D_compute).
         for unit in self.units.values():

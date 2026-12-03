@@ -51,13 +51,22 @@ CRUISE_CAP_MS = {
 
 @dataclass(frozen=True)
 class Engine:
-    """One propulsion family. `tier` gates what a mutating genome may reach."""
+    """One propulsion family. `tier` gates what a mutating genome may reach.
+
+    PHYS stage 3 (owner instruction §6): `rated_burn_s` is the rated operating
+    time between overhauls -- cumulative seconds of thrust. Past 50% of the
+    resource the drive starts losing efficiency (see `ue_degradation_factor`);
+    the loss saturates at 150% of the resource. Class-B ordering of the rates
+    (pulse/fusion drives are pulse-rated devices, chemical chambers erode
+    fastest in seconds of burn).
+    """
 
     name: str
     exhaust_velocity_ms: float
     thrust_n: float
     tier: int
     label: str
+    rated_burn_s: float = 36_000.0
 
     @property
     def ue_kms(self) -> float:
@@ -81,12 +90,47 @@ class Engine:
 ENGINES: dict[str, Engine] = {
     e.name: e
     for e in (
-        Engine("chemical", 4_400.0, 700_000.0, 0, "chemical"),
-        Engine("nuclear-thermal", 9_200.0, 150_000.0, 1, "NTP"),
-        Engine("nuclear-pulse", 40_000.0, 15_000.0, 2, "Orion pulse"),
-        Engine("fusion", 110_000.0, 5_000.0, 3, "DDG fusion"),
+        Engine("chemical", 4_400.0, 700_000.0, 0, "chemical", rated_burn_s=36_000.0),
+        Engine("nuclear-thermal", 9_200.0, 150_000.0, 1, "NTP", rated_burn_s=108_000.0),
+        Engine("nuclear-pulse", 40_000.0, 15_000.0, 2, "Orion pulse", rated_burn_s=180_000.0),
+        Engine("fusion", 110_000.0, 5_000.0, 3, "DDG fusion", rated_burn_s=360_000.0),
     )
 }
+
+# Engine wear (PHYS stage 3, owner instruction section 6: rated operating
+# time and efficiency loss past the resource).
+# The efficiency loss is linear between 50% and 150% of the rated operating
+# time; fresh engines are exact (all pre-existing numbers hold at engine_s=0).
+UE_LOSS_MAX = 0.08  # ue at -8% once the resource is 150% spent
+
+
+def ue_degradation_factor(
+    burn_s: float, rated_burn_s: float, max_loss: float = UE_LOSS_MAX
+) -> float:
+    """Efficiency multiplier of a drive with `burn_s` of cumulative thrust.
+
+    1.0 below 50% of the resource, then linear down to (1 - max_loss) at
+    150% of the resource. Documented class-C approximation of chamber
+    erosion / pulse-plate fatigue: efficiency first, no hard failure here
+    (hard per-craft failure lives with the per-part wear system).
+    """
+    if rated_burn_s <= 0.0:
+        return 1.0
+    x = (burn_s / rated_burn_s - 0.5) / 1.0
+    return 1.0 - max_loss * min(1.0, max(0.0, x))
+
+
+def burn_time_s(dv_ms: float, thrust_n: float, ignition_mass_kg: float) -> float:
+    """Duration of an impulsive burn: t = dv / (F/m0) = dv * m0 / F.
+
+    m0 is the stack mass AT IGNITION (before the propellant leaves). Class-C:
+    uses the constant-start mass instead of integrating the rising
+    acceleration -- honest to first order, and it never undercounts the
+    engine hours.
+    """
+    if thrust_n <= 0.0 or ignition_mass_kg <= 0.0:
+        return 0.0
+    return dv_ms * ignition_mass_kg / thrust_n
 
 # The v3 default: every first-generation probe starts here.
 DEFAULT_ENGINE = "nuclear-pulse"
@@ -155,10 +199,13 @@ __all__ = [
     "HOLD_CAP_KG",
     "SHIP_BUILD_COST_KG",
     "SHIP_DRY_KG",
+    "UE_LOSS_MAX",
     "Engine",
+    "burn_time_s",
     "engine",
     "fuel_for_dv",
     "hop_duration_s",
     "hop_dv_ms",
     "staged_delta_v_kms",
+    "ue_degradation_factor",
 ]

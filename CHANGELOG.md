@@ -3,6 +3,68 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — PHYS stage 3: engine resource + burn overheating (pending owner gate)
+
+Portion 2 of the physics instruction (`улучшение физики.md`), after DRONE-F +
+the engineering module (portion 1). Roadmap: docs/PHYSICS_ROADMAP.md.
+
+### Added — the engine is a real machine (§6: ресурс работы, потери эффективности)
+
+- `Engine.rated_burn_s`: rated operating time between overhauls per family
+  (chemical 10 h, NTP 30 h, nuclear-pulse 50 h, fusion 100 h of cumulative
+  thrust). `burn_time_s(dv, F, m0) = dv*m0/F` prices every impulsive burn;
+  fresh engines are exact — every pre-existing number holds at zero hours.
+- Ships bank burn seconds on every departure/landing/ascent burn
+  (`ship.engine_s`, telemetry `engine_hours`/`engine_rated_hours` in the ship
+  view and bot observation). Past 50% of the resource the drive loses
+  efficiency, linear to −8% at 150% (`ue_degradation_factor`); all fuel
+  pricing, the Δv budget and the bot hop menu use the degraded ue, so an old
+  probe honestly flies shorter hops on the same tank — selection pressure the
+  evolution loop can act on.
+- Drones take engine-part wear per hop, priced by the delivered Δv
+  (2e-4/km-s; the `engine` part joined the parts catalog). A worn drive pays
+  more (effective ue, −10% at wear 1.0); a WORN-OUT drive is grounded: hop
+  refused `engine_worn_out`, empty hop menu, `engine_worn` in the rover
+  telemetry (the craft still drives, mines and can be rescued by its ship).
+- Hop plans now carry the exact per-burn fuel split (ascent/transfer/landing,
+  the backward-telescoped chain m1·e^(later dv)·(e^(dv/ue)−1); verified
+  against the forward per-burn consumptions in tests).
+
+### Added — burn overheating (§13: lumped-capacity thermal node)
+
+- The bus is one thermal node (`unit.temp_c`, viewer-visible): burns soak
+  22.5 kJ per kg of propellant into 210 kJ/K of structure (calibrated: the
+  dearest intra-Sol hop spikes ~60 K above ambient; jet power itself is NOT
+  modelled — the exhaust carries it away, documented class-C).
+- Radiators of the reference assembly (422 W) pull the bus back: per tick on
+  the surface (world advance), exact exponential over the coast to the
+  cruise-heater floor (−20 C, the coldest component's limit) at arrival.
+- While above the tightest component limit (45 C — the battery, pinned to the
+  reference assembly by test) the hot soak wears chassis/engine/power faster;
+  the departure hot-soak wear is priced exactly from the hours above the
+  clamp, so daytime departures of heavy hops are the damaging ones — honest
+  coupling between hop cadence, radiator size and craft lifetime.
+
+### Added — engineering module continuation (stage 2: components & compatibility)
+
+- New components: comms antenna (§3.6), star tracker (§3.5), landing heat
+  shield (§3.1); the reference drone carries antenna + heat shield (the hull
+  frame closes the budget, the pinned 300 kg / 800 kg numbers hold).
+- Mission compatibility (§5): declared mission flags in `extra_checks` demand
+  their pairings — `landing` → heat shield, `comms` → antenna, `interstellar`
+  → star tracker — with machine-readable violations `no_heatshield`,
+  `no_antenna`, `no_sensor`. Legacy designs without flags validate unchanged.
+
+### Tests
+
+- `tests/test_engine_wear.py` (17 tests): resource math and saturation, ship
+  burn-hour accounting (landing/ascent, ignition-mass pricing), degraded-ue
+  pricing, drone wear per hop, worn-out refusal + empty menu, heat spike and
+  arrival cooldown, hot-soak wear priced by hours above the clamp, surface
+  cooling loop, reference-assembly pinning of the thermal constants, mission
+  compatibility violations, per-burn fuel split vs the forward sequence.
+  Suite at 147 passed, ruff clean; warp liveness probe PASS.
+
 ## [Unreleased] — DRONE-F: interplanetary drone hops + engineering module (pending owner gate)
 
 Owner directive 2026-12-03: (1) drones must fly to other planets, (2) physics
