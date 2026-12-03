@@ -16,6 +16,7 @@ from vnp_sim.units.actions import (
     Mine,
     MoveTo,
     NoOp,
+    Refuel,
     ReturnHome,
     Salvage,
     Unload,
@@ -58,11 +59,15 @@ class ScriptedBrain:
         explore_index: int = 0,
         target: tuple[int, int] | None = None,
         failed_targets: tuple[tuple[int, int], ...] = (),
+        refuel_dry: bool = False,
     ) -> None:
         self.known_deposits = set(known_deposits)
         self.explore_index = explore_index
         self.target = target
         self.failed_targets = set(failed_targets)
+        # DRONE-F: set when the depot had no ore for the ISRU plant; cleared
+        # on the next successful unload (new ore arrived at the base).
+        self.refuel_dry = refuel_dry
 
     def decide(self, obs: ObservationSnapshot) -> tuple[Action, ...]:
         """Pure function of the observation + own memory; never touches the world."""
@@ -73,6 +78,12 @@ class ScriptedBrain:
         if obs.last_result in _ABANDON_ON and self.target is not None:
             self.failed_targets.add(self.target)
             self.target = None
+        # The depot was empty last time we tried: stop re-proposing refuel
+        # every poll until new ore actually reaches the base.
+        if obs.last_result == "no_ore":
+            self.refuel_dry = True
+        if obs.last_result == "tank_full":
+            self.refuel_dry = True
 
         # Sensor merge (spec 9.1): learn visible cells, forget re-observed depleted ones.
         visible = {(x, y): ab for x, y, _kind, ab in obs.visible_deposits}
@@ -109,9 +120,17 @@ class ScriptedBrain:
                 return (Unload(),)
             return (ReturnHome(),)
 
+        # 2.5 DRONE-F: standing idle at the base with tank room -> run the ISRU
+        #     plant. The world decides how much ore actually converts (it may
+        #     answer no_ore — then we go mining instead of spinning wheels).
+        #     A full tank is the prerequisite for any interplanetary hop.
+        if at_home and not self.refuel_dry and obs.unit.fuel_kg < obs.unit.fuel_cap_kg - 1e-6:
+            return (Refuel(),)
+
         # 3. Standing on a usable deposit cell -> mine it (needs a working drill).
         if drill_ok and visible.get((ux, uy), 0.0) >= MIN_USABLE_ABUNDANCE:
             self.target = (ux, uy)
+            self.refuel_dry = False
             return (Mine(x=ux, y=uy),)
 
         # 3.5. Standing on a wreck with cargo space -> salvage it (spec 10.4 spirit:
@@ -158,6 +177,20 @@ class ScriptedBrain:
         # Rings exhausted: hold position, wait for daylight.
         return (Wait(ticks=30),)
 
+    def on_relocate(self) -> None:
+        """Interplanetary hop: memory of the old surface is meaningless now.
+
+        Deposit beliefs are planet-local coordinates (spec 6.2 beliefs). They
+        are RESET on arrival, not carried: walking to remembered cells of
+        another planet would be a beliefs bug, not inheritance. The explore
+        ring index is kept (deterministic exploration restarts from the
+        centre on every world, which is the G0 contract anyway).
+        """
+        self.known_deposits = set()
+        self.target = None
+        self.failed_targets = set()
+        self.refuel_dry = False
+
     # --- Save/load ---
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -165,6 +198,7 @@ class ScriptedBrain:
             "explore_index": self.explore_index,
             "target": self.target,
             "failed_targets": sorted(self.failed_targets),
+            "refuel_dry": self.refuel_dry,
         }
 
     @classmethod
@@ -174,4 +208,5 @@ class ScriptedBrain:
             explore_index=data["explore_index"],
             target=tuple(data["target"]) if data["target"] else None,
             failed_targets=tuple(tuple(c) for c in data["failed_targets"]),
+            refuel_dry=bool(data.get("refuel_dry", False)),
         )

@@ -1,0 +1,355 @@
+"""DRONE-F tests: interplanetary drone hops (2026-12 owner directive).
+
+Covers the drone as a rocket of its own: ISRU propellant synthesis from depot
+ore, the three-burn Tsiolkovsky hop budget (ascent + Hohmann + landing),
+window waits, fuel refusals, arrival on another planet with conserved mass,
+ship-rover pairing across a dispatch, and determinism of the whole cycle.
+"""
+
+import math
+
+import pytest
+
+from vnp_sim.units.unit import (
+    BATTERY_KWH,
+    BODY_MASS_KG,
+    DRONE_FUEL_CAP_KG,
+)
+from vnp_sim.universe.sim import (
+    ENGINES,
+    LOSS_ASCENT,
+    LOSS_LANDING,
+    DroneHopPlan,
+    SimState,
+    hohmann,
+    low_orbit_speed_ms,
+    rover_unit_id,
+    star_mu,
+)
+
+
+def _seed_depot(sim: SimState, planet_id: str, kg: float = 3000.0) -> None:
+    surface = sim.get_surface(planet_id)
+    surface.stored_kg["ore"] = kg
+    surface.stored_kg["silicates"] = kg
+
+
+def _refuel_full(sim: SimState, planet_id: str, unit_id: str, ticks: int = 3000) -> float:
+    """Run the G0 loop until the tank stops changing; returns the fuel."""
+    seen = -1.0
+    for _ in range(ticks):
+        sim.step(1, extra_active_planet=planet_id)
+        unit = sim.get_surface(planet_id).units[unit_id]
+        if abs(unit.fuel_kg - seen) < 1e-9:
+            break
+        seen = unit.fuel_kg
+    return sim.get_surface(planet_id).units[unit_id].fuel_kg
+
+
+def _sol_pair() -> tuple[str, str]:
+    sim = SimState.create(42)
+    pids = [p.id for p in sim.planets_by_star["sol"]]
+    return pids[0], pids[-1]
+
+
+# ---------------- hop physics ----------------
+def test_drone_hop_plan_matches_tsiolkovsky_on_total_dv() -> None:
+    """Single stage: fuel = m1*(e^(dv_total/ue)-1) and nothing cheaper.
+
+    The per-burn decomposition telescopes to the same number (verified here
+    against the explicit three-burn sum) — summing three separate
+    e^(dv_i/ue)-1 terms would undercharge the flight.
+    """
+    sim = SimState.create(42)
+    dep = sim.planet("sol-p1")
+    tgt = sim.planet("sol-p2")
+    unit = sim.spawn_drone("sol-p1")
+    unit.cargo["ore"] = 40.0
+    plan = sim.drone_hop_plan(dep, tgt, unit)
+    assert isinstance(plan, DroneHopPlan)
+    ue = ENGINES["nuclear-pulse"].exhaust_velocity_ms
+    m1 = BODY_MASS_KG + 40.0
+    dv_asc = LOSS_ASCENT * low_orbit_speed_ms(dep)
+    dv_land = LOSS_LANDING * low_orbit_speed_ms(tgt)
+    dv_hoh, _t_s = hohmann(dep.a_au, tgt.a_au, star_mu(sim.stars["sol"]))
+    total = dv_asc + dv_hoh + dv_land
+    expected = m1 * (math.exp(total / ue) - 1.0)
+    assert plan.fuel_kg == pytest.approx(expected, rel=1e-9)
+    # The exact sequential three-burn sum (telescoping check).
+    fc = m1 * (math.exp(dv_land / ue) - 1)
+    fb = (m1 + fc) * (math.exp(dv_hoh / ue) - 1)
+    fa = (m1 + fc + fb) * (math.exp(dv_asc / ue) - 1)
+    assert plan.fuel_kg == pytest.approx(fa + fb + fc, rel=1e-9)
+    assert plan.dv_ascent_kms == pytest.approx(dv_asc / 1000.0, rel=1e-3)
+    assert plan.dv_landing_kms == pytest.approx(dv_land / 1000.0, rel=1e-3)
+    assert plan.dv_transfer_kms == pytest.approx(dv_hoh / 1000.0, rel=1e-3)
+
+
+def test_drone_hop_budget_fits_the_tank_in_sol() -> None:
+    """An unloaded drone affords the dearest intra-Sol hop; a loaded one does not.
+
+    Honest physics, not a gameplay dial: propellant scales with the residual
+    mass, so a drone with a full bay (420 kg residual) needs ~911 kg for the
+    p1->p2 hop and its 800 kg tank cannot carry it. The craft must fly LIGHT
+    (unload at the base first) — the G0 loop and the bot dispatch both do.
+    """
+    sim = SimState.create(42)
+    dep = sim.planet("sol-p1")
+    tgt = sim.planet("sol-p2")
+    unit = sim.spawn_drone("sol-p1")
+    unloaded = sim.drone_hop_plan(dep, tgt, unit)
+    assert unloaded is not None
+    assert unloaded.fuel_kg <= DRONE_FUEL_CAP_KG, (
+        "the Sol system must stay flyable for an unloaded drone"
+    )
+    unit.cargo["ore"] = 120.0  # full bay
+    loaded = sim.drone_hop_plan(dep, tgt, unit)
+    assert loaded is not None
+    assert loaded.fuel_kg > DRONE_FUEL_CAP_KG, (
+        "a loaded hop must be honestly out of tank range"
+    )
+
+
+def test_drone_hop_plan_has_window_and_duration() -> None:
+    sim = SimState.create(42)
+    plan = sim.drone_hop_plan(
+        sim.planet("sol-p1"), sim.planet("sol-p2"), sim.spawn_drone("sol-p1")
+    )
+    assert plan is not None
+    assert plan.wait_ticks >= 0
+    # Months, not minutes: the coast dominates (spec: honest calendar time).
+    assert plan.duration_days > 30.0
+
+
+# ---------------- ISRU refuel ----------------
+def test_refuel_converts_depot_ore_into_propellant() -> None:
+    sim = SimState.create(42)
+    pid = "sol-p1"
+    unit = sim.spawn_drone(pid)
+    _seed_depot(sim, pid, 3000.0)
+    fuel = _refuel_full(sim, pid, unit.id)
+    assert fuel == pytest.approx(DRONE_FUEL_CAP_KG, rel=1e-3)
+    surface = sim.get_surface(pid)
+    # 1:1 conversion: the depot lost exactly what the tank gained.
+    assert surface.stored_kg["ore"] == pytest.approx(3000.0 - fuel, rel=1e-3)
+
+
+def test_refuel_refuses_off_base_full_tank_and_empty_depot() -> None:
+    from vnp_sim.units.actions import Refuel
+
+    sim = SimState.create(42)
+    pid = "sol-p1"
+    surface = sim.get_surface(pid)
+    unit = sim.spawn_drone(pid)
+    # Not at the base (spawn places the drone ON the landing site).
+    unit.x, unit.y = 0, 0
+    ok = surface._start_action(unit, Refuel(), [])
+    assert not ok and unit.last_result == "not_at_base"
+    # Empty depot.
+    unit.x, unit.y = surface.landing_site
+    ok = surface._start_action(unit, Refuel(), [])
+    assert not ok and unit.last_result == "no_ore"
+    # Full tank.
+    _seed_depot(sim, pid, 500.0)
+    unit.fuel_kg = unit.fuel_cap_kg
+    ok = surface._start_action(unit, Refuel(), [])
+    assert not ok and unit.last_result == "tank_full"
+
+
+def test_refuel_keeps_mass_books_balanced() -> None:
+    sim = SimState.create(42)
+    pid = "sol-p1"
+    unit = sim.spawn_drone(pid)
+    _seed_depot(sim, pid, 1000.0)
+    _refuel_full(sim, pid, unit.id)
+    surface = sim.get_surface(pid)
+    # The seeded 2000 kg entered from outside the ledger; everything the plant
+    # converted left through the export ledger, so the residual is the seed.
+    assert surface.mass_balance_error == pytest.approx(2000.0, abs=1e-6)
+
+
+# ---------------- the hop itself ----------------
+def test_drone_flies_between_planets_and_keeps_identity() -> None:
+    sim = SimState.create(42)
+    src, dst = "sol-p1", "sol-p2"
+    unit = sim.spawn_drone(src)
+    _seed_depot(sim, src)
+    _refuel_full(sim, src, unit.id)
+    unit.cargo["ore"] = 25.0
+    assert sim.drone_travel_to_planet(src, unit.id, dst) is True
+    assert unit.id in sim.drone_flights
+    view = sim.drones_in_transit()
+    assert len(view) == 1 and view[0]["unit_id"] == unit.id
+    while sim.drone_flights:
+        sim.step(5000, extra_active_planet=src)
+    arrived = sim.get_surface(dst).units[unit.id]
+    assert arrived is not None
+    assert arrived.cargo["ore"] == pytest.approx(25.0)  # cargo survives the hop
+    assert arrived.hops == 1
+    assert 0.0 <= arrived.fuel_kg < DRONE_FUEL_CAP_KG  # some propellant burned
+    # The origin no longer holds the body; the target does.
+    assert unit.id not in sim.get_surface(src).units
+
+
+def test_drone_departure_and_arrival_events_carry_physics() -> None:
+    sim = SimState.create(42)
+    src, dst = "sol-p1", "sol-p2"
+    unit = sim.spawn_drone(src)
+    _seed_depot(sim, src)
+    _refuel_full(sim, src, unit.id)
+    sim.drone_travel_to_planet(src, unit.id, dst)
+    while sim.drone_flights:
+        sim.step(5000, extra_active_planet=src)
+    events = sim.drain_events()
+    departed = [e for e in events if e["event"] == "DRONE_DEPARTED"]
+    arrived = [e for e in events if e["event"] == "DRONE_ARRIVED"]
+    imported = [e for e in events if e["event"] == "UNIT_IMPORTED"]
+    assert departed and arrived and imported
+    d = departed[0]
+    assert d["transfer"] == "hohmann"
+    assert d["fuel_spent_kg"] > 0 and d["duration_days"] > 30
+    assert d["dv_ascent_kms"] > 0 and d["dv_landing_kms"] > 0
+    assert arrived[0]["planet_id"] == dst
+
+
+def test_drone_hop_is_refused_without_fuel_and_reports_numbers() -> None:
+    sim = SimState.create(42)
+    src, dst = "sol-p1", "sol-p2"
+    unit = sim.spawn_drone(src)  # dry tank
+    assert sim.drone_travel_to_planet(src, unit.id, dst) is False
+    assert unit.last_result == "not_enough_fuel"
+    failed = [e for e in sim.drain_events() if e["event"] == "ACTION_FAILED"]
+    assert failed and failed[0]["reason"] == "not_enough_fuel"
+    assert failed[0]["fuel_needed_kg"] > failed[0]["fuel_has_kg"]
+    assert unit.id not in sim.drone_flights  # nothing left the surface
+
+
+def test_drone_cannot_hop_to_another_star() -> None:
+    sim = SimState.create(42)
+    unit = sim.spawn_drone("sol-p1")
+    unit.fuel_kg = unit.fuel_cap_kg
+    assert sim.drone_travel_to_planet("sol-p1", unit.id, "alpha-cen-p1") is False
+    assert unit.last_result == "interstellar_unsupported"
+
+
+def test_drone_hop_refuses_same_planet_and_unknown_target() -> None:
+    sim = SimState.create(42)
+    unit = sim.spawn_drone("sol-p1")
+    assert sim.drone_travel_to_planet("sol-p1", unit.id, "sol-p1") is False
+    assert unit.last_result == "already_there"
+    assert sim.drone_travel_to_planet("sol-p1", unit.id, "no-such-planet") is False
+    assert unit.last_result == "invalid_target"
+
+
+def test_mass_balance_holds_on_both_surfaces_across_a_round_trip() -> None:
+    sim = SimState.create(42)
+    src, dst = "sol-p1", "sol-p2"
+    unit = sim.spawn_drone(src)
+    _seed_depot(sim, src)
+    _refuel_full(sim, src, unit.id)
+    assert sim.drone_travel_to_planet(src, unit.id, dst)
+    while sim.drone_flights:
+        sim.step(5000, extra_active_planet=src)
+    _seed_depot(sim, dst)
+    unit = sim.get_surface(dst).units[unit.id]
+    unit.energy_kwh = BATTERY_KWH
+    unit.x, unit.y = sim.get_surface(dst).landing_site  # park at the depot
+    _refuel_full(sim, dst, unit.id)
+    assert sim.drone_travel_to_planet(dst, unit.id, src)
+    while sim.drone_flights:
+        sim.step(5000, extra_active_planet=dst)
+    seeded = 6000.0
+    assert sim.get_surface(src).mass_balance_error == pytest.approx(seeded, abs=1e-6)
+    assert sim.get_surface(dst).mass_balance_error == pytest.approx(seeded, abs=1e-6)
+
+
+# ---------------- ship-rover pairing across a dispatch ----------------
+def _landed_ship_with_rover(sim: SimState, ship_id: str) -> str:
+    """Land a MANUAL ship (no pilot) and refuel its rover from the depot."""
+    ship = sim.ships[ship_id]
+    planet = ship.planet_id
+    assert sim.deploy(ship_id) is True
+    assert ship.state == "LANDED"
+    _seed_depot(sim, planet)
+    rover_id = rover_unit_id(ship_id)
+    rover = sim.get_surface(planet).units[rover_id]
+    rover.energy_kwh = BATTERY_KWH
+    _refuel_full(sim, planet, rover_id)
+    return planet
+
+
+def test_rover_dispatch_updates_pairing_and_reunion() -> None:
+    sim = SimState.create(42)
+    sim.spawn_ship("probe-77", "sol", "sol-p1", is_bot=False)
+    src = _landed_ship_with_rover(sim, "probe-77")
+    rover_id = rover_unit_id("probe-77")
+    ship = sim.ships["probe-77"]
+    assert ship.rover_planet_id == src
+    assert sim.drone_travel_to_planet(src, rover_id, "sol-p2") is True
+    assert ship.rover_planet_id == "sol-p2"  # the pairing follows the rover
+    # Recall where the rover is NOT: the bus ascends alone, the rover stays.
+    assert sim.recall("probe-77") is True
+    assert ship.state == "ORBITING"
+    assert ship.rover_available is True  # the craft is alive, just away
+    assert ship.rover_planet_id == "sol-p2"
+    events = sim.drain_events()
+    assert any(e["event"] == "ROVER_DISPATCHED" for e in events)
+    assert any(e["event"] == "ROVER_AWAY" for e in events)
+    assert not any(e["event"] == "ROVER_LOST" for e in events)
+    while sim.drone_flights:
+        sim.step(5000, extra_active_planet=src)
+    # The ship flies to the rover and reunites: deploy lands, rover continues.
+    assert sim.travel_to_planet("probe-77", "sol-p2") is True
+    while ship.state == "TRANSIT":
+        sim.step(5000)
+    assert sim.deploy("probe-77") is True
+    assert "ROVER_REDEPLOYED" in [e["event"] for e in sim.drain_events()]
+    assert ship.rover_planet_id == "sol-p2"
+    assert sim.recall("probe-77") is True  # boards its own rover again
+    assert ship.rover_planet_id == ""
+
+
+def test_ship_lands_without_rover_when_it_is_away() -> None:
+    sim = SimState.create(42)
+    sim.spawn_ship("probe-88", "sol", "sol-p2", is_bot=False)
+    src = _landed_ship_with_rover(sim, "probe-88")
+    rover_id = rover_unit_id("probe-88")
+    # Dispatch the rover FIRST (it is still on the surface), then recall.
+    assert sim.drone_travel_to_planet(src, rover_id, "sol-p1") is True
+    assert sim.recall("probe-88") is True  # the bus ascends without the rover
+    assert sim.ships["probe-88"].state == "ORBITING"
+    ship = sim.ships["probe-88"]
+    assert sim.deploy("probe-88") is True  # the bus lands alone
+    events = sim.drain_events()
+    assert any(e["event"] == "ROVER_AWAY" for e in events)
+    assert rover_id not in sim.get_surface("sol-p2").units  # nothing spawned here
+    assert ship.rover_planet_id == "sol-p1"  # the rover still works there
+
+
+# ---------------- determinism ----------------
+def test_drone_cycle_is_deterministic_given_the_same_seed() -> None:
+
+    def run(seed: int) -> tuple[str, float]:
+        sim = SimState.create(seed)
+        src, dst = "sol-p1", "sol-p2"
+        unit = sim.spawn_drone(src)
+        _seed_depot(sim, src)
+        _refuel_full(sim, src, unit.id)
+        sim.drone_travel_to_planet(src, unit.id, dst)
+        while sim.drone_flights:
+            sim.step(5000, extra_active_planet=src)
+        fingerprint = sim.get_surface(dst).truth_fingerprint()
+        fuel = sim.get_surface(dst).units[unit.id].fuel_kg
+        return fingerprint, fuel
+
+    fp1, fuel1 = run(42)
+    fp2, fuel2 = run(42)
+    assert fp1 == fp2
+    assert fuel1 == pytest.approx(fuel2)
+
+
+def test_standalone_drone_ids_are_globally_unique() -> None:
+    sim = SimState.create(42)
+    a = sim.spawn_drone("sol-p1")
+    b = sim.spawn_drone("sol-p2")
+    assert a.id != b.id

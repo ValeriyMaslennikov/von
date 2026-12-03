@@ -44,6 +44,17 @@ class Unload(Action):
     type: Literal["unload"] = "unload"
 
 
+class Refuel(Action):
+    """ISRU propellant synthesis: depot ore -> the unit's own tank.
+
+    DRONE-F (2026-12): a drone is a rocket too. It can only propose the
+    conversion — the world decides how much ore the depot actually yields,
+    how fast the power-limited plant runs, and when the tank is full.
+    """
+
+    type: Literal["refuel"] = "refuel"
+
+
 class Wait(Action):
     type: Literal["wait"] = "wait"
     ticks: int
@@ -53,7 +64,7 @@ class NoOp(Action):
     type: Literal["no_op"] = "no_op"
 
 
-AnyAction = MoveTo | Mine | Salvage | ReturnHome | Unload | Wait | NoOp
+AnyAction = MoveTo | Mine | Salvage | ReturnHome | Unload | Refuel | Wait | NoOp
 
 
 _ACTION_TYPES: dict[str, type[Action]] = {
@@ -62,6 +73,7 @@ _ACTION_TYPES: dict[str, type[Action]] = {
     "salvage": Salvage,
     "return_home": ReturnHome,
     "unload": Unload,
+    "refuel": Refuel,
     "wait": Wait,
     "no_op": NoOp,
 }

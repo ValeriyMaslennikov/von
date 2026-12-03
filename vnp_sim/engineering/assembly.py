@@ -1,0 +1,203 @@
+"""Assembly: build a craft from components and check that it can actually work
+(PHYS stage 2, owner instruction §5, §12-§14).
+
+`validate()` is the constructor's firewall: it lists every violation that makes
+the design non-buildable or non-operable (missing subsystems, power deficit,
+thermal deficit, over-pressure walls, no Δv for the mission). The reference
+drone validates clean; tests deliberately break it in each way and must see
+the matching violation.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+from vnp_sim.engineering.components import (
+    ComponentSpec,
+    Kind,
+    radiator_capacity_w,
+    solar_power_w,
+)
+from vnp_sim.universe.propulsion import fuel_for_dv
+
+# Required subsystems (owner instruction §5: "наличие всех обязательных
+# подсистем"; the minimal set a working craft cannot go without).
+REQUIRED_KINDS: tuple[Kind, ...] = (
+    "hull", "engine", "tank", "solar", "battery", "radiator", "computer",
+)
+
+# Average duty factors for the power budget (class-C: the plant does not run
+# everything at full draw simultaneously, but avionics never sleep).
+DUTY_AVIONICS = 1.0
+DUTY_PAYLOAD = 0.35
+
+
+@dataclass(frozen=True)
+class Violation:
+    """One reason the design cannot be built or operated as intended."""
+
+    code: str  # stable machine-readable code
+    detail: str
+
+
+@dataclass
+class Assembly:
+    """An ordered build of components + loaded propellant = a craft design."""
+
+    name: str
+    components: list[ComponentSpec]
+    mission_dv_kms: float = 40.0  # the Δv the design must be able to deliver
+    propellant_kg: float = 0.0  # loaded on top of the dry mass
+    payload_kg: float = 0.0  # carried cargo (part of the final mass)
+    extra_checks: dict = field(default_factory=dict)
+
+    # ---------------- derived characteristics ----------------
+    @property
+    def dry_mass_kg(self) -> float:
+        return sum(c.mass_kg for c in self.components)
+
+    @property
+    def propellant_capacity_kg(self) -> float:
+        tanks = [c for c in self.components if c.kind == "tank"]
+        return sum(t.propellant_capacity_kg for t in tanks)
+
+    @property
+    def engine(self) -> ComponentSpec:
+        for c in self.components:
+            if c.kind == "engine":
+                return c
+        raise KeyError("no engine component")
+
+    @property
+    def ue_ms(self) -> float:
+        for c in self.components:
+            if c.kind == "engine":
+                return c.exhaust_velocity_ms
+        return 0.0  # no engine: zero exhaust velocity, zero delta-v
+
+    def final_mass_kg(self) -> float:
+        """Mass left when the tanks run dry: dry bus + payload."""
+        return self.dry_mass_kg + self.payload_kg
+
+    def delta_v_kms(self) -> float:
+        """Tsiolkovsky with the LOADED propellant (single stage, class-C)."""
+        if self.ue_ms <= 0.0:
+            return 0.0
+        m0 = self.final_mass_kg() + self.propellant_kg
+        m1 = self.final_mass_kg()
+        if m1 <= 0.0:
+            return 0.0
+        return self.ue_ms * math.log(m0 / m1) / 1000.0
+
+    def fuel_for_dv_kg(self, dv_ms: float) -> float:
+        """Propellant needed to add dv to the craft's residual mass."""
+        return fuel_for_dv(self.final_mass_kg(), dv_ms, self.ue_ms)
+
+    # ---------------- the constructor's firewall ----------------
+    def validate(self) -> list[Violation]:
+        out: list[Violation] = []
+        out += self._check_subsystems()
+        out += self._check_masses()
+        out += self._check_power()
+        out += self._check_thermal()
+        out += self._check_tank_walls()
+        out += self._check_delta_v()
+        return out
+
+    def _check_subsystems(self) -> list[Violation]:
+        have = {c.kind for c in self.components}
+        missing = [k for k in REQUIRED_KINDS if k not in have]
+        if missing:
+            return [Violation("missing_subsystem", ", ".join(sorted(missing)))]
+        engines = [c for c in self.components if c.kind == "engine"]
+        if len(engines) > 1:
+            return [Violation("engine_ambiguous", f"{len(engines)} engine components")]
+        return []
+
+    def _check_masses(self) -> list[Violation]:
+        bad = [c.cid for c in self.components if c.mass_kg <= 0.0]
+        if bad:
+            return [Violation("nonpositive_mass", ", ".join(bad))]
+        return []
+
+    def _check_power(self) -> list[Violation]:
+        """Average generation must cover average draw (battery only smooths)."""
+        solar = [c for c in self.components if c.kind == "solar"]
+        if not solar:
+            return [Violation("power_deficit", "no solar array")]
+        gen = sum(solar_power_w(c.area_m2, c.efficiency) for c in solar)
+        draw = 0.0
+        for c in self.components:
+            if c.kind == "solar" or c.kind == "radiator":
+                continue
+            duty = DUTY_PAYLOAD if c.kind in ("drill", "manipulator") else DUTY_AVIONICS
+            draw += c.power_draw_w * duty
+        if gen + 1e-9 < draw:
+            return [
+                Violation(
+                    "power_deficit",
+                    f"draw {draw:.0f} W > generation {gen:.0f} W",
+                )
+            ]
+        return []
+
+    def _check_thermal(self) -> list[Violation]:
+        """Radiators must reject the waste heat the bus produces."""
+        rads = [c for c in self.components if c.kind == "radiator"]
+        if not rads:
+            return [Violation("thermal_deficit", "no radiator")]
+        heat = sum(c.heat_w for c in self.components if c.kind != "engine")
+        # Engine burns are short; their heat rides the open cycle (documented
+        # approximation: steady-state bus budget only).
+        cap = sum(radiator_capacity_w(c.area_m2) for c in rads)
+        if cap + 1e-9 < heat:
+            return [
+                Violation(
+                    "thermal_deficit",
+                    f"heat {heat:.0f} W > rejection {cap:.0f} W",
+                )
+            ]
+        return []
+
+    def _check_tank_walls(self) -> list[Violation]:
+        """Re-verify each tank's wall against its rated pressure (hoop, sphere)."""
+        out: list[Violation] = []
+        for c in self.components:
+            if c.kind != "tank":
+                continue
+            r = float(c.extra.get("radius_m", 0.0))
+            t = float(c.extra.get("wall_mm", 0.0)) / 1000.0
+            if r <= 0.0 or t <= 0.0:
+                out.append(Violation("tank_wall_unknown", c.cid))
+                continue
+            sigma_mpa = c.rated_pressure_mpa * r / (2.0 * t)
+            allow = c.material.yield_mpa / 2.0
+            if sigma_mpa > allow:
+                out.append(
+                    Violation(
+                        "tank_overpressure",
+                        f"{c.cid}: {sigma_mpa:.0f} MPa > allow {allow:.0f} MPa",
+                    )
+                )
+        return out
+
+    def _check_delta_v(self) -> list[Violation]:
+        """The design must be able to fly its stated mission (Tsiolkovsky)."""
+        tanks = [c for c in self.components if c.kind == "tank"]
+        if tanks and self.propellant_kg <= 0.0:
+            return [Violation("no_propellant_load", "tank present, tanks empty")]
+        if self.delta_v_kms() + 1e-9 < self.mission_dv_kms:
+            return [
+                Violation(
+                    "delta_v_short",
+                    f"{self.delta_v_kms():.1f} km/s < mission {self.mission_dv_kms:.1f} km/s",
+                )
+            ]
+        return []
+
+    def temperature_clamp_c(self) -> tuple[float, float]:
+        """The tightest component limits define the bus operating envelope."""
+        lo = max(c.temp_min_c for c in self.components)
+        hi = min(c.temp_max_c for c in self.components)
+        return (lo, hi)

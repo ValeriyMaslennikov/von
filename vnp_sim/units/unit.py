@@ -19,6 +19,22 @@ SOLAR_ETA = 0.40  # spec 5.1: P = eta * A * flux
 CARGO_CAP_KG = 120.0
 SENSOR_RADIUS = 12  # Chebyshev tiles; spec 2.3: "AI must not see the whole map"
 
+# --- DRONE-F (2026-12): a drone is a rocket too ---
+# The hop math lives at the universe level (sim.drone_travel_to_planet); these
+# are the craft's own parameters, derived from the reference assembly in
+# vnp_sim/engineering/drone.py (components, materials, wall thickness).
+# Tank: an UNLOADED drone (300 kg residual) affords the dearest intra-Sol
+# Hohmann hop (p1->p2 ~46 km/s total dv => ~650 kg); a LOADED drone honestly
+# cannot (~911 kg > tank) — it flies light after unloading at the base.
+DRONE_FUEL_CAP_KG = 800.0
+DRONE_ENGINE_NAME = "nuclear-pulse"  # propulsion.ENGINES roster (ue 40 km/s)
+# ISRU propellant plant: rate and specific energy (class-C engineering
+# approximation of electrolysis + liquefaction; documented in the roadmap).
+DRONE_REFUEL_KG_PER_TICK = 2.0
+DRONE_REFUEL_KWH_PER_KG = 0.02
+# Launch/landing burns stress the structure (chassis wear per burn event).
+DRONE_BURN_WEAR = 0.002
+
 # --- Energy costs (kWh) ---
 MOVE_COST_PER_TILE = 0.015
 MINE_COST_PER_OP = 0.08
@@ -58,6 +74,14 @@ class Unit:
         self.move_delay_left = 0
         self.state_label = "idle"
         self.last_result: str | None = None  # one-shot action feedback (spec 9.2)
+
+        # DRONE-F: own propellant (ISRU-refilled from the depot; burned per
+        # Tsiolkovsky on interplanetary hops). The tank is fleet-level mass:
+        # like a ship's tank it is NOT part of any surface's mass ledger.
+        self.fuel_kg = 0.0
+        self.fuel_cap_kg = DRONE_FUEL_CAP_KG
+        self.engine_name = DRONE_ENGINE_NAME
+        self.hops = 0  # completed interplanetary hops
 
         # Energy bookkeeping (firewall conservation test reads these).
         self.energy_in_kwh = 0.0
@@ -116,6 +140,10 @@ class Unit:
             "move_delay_left": self.move_delay_left,
             "state_label": self.state_label,
             "last_result": self.last_result,
+            "fuel_kg": self.fuel_kg,
+            "fuel_cap_kg": self.fuel_cap_kg,
+            "engine_name": self.engine_name,
+            "hops": self.hops,
             "energy_in_kwh": self.energy_in_kwh,
             "energy_out_kwh": self.energy_out_kwh,
         }
@@ -138,6 +166,10 @@ class Unit:
         unit.move_delay_left = data["move_delay_left"]
         unit.state_label = data["state_label"]
         unit.last_result = data["last_result"]
+        unit.fuel_kg = float(data.get("fuel_kg", 0.0))
+        unit.fuel_cap_kg = float(data.get("fuel_cap_kg", DRONE_FUEL_CAP_KG))
+        unit.engine_name = str(data.get("engine_name", DRONE_ENGINE_NAME))
+        unit.hops = int(data.get("hops", 0))
         unit.energy_in_kwh = data["energy_in_kwh"]
         unit.energy_out_kwh = data["energy_out_kwh"]
         return unit

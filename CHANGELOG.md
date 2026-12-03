@@ -3,6 +3,72 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — DRONE-F: interplanetary drone hops + engineering module (pending owner gate)
+
+Owner directive 2026-12-03: (1) drones must fly to other planets, (2) physics
+work continues per `улучшение физики.md`. Audit + staged plan:
+[docs/PHYSICS_ROADMAP.md](docs/PHYSICS_ROADMAP.md).
+
+### Added — drones are rockets of their own (DRONE-F)
+
+- Drone craft: own propellant tank (800 kg, sized by the reference assembly),
+  nuclear-pulse engine from the shared roster, ISRU plant. New surface action
+  `refuel`: depot ore -> tank 1:1 via the export ledger, power-limited
+  (2 kg/tick, 0.02 kWh/kg), stalls at night instead of failing.
+- Interplanetary hops: `SimState.drone_travel_to_planet` (intra-system only —
+  honest: a 300 kg rover cannot reach another star). Exact Tsiolkovsky on the
+  TOTAL burn budget (ascent 1.3 x v_orb + Hohmann + landing 1.0 x v_orb),
+  Hohmann departure windows, refusals with one-shot feedback and numbers
+  (`not_enough_fuel` with needs/has, `interstellar_unsupported`,
+  `no_transfer_window`, `drone_in_flight`). The unit object rides the flight
+  frozen (`DroneFlight`) and is reborn on the target surface with its brain
+  memory (planet-local deposit beliefs reset — spec 6.2).
+- Mass conservation across planets: departure exports body+cargo from the
+  origin's books, arrival books them through the new IMPORT side of the
+  ledger (`_imported_kg`); propellant stays fleet-level like a ship's tank.
+  `test_mass_balance_holds_on_both_surfaces_across_a_round_trip` pins ~0
+  residual on BOTH planets after a round trip.
+- Ship-rover pairing: `ship.rover_planet_id` tracks where the rover works.
+  Deploy tops the rover's tank up from the bus (keeping the ship's own ascent
+  reserve — a fuel line, not magic, `fuel_transferred_kg` in the event);
+  recall pumps the leftover propellant back (`ROVER_FUEL_TRANSFERRED`); the
+  bus can land/ascend without the rover (`ROVER_AWAY`); reunion = land where
+  the rover works, then recall.
+- Bot pilot (`my_bot`): rover telemetry in the observation (`ship.rover` with
+  the sim-scored hop menu), new action `drone_send` — dispatch the rover to a
+  same-star planet >= 1.5x richer that the sim prices as affordable;
+  reunion travel to an away rover; `drone_refused` marks the target. Live
+  soak: rovers autonomously hop from poor to rich planets and their ships
+  follow.
+- Wire/viewer: `drone_travel {unit_id, planet_id}` command; `spawn` now issues
+  globally unique drone ids; surface snapshot carries unit fuel + per-drone
+  `hop_menus` (sim-priced, no truth leak); space snapshot carries
+  `drones_in_transit`. Godot: "Перелёт" dialog (drone + target from the
+  sim-scored menu, verdict notice), fuel in unit labels/HUD, orange in-flight
+  markers.
+
+### Fixed — physics
+
+- Drone hop fuel was UNDERCHARGED by summing three per-burn Tsiolkovsky terms
+  (498 kg for Sol p1->p2 instead of the exact 650 kg): single-stage burns
+  telescope, so the cost is m1*(e^(dv_total/ue)-1); verified against the
+  explicit sequential burn sum in tests. Consequence: a fully-laden drone
+  honestly cannot afford long hops and must fly light (the G0 loop and the
+  bot dispatch unload first).
+
+### Added — engineering module (PHYS stage 2 of `улучшение физики.md`)
+
+- `vnp_sim/engineering/`: material library (8 real-handbook materials),
+  component catalog (hull, engine — wrapped from the propulsion roster, hoop-
+  stress-sized tank, solar, battery, Stefan-Boltzmann radiator, avionics,
+  drill, manipulator, cargo bay), assembly validator (missing subsystems,
+  power/thermal balance, tank wall over-pressure, delta-v vs mission) and the
+  reference `research-drone` build whose dry mass (300 kg) and tank capacity
+  (800 kg) are pinned by tests to the flight constants.
+- Tests: `tests/test_engineering.py`, `tests/test_drone_flights.py` (hop
+  physics, refuel, refusals, round-trip mass balance, pairing, determinism);
+  suite at 130 passed, ruff clean.
+
 ## [Unreleased] — ASTRO v3: real rocket mechanics + observation UI (pending owner gate)
 
 ### Added — physics the owner demanded (Мещерский/Циолковский)

@@ -4,6 +4,7 @@ import math
 
 import pytest
 
+from vnp_sim.units.unit import DRONE_FUEL_CAP_KG
 from vnp_sim.universe.bots import DeterministicRng, load_bot_class
 from vnp_sim.universe.bots.demo_bot import Bot as DemoBot
 from vnp_sim.universe.catalog import (
@@ -129,18 +130,30 @@ def test_landing_and_ascent_burn_fuel() -> None:
     sim = _sim(bots=1)
     ship = next(iter(sim.ships.values()))
     planet = sim.planet(ship.planet_id)
+    ue = ENGINES["nuclear-pulse"].exhaust_velocity_ms
     land_fuel = fuel_for_dv(
-        SHIP_DRY_KG, LOSS_LANDING * low_orbit_speed_ms(planet),
-        ENGINES["nuclear-pulse"].exhaust_velocity_ms,
+        SHIP_DRY_KG, LOSS_LANDING * low_orbit_speed_ms(planet), ue,
     )
+    # DRONE-F: deploy also tops the rover's tank up from the bus (one fuel
+    # line); the ship keeps its own ascent reserve. The bus pays real
+    # propellant for the rover's range — nothing appears from nothing.
+    reserve = fuel_for_dv(SHIP_DRY_KG, LOSS_ASCENT * low_orbit_speed_ms(planet), ue)
+    grant = max(0.0, min(DRONE_FUEL_CAP_KG, START_FUEL_KG - land_fuel - reserve))
     assert sim.deploy(ship.id)
-    assert ship.fuel_kg == pytest.approx(START_FUEL_KG - land_fuel, rel=1e-6)
+    assert ship.fuel_kg == pytest.approx(START_FUEL_KG - land_fuel - grant, rel=1e-6)
     events = sim.drain_events()
     assert any(e["event"] == "LANDING_BURN" for e in events)
+    deployed = [e for e in events if e["event"] == "ROVER_DEPLOYED"]
+    assert deployed and deployed[0]["fuel_transferred_kg"] == pytest.approx(grant, rel=1e-6)
+    rover = sim.get_surface(ship.planet_id).units[rover_unit_id(ship.id)]
+    assert rover.fuel_kg == pytest.approx(grant, rel=1e-6)
 
-    # White-box depot so the ascent is affordable after ISRU pumping.
+    # White-box depot so the ascent is affordable after ISRU pumping; the
+    # rover's tank is dry (its deploy grant was spent) so the fuel line
+    # pumps nothing back and the ISRU bookkeeping below stays exact.
     surface = sim.get_surface(ship.planet_id)
     surface.stored_kg["metal_ore"] = 1200.0
+    sim.get_surface(ship.planet_id).units[rover_unit_id(ship.id)].fuel_kg = 0.0
     ship.fuel_kg = 10.0
     ue = ENGINES["nuclear-pulse"].exhaust_velocity_ms
     # Recall loads the HOLD first (cap 300), then the tanks; the ascent burn
@@ -164,6 +177,10 @@ def test_recall_without_ascent_fuel_stays_landed() -> None:
     surface.stored_kg["metal_ore"] = 300.0 + 30.0
     ship.fuel_kg = 0.0
     ship.hold_kg = 0.0
+    # The scenario is "no propellant anywhere": the rover's own tank (filled
+    # by the deploy fuel line) must be dry too, or recall would legitimately
+    # pump it back into the bus.
+    sim.get_surface(ship.planet_id).units[rover_unit_id(ship.id)].fuel_kg = 0.0
     assert not sim.recall(ship.id)
     assert ship.state == "LANDED"  # still on the surface: no teleport to orbit
     assert ship.last_result == "not_enough_fuel"
@@ -245,6 +262,9 @@ def test_recall_loads_ore_and_refuels_isru() -> None:
     surface.stored_kg["metal_ore"] = 800.0
     err_before = surface.mass_balance_error  # baseline after the injection
     ship.fuel_kg = 100.0
+    # The scenario is "the rover spent its deploy grant": its tank is dry, so
+    # the fuel line pumps nothing back and the ISRU bookkeeping below holds.
+    sim.get_surface(ship.planet_id).units[rover_unit_id(ship.id)].fuel_kg = 0.0
     ue = ENGINES["nuclear-pulse"].exhaust_velocity_ms
     planet = sim.planet(ship.planet_id)
     ascend_fuel = fuel_for_dv(SHIP_DRY_KG + 300.0, LOSS_ASCENT * low_orbit_speed_ms(planet), ue)

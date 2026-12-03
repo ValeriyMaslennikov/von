@@ -106,7 +106,8 @@ def _worse_engine(engine_name):
 
 
 FAILURES = ("not_in_orbit", "not_landed", "already_there", "invalid_target",
-            "not_enough_fuel", "not_enough_mass", "fleet_limit", "no_rover_aboard")
+            "not_enough_fuel", "not_enough_mass", "fleet_limit", "no_rover_aboard",
+            "drone_refused", "rover_not_deployed")
 
 RULE_UNKNOWN, RULE_FUEL_FIRST, RULE_HOLD_FIRST, RULE_INDEPENDENT = 0, 1, 2, 3
 
@@ -322,6 +323,11 @@ class Bot:
         """Нормализованное наблюдение: числа приведены, отсутствующие поля не роняют логику."""
         raw = obs.get("ship") if isinstance(obs, dict) else None
         s = raw if isinstance(raw, dict) else {}
+        # DRONE-F: ровер — отдельный аппарат. «Вдали» = rover_planet_id непуст
+        # и НЕ текущая планета корабля; hop-меню ровера приходит из среды.
+        rp = str(s.get("rover_planet_id", ""))
+        rover_away = bool(rp) and rp != str(s.get("planet_id", ""))
+        rover_info = s.get("rover") if isinstance(s.get("rover"), dict) else None
         ship = {
             "id": str(s.get("id", self.ship_id)),
             "state": str(s.get("state", "")),
@@ -333,6 +339,9 @@ class Bot:
             "fuel_cap": _num(s.get("fuel_cap_kg"), FUEL_CAP_KG) or FUEL_CAP_KG,
             "depot": max(0.0, _num(s.get("depot_kg"))),
             "rover": bool(s.get("rover_available", True)),
+            "rover_away": rover_away,
+            "rover_planet": rp,
+            "rover_info": rover_info,
             "gen": max(1, int(_num(s.get("gen"), 1.0))),
             "children": max(0, int(_num(s.get("children")))),
             "engine": str(s.get("engine", "")) or str(self.genome0.get("engine", "")),
@@ -493,6 +502,12 @@ class Bot:
             self.margin = min(1.6, self.margin + 0.1)     # и в следующий раз просим больше
             if isinstance(target, str):
                 self.bad_targets[target] = self.bad_targets.get(target, 0) + 1
+        elif fail == "drone_refused":
+            # Среда отклонила drone_send (окно/топливо ровера). Цель помечаем,
+            # запас тоже растим: переспам невыполнимых отправок хуже ожидания.
+            self.margin = min(1.6, self.margin + 0.1)
+            if isinstance(target, str):
+                self.bad_targets[target] = self.bad_targets.get(target, 0) + 1
         elif fail == "invalid_target":
             if isinstance(target, str):
                 self.bad_targets[target] = 99
@@ -553,6 +568,16 @@ class Bot:
         depot = ship["depot"]
         if self.stall_ref is None or self.stall_ref[0] != depot:
             self.stall_ref = (depot, self.polls)
+        # DRONE-F: ровер улетел работать на другую планету — здесь копать нечем,
+        # сидеть LANDED бессмысленно: взлетаем и летим к нему.
+        if ship["rover_away"]:
+            return {"type": "recall"}
+        # DRONE-F: ровер здесь с полным баком, а рядом (та же звезда) есть
+        # заметно более богатая планета, до которой среда даёт «по карману» —
+        # отправляем ровер туда первым: он накопит склад, корабль догонит.
+        send = self._drone_dispatch(o)
+        if send is not None:
+            return send
         if not (ship["rover"] and not self.no_rover):
             return {"type": "recall"}                # добывать больше нечем: забираем что есть
         if ship["planet"] == self.bored:
@@ -567,6 +592,36 @@ class Bot:
             self.slow_planet = ship["planet"]        # здесь копают медленно — после взлёта уйдём
             return {"type": "recall"}
         return None
+
+    def _drone_dispatch(self, o):
+        """DRONE-F: куда послать ровер (или None — сидит и копает здесь).
+
+        Кандидаты берутся ИЗ МЕНЮ СРЕДЫ (obs.ship.rover.hops): там уже посчитан
+        точный бюджет трёх прожигов по Циолковскому для массы этого ровера и
+        verdict «по карману». Отправляем только на планету заметно богаче
+        текущей (RICH_GAIN) — ping-pong беднее-богаче исключён самим порогом.
+        """
+        info = o["ship"].get("rover_info")
+        if not info:
+            return None
+        here_rich = self.by_id.get(o["ship"]["planet"], {}).get("rich", 1.0)
+        best = None
+        best_key = None
+        for h in info.get("hops") or []:
+            if not isinstance(h, dict) or not h.get("affordable"):
+                continue
+            pid = str(h.get("planet_id", ""))
+            p = self.by_id.get(pid)
+            if p is None or pid == o["ship"]["planet"] or self.bad_targets.get(pid, 0) >= 2:
+                continue
+            if p["rich"] < here_rich * RICH_GAIN:
+                continue
+            key = (-p["rich"], _num(h.get("days"), 0.0), pid)
+            if best_key is None or key < best_key:
+                best, best_key = pid, key
+        if best is None:
+            return None
+        return {"type": "drone_send", "planet_id": best}
 
     def _rand(self):
         """Случайное число [0, 1) только через переданный rng (если у него нет random — константа)."""
@@ -660,6 +715,17 @@ class Bot:
             if rover and ship.get("can_land") is not False:
                 return {"type": "deploy"}
             self.fuel_blocked = False                 # копать нечем: остаёмся с тем, что есть
+        # DRONE-F: ровер улетел работать на другую планету — догоняем его:
+        # без него здесь не добыть и не заправиться. Не по карману — ждём.
+        away = ship.get("rover_planet")
+        if away and away != ship["planet"]:
+            t = self.targets.get(away)
+            affordable = bool(t["ok"]) if t else (
+                fuel >= self._hop_cost(hold) * self.margin + EPS_KG
+            )
+            if affordable:
+                return {"type": "travel_to_planet", "planet_id": away}
+            return None                              # копить негде: ровер не здесь
         # 3) первопроходец: старт, когда есть цель, на которую хватает топлива
         #    (с учётом торможения/посадки — вердикт среды в меню целей).
         if pioneer:
@@ -899,6 +965,13 @@ class Bot:
             # худший случай с полным трюмом, им нельзя блокировать частичный
             # взлёт: это мёртвая блокировка на бедной планете).
             return {"type": "recall"} if state == "LANDED" else None
+        if kind == "drone_send":
+            # DRONE-F: отправка ровера. Симулятор проверит окно и бак ровера;
+            # отказ придёт feedback'ом (drone_refused) и цель будет помечена.
+            pid = action.get("planet_id")
+            if not (isinstance(pid, str) and pid in self.planet_ids):
+                return None
+            return {"type": "drone_send", "planet_id": pid}
         if kind == "build":
             if (state == "ORBITING" and ship["hold"] + 1e-9 >= BUILD_COST_KG
                     and o["ships_total"] < FLEET_LIMIT):

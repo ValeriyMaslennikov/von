@@ -181,6 +181,15 @@ class SimSession:
             star = sim.stars[planet.star_id]
             snap = sim.get_surface(self.view_planet).full_snapshot()
             data = snap.model_dump()
+            # DRONE-F: per-drone hop menus, scored by the sim with each drone's
+            # own engine and mass — the viewer's fly-dialog reads this, and no
+            # world truth leaks (the same numbers the bot API gets).
+            hop_menus = {}
+            for u in snap.units:
+                if u.alive:
+                    menu = sim.drone_hop_menu(self.view_planet, u.id)
+                    if menu:
+                        hop_menus[u.id] = menu
             data.update(
                 {
                     "type": "snapshot",
@@ -191,6 +200,7 @@ class SimSession:
                     "star_name": star.name,
                     "planet_name": planet.name,
                     "planet_id": planet.id,
+                    "hop_menus": hop_menus,
                 }
             )
             return json.dumps(data)
@@ -205,6 +215,7 @@ class SimSession:
                 "tps": self.tps,
                 "multiplier": self.multiplier,
                 "ships": ships,
+                "drones_in_transit": sim.drones_in_transit(),
             }
         )
 
@@ -279,7 +290,30 @@ async def _apply_command(app: FastAPI, cmd: Command) -> None:
             detail = {"type": "error", "detail": "spawn requires a surface view"}
             _broadcast(app, json.dumps(detail))
         else:
-            sim.get_surface(session.view_planet).spawn_unit()
+            # DRONE-F: sim-level globally unique ids (a drone that must be able
+            # to fly between planets cannot share a per-surface counter).
+            sim.spawn_drone(session.view_planet)
+    elif cmd.type == "drone_travel":
+        # DRONE-F manual/researcher dispatch: the sim validates everything
+        # (same star, window, Tsiolkovsky fuel) and refuses with a reason.
+        # Dispatching always happens from the VIEWED surface (the drone's own).
+        if cmd.unit_id and cmd.planet_id:
+            if session.view_planet is None:
+                _broadcast(
+                    app,
+                    json.dumps(
+                        {"type": "drone_cmd_result", "ok": False,
+                         "reason": "surface_view_required"}
+                    ),
+                )
+            else:
+                ok = sim.drone_travel_to_planet(
+                    session.view_planet, cmd.unit_id, cmd.planet_id
+                )
+                _broadcast(
+                    app,
+                    json.dumps({"type": "drone_cmd_result", "ok": bool(ok)}),
+                )
     elif cmd.type == "set_speed":
         if cmd.ticks_per_second is not None:
             session.tps = min(max(float(cmd.ticks_per_second), MIN_TPS), MAX_TPS)

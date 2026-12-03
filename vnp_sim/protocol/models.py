@@ -27,7 +27,7 @@ class Command(_Frozen):
         "resume",
         "step",
         "restart",
-        "spawn",  # extra surface rover (surface view)
+        "spawn",  # extra surface drone (surface view)
         "set_speed",
         "set_time_scale",  # sim-minute stride per gateway step (owner: slider)
         # ASTRO v3: programmatic fleet control (bots/tests; NOT user UI)
@@ -38,6 +38,8 @@ class Command(_Frozen):
         "build",
         "spawn_bot",
         "view_planet",  # open a planet's surface map (null planet = back to space)
+        # DRONE-F: interplanetary drone hops (manual/researcher control)
+        "drone_travel",
     ]
     seed: int | None = None
     ticks_per_second: float | None = None
@@ -45,6 +47,7 @@ class Command(_Frozen):
     star_id: str | None = None
     planet_id: str | None = None
     ship_id: str | None = None  # programmatic control target
+    unit_id: str | None = None  # DRONE-F: drone control target
 
 
 class StarView(_Frozen):
@@ -95,6 +98,8 @@ class UnitView(_Frozen):
     battery_kwh: float
     cargo_kg: float
     cargo_cap_kg: float
+    fuel_kg: float = 0.0  # DRONE-F: own propellant (ISRU-fed, hop budget)
+    fuel_cap_kg: float = 0.0
     wear: float
     state: str
     mined_total_kg: float
@@ -176,3 +181,5 @@ class SpaceSnapshot(_Frozen):
     tps: float
     multiplier: float = 60.0
     ships: tuple[ShipView, ...]
+    # DRONE-F: drones on intra-system hops (viewer markers, no truth access)
+    drones_in_transit: tuple[dict, ...] = ()

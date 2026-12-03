@@ -31,6 +31,7 @@ from vnp_sim.units.actions import (
     Mine,
     MoveTo,
     NoOp,
+    Refuel,
     ReturnHome,
     Salvage,
     Unload,
@@ -42,6 +43,8 @@ from vnp_sim.units.unit import (
     BATTERY_KWH,
     BODY_MASS_KG,
     CARGO_CAP_KG,
+    DRONE_REFUEL_KG_PER_TICK,
+    DRONE_REFUEL_KWH_PER_KG,
     IDLE_DRAIN_PER_TICK,
     MIN_USABLE_ABUNDANCE,
     MINE_BASE_TICKS,
@@ -107,6 +110,7 @@ class WorldState:
         self._wreck_counter = 0
         self._spawned_bodies = 0
         self._exported_kg = 0.0  # mass that left this surface (e.g. rover boarding)
+        self._imported_kg = 0.0  # mass that arrived living (DRONE-F hop arrival)
         self._pending: list[dict[str, Any]] = []  # events raised outside advance()
         self._initial_mass_kg = float(self.deposit_abundance.sum())
 
@@ -141,6 +145,8 @@ class WorldState:
             battery_kwh=BATTERY_KWH,
             cargo_kg=round(unit.cargo_kg, 6),
             cargo_cap_kg=CARGO_CAP_KG,
+            fuel_kg=round(unit.fuel_kg, 3),
+            fuel_cap_kg=round(unit.fuel_cap_kg, 3),
             wear=round(unit.wear, 6),
             state=unit.state_label,
             mined_total_kg=round(unit.mined_total_kg, 6),
@@ -356,6 +362,8 @@ class WorldState:
             return self._start_salvage(unit, action, events)
         if isinstance(action, Unload):
             return self._start_unload(unit, events)
+        if isinstance(action, Refuel):
+            return self._start_refuel(unit, events)
         if isinstance(action, Wait):
             unit.action_ticks_left = max(1, action.ticks)
             unit.state_label = "waiting"
@@ -466,6 +474,75 @@ class WorldState:
         unit.action_ticks_left = 0
         return True
 
+    def _start_refuel(self, unit: Unit, events: list) -> bool:
+        """ISRU plant start-up: depot ore -> own propellant (DRONE-F).
+
+        Preconditions are the physical ones: at the depot (the landing site),
+        tank room, ore in the pile. Duration is recomputed every tick from
+        the remaining tank space, so a partial night simply slows the plant.
+        """
+        if (unit.x, unit.y) != self.landing_site:
+            self._fail(unit, "not_at_base", events)
+            return False
+        if unit.fuel_kg >= unit.fuel_cap_kg - 1e-6:
+            self._fail(unit, "tank_full", events)
+            return False
+        if sum(self.stored_kg.values()) <= 0.0:
+            self._fail(unit, "no_ore", events)
+            return False
+        need_kg = unit.fuel_cap_kg - unit.fuel_kg
+        unit.action_ticks_left = max(1, int(-(-need_kg // DRONE_REFUEL_KG_PER_TICK)))
+        unit.state_label = "refueling"
+        return True
+
+    def _tick_refuel(self, unit: Unit, events: list) -> None:
+        """One tick of propellant synthesis: rate-limited and power-limited.
+
+        The conversion draws stored ore 1:1 into the tank (mass conserved via
+        the export ledger) and spends DRONE_REFUEL_KWH_PER_KG per kg. A low
+        battery throttles the plant to the solar input instead of failing:
+        electrolysis does not spoil because the sun set.
+        """
+        space_kg = unit.fuel_cap_kg - unit.fuel_kg
+        want_kg = min(DRONE_REFUEL_KG_PER_TICK, space_kg)
+        if want_kg <= 0.0:
+            self._complete_refuel(unit, events)
+            return
+        # Power gate: convert only what the battery can pay for now.
+        affordable_kg = unit.energy_kwh / DRONE_REFUEL_KWH_PER_KG
+        converted = min(want_kg, max(0.0, affordable_kg))
+        if converted <= 1e-9:
+            unit.action_ticks_left += 1  # stall: waiting for daylight
+            return
+        taken = self.draw_depot(converted)
+        if taken <= 1e-9:
+            self._complete_refuel(unit, events)
+            return
+        if not unit.consume(taken * DRONE_REFUEL_KWH_PER_KG):
+            # Rounding edge: put the ore back (world is the truth-owner).
+            self.stored_kg["ore"] = self.stored_kg.get("ore", 0.0) + taken
+            unit.action_ticks_left += 1
+            return
+        unit.fuel_kg += taken
+        self.export_mass(taken)  # ore leaves the planet's books into the tank
+        # Note: _tick_action already decremented the counter once this tick;
+        # the counter is only a stall bound — completion is physical (tank
+        # full / depot dry), never the number itself.
+        if unit.fuel_kg >= unit.fuel_cap_kg - 1e-6 or unit.action_ticks_left <= 0:
+            self._complete_refuel(unit, events)
+
+    def _complete_refuel(self, unit: Unit, events: list) -> None:
+        unit.current = None
+        unit.state_label = "idle"
+        unit.action_ticks_left = 0
+        events.append(
+            {
+                "event": "FUEL_SYNTHESIZED",
+                "unit_id": unit.id,
+                "fuel_kg": round(unit.fuel_kg, 3),
+            }
+        )
+
     def _tick_action(self, unit: Unit, events: list) -> None:
         """One tick of progress on the unit's current long action."""
         action = unit.current
@@ -498,6 +575,8 @@ class WorldState:
             if unit.action_ticks_left <= 0:
                 self._complete_action(unit, events)
                 unit.current = None
+        elif isinstance(action, Refuel):
+            self._tick_refuel(unit, events)
         elif isinstance(action, Wait):
             if unit.action_ticks_left <= 0:
                 unit.current = None
@@ -601,9 +680,17 @@ class WorldState:
 
     @property
     def mass_balance_error(self) -> float:
-        """Conservation residual: must stay ~0 forever (spec 17.1, I-1 tests)."""
+        """Conservation residual: must stay ~0 forever (spec 17.1, I-1 tests).
+
+        Mass may leave (exported: boarding, ISRU loads, propellant synthesis)
+        and arrive (imported: a living drone landing after an interplanetary
+        hop); both flows are in the ledger, so the residual still cancels.
+        """
         return self.mass_now_kg - (
-            self.initial_mass_kg + self.spawned_body_mass_kg - self._exported_kg
+            self.initial_mass_kg
+            + self.spawned_body_mass_kg
+            - self._exported_kg
+            + self._imported_kg
         )
 
     def export_mass(self, kg: float) -> None:
@@ -611,6 +698,30 @@ class WorldState:
         if kg < 0:
             raise ValueError("negative export")
         self._exported_kg += kg
+
+    def drain_pending(self) -> list[dict[str, Any]]:
+        """Events raised outside advance() (export/import); flushes them now."""
+        out, self._pending = self._pending, []
+        return out
+
+    def draw_depot(self, want_kg: float) -> float:
+        """Move up to want_kg out of the depot, proportionally across kinds.
+
+        Shared by the drone's ISRU plant and the ship's recall loading — the
+        depot is one physical pile, so one draw routine owns it.
+        """
+        depot = sum(self.stored_kg.values())
+        take = min(max(0.0, want_kg), depot)
+        if take <= 0:
+            return 0.0
+        remaining = take
+        for kind in sorted(self.stored_kg):
+            part = min(self.stored_kg[kind], remaining)
+            self.stored_kg[kind] -= part
+            remaining -= part
+            if remaining <= 0:
+                break
+        return take
 
     def export_unit(self, unit_id: str) -> float:
         """A LIVING unit leaves this surface (boards a ship) — A-T03.
@@ -634,6 +745,46 @@ class WorldState:
             }
         )
         return cargo_kg
+
+    def import_unit(self, unit: Unit, fuel_kg: float) -> None:
+        """A LIVING unit arrives from another planet (DRONE-F hop arrival).
+
+        Body + cargo re-enter this planet's books through the IMPORT side of
+        the export ledger (spec 17.1: mass is never destroyed, only relocated).
+        Propellant stays fleet-level (a ship's tank is not on any surface's
+        books either). Deposit beliefs are planet-local, so the brain is asked
+        to forget them (spec 6.2 beliefs bug guard).
+        """
+        if unit.id in self.units:
+            raise ValueError(f"duplicate unit id on arrival: {unit.id}")
+        if not unit.alive:
+            raise ValueError(f"cannot import a dead unit: {unit.id}")
+        unit.fuel_kg = max(0.0, float(fuel_kg))
+        unit.queue.clear()
+        unit.current = None
+        unit.action_ticks_left = 0
+        unit.path = None
+        unit.path_pos = 0
+        unit.move_delay_left = 0
+        unit.state_label = "idle"
+        relocate = getattr(unit.brain, "on_relocate", None)
+        if callable(relocate):
+            relocate()
+        # The body + cargo enter this planet's books through the IMPORT side of
+        # the ledger (they were exported by the origin planet, spec 17.1); a
+        # fresh-spawn body credit would double-count them.
+        self._imported_kg += unit.cargo_kg + BODY_MASS_KG
+        self.units[unit.id] = unit
+        self._pending.append(
+            {
+                "event": "UNIT_IMPORTED",
+                "unit_id": unit.id,
+                "cargo_kg": round(unit.cargo_kg, 3),
+                "body_mass_kg": BODY_MASS_KG,
+                "fuel_kg": round(unit.fuel_kg, 3),
+                "hops": unit.hops,
+            }
+        )
 
     def truth_fingerprint(self) -> str:
         """sha256 over world TRUTH only (units excluded) — firewall tests use it."""
@@ -701,6 +852,7 @@ class WorldState:
             "wreck_counter": self._wreck_counter,
             "spawned_bodies": self._spawned_bodies,
             "exported_kg": self._exported_kg,
+            "imported_kg": self._imported_kg,
         }
 
     @classmethod
@@ -749,5 +901,6 @@ class WorldState:
         world._wreck_counter = int(data["wreck_counter"])
         world._spawned_bodies = int(data["spawned_bodies"])
         world._exported_kg = float(data.get("exported_kg", 0.0))
+        world._imported_kg = float(data.get("imported_kg", 0.0))
         world._pending = []
         return world

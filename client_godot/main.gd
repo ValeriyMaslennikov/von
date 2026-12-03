@@ -75,6 +75,16 @@ var surface_show_3d := false
 var ships := {}
 var _fleet_sig := ""
 
+# ---- DRONE-F: drones on intra-system hops ----
+var drones := {}  # unit_id -> {sprite, data}
+var _last_hop_menus := {}
+var btn_fly: Button
+var fly_dialog: AcceptDialog
+var fly_drone_opt: OptionButton
+var fly_target_opt: OptionButton
+var drone_msg: Label
+var _drone_msg_left := 0.0
+
 # ---- surface ----
 var world_size := 64
 var heights: Array = []
@@ -311,6 +321,11 @@ func _ready() -> void:
 
 
 func _process(delta: float) -> void:
+	# DRONE-F: transient command-result notice.
+	if _drone_msg_left > 0.0:
+		_drone_msg_left -= delta
+		if _drone_msg_left <= 0.0:
+			drone_msg.text = ""
 	if peer == null:
 		return
 	peer.poll()
@@ -611,6 +626,32 @@ func _build_hud() -> void:
 	hud_top.add_child(btn_map3d)
 	btn_collapse = _mk_button("Свернуть", _on_collapse_btn)
 	hud_top.add_child(btn_collapse)
+	btn_fly = _mk_button("Перелёт", _on_fly_btn)
+	btn_fly.visible = false
+	hud_top.add_child(btn_fly)
+
+	drone_msg = Label.new()
+	drone_msg.add_theme_font_size_override("font_size", 12)
+	drone_msg.add_theme_color_override("font_color", Color(1.0, 0.62, 0.35))
+	drone_msg.text = ""
+	hud_top.add_child(drone_msg)
+
+	fly_dialog = AcceptDialog.new()
+	fly_dialog.title = "Перелёт дрона"
+	fly_dialog.ok_button_text = "Пуск"
+	fly_dialog.confirmed.connect(_on_fly_launch)
+	var fv := VBoxContainer.new()
+	fv.add_theme_constant_override("separation", 6)
+	fv.custom_minimum_size = Vector2(360, 90)
+	fly_dialog.add_child(fv)
+	fv.add_child(_mk_label(fv, "Дрон:", 13, COL_TEXT))
+	fly_drone_opt = OptionButton.new()
+	fly_drone_opt.item_selected.connect(_on_fly_drone_picked)
+	fv.add_child(fly_drone_opt)
+	fv.add_child(_mk_label(fv, "Куда (та же система, по баку дрона):", 13, COL_TEXT))
+	fly_target_opt = OptionButton.new()
+	fv.add_child(fly_target_opt)
+	hud_root.add_child(fly_dialog)
 
 	hud_box = PanelContainer.new()
 	hud_box.position = Vector2(12, 46)
@@ -774,6 +815,8 @@ func _on_message(data: Variant) -> void:
 		"snapshot":
 			_switch_mode("surface")
 			_on_snapshot(data)
+		"drone_cmd_result":
+			_drone_notice("Перелёт дрона: %s" % ("принято" if bool(data.get("ok")) else "отказано — проверьте бак и окно"))
 		"error":
 			push_warning("gateway error: %s" % [str(data)])
 
@@ -784,8 +827,12 @@ func _switch_mode(new_mode: String) -> void:
 	mode = new_mode
 	space_root.visible = mode == "space"
 	overlay.visible = mode == "space"
+	# DRONE-F: transit markers belong to the space view only.
+	for uid in drones:
+		drones[uid]["sprite"].visible = mode == "space"
 	_apply_surface_layout()
 	btn_map3d.visible = mode == "surface"
+	btn_fly.visible = mode == "surface"
 	btn_map.visible = mode == "space" and selected_planet != ""
 	if mode == "space":
 		sun.light_energy = 0.9
@@ -1064,6 +1111,120 @@ func _sync_fleet(fleet: Array) -> void:
 			ships.erase(sid)
 
 
+
+# ===================== DRONE-F: interplanetary drones =====================
+
+## Transient notice for drone command results (accepted / refused by the sim).
+func _drone_notice(text: String) -> void:
+	drone_msg.text = text
+	_drone_msg_left = 6.0
+
+
+func _on_fly_btn() -> void:
+	_rebuild_fly_dialog()
+	fly_dialog.popup_centered()
+
+
+## Rebuild the drone/target pickers from the LAST surface snapshot. Targets
+## come from the sim-scored hop menu (hop_menus), so the dialog only ever
+## offers hops the environment already priced for THAT drone.
+func _rebuild_fly_dialog() -> void:
+	fly_drone_opt.clear()
+	fly_target_opt.clear()
+	var first_menu_v = []
+	for u in _last_units:
+		if not bool(u.get("alive", false)):
+			continue
+		var uid := str(u["id"])
+		var fuel := int(float(u.get("fuel_kg", 0.0)))
+		fly_drone_opt.add_item("%s (бак %d кг)" % [uid, fuel])
+		if first_menu_v is Array and (first_menu_v as Array).is_empty():
+			var got = _last_hop_menus.get(uid, [])
+			if got is Array:
+				first_menu_v = got
+	fly_drone_opt.set_item_metadata(maxi(0, fly_drone_opt.item_count - 1), first_menu_v)
+	if fly_drone_opt.item_count == 0:
+		fly_drone_opt.add_item("(дронов нет)")
+	_fill_fly_targets(first_menu_v)
+
+
+func _on_fly_drone_picked(index: int) -> void:
+	var got = fly_drone_opt.get_item_metadata(index)
+	var menu: Array = (got as Array) if got is Array else []
+	_fill_fly_targets(menu)
+
+
+func _fill_fly_targets(menu: Array) -> void:
+	fly_target_opt.clear()
+	if menu.is_empty():
+		fly_target_opt.add_item("(перелёты недоступны)")
+		return
+	for h in menu:
+		var mark := "OK" if bool(h.get("affordable", false)) else "мало топлива"
+		fly_target_opt.add_item("%s — %d кг, %.0f сут [%s]" % [
+			str(h.get("name", h.get("planet_id", ""))),
+			int(float(h.get("fuel_kg", 0.0))),
+			float(h.get("days", 0.0)),
+			mark,
+		])
+
+
+func _on_fly_launch() -> void:
+	var did = fly_drone_opt.get_item_metadata(fly_drone_opt.selected)
+	var tid = fly_target_opt.get_item_metadata(fly_target_opt.selected)
+	if not (did is String) or not (tid is String):
+		_drone_notice("Выберите дрон и цель")
+		return
+	_send({"type": "drone_travel", "unit_id": str(did), "planet_id": str(tid)})
+
+
+## Sync transit drone markers (small orange diamonds) with the space snapshot.
+func _sync_transit_drones(arr: Array) -> void:
+	var seen := {}
+	for dd in arr:
+		var uid := str(dd.get("unit_id", ""))
+		if uid == "":
+			continue
+		seen[uid] = true
+		if not drones.has(uid):
+			var spr := Sprite3D.new()
+			spr.texture = _make_diamond_texture(20)
+			spr.modulate = Color(1.0, 0.62, 0.25)
+			spr.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+			spr.no_depth_test = true
+			spr.visible = mode == "space"
+			fleet_root.add_child(spr)
+			drones[uid] = {"sprite": spr, "data": {}, "scr": Vector2(-9999, -9999)}
+		drones[uid]["data"] = dd
+	for uid in drones.keys():
+		if not seen.has(uid):
+			drones[uid]["sprite"].queue_free()
+			drones.erase(uid)
+
+
+## Drones hop INSIDE one system: interpolate between the two planets' display
+## positions exactly like an intra-system ship (Hohmann coast, window wait
+## rides the departure planet).
+func _drone_display_pos(dd: Dictionary) -> Vector3:
+	var dep_p: Dictionary = all_planets.get(str(dd.get("from_planet_id", "")), {})
+	var tgt_p: Dictionary = all_planets.get(str(dd.get("to_planet_id", "")), {})
+	if dep_p.is_empty() or tgt_p.is_empty():
+		return Vector3.ZERO
+	var star := str(dep_p["star_id"])
+	if bool(dd.get("in_window_wait", false)):
+		return _planet_display_pos(star, dep_p, render_tick)
+	var from_pos: Vector3 = _planet_display_pos(star, dep_p, float(dd.get("depart_tick", 0)))
+	var to_pos: Vector3 = _planet_display_pos(star, tgt_p, float(dd.get("arrival_tick", 0)))
+	var dt := float(dd.get("depart_tick", 0))
+	var at := float(dd.get("arrival_tick", 0))
+	var k := 0.0
+	if at > dt:
+		k = clampf((render_tick - dt) / (at - dt), 0.0, 1.0)
+	else:
+		k = clampf(float(dd.get("progress", 0.0)), 0.0, 1.0)
+	return from_pos.lerp(to_pos, k)
+
+
 ## A probe rendered as a small 3D model (capsule hull + engine bell + fins +
 ## a coloured fleet stripe), NOT a flat diamond sprite: the owner asked for a
 ## readable vehicle silhouette. Constant SCREEN size is kept by scaling the
@@ -1271,6 +1432,7 @@ func _on_space_snapshot(d: Dictionary) -> void:
 	hud_time.text = "Год %s" % fmt_years(sim_years)
 	hud_warp.text = "⏩ варп · поверхности на паузе" if warping else ""
 	_sync_fleet(d["ships"])
+	_sync_transit_drones(d.get("drones_in_transit", []))
 	_upd_space_hud(d)
 
 
@@ -1456,7 +1618,21 @@ func _render_space() -> void:
 					overlay.add_label("%s %s" % [_human_name(sid), glyph], entry["scr"], prio, col, 7.0)
 			else:
 				overlay.add_label("%d зондов" % group.size(), anchor, 3, COL_SEC, 7.0)
-	overlay.apply()
+		# DRONE-F: transit drone markers + labels (system view).
+	for uid in drones:
+		var entry: Dictionary = drones[uid]
+		var dd: Dictionary = entry["data"]
+		var pos := _drone_display_pos(dd)
+		var spr: Sprite3D = entry["sprite"]
+		spr.position = pos
+		var ddist := cam_pos.distance_to(pos)
+		var dworld := _world_for_px(10.0, ddist)
+		spr.pixel_size = dworld / 20.0
+		entry["scr"] = _screen_pos_of(pos)
+		if view_level == "system":
+			var glyph := "⏳" if bool(dd.get("in_window_wait", false)) else "⇢"
+			overlay.add_label("%s %s" % [_human_name(uid), glyph], entry["scr"], 3, Color(1.0, 0.72, 0.40), 6.0)
+overlay.apply()
 
 
 func _draw_trails() -> void:
@@ -1969,6 +2145,7 @@ func _on_snapshot(d: Dictionary) -> void:
 	map_title.text = "%s — карта поверхности" % str(d.get("planet_name", ""))
 	_last_units = d["units"]
 	_last_wrecks = d.get("wrecks", [])
+	_last_hop_menus = d.get("hop_menus", {})
 	if not surface_show_3d:
 		_sync_map_markers(_last_units, _last_wrecks)
 
@@ -2000,7 +2177,8 @@ func _on_snapshot(d: Dictionary) -> void:
 			col = Color(0.8, 0.15, 0.1)
 		info["mat"].albedo_color = col
 		var epct := int(round(100.0 * float(u["energy_kwh"]) / float(u["battery_kwh"])))
-		info["label"].text = "%s %d%%" % [uid, epct]
+		var fuel := int(float(u.get("fuel_kg", 0.0)))
+		info["label"].text = "%s E%d%% ⛽%d" % [uid, epct, fuel]
 	for uid in units.keys():
 		if not seen.has(uid):
 			units[uid]["node"].queue_free()
@@ -2021,8 +2199,9 @@ func _on_snapshot(d: Dictionary) -> void:
 	txt += "\n"
 	for u in d["units"]:
 		var epct := int(round(100.0 * float(u["energy_kwh"]) / float(u["battery_kwh"])))
-		txt += "%s · %-9s · E %d%% · груз %.0f/%.0f кг · добыто %.0f кг\n" % [
-			str(u["id"]), str(u["state"]), epct, float(u["cargo_kg"]),
+		var fpct := int(round(100.0 * float(u.get("fuel_kg", 0.0)) / maxf(1.0, float(u.get("fuel_cap_kg", 1.0)))))
+		txt += "%s · %-9s · E %d%% · ⛽ %d%% · груз %.0f/%.0f кг · добыто %.0f кг\n" % [
+			str(u["id"]), str(u["state"]), epct, fpct, float(u["cargo_kg"]),
 			float(u["cargo_cap_kg"]), float(u["mined_total_kg"]),
 		]
 	hud_info.text = txt

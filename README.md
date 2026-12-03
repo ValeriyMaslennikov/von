@@ -77,6 +77,15 @@ its own generated surface (seeded by planet id).
 Camera: wheel zoom, RMB-drag orbit, MMB-drag pan, Q/E rotate. HUD buttons:
 Pause/Resume, Step (while paused), + Drone, Restart, speed cycling.
 
+**Drones fly between planets (DRONE-F, 2026-12)**: every drone (a ship's rover
+or a `+ Drone` unit) is a rocket of its own — it refuels from mined depot ore
+(ISRU) and can hop to another planet of the SAME star by the real rocket
+equation (ascent + Hohmann + landing). On the surface view press
+`Перелёт` to pick a drone and a sim-priced target; in space view drones in
+flight appear as orange markers. The bot pilots dispatch their rovers
+to richer planets autonomously. Physics and staged plan:
+[docs/PHYSICS_ROADMAP.md](docs/PHYSICS_ROADMAP.md).
+
 ## Layout (PLAN.md §6)
 
 ```

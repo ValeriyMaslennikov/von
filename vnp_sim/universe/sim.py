@@ -34,6 +34,12 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from vnp_sim.core.rng import RngRegistry, generator, stream_seed
+from vnp_sim.units.unit import (
+    BODY_MASS_KG,
+    DRONE_BURN_WEAR,
+    DRONE_ENGINE_NAME,
+    DRONE_FUEL_CAP_KG,
+)
 from vnp_sim.universe.catalog import (
     AU_PER_LY,
     TICKS_PER_YEAR,
@@ -53,12 +59,10 @@ from vnp_sim.universe.genome import (
 from vnp_sim.universe.propulsion import (
     CRUISE_CAP_MS,
     Engine,
-)
-from vnp_sim.universe.propulsion import ENGINES as ENGINE_ROSTER
-from vnp_sim.universe.propulsion import (
     engine,
     staged_delta_v_kms,
 )
+from vnp_sim.universe.propulsion import ENGINES as ENGINE_ROSTER
 
 # --- Physical constants (SI) ---
 G_MS2 = 6.674e-11
@@ -238,6 +242,77 @@ def plan_travel(from_star: Star, to_star: Star, engine_name: str = "nuclear-puls
     )
 
 
+# ---------------- DRONE-F: interplanetary drone hops (2026-12) ----------------
+# A surface drone (rover-class craft) is a small rocket of its own: nuclear-
+# pulse engine module, own tank (ISRU-fed from the depot), body + cargo. Its
+# hops mirror the ship mechanics exactly, one class-C level up in honesty:
+# three sequential burns (ascent, Hohmann transfer, landing), each priced by
+# Tsiolkovsky with the SAME residual mass (body+cargo) because every gram of
+# flight propellant is spent before arrival. Intra-system only: a 300 kg rover
+# with a 600 kg tank cannot reach another star, and pretending otherwise would
+# be fictitious physics (owner instruction "не создавай фиктивную физику").
+
+
+@dataclass(frozen=True)
+class DroneHopPlan:
+    """Physics numbers of one drone hop (all SI unless suffixed)."""
+
+    from_planet_id: str
+    to_planet_id: str
+    dv_ascent_kms: float
+    dv_transfer_kms: float
+    dv_landing_kms: float
+    fuel_kg: float
+    wait_ticks: int
+    duration_ticks: int
+    duration_days: float
+
+
+@dataclass
+class DroneFlight:
+    """A drone in transit between two planets of one star system.
+
+    The unit object is frozen aboard (no surface owns it during the coast);
+    its brain state, parts wear and cargo survive the hop — only the deposit
+    beliefs are reset on arrival (planet-local knowledge).
+    """
+
+    unit_id: str
+    unit: Any
+    from_planet_id: str
+    to_planet_id: str
+    depart_tick: int
+    arrival_tick: int
+    wait_ticks: int
+    fuel_spent_kg: float
+    fuel_left_kg: float
+    dv_ascent_kms: float
+    dv_transfer_kms: float
+    dv_landing_kms: float
+    is_rover_of: str = ""  # ship id when this unit is a ship's rover
+
+    def to_view(self, tick: int) -> dict[str, Any]:
+        span = max(1, self.arrival_tick - self.depart_tick)
+        return {
+            "unit_id": self.unit_id,
+            "from_planet_id": self.from_planet_id,
+            "to_planet_id": self.to_planet_id,
+            "depart_tick": self.depart_tick,
+            "arrival_tick": self.arrival_tick,
+            "progress": min(1.0, max(0.0, (tick - self.depart_tick) / span)),
+            "in_window_wait": tick - self.depart_tick < self.wait_ticks,
+            "fuel_left_kg": round(self.fuel_left_kg, 1),
+            "cargo_kg": round(self.unit.cargo_kg, 2),
+            "is_rover_of": self.is_rover_of,
+        }
+
+
+def rover_owner_id(unit_id: str) -> str:
+    """Ship id of a ship's rover ("probe-01-c1-rover" -> "probe-01-c1")."""
+    suffix = "-rover"
+    return unit_id[: -len(suffix)] if unit_id.endswith(suffix) else ""
+
+
 @dataclass
 class Ship:
     """A ship: ORBITING -> TRANSIT -> ORBITING -> LANDED -> ORBITING.
@@ -249,6 +324,11 @@ class Ship:
     A child inherits a mutated copy, so generation N+1 is a different vehicle
     and a different pilot policy — that is the von Neumann evolution loop.
     Tank and bay sizes are per-ship now (they come from the genome).
+
+    DRONE-F: the rover is no longer only a passenger. `rover_planet_id` tracks
+    where the rover craft currently works ("" = aboard): a rover may be
+    dispatched on an interplanetary hop of its own, and the ship reunites with
+    it by landing on that planet later.
     """
 
     id: str
@@ -266,6 +346,7 @@ class Ship:
     hold_kg: float = 0.0
     fuel_kg: float = START_FUEL_KG
     rover_available: bool = True
+    rover_planet_id: str = ""  # DRONE-F: where the rover works ("" = aboard)
     children: int = 0
     last_result: str | None = None  # one-shot action feedback (spec 9.2)
     engine_name: str = "nuclear-pulse"
@@ -412,6 +493,8 @@ class SimState:
         self.surfaces: dict[str, Any] = {}
         self.pending: list[dict[str, Any]] = []
         self._spawn_counter = 0
+        self._drone_counter = 0  # DRONE-F: globally unique standalone drone ids
+        self.drone_flights: dict[str, DroneFlight] = {}  # unit_id -> in transit
         self._intel = self._build_intel()
 
     @classmethod
@@ -689,6 +772,225 @@ class SimState:
             return self._fail(self.ships[ship_id], "invalid_target")
         return self.travel_to_planet(ship_id, self.best_planet_of(star_id).id)
 
+    # ---------------- DRONE-F: interplanetary drone hops ----------------
+    def drone_hop_plan(self, dep: Planet, tgt: Planet, unit: Any) -> DroneHopPlan | None:
+        """Physics of a drone hop: ascent + Hohmann + landing, one tank.
+
+        The craft is a single stage: burns telescope, so the propellant is the
+        textbook Tsiolkovsky on the TOTAL budget,
+            fuel = m1*(e^((dv_asc+dv_hoh+dv_land)/ue) - 1),
+        with m1 = body + cargo (the residual when the tanks run dry). Summing
+        three separate e^(dv_i/ue)-1 terms would UNDERCHARGE the flight (a
+        per-burn-residual mistake); the telescoped form is the exact sequential
+        sum (verified in tests/test_engineering.py).
+        Returns None when the transfer window never opens (degenerate orbits).
+        """
+        eng = ENGINES.get(getattr(unit, "engine_name", ""), ENGINES[DRONE_ENGINE_NAME])
+        ue = eng.exhaust_velocity_ms
+        final_mass = BODY_MASS_KG + unit.cargo_kg
+        dv_asc = LOSS_ASCENT * low_orbit_speed_ms(dep)
+        dv_land = LOSS_LANDING * low_orbit_speed_ms(tgt)
+        mu = star_mu(self.stars[dep.star_id])
+        dv_hoh_ms, t_h_s = hohmann(dep.a_au, tgt.a_au, mu)
+        wait = self._window_wait_ticks(dep, tgt)
+        if wait is None:
+            return None
+        dv_total_ms = dv_asc + dv_hoh_ms + dv_land
+        try:
+            fuel = fuel_for_dv(final_mass, dv_total_ms, ue)
+        except OverflowError:
+            return None
+        total_s = wait * TICK_SECONDS + t_h_s
+        return DroneHopPlan(
+            from_planet_id=dep.id,
+            to_planet_id=tgt.id,
+            dv_ascent_kms=round(dv_asc / 1000.0, 2),
+            dv_transfer_kms=round(dv_hoh_ms / 1000.0, 2),
+            dv_landing_kms=round(dv_land / 1000.0, 2),
+            fuel_kg=fuel,
+            wait_ticks=wait,
+            duration_ticks=max(1, int(total_s / TICK_SECONDS)),
+            duration_days=round(total_s / 86400.0, 2),
+        )
+
+    def drone_travel_to_planet(self, planet_id: str, unit_id: str, target_planet_id: str) -> bool:
+        """Dispatch a surface drone on an intra-system hop (DRONE-F).
+
+        Validation is the sim's (firewall I-1): alive drone, same star,
+        transfer window, tank range, exact Tsiolkovsky fuel. On success the
+        origin surface exports the body+cargo (ledger), the unit object goes
+        aboard DroneFlight, and the ship pairing (if any) follows the rover.
+        Refusals become ACTION_FAILED events with one-shot unit feedback.
+        """
+        surface = self.get_surface(planet_id)
+        unit = surface.units.get(unit_id)
+        try:
+            dep = self.planet(planet_id)
+            tgt = self.planet(target_planet_id)
+        except KeyError:
+            if unit is not None:
+                unit.last_result = "invalid_target"
+            self._emit("ACTION_FAILED", unit_id=unit_id, reason="invalid_target")
+            return False
+        if unit is None or not unit.alive:
+            self._emit("ACTION_FAILED", unit_id=unit_id, reason="no_such_drone")
+            return False
+        if unit_id in self.drone_flights:
+            unit.last_result = "drone_in_flight"
+            self._emit("ACTION_FAILED", unit_id=unit_id, reason="drone_in_flight")
+            return False
+        if target_planet_id == planet_id:
+            unit.last_result = "already_there"
+            self._emit("ACTION_FAILED", unit_id=unit_id, reason="already_there")
+            return False
+        if tgt.star_id != dep.star_id:
+            unit.last_result = "interstellar_unsupported"
+            self._emit(
+                "ACTION_FAILED", unit_id=unit_id, reason="interstellar_unsupported"
+            )
+            return False
+        plan = self.drone_hop_plan(dep, tgt, unit)
+        if plan is None:
+            unit.last_result = "no_transfer_window"
+            self._emit("ACTION_FAILED", unit_id=unit_id, reason="no_transfer_window")
+            return False
+        if unit.fuel_kg + 1e-9 < plan.fuel_kg:
+            unit.last_result = "not_enough_fuel"
+            self._emit(
+                "ACTION_FAILED",
+                unit_id=unit_id,
+                reason="not_enough_fuel",
+                fuel_needed_kg=round(plan.fuel_kg, 1),
+                fuel_has_kg=round(unit.fuel_kg, 1),
+            )
+            return False
+        fuel_left = max(0.0, unit.fuel_kg - plan.fuel_kg)
+        # The launch/landing burns stress the chassis (class-C wear event).
+        surface._apply_wear(unit, "chassis", DRONE_BURN_WEAR, surface._pending)
+        surface.export_unit(unit_id)  # body + cargo leave the origin's books
+        unit.fuel_kg = fuel_left
+        unit.hops += 1
+        ship_id = rover_owner_id(unit_id)
+        is_rover = bool(ship_id and ship_id in self.ships)
+        if is_rover:
+            self.ships[ship_id].rover_planet_id = target_planet_id
+            self._emit(
+                "ROVER_DISPATCHED",
+                ship_id=ship_id,
+                unit_id=unit_id,
+                from_planet=planet_id,
+                to_planet=target_planet_id,
+            )
+        self.drone_flights[unit_id] = DroneFlight(
+            unit_id=unit_id,
+            unit=unit,
+            from_planet_id=planet_id,
+            to_planet_id=target_planet_id,
+            depart_tick=self.tick,
+            arrival_tick=self.tick + plan.duration_ticks,
+            wait_ticks=plan.wait_ticks,
+            fuel_spent_kg=plan.fuel_kg,
+            fuel_left_kg=fuel_left,
+            dv_ascent_kms=plan.dv_ascent_kms,
+            dv_transfer_kms=plan.dv_transfer_kms,
+            dv_landing_kms=plan.dv_landing_kms,
+            is_rover_of=ship_id if is_rover else "",
+        )
+        self._emit(
+            "DRONE_DEPARTED",
+            unit_id=unit_id,
+            from_planet=planet_id,
+            to_planet=target_planet_id,
+            transfer="hohmann",
+            window_wait_days=round(plan.wait_ticks * TICK_SECONDS / 86400.0, 1),
+            duration_days=plan.duration_days,
+            dv_ascent_kms=plan.dv_ascent_kms,
+            dv_transfer_kms=plan.dv_transfer_kms,
+            dv_landing_kms=plan.dv_landing_kms,
+            fuel_spent_kg=round(plan.fuel_kg, 1),
+            fuel_left_kg=round(fuel_left, 1),
+            cargo_kg=round(unit.cargo_kg, 1),
+            is_rover_of=ship_id if is_rover else "",
+        )
+        return True
+
+    def drone_hop_menu(self, planet_id: str, unit_id: str) -> list[dict[str, Any]]:
+        """Scored hop menu for ONE drone: what this craft can afford, and why.
+
+        The environment half of the drone API (mirrors `reachable_targets`):
+        same-star candidates only, priced with the drone's own engine and
+        current mass, `affordable` is the sim's verdict.
+        """
+        surface = self.get_surface(planet_id)
+        unit = surface.units.get(unit_id)
+        if unit is None or not unit.alive:
+            return []
+        dep = self.planet(planet_id)
+        out: list[dict[str, Any]] = []
+        for p in self.planets_by_star[dep.star_id]:
+            if p.id == planet_id:
+                continue
+            plan = self.drone_hop_plan(dep, p, unit)
+            if plan is None:
+                continue
+            out.append(
+                {
+                    "planet_id": p.id,
+                    "name": p.name,
+                    "dv_kms": round(
+                        plan.dv_ascent_kms + plan.dv_transfer_kms + plan.dv_landing_kms, 2
+                    ),
+                    "fuel_kg": round(plan.fuel_kg, 1),
+                    "days": plan.duration_days,
+                    "window_wait_days": round(
+                        plan.wait_ticks * TICK_SECONDS / 86400.0, 1
+                    ),
+                    "affordable": unit.fuel_kg + 1e-9 >= plan.fuel_kg,
+                }
+            )
+        out.sort(key=lambda t: (not t["affordable"], t["days"], t["planet_id"]))
+        return out
+
+    def spawn_drone(self, planet_id: str) -> Any:
+        """A standalone research drone with a globally unique id (DRONE-F).
+
+        Surface-level `u-NNN` ids can collide across planets; a drone that
+        flies must be unique in the whole sim, hence the sim-level counter.
+        """
+        surface = self.get_surface(planet_id)
+        self._drone_counter += 1
+        uid = f"drone-{self._drone_counter:03d}"
+        unit = surface.spawn_unit(unit_id=uid)
+        self._emit("DRONE_SPAWNED", unit_id=uid, planet_id=planet_id)
+        return unit
+
+    def drones_in_transit(self) -> list[dict[str, Any]]:
+        """In-flight drones for the space snapshot (viewer markers)."""
+        return [f.to_view(self.tick) for f in self.drone_flights.values()]
+
+    def _drone_arrive(self, flight: DroneFlight) -> None:
+        """Resolve a drone hop: the unit is reborn on the target surface."""
+        del self.drone_flights[flight.unit_id]
+        surface = self.get_surface(flight.to_planet_id)
+        surface.import_unit(flight.unit, flight.fuel_left_kg)
+        # Import/arrival events must reach the corpus even when the target
+        # surface never advances (no ship landed there): drain them now.
+        self.pending.extend(surface.drain_pending())
+        tgt = self.planet(flight.to_planet_id)
+        self._emit(
+            "DRONE_ARRIVED",
+            unit_id=flight.unit_id,
+            planet_id=flight.to_planet_id,
+            star_id=tgt.star_id,
+            fuel_left_kg=round(flight.fuel_left_kg, 1),
+            cargo_kg=round(flight.unit.cargo_kg, 1),
+            hops=flight.unit.hops,
+            duration_days=round(
+                (flight.arrival_tick - flight.depart_tick) * TICK_SECONDS / 86400.0, 1
+            ),
+            is_rover_of=flight.is_rover_of,
+        )
+
     def _fail(self, ship: Ship, reason: str) -> bool:
         """Rejected proposal: event + one-shot feedback (spec 9.2)."""
         self._emit("ACTION_FAILED", ship_id=ship.id, reason=reason)
@@ -701,6 +1003,11 @@ class SimState:
         Delta-v = LOSS_LANDING x low-orbit speed (airless body: the landing
         burn must kill the orbital velocity; no aerobraking). Real mechanics,
         the same family as the owner's launch_vehicle.cpp ascent integrator.
+
+        DRONE-F: the rover may be away on a hop of its own. Then the probe bus
+        lands WITHOUT it (the rover keeps working on its planet) — deploy is
+        the ship's landing, not the rover's spawn, and they reunite when the
+        ship lands where the rover already works.
         """
         ship = self.ships[ship_id]
         if ship.state != "ORBITING":
@@ -709,8 +1016,20 @@ class SimState:
             return self._fail(ship, "no_rover_aboard")
         surface = self.get_surface(ship.planet_id)
         rid = rover_unit_id(ship_id)
-        if rid in surface.units and not surface.units[rid].alive:
-            return self._fail(ship, "no_rover_aboard")
+        rover_away = ship.rover_planet_id not in ("", ship.planet_id)
+        if rover_away:
+            away = self.get_surface(ship.rover_planet_id)
+            rover = away.units.get(rid)
+            if rover is not None and not rover.alive:
+                # The rover craft died where it was dispatched: it is lost.
+                ship.rover_available = False
+                lost_on, ship.rover_planet_id = ship.rover_planet_id, ""
+                self._emit("ROVER_LOST", ship_id=ship_id, planet_id=lost_on)
+                return self._fail(ship, "no_rover_aboard")
+        else:
+            rover = surface.units.get(rid)
+            if rover is not None and not rover.alive:
+                return self._fail(ship, "no_rover_aboard")
         planet = self._ship_planet(ship)
         dv_ms = LOSS_LANDING * low_orbit_speed_ms(planet)
         fuel_req = fuel_for_dv(
@@ -726,18 +1045,50 @@ class SimState:
             dv_kms=round(dv_ms / 1000.0, 2),
             fuel_spent_kg=round(fuel_req, 1),
         )
-        if rid not in surface.units:
-            surface.spawn_unit(unit_id=rid)
-            self._emit("ROVER_DEPLOYED", ship_id=ship_id, unit_id=rid, planet_id=ship.planet_id)
-        else:
+        if rover_away:
+            self._emit(
+                "ROVER_AWAY",
+                ship_id=ship_id,
+                unit_id=rid,
+                rover_planet_id=ship.rover_planet_id,
+            )
+        elif rid in surface.units:
+            ship.rover_planet_id = ship.planet_id
             self._emit(
                 "ROVER_REDEPLOYED", ship_id=ship_id, unit_id=rid, planet_id=ship.planet_id
+            )
+        else:
+            ship.rover_planet_id = ship.planet_id
+            surface.spawn_unit(unit_id=rid)
+            # The bus tops the rover's tank up from its own before landing ops
+            # end (a fuel line, not magic): the rover must never be stranded
+            # with an empty tank, and the ship keeps its own ascent reserve.
+            reserve = fuel_for_dv(
+                ship.dry_kg + ship.hold_kg,
+                LOSS_ASCENT * low_orbit_speed_ms(planet),
+                ship.engine.exhaust_velocity_ms,
+            )
+            grant = max(0.0, min(DRONE_FUEL_CAP_KG, ship.fuel_kg - reserve))
+            ship.fuel_kg -= grant
+            surface.units[rid].fuel_kg = grant
+            self._emit(
+                "ROVER_DEPLOYED",
+                ship_id=ship_id,
+                unit_id=rid,
+                planet_id=ship.planet_id,
+                fuel_transferred_kg=round(grant, 1),
             )
         self._emit("SHIP_LANDED", ship_id=ship_id, planet_id=ship.planet_id)
         return True
 
     def recall(self, ship_id: str) -> bool:
-        """LANDED -> ORBITING: rover boards; hold loads ore; tanks refuel (ISRU)."""
+        """LANDED -> ORBITING: rover boards (if here); hold loads ore; ISRU.
+
+        DRONE-F: the rover is an independent craft. If it is away on its own
+        hop, the probe bus ascends WITHOUT it (the rover keeps working on its
+        planet; the ship reunites with it by landing there later). A rover
+        that died on THIS surface is lost, as before.
+        """
         ship = self.ships[ship_id]
         if ship.state != "LANDED":
             return self._fail(ship, "not_landed")
@@ -748,10 +1099,34 @@ class SimState:
             for kind, kg in sorted(rover.cargo.items()):
                 surface.stored_kg[kind] = surface.stored_kg.get(kind, 0.0) + kg
             rover.cargo.clear()
+            # The rover's leftover propellant is pumped back into the bus (the
+            # same substance, one fuel line): the ISRU work it did on the
+            # surface must not vanish with the boarding unit. Overflow beyond
+            # the ship's tank vents (propellant is fleet-level, off-ledger).
+            moved = min(rover.fuel_kg, max(0.0, ship.fuel_cap_kg - ship.fuel_kg))
+            if moved > 0:
+                ship.fuel_kg += moved
+                rover.fuel_kg -= moved
+                self._emit(
+                    "ROVER_FUEL_TRANSFERRED",
+                    ship_id=ship_id,
+                    unit_id=rid,
+                    fuel_kg=round(moved, 1),
+                )
             surface.export_unit(rid)  # body mass leaves the planet's books
+            ship.rover_planet_id = ""  # the rover is aboard again
             self._emit("ROVER_RECALLED", ship_id=ship_id, unit_id=rid)
+        elif ship.rover_planet_id not in ("", ship.planet_id):
+            # Working on another planet of this system: it stays there.
+            self._emit(
+                "ROVER_AWAY",
+                ship_id=ship_id,
+                unit_id=rid,
+                rover_planet_id=ship.rover_planet_id,
+            )
         else:
             ship.rover_available = False
+            ship.rover_planet_id = ""
             self._emit("ROVER_LOST", ship_id=ship_id, planet_id=ship.planet_id)
         # 1) Cargo: depot ore -> hold.
         hold_load = self._take_from_depot(surface, ship.hold_cap_kg - ship.hold_kg)
@@ -795,18 +1170,7 @@ class SimState:
     @staticmethod
     def _take_from_depot(surface, want_kg: float) -> float:
         """Move up to want_kg out of the depot (proportional across kinds)."""
-        depot = sum(surface.stored_kg.values())
-        take = min(max(0.0, want_kg), depot)
-        if take <= 0:
-            return 0.0
-        remaining = take
-        for kind in sorted(surface.stored_kg):
-            part = min(surface.stored_kg[kind], remaining)
-            surface.stored_kg[kind] -= part
-            remaining -= part
-            if remaining <= 0:
-                break
-        return take
+        return surface.draw_depot(want_kg)
 
     def build_child(self, ship_id: str, design: dict[str, Any] | None = None) -> bool:
         """ORBITING + hold >= cost -> a child probe with a MUTATED genome.
@@ -847,7 +1211,9 @@ class SimState:
             )
             # Reserve the parent's own landing fuel: the top-up may never strand
             # the builder to feed the child.
-            parent_keep = fuel_for_dv(ship.dry_kg, LOSS_LANDING * v_orb, ship.engine.exhaust_velocity_ms)
+            parent_keep = fuel_for_dv(
+                ship.dry_kg, LOSS_LANDING * v_orb, ship.engine.exhaust_velocity_ms
+            )
             spare = max(0.0, ship.fuel_kg - child_fuel - parent_keep)
             headroom = min(spare, child_genome.fuel_cap_kg - child_fuel, need_land - child_fuel)
             if headroom > 0.0:
@@ -948,6 +1314,27 @@ class SimState:
         last_result = ship.last_result
         ship.last_result = None  # one-shot feedback, delivered exactly once
         tech = tech_level(self)
+        # --- DRONE-F: rover telemetry (the pilot's own asset) ---------------
+        # A deployed rover is the ship's craft; its status is honest fleet
+        # telemetry (not foreign truth). The hop menu lets the pilot dispatch
+        # it without re-deriving the rocket equation.
+        rover_info: dict[str, Any] | None = None
+        if ship.rover_planet_id:
+            try:
+                rover_surface = self.get_surface(ship.rover_planet_id)
+                rover_unit = rover_surface.units.get(rover_unit_id(ship.id))
+                if rover_unit is not None and rover_unit.alive:
+                    rover_info = {
+                        "unit_id": rover_unit.id,
+                        "planet_id": ship.rover_planet_id,
+                        "fuel_kg": round(rover_unit.fuel_kg, 1),
+                        "fuel_cap_kg": round(rover_unit.fuel_cap_kg, 1),
+                        "cargo_kg": round(rover_unit.cargo_kg, 1),
+                        "depot_kg": round(sum(rover_surface.stored_kg.values()), 1),
+                        "hops": self.drone_hop_menu(ship.rover_planet_id, rover_unit.id),
+                    }
+            except KeyError:
+                rover_info = None
         # --- Surface-access budget (bot API, owner directive f) -------------
         # The pilot cannot see planet radii, so the sim tells it what a landing
         # and an ascent would cost right now. Without this a heavy child born
@@ -977,6 +1364,8 @@ class SimState:
                 "fuel_kg": round(ship.fuel_kg, 3),
                 "fuel_cap_kg": round(ship.fuel_cap_kg, 3),
                 "rover_available": ship.rover_available,
+                "rover_planet_id": ship.rover_planet_id,
+                "rover": rover_info,
                 "depot_kg": round(depot_kg, 3),
                 "children": ship.children,
                 "gen": ship.gen,
@@ -1035,6 +1424,24 @@ class SimState:
                 self.deploy(ship.id)
             elif atype == "recall":
                 self.recall(ship.id)
+            elif atype == "drone_send":
+                # DRONE-F: dispatch THIS ship's rover on an intra-system hop.
+                # The environment validates fuel/window; refusals come back as
+                # ACTION_FAILED with one-shot feedback like every other action.
+                target_pid = str(action.get("planet_id", ""))
+                if not ship.rover_planet_id:
+                    self._emit(
+                        "ACTION_FAILED", ship_id=ship.id, reason="rover_not_deployed"
+                    )
+                    ship.last_result = "rover_not_deployed"
+                else:
+                    ok = self.drone_travel_to_planet(
+                        ship.rover_planet_id, rover_unit_id(ship.id), target_pid
+                    )
+                    if not ok:
+                        # The pilot must learn the refusal too (its own
+                        # one-shot feedback), not just the drone.
+                        ship.last_result = "drone_refused"
             elif atype == "build":
                 # EVO-V1: the pilot may propose the child's blueprint. The sim
                 # validates every field and clamps it to the earned technology
@@ -1097,6 +1504,9 @@ class SimState:
             for ship in self.ships.values():
                 if ship.state == "TRANSIT" and self.tick >= ship.arrival_tick:
                     self._arrive(ship)
+            for flight in list(self.drone_flights.values()):
+                if self.tick >= flight.arrival_tick:
+                    self._drone_arrive(flight)
             if self.tick % DECIDE_EVERY_TICKS == 0:
                 self._run_bot_decisions()
             active = {s.planet_id for s in self.ships.values() if s.state == "LANDED"}
@@ -1151,11 +1561,19 @@ class SimState:
                 for s in self.ships.values()
                 if s.state == "TRANSIT" and s.arrival_tick > self.tick
             ]
+            arrivals += [
+                f.arrival_tick
+                for f in self.drone_flights.values()
+                if f.arrival_tick > self.tick
+            ]
             jump = min(target, next_decide, next_surface, *(arrivals or [target]))
             self.tick = jump
             for ship in self.ships.values():
                 if ship.state == "TRANSIT" and self.tick >= ship.arrival_tick:
                     self._arrive(ship)
+            for flight in list(self.drone_flights.values()):
+                if self.tick >= flight.arrival_tick:
+                    self._drone_arrive(flight)
             if self.tick >= next_decide:
                 self._run_bot_decisions()
                 next_decide = ((self.tick // decide_every) + 1) * decide_every
@@ -1182,7 +1600,7 @@ class SimState:
         ship.wait_ticks = 0
         ship.hops += 1
         if target.star_id not in ship.visited_stars:
-            ship.visited_stars = tuple(ship.visited_stars) + (target.star_id,)
+            ship.visited_stars = (*ship.visited_stars, target.star_id)
         try:
             inter = self.planet(ship.depart_planet_id).star_id != target.star_id
         except KeyError:
@@ -1244,6 +1662,8 @@ class SimState:
         remain = [
             s.arrival_tick - self.tick for s in self.ships.values() if s.state == "TRANSIT"
         ]
+        remain += [f.arrival_tick - self.tick for f in self.drone_flights.values()]
+        remain = [r for r in remain if r > 0]
         return min(remain) if remain else None
 
     def any_ship_active(self) -> bool:

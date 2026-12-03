@@ -146,9 +146,9 @@ def hop_dv_ms(v_ms: float) -> float:
 
 
 __all__ = [
+    "CHILD_FUEL_SHARE",
     "CRUISE_CAP_MS",
     "CRUISE_INTRA_MS",
-    "CHILD_FUEL_SHARE",
     "DEFAULT_ENGINE",
     "ENGINES",
     "FUEL_CAP_KG",

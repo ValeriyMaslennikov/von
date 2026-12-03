@@ -8,6 +8,7 @@ from pydantic import ValidationError
 
 from vnp_sim.core.rng import RngRegistry
 from vnp_sim.units.actions import MoveTo
+from vnp_sim.units.unit import BATTERY_KWH
 from vnp_sim.world.state import WorldState
 
 
@@ -75,6 +76,27 @@ def test_mass_is_conserved_while_mining() -> None:
     assert abs(w.mass_balance_error) < 1e-6
 
 
+def test_mass_is_conserved_while_refueling() -> None:
+    """DRONE-F: ISRU propellant synthesis must not create or destroy mass.
+
+    Depot ore 1:1 becomes tank propellant and leaves the planet's books via
+    the export ledger (the tank is fleet-level, like a ship's tank).
+    """
+    w = _world(42)
+    w.spawn_unit()
+    w.stored_kg["ore"] = 500.0
+    w.stored_kg["silicates"] = 500.0
+    unit = next(iter(w.units.values()))
+    unit.energy_kwh = BATTERY_KWH
+    _advance(w, 2000)
+    assert unit.fuel_kg > 0.0, "ISRU plant never ran"
+    # Every converted kg left the books; the residual must still cancel
+    # (the seeded 1000 kg are an outside gift, hence the tolerance).
+    seeded = 1000.0
+    assert abs(w.mass_balance_error - seeded) < 1e-6
+    assert unit.fuel_kg <= seeded + 1e-6  # nothing from nothing
+
+
 # ---------------- Scripted G0 ladder (VIS-T03, Gate-2 preview) ----------------
 def test_scripted_drone_mines_on_golden_seed() -> None:
     w = _world(42)
@@ -86,9 +108,15 @@ def test_scripted_drone_mines_on_golden_seed() -> None:
 
 
 def test_gate2_mining_quota_on_golden_seed() -> None:
-    """Gate 2 (PLAN.md 7): scripted unit completes a mining quota."""
+    """Gate 2 (PLAN.md 7): scripted unit completes a mining quota.
+
+    The drone spawns with a FULL tank: the quota measures mining output, not
+    the ISRU plant. A dry-tank drone legitimately spends its first ~day
+    synthesizing propellant (DRONE-F) before the depot starts growing.
+    """
     w = _world(42)
-    w.spawn_unit()
+    unit = w.spawn_unit()
+    unit.fuel_kg = unit.fuel_cap_kg  # ISRU out of the measured window
     _advance(w, 4000)
     assert sum(w.stored_kg.values()) >= 200.0, "quota not met within 4000 ticks"
     assert abs(w.mass_balance_error) < 1e-6

@@ -238,8 +238,8 @@ def best_genome(sim: Any) -> Genome | None:
 
 
 __all__ = [
-    "Genome",
     "TRAIT_KEYS",
+    "Genome",
     "best_genome",
     "fitness",
     "math",
