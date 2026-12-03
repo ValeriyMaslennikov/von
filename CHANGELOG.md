@@ -3,6 +3,70 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — rover economy follow-ups + PHYS stage 5/6 portion (2026-12-03)
+
+Owner directive: fix the two known follow-ups (rovers dying of cold power
+wear; the rover brain spamming `unreachable`), then continue the physics
+instruction (`улучшение физики.md`). Roadmap: docs/PHYSICS_ROADMAP.md.
+
+### Fixed — the `unreachable` flood (126,725 → 1,662 refusals over the same 6M-tick soak; the rest is honest one-shot learning)
+
+- **Interplanetary arrivals no longer teleport onto foreign terrain**:
+  `import_unit` kept the unit's (x, y) FROM THE PREVIOUS PLANET. An arrival
+  could come down on a cliff tile of the new surface — an impassable graph
+  node — and the stranded rover then proposed `ReturnHome` EVERY TICK
+  forever (~400k `unreachable` refusals per long run, one rover at ~91k per
+  stride). Arrivals now land at the designated landing zone (the same
+  safe-site selection ships use; the landing burn puts the craft down there).
+- **A proven-unreachable home is blocked, not re-proposed**: the brain
+  latches `home_blocked` on the one-shot feedback and waits on the survival
+  reserve (the world still decides whether the reserve lasts — honest
+  physics for a genuinely stranded rover).
+- **The blacklist follows the actual proposal**: feedback processing
+  blacklists the last-proposed move target, so a failed `ReturnHome` no
+  longer blacklists a stale deposit cell (and vice versa); a 3-poll cooldown
+  keeps a cluster of dead targets from failing one-per-tick in a burst.
+
+### Added — PHYS stage 5 portion: bus thermal control (§3.7/§13)
+
+- Bus heaters (§3.7): while the pack holds the survival reserve
+  (`HEATER_ENERGY_FLOOR_KWH`), the heaters keep the bus above the
+  cold-stress threshold for `HEATER_KWH_PER_TICK` (~12% of a night's solar
+  income); below the reserve they quit and the power part takes the cold
+  wear again. Death from cold is an ENERGY outcome, not an automatic timer.
+- Latent double-death guarded: a bus that dies of cold at zero charge can no
+  longer also die of starvation in the same tick (two wrecks for one body).
+
+### Added — PHYS stage 6 portion: the repair economy (§15/§16)
+
+- New surface action `repair {part}` (world-validated, firewall I-1): at the
+  depot only; restores a worn part progressively (0.01 wear/tick) for depot
+  stock (2 kg per 1.0 wear, through the export ledger — the fresh material
+  becomes part of the body; `BODY_MASS_KG` stays the catalog stub) + shop
+  energy (2.5 kWh per 1.0 wear). A failed NON-critical part is restorable —
+  a grounded craft gets its drive overhauled instead of being replaced;
+  failed critical parts still kill outright (spec 10.3, no resurrection).
+  Refusals: `not_at_base` / `bad_part` / `nothing_to_repair` / `no_ore`
+  (shares the depot-dry flag with the ISRU plant). `PART_REPAIRED` event
+  carries wear/stock/energy totals.
+- G0 brain policy: at the depot, any part past 0.25 wear goes to the
+  workshop (FAILED parts jump the queue); priority power/compute → engine →
+  drill/manipulator → chassis. A chassis-dead rover at the depot now repairs
+  instead of waiting forever.
+
+### Tests
+
+- `tests/test_repair_thermal.py` (10 tests): heaters hold the bus through
+  cold nights at zero wear and quit on an empty pack; repair restores wear
+  and is not free (stock + energy consumed, books still cancel), revives a
+  grounded drive, reports `no_ore` on an empty depot; arrivals land at the
+  landing zone; a stranded rover stops spamming (≤2 refusals per 300 ticks
+  vs ~300 before); the blacklist follows the proposal. Suite at 157 passed,
+  ruff clean.
+- Live soak (same 30-warp-stride probe as before, 6M ticks, 3-root fleet):
+  `component_failure:power` deaths 5 → 0; rover-ticks with power wear > 0.3
+  6/15 → 0/176; `unreachable` refusals 126,725 → 1,662.
+
 ## [Unreleased] — interstellar probe check (2026-12-03): the fleet now actually leaves Sol
 
 Headless verification demanded by the owner («могут ли зонды перелетать в
@@ -44,12 +108,11 @@ ARRIVED at Barnard's p3 at year 60,556 (stars visited: sol, barnard).
 
 ### Known follow-ups (not blockers)
 
-- Rover power parts still fail after weeks of cold-night work (spec thermal
-  wear); the ship-replacement cycle keeps mining alive, but a repair/parts
-  economy would stop the churn.
-- The rover brain re-learns unreachable deposit cells when it re-enters
-  sensor range (`unreachable` refusal flood: ~400k events per long run);
-  blacklisting should survive the belief-forgetting rule.
+- ~~Rover power parts still fail after weeks of cold-night work~~ — fixed in
+  the stage 5/6 portion above (bus heaters + repair economy).
+- ~~The rover brain re-learns unreachable deposit cells~~ — fixed above
+  (arrivals land at the landing zone; `home_blocked`; proposal-following
+  blacklist).
 
 ## [Unreleased] — PHYS stage 3: engine resource + burn overheating (pending owner gate)
 

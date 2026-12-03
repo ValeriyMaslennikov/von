@@ -64,8 +64,12 @@ def test_failed_chassis_blocks_movement() -> None:
 def test_power_failure_kills_and_creates_wreck() -> None:
     w = WorldState(RngRegistry(42))
     u = w.spawn_unit()
-    # One tick of night thermal stress (tick 1 is ~-69.7C) crosses the threshold.
+    # A nearly-dead pack on a cold night (tick 1 is ~-69.7 C): below the
+    # heater reserve the bus soaks to ambient, and one tick of thermal
+    # stress crosses the threshold (PHYS stage 5: heaters protect a powered
+    # bus — cold death is an energy outcome).
     u.parts["power"] = PartState(name="power", wear=0.99999)
+    u.energy_kwh = 0.3
     events = _advance(w, 1)
     assert not u.alive
     assert any(e["event"] == "PART_FAILED" and e["part"] == "power" for e in events)

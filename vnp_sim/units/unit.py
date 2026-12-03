@@ -77,6 +77,25 @@ DRONE_HOT_WEAR_PARTS = ("chassis", "engine", "power")
 # deep-cold regime the surface night-wear constant was never tuned for).
 DRONE_COOL_FLOOR_C = float(REF_DRONE.temperature_clamp_c()[0])
 
+# --- PHYS stage 5 (§3.7/§13): bus thermal control (surface nights) ---
+# The reference assembly carries bus heaters (§3.7): while the pack holds a
+# reserve, they keep the power bus above the cold-stress threshold and the
+# unit rides the night out with no cold wear. When the pack is at/below the
+# floor the heaters quit, the bus soaks to ambient and the power part takes
+# the cold wear again — death from cold becomes an ENERGY-economy outcome
+# (no energy -> no thermal control), not an automatic timer.
+HEATER_KWH_PER_TICK = 0.002  # ~12% of the daily solar income over a full night
+HEATER_ENERGY_FLOOR_KWH = 0.5  # heaters quit at/below this: survival reserve
+
+# --- PHYS stage 6 (§15/§16): the repair economy ---
+# A workshop visit at the depot restores a worn part: depot stock is drawn
+# (through the export ledger — the fresh material becomes part of the body;
+# BODY_MASS_KG is a catalog stub until P3-T01 grows real part mass) and shop
+# energy is spent. Rates are class-C engineering approximations, documented.
+REPAIR_WEAR_PER_TICK = 0.01  # shop speed: wear removed per tick (~100 ticks/half-wear)
+REPAIR_ORE_KG_PER_WEAR = 2.0  # depot stock per 1.0 wear (a 300 kg machine's spares)
+REPAIR_KWH_PER_WEAR = 2.5  # workshop energy per 1.0 wear (remelt + refit)
+
 # --- Energy costs (kWh) ---
 MOVE_COST_PER_TILE = 0.015
 MINE_COST_PER_OP = 0.08
@@ -130,6 +149,12 @@ class Unit:
         # sim resolves the transit cooldown exactly at arrival).
         self.temp_c = 20.0
 
+        # PHYS stage 6: in-progress workshop job (world-owned bookkeeping).
+        self.repair_part: str | None = None
+        self.repair_wear_before = 0.0
+        self.repair_ore_kg = 0.0
+        self.repair_kwh = 0.0
+
         # Energy bookkeeping (firewall conservation test reads these).
         self.energy_in_kwh = 0.0
         self.energy_out_kwh = 0.0
@@ -164,6 +189,19 @@ class Unit:
         if part.failed:
             return
         self.parts[name] = part.model_copy(update={"wear": min(1.0, part.wear + amount)})
+
+    def repair_wear(self, name: str, amount: float) -> None:
+        """Remove part damage (workshop, PHYS stage 6); may restore a failed part.
+
+        Only the world calls this, from the Repair action. A failed
+        NON-critical part (e.g. the worn-out drive that grounded the craft)
+        is restorable — that is the repair economy's point. Failed critical
+        parts never reach this code: they kill the unit outright (spec 10.3).
+        """
+        part = self.parts[name]
+        wear = max(0.0, min(1.0, part.wear - amount))
+        failed = part.failed and wear >= 1.0
+        self.parts[name] = part.model_copy(update={"wear": wear, "failed": failed})
 
     # --- PHYS stage 3: the worn drive flies worse (§6 потери эффективности) ---
     @property
@@ -209,6 +247,10 @@ class Unit:
             "engine_name": self.engine_name,
             "hops": self.hops,
             "temp_c": round(self.temp_c, 3),
+            "repair_part": self.repair_part,
+            "repair_wear_before": self.repair_wear_before,
+            "repair_ore_kg": self.repair_ore_kg,
+            "repair_kwh": self.repair_kwh,
             "energy_in_kwh": self.energy_in_kwh,
             "energy_out_kwh": self.energy_out_kwh,
         }
@@ -239,6 +281,10 @@ class Unit:
         unit.engine_name = str(data.get("engine_name", DRONE_ENGINE_NAME))
         unit.hops = int(data.get("hops", 0))
         unit.temp_c = float(data.get("temp_c", 20.0))
+        unit.repair_part = data.get("repair_part")
+        unit.repair_wear_before = float(data.get("repair_wear_before", 0.0))
+        unit.repair_ore_kg = float(data.get("repair_ore_kg", 0.0))
+        unit.repair_kwh = float(data.get("repair_kwh", 0.0))
         unit.energy_in_kwh = data["energy_in_kwh"]
         unit.energy_out_kwh = data["energy_out_kwh"]
         return unit

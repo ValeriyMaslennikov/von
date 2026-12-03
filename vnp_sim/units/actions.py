@@ -55,6 +55,21 @@ class Refuel(Action):
     type: Literal["refuel"] = "refuel"
 
 
+class Repair(Action):
+    """Workshop visit: depot stock + energy -> worn part restored.
+
+    PHYS stage 6 (§15/§16): wear is a fact of the machine, not a sentence.
+    The brain can only PROPOSE the overhaul; the world decides whether the
+    depot has stock, how fast the shop runs and when the part is like new.
+    A failed non-critical part (e.g. the drive that grounded the craft) may
+    be restored here — repair, not resurrection: failed critical parts kill
+    the unit outright (spec 10.3), so there is nothing left to repair.
+    """
+
+    type: Literal["repair"] = "repair"
+    part: str
+
+
 class Wait(Action):
     type: Literal["wait"] = "wait"
     ticks: int
@@ -64,7 +79,9 @@ class NoOp(Action):
     type: Literal["no_op"] = "no_op"
 
 
-AnyAction = MoveTo | Mine | Salvage | ReturnHome | Unload | Refuel | Wait | NoOp
+AnyAction = (
+    MoveTo | Mine | Salvage | ReturnHome | Unload | Refuel | Repair | Wait | NoOp
+)
 
 
 _ACTION_TYPES: dict[str, type[Action]] = {
@@ -74,6 +91,7 @@ _ACTION_TYPES: dict[str, type[Action]] = {
     "return_home": ReturnHome,
     "unload": Unload,
     "refuel": Refuel,
+    "repair": Repair,
     "wait": Wait,
     "no_op": NoOp,
 }

@@ -32,6 +32,7 @@ from vnp_sim.units.actions import (
     MoveTo,
     NoOp,
     Refuel,
+    Repair,
     ReturnHome,
     Salvage,
     Unload,
@@ -50,6 +51,8 @@ from vnp_sim.units.unit import (
     DRONE_HOT_WEAR_PER_TICK,
     DRONE_REFUEL_KG_PER_TICK,
     DRONE_REFUEL_KWH_PER_KG,
+    HEATER_ENERGY_FLOOR_KWH,
+    HEATER_KWH_PER_TICK,
     IDLE_DRAIN_PER_TICK,
     MIN_USABLE_ABUNDANCE,
     MINE_BASE_TICKS,
@@ -57,6 +60,9 @@ from vnp_sim.units.unit import (
     MINE_OP_CAP_KG,
     MINE_TICKS_PER_HARDNESS,
     MOVE_COST_PER_TILE,
+    REPAIR_KWH_PER_WEAR,
+    REPAIR_ORE_KG_PER_WEAR,
+    REPAIR_WEAR_PER_TICK,
     SENSOR_RADIUS,
     SOLAR_ETA,
     SOLAR_M2,
@@ -71,7 +77,7 @@ from vnp_sim.world.wrecks import Wreck
 _WORLD_VERSION = 2
 
 # --- Wear model (spec 4.3 D(t+dt)=D(t)+k*dt; class-C constants, P2-T01/T05) ---
-THERMAL_WEAR_PER_TICK = 5e-5  # power stress while colder than THERMAL_COLD_C
+THERMAL_WEAR_PER_TICK = 5e-5  # power stress while the bus is colder than THERMAL_COLD_C
 THERMAL_COLD_C = -65.0
 MOVE_WEAR_BY_TERRAIN = {0: 1e-5, 1: 5e-5, 2: 2e-4}  # chassis per tile entered
 MINE_DRILL_WEAR = 3e-3  # drill per completed mining op
@@ -245,9 +251,26 @@ class WorldState:
             before = unit.energy_kwh
             unit.energy_kwh = max(0.0, unit.energy_kwh - IDLE_DRAIN_PER_TICK)
             unit.energy_out_kwh += before - unit.energy_kwh
+            # PHYS stage 5 (§3.7/§13): bus thermal control. The bus heaters
+            # hold the craft above the cold-stress threshold while the pack
+            # keeps a reserve; a pack at/below the floor quits and the bus
+            # soaks to ambient — the power part takes the cold wear again.
+            # Cold death is an ENERGY outcome (no power -> no thermal
+            # control), not an automatic timer.
             if self.temperature_c < THERMAL_COLD_C:
-                self._apply_wear(unit, "power", THERMAL_WEAR_PER_TICK, events)
-            if unit.energy_kwh <= 0.0:
+                if unit.energy_kwh > HEATER_ENERGY_FLOOR_KWH:
+                    # Heaters run: draw the pack down to the floor at worst.
+                    unit.consume(
+                        min(
+                            HEATER_KWH_PER_TICK,
+                            unit.energy_kwh - HEATER_ENERGY_FLOOR_KWH,
+                        )
+                    )
+                else:
+                    # Pack at/below the reserve: the heaters quit, the bus
+                    # soaks to ambient and the power part takes cold wear.
+                    self._apply_wear(unit, "power", THERMAL_WEAR_PER_TICK, events)
+            if unit.alive and unit.energy_kwh <= 0.0:
                 self._die(unit, "energy_starvation", events)
                 continue  # a corpse no longer thermally cycles
 
@@ -394,6 +417,8 @@ class WorldState:
             return self._start_unload(unit, events)
         if isinstance(action, Refuel):
             return self._start_refuel(unit, events)
+        if isinstance(action, Repair):
+            return self._start_repair(unit, action, events)
         if isinstance(action, Wait):
             unit.action_ticks_left = max(1, action.ticks)
             unit.state_label = "waiting"
@@ -577,6 +602,270 @@ class WorldState:
             }
         )
 
+    def _start_repair(
+        self, unit: Unit, action: Repair, events: list
+    ) -> bool:
+        """Workshop visit (PHYS stage 6): only at the depot, part must be worn.
+
+        The world decides whether the depot can feed the shop (checked per
+        tick, like the ISRU plant) and how long the job takes.
+        """
+        if (unit.x, unit.y) != self.landing_site:
+            self._fail(unit, "not_at_base", events)
+            return False
+        if action.part not in unit.parts:
+            self._fail(unit, "bad_part", events)
+            return False
+        wear = unit.parts[action.part].wear
+        if wear <= 1e-9:
+            self._fail(unit, "nothing_to_repair", events)
+            return False
+        unit.action_ticks_left = max(1, int(-(-wear // REPAIR_WEAR_PER_TICK)))
+        unit.state_label = "repairing"
+        unit.repair_part = action.part
+        unit.repair_wear_before = wear
+        unit.repair_ore_kg = 0.0
+        unit.repair_kwh = 0.0
+        return True
+
+    def _tick_repair(self, unit: Unit, events: list) -> None:
+        """One tick of workshop work: stock-limited, energy-limited, wear-limited.
+
+        Depot stock leaves the books through the export ledger (the fresh
+        material becomes part of the unit body; BODY_MASS_KG is a catalog
+        stub — same convention as the ISRU plant, spec 17.1).
+        """
+        part_name = getattr(unit, "repair_part", None)
+        if part_name is None or part_name not in unit.parts:
+            self._complete_repair(unit, events)
+            return
+        wear = unit.parts[part_name].wear
+        if wear <= 1e-9:
+            self._complete_repair(unit, events)
+            return
+        # Shop energy first (the battery cannot go below zero via consume).
+        fix = min(REPAIR_WEAR_PER_TICK, wear)
+        if not unit.consume(fix * REPAIR_KWH_PER_WEAR):
+            unit.action_ticks_left += 1  # stall: waiting for daylight
+            return
+        taken = self.draw_depot(fix * REPAIR_ORE_KG_PER_WEAR)
+        if taken <= 1e-9:
+            # Depot dry: hand back the energy, finish with one-shot feedback.
+            unit.energy_kwh += fix * REPAIR_KWH_PER_WEAR
+            unit.repair_wear(part_name, 0.0)  # no-op, keeps bookkeeping symmetric
+            self._complete_repair(unit, events)
+            self._fail(unit, "no_ore", events)
+            return
+        share = taken / (fix * REPAIR_ORE_KG_PER_WEAR)  # stock may be short
+        unit.repair_wear(part_name, fix * share)
+        unit.repair_ore_kg += taken
+        unit.repair_kwh += fix * REPAIR_KWH_PER_WEAR * share
+        self.export_mass(taken)
+        # _tick_action already decremented the counter; completion is physical
+        # (part restored), the counter is only a stall bound (mirrors refuel).
+        if unit.parts[part_name].wear <= 1e-9 or unit.action_ticks_left <= 0:
+            self._complete_repair(unit, events)
+
+    def _complete_repair(self, unit: Unit, events: list) -> None:
+        part_name = getattr(unit, "repair_part", None)
+        unit.current = None
+        unit.state_label = "idle"
+        unit.action_ticks_left = 0
+        if part_name is None:
+            return
+        removed = max(
+            0.0, unit.repair_wear_before - unit.parts[part_name].wear
+        )
+        unit.repair_part = None
+        if removed > 1e-9:
+            events.append(
+                {
+                    "event": "PART_REPAIRED",
+                    "unit_id": unit.id,
+                    "part": part_name,
+                    "wear_removed": round(removed, 4),
+                    "wear_left": round(unit.parts[part_name].wear, 4),
+                    "ore_kg": round(unit.repair_ore_kg, 3),
+                    "kwh": round(unit.repair_kwh, 3),
+                }
+            )
+
+    def _start_repair(
+        self, unit: Unit, action: Repair, events: list
+    ) -> bool:
+        """Workshop visit (PHYS stage 6): only at the depot, part must be worn.
+
+        The world decides whether the depot can feed the shop (checked per
+        tick, like the ISRU plant) and how long the job takes.
+        """
+        if (unit.x, unit.y) != self.landing_site:
+            self._fail(unit, "not_at_base", events)
+            return False
+        if action.part not in unit.parts:
+            self._fail(unit, "bad_part", events)
+            return False
+        wear = unit.parts[action.part].wear
+        if wear <= 1e-9:
+            self._fail(unit, "nothing_to_repair", events)
+            return False
+        unit.action_ticks_left = max(1, int(-(-wear // REPAIR_WEAR_PER_TICK)))
+        unit.state_label = "repairing"
+        unit.repair_part = action.part
+        unit.repair_wear_before = wear
+        unit.repair_ore_kg = 0.0
+        unit.repair_kwh = 0.0
+        return True
+
+    def _tick_repair(self, unit: Unit, events: list) -> None:
+        """One tick of workshop work: stock-limited, energy-limited, wear-limited.
+
+        Depot stock leaves the books through the export ledger (the fresh
+        material becomes part of the unit body; BODY_MASS_KG is a catalog
+        stub — same convention as the ISRU plant, spec 17.1).
+        """
+        part_name = getattr(unit, "repair_part", None)
+        if part_name is None or part_name not in unit.parts:
+            self._complete_repair(unit, events)
+            return
+        wear = unit.parts[part_name].wear
+        if wear <= 1e-9:
+            self._complete_repair(unit, events)
+            return
+        # Shop energy first (consume cannot push the battery below zero).
+        fix = min(REPAIR_WEAR_PER_TICK, wear)
+        shop_kwh = fix * REPAIR_KWH_PER_WEAR
+        if not unit.consume(shop_kwh):
+            unit.action_ticks_left += 1  # stall: waiting for daylight
+            return
+        taken = self.draw_depot(fix * REPAIR_ORE_KG_PER_WEAR)
+        if taken <= 1e-9:
+            # Depot dry: hand the energy back, finish with one-shot feedback.
+            unit.energy_kwh += shop_kwh
+            self._complete_repair(unit, events)
+            self._fail(unit, "no_ore", events)
+            return
+        share = taken / (fix * REPAIR_ORE_KG_PER_WEAR)  # stock may be short
+        unit.repair_wear(part_name, fix * share)
+        unit.repair_ore_kg += taken
+        unit.repair_kwh += shop_kwh * share
+        self.export_mass(taken)
+        # _tick_action already decremented the counter; completion is physical
+        # (the part is restored), the counter is only a stall bound (refuel).
+        if unit.parts[part_name].wear <= 1e-9 or unit.action_ticks_left <= 0:
+            self._complete_repair(unit, events)
+
+    def _complete_repair(self, unit: Unit, events: list) -> None:
+        part_name = getattr(unit, "repair_part", None)
+        unit.current = None
+        unit.state_label = "idle"
+        unit.action_ticks_left = 0
+        if part_name is None:
+            return
+        removed = max(
+            0.0, getattr(unit, "repair_wear_before", 0.0) - unit.parts[part_name].wear
+        )
+        unit.repair_part = None
+        if removed > 1e-9:
+            events.append(
+                {
+                    "event": "PART_REPAIRED",
+                    "unit_id": unit.id,
+                    "part": part_name,
+                    "wear_removed": round(removed, 4),
+                    "wear_left": round(unit.parts[part_name].wear, 4),
+                    "ore_kg": round(getattr(unit, "repair_ore_kg", 0.0), 3),
+                    "kwh": round(getattr(unit, "repair_kwh", 0.0), 3),
+                }
+            )
+
+    def _start_repair(
+        self, unit: Unit, action: Repair, events: list
+    ) -> bool:
+        """Workshop visit (PHYS stage 6): only at the depot, part must be worn.
+
+        The world decides whether the depot can feed the shop (checked per
+        tick, like the ISRU plant) and how long the job takes.
+        """
+        if (unit.x, unit.y) != self.landing_site:
+            self._fail(unit, "not_at_base", events)
+            return False
+        if action.part not in unit.parts:
+            self._fail(unit, "bad_part", events)
+            return False
+        wear = unit.parts[action.part].wear
+        if wear <= 1e-9:
+            self._fail(unit, "nothing_to_repair", events)
+            return False
+        unit.action_ticks_left = max(1, int(-(-wear // REPAIR_WEAR_PER_TICK)))
+        unit.state_label = "repairing"
+        unit.repair_part = action.part
+        unit.repair_wear_before = wear
+        unit.repair_ore_kg = 0.0
+        unit.repair_kwh = 0.0
+        return True
+
+    def _tick_repair(self, unit: Unit, events: list) -> None:
+        """One tick of workshop work: stock-limited, energy-limited, wear-limited.
+
+        Depot stock leaves the books through the export ledger (the fresh
+        material becomes part of the unit body; BODY_MASS_KG is a catalog
+        stub — same convention as the ISRU plant, spec 17.1).
+        """
+        part_name = getattr(unit, "repair_part", None)
+        if part_name is None or part_name not in unit.parts:
+            self._complete_repair(unit, events)
+            return
+        wear = unit.parts[part_name].wear
+        if wear <= 1e-9:
+            self._complete_repair(unit, events)
+            return
+        # Shop energy first (consume cannot push the battery below zero).
+        fix = min(REPAIR_WEAR_PER_TICK, wear)
+        shop_kwh = fix * REPAIR_KWH_PER_WEAR
+        if not unit.consume(shop_kwh):
+            unit.action_ticks_left += 1  # stall: waiting for daylight
+            return
+        taken = self.draw_depot(fix * REPAIR_ORE_KG_PER_WEAR)
+        if taken <= 1e-9:
+            # Depot dry: hand the energy back, finish with one-shot feedback.
+            unit.energy_kwh += shop_kwh
+            self._complete_repair(unit, events)
+            self._fail(unit, "no_ore", events)
+            return
+        share = taken / (fix * REPAIR_ORE_KG_PER_WEAR)  # stock may be short
+        unit.repair_wear(part_name, fix * share)
+        unit.repair_ore_kg += taken
+        unit.repair_kwh += shop_kwh * share
+        self.export_mass(taken)
+        # _tick_action already decremented the counter; completion is physical
+        # (the part is restored), the counter is only a stall bound (refuel).
+        if unit.parts[part_name].wear <= 1e-9 or unit.action_ticks_left <= 0:
+            self._complete_repair(unit, events)
+
+    def _complete_repair(self, unit: Unit, events: list) -> None:
+        part_name = getattr(unit, "repair_part", None)
+        unit.current = None
+        unit.state_label = "idle"
+        unit.action_ticks_left = 0
+        if part_name is None:
+            return
+        removed = max(
+            0.0, getattr(unit, "repair_wear_before", 0.0) - unit.parts[part_name].wear
+        )
+        unit.repair_part = None
+        if removed > 1e-9:
+            events.append(
+                {
+                    "event": "PART_REPAIRED",
+                    "unit_id": unit.id,
+                    "part": part_name,
+                    "wear_removed": round(removed, 4),
+                    "wear_left": round(unit.parts[part_name].wear, 4),
+                    "ore_kg": round(getattr(unit, "repair_ore_kg", 0.0), 3),
+                    "kwh": round(getattr(unit, "repair_kwh", 0.0), 3),
+                }
+            )
+
     def _tick_action(self, unit: Unit, events: list) -> None:
         """One tick of progress on the unit's current long action."""
         action = unit.current
@@ -611,6 +900,8 @@ class WorldState:
                 unit.current = None
         elif isinstance(action, Refuel):
             self._tick_refuel(unit, events)
+        elif isinstance(action, Repair):
+            self._tick_repair(unit, events)
         elif isinstance(action, Wait):
             if unit.action_ticks_left <= 0:
                 unit.current = None
@@ -801,6 +1092,13 @@ class WorldState:
             del self.units[unit.id]
         if not unit.alive:
             raise ValueError(f"cannot import a dead unit: {unit.id}")
+        # The landing burn puts the craft down at the designated landing zone
+        # (the same safe-site selection ships use) — NOT at whatever tile
+        # coordinates it happened to occupy on the PREVIOUS planet. Before
+        # this rule an arrival could strand the unit on a cliff tile of the
+        # new terrain — an impassable graph node: every MoveTo/ReturnHome
+        # then answered `unreachable` forever (~400k refusals per long run).
+        unit.x, unit.y = self.landing_site
         unit.fuel_kg = max(0.0, float(fuel_kg))
         unit.queue.clear()
         unit.current = None

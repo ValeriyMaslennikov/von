@@ -17,6 +17,7 @@ from vnp_sim.units.actions import (
     MoveTo,
     NoOp,
     Refuel,
+    Repair,
     ReturnHome,
     Salvage,
     Unload,
@@ -41,6 +42,11 @@ _EXPLORE_POINTS: list[tuple[int, int]] = list(
 )
 # Action-result failures after which the current target is abandoned (spec 9.2).
 _ABANDON_ON = {"unreachable", "target_out_of_bounds"}
+# Repair policy (PHYS stage 6): a part is sent to the workshop once its wear
+# crosses this threshold (integrity 1 - wear). Critical parts first: a failed
+# power bus kills (spec 10.3), a worn drill slows every op (spec 4.3).
+_REPAIR_WEAR_THRESHOLD = 0.25
+_REPAIR_PRIORITY = ("power", "compute", "engine", "drill", "manipulator", "chassis")
 
 
 class ScriptedBrain:
@@ -60,14 +66,30 @@ class ScriptedBrain:
         target: tuple[int, int] | None = None,
         failed_targets: tuple[tuple[int, int], ...] = (),
         refuel_dry: bool = False,
+        home_blocked: bool = False,
     ) -> None:
         self.known_deposits = set(known_deposits)
         self.explore_index = explore_index
         self.target = target
         self.failed_targets = set(failed_targets)
         # DRONE-F: set when the depot had no ore for the ISRU plant; cleared
-        # on the next successful unload (new ore arrived at the base).
+        # on the next successful unload (new ore arrived at the base). The
+        # repair shop shares the flag: one depot, one stock of mass.
         self.refuel_dry = refuel_dry
+        # PHYS stage 6 follow-up (2026-12-03): the landing site is proven
+        # unreachable from here (the rover stands on a disconnected island).
+        # Proposing ReturnHome every tick then floods the corpus with
+        # `unreachable` refusals (~400k per long run). The flag survives until
+        # on_relocate (a new planet may connect anything).
+        self.home_blocked = home_blocked
+        # The movement target of the LAST proposed action ("move" | "home" |
+        # None): the unreachable feedback one shot later must blacklist THAT
+        # proposal, not whatever self.target holds by then.
+        self.proposal: str | None = None
+        # Poll-cooldown after an abandon refusal: a cluster of dead targets
+        # must fail one-by-one over several polls, not one-per-tick in a burst
+        # (the corpus stays readable; normal ops pause three polls at most).
+        self.cool_polls = 0
 
     def decide(self, obs: ObservationSnapshot) -> tuple[Action, ...]:
         """Pure function of the observation + own memory; never touches the world."""
@@ -75,9 +97,18 @@ class ScriptedBrain:
             return (NoOp(),)
 
         # Action-result feedback (spec 9.2): abandon targets proven unreachable.
-        if obs.last_result in _ABANDON_ON and self.target is not None:
-            self.failed_targets.add(self.target)
+        # Blacklist exactly what was proposed: a failed ReturnHome says nothing
+        # about the (possibly stale) self.target, and vice versa.
+        if obs.last_result in _ABANDON_ON:
+            if self.proposal == "move" and self.target is not None:
+                self.failed_targets.add(self.target)
+            elif self.proposal == "home":
+                self.home_blocked = True  # stop re-proposing every tick
             self.target = None
+            self.proposal = None
+            self.cool_polls = 3
+        else:
+            self.proposal = None
         # The depot was empty last time we tried: stop re-proposing refuel
         # every poll until new ore actually reaches the base.
         if obs.last_result == "no_ore":
@@ -104,13 +135,21 @@ class ScriptedBrain:
         drill_ok = parts.get("drill", 1.0) > 0.05
         chassis_ok = parts.get("chassis", 1.0) > 0.05
 
-        # 0. Immobility: a failed chassis means no more travelling (spec 4.3).
-        if not chassis_ok:
+        # 0. Immobility: a failed chassis means no more travelling (spec 4.3)
+        #    — unless the workshop is right here and the depot has stock:
+        #    then the next ladder step repairs instead of waiting forever.
+        if not chassis_ok and not (at_home and not self.refuel_dry):
             return (Wait(ticks=30),)
 
         # 1. Survival: low battery -> go home and wait for daylight charging.
+        #    A stranded rover (home proven unreachable) waits on the reserve
+        #    instead of re-proposing ReturnHome every tick: the world still
+        #    decides whether the reserve is enough (energy_starvation).
         if obs.unit.energy_kwh < 0.25 * obs.unit.battery_kwh:
+            if self.home_blocked:
+                return (Wait(ticks=60),)
             if not at_home:
+                self.proposal = "home"
                 return (ReturnHome(),)
             return (Wait(ticks=60),)
 
@@ -118,6 +157,9 @@ class ScriptedBrain:
         if obs.unit.cargo_kg >= obs.unit.cargo_cap_kg - 1e-6:
             if at_home:
                 return (Unload(),)
+            if self.home_blocked:
+                return (Wait(ticks=60),)  # nowhere to deliver yet
+            self.proposal = "home"
             return (ReturnHome(),)
 
         # 2.5 DRONE-F: standing idle at the base with tank room -> run the ISRU
@@ -127,10 +169,22 @@ class ScriptedBrain:
         if at_home and not self.refuel_dry and obs.unit.fuel_kg < obs.unit.fuel_cap_kg - 1e-6:
             return (Refuel(),)
 
+        # 2.6 PHYS stage 6: the workshop. A worn part is repaired at the base
+        # for depot stock + energy (the world prices and performs the job).
+        # Power/compute first (failure = death), then the parts that slow the
+        # work (drill) or ground the craft (engine). Skipped while the depot
+        # is known dry (shared refuel_dry flag: one depot, one stock).
+        if at_home and not self.refuel_dry:
+            part = self._most_worn_part(parts)
+            if part is not None:
+                self.proposal = None
+                return (Repair(part=part),)
+
         # 3. Standing on a usable deposit cell -> mine it (needs a working drill).
         if drill_ok and visible.get((ux, uy), 0.0) >= MIN_USABLE_ABUNDANCE:
             self.target = (ux, uy)
             self.refuel_dry = False
+            self.proposal = None
             return (Mine(x=ux, y=uy),)
 
         # 3.5. Standing on a wreck with cargo space -> salvage it (spec 10.4 spirit:
@@ -140,6 +194,11 @@ class ScriptedBrain:
 
         # 4. Head to the nearest usable deposit cell (in-range verified usable,
         #    out-of-range remembered, never blacklisted). Ties deterministic.
+        #    After a refusal the rover pauses a few polls instead of burning
+        #    one dead target per tick in a burst.
+        if self.cool_polls > 0:
+            self.cool_polls -= 1
+            return (Wait(ticks=10),)
         candidates = []
         if drill_ok:
             for (x, y) in sorted(self.known_deposits):
@@ -154,6 +213,7 @@ class ScriptedBrain:
             if (tx, ty) == (ux, uy):
                 return (Mine(x=ux, y=uy),)
             self.target = (tx, ty)
+            self.proposal = "move"
             return (MoveTo(x=tx, y=ty),)
 
         # 4.5. No usable deposits in memory -> nearest visible wreck is free mass.
@@ -165,6 +225,7 @@ class ScriptedBrain:
             if (tx, ty) == (ux, uy):
                 return (Salvage(x=ux, y=uy),)
             self.target = (tx, ty)
+            self.proposal = "move"
             return (MoveTo(x=tx, y=ty),)
 
         # 5. Nothing known in range -> explore the next ring waypoint.
@@ -173,9 +234,27 @@ class ScriptedBrain:
             self.explore_index += 1
             if (wx, wy) != (ux, uy):
                 self.target = (wx, wy)
+                self.proposal = "move"
                 return (MoveTo(x=wx, y=wy),)
         # Rings exhausted: hold position, wait for daylight.
         return (Wait(ticks=30),)
+
+    @staticmethod
+    def _most_worn_part(parts: dict[str, float]) -> str | None:
+        """The part to overhaul: FAILED parts first (they block everything),
+        then by priority, then by wear."""
+        for name in _REPAIR_PRIORITY:
+            if 1.0 - parts.get(name, 1.0) >= 0.999:
+                return name  # failed: restore mobility/work first
+        best: tuple[int, float, str] | None = None
+        for name in _REPAIR_PRIORITY:
+            wear = 1.0 - parts.get(name, 1.0)
+            if wear < _REPAIR_WEAR_THRESHOLD:
+                continue
+            key = (_REPAIR_PRIORITY.index(name), -wear, name)
+            if best is None or key < best:
+                best = key
+        return best[2] if best else None
 
     def on_relocate(self) -> None:
         """Interplanetary hop: memory of the old surface is meaningless now.
@@ -190,6 +269,9 @@ class ScriptedBrain:
         self.target = None
         self.failed_targets = set()
         self.refuel_dry = False
+        self.home_blocked = False  # a new surface may connect anything
+        self.proposal = None
+        self.cool_polls = 0
 
     # --- Save/load ---
     def to_dict(self) -> dict[str, Any]:
@@ -199,6 +281,7 @@ class ScriptedBrain:
             "target": self.target,
             "failed_targets": sorted(self.failed_targets),
             "refuel_dry": self.refuel_dry,
+            "home_blocked": self.home_blocked,
         }
 
     @classmethod
@@ -209,4 +292,5 @@ class ScriptedBrain:
             target=tuple(data["target"]) if data["target"] else None,
             failed_targets=tuple(tuple(c) for c in data["failed_targets"]),
             refuel_dry=bool(data.get("refuel_dry", False)),
+            home_blocked=bool(data.get("home_blocked", False)),
         )
