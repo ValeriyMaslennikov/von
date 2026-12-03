@@ -644,11 +644,11 @@ func _build_hud() -> void:
 	fv.add_theme_constant_override("separation", 6)
 	fv.custom_minimum_size = Vector2(360, 90)
 	fly_dialog.add_child(fv)
-	fv.add_child(_mk_label(fv, "Дрон:", 13, COL_TEXT))
+	_mk_label(fv, "Дрон:", 13, COL_TEXT)
 	fly_drone_opt = OptionButton.new()
 	fly_drone_opt.item_selected.connect(_on_fly_drone_picked)
 	fv.add_child(fly_drone_opt)
-	fv.add_child(_mk_label(fv, "Куда (та же система, по баку дрона):", 13, COL_TEXT))
+	_mk_label(fv, "Куда (та же система, по баку дрона):", 13, COL_TEXT)
 	fly_target_opt = OptionButton.new()
 	fv.add_child(fly_target_opt)
 	hud_root.add_child(fly_dialog)
@@ -677,14 +677,14 @@ func _build_hud() -> void:
 	fleet_box.offset_bottom = -12
 	fleet_box.add_theme_stylebox_override("panel", _panel_style())
 	hud_root.add_child(fleet_box)
-	var fv := VBoxContainer.new()
-	fv.add_theme_constant_override("separation", 4)
-	fleet_box.add_child(fv)
-	_mk_label(fv, "ФЛОТ", 13, COL_TEXT)
+	var fleet_v := VBoxContainer.new()
+	fleet_v.add_theme_constant_override("separation", 4)
+	fleet_box.add_child(fleet_v)
+	_mk_label(fleet_v, "ФЛОТ", 13, COL_TEXT)
 	var scroll := ScrollContainer.new()
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	scroll.custom_minimum_size = Vector2(300, 0)
-	fv.add_child(scroll)
+	fleet_v.add_child(scroll)
 	fleet_rows = VBoxContainer.new()
 	fleet_rows.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	fleet_rows.add_theme_constant_override("separation", 2)
@@ -1632,7 +1632,7 @@ func _render_space() -> void:
 		if view_level == "system":
 			var glyph := "⏳" if bool(dd.get("in_window_wait", false)) else "⇢"
 			overlay.add_label("%s %s" % [_human_name(uid), glyph], entry["scr"], 3, Color(1.0, 0.72, 0.40), 6.0)
-overlay.apply()
+	overlay.apply()
 
 
 func _draw_trails() -> void:

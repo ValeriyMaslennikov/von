@@ -49,7 +49,8 @@ func _run() -> void:
 	get_tree().quit(0 if nfail == 0 else 1)
 
 
-## The three parse errors that made the whole script (and every fix in it) dead.
+## The parse/compile gate: ONE parse error makes the whole main.gd dead and the
+## viewer silently runs the previous build, so this must be checked generically.
 func _t_source_fixes() -> void:
 	var f := FileAccess.open("res://main.gd", FileAccess.READ)
 	if f == null:
@@ -57,16 +58,39 @@ func _t_source_fixes() -> void:
 		return
 	var text := f.get_as_text()
 	f.close()
+	# Compile an ISOLATED copy: reloading the live resource would disturb the
+	# main.tscn instance that is already running in this harness.
+	var probe := GDScript.new()
+	probe.source_code = text
+	var err := probe.reload()
+	if err != OK:
+		bad("source: main.gd does not compile (%s)" % error_string(err))
+		return
+	ok("source: main.gd compiles clean")
+
 	var bugs := []
 	# Only actual usage counts; the fix left an explanatory comment naming it.
 	if text.contains("ConeMesh.new("):
 		bugs.append("ConeMesh.new() (does not exist in Godot 4)")
 	if text.contains("minii("):
 		bugs.append("minii() (not a function)")
+	# _mk_label() already parents the label: wrapping it in add_child() throws
+	# "Can't add child, already has a parent" at runtime (HUD never builds).
+	if text.contains("add_child(_mk_label("):
+		bugs.append("add_child(_mk_label(...)) double-parenting")
+	# Space indentation instead of tabs silently breaks the class body.
+	for line in text.split("\n"):
+		if line.strip_edges() == "" or not line.begins_with(" "):
+			continue
+		var stripped := line.lstrip(" ")
+		if stripped.begins_with("#"):
+			continue
+		bugs.append("space-indented GDScript line: '%s'" % line.strip_edges())
+		break
 	if bugs.is_empty():
-		ok("source: parse errors gone (script actually loads)")
+		ok("source: no known viewer anti-patterns")
 	else:
-		bad("source: still present -> %s" % ", ".join(bugs))
+		bad("source: found -> %s" % ", ".join(bugs))
 
 
 ## Issue 2: drone must be a real model whose flame toggles without error.
@@ -218,26 +242,32 @@ func _t_smooth_at_warp(main: Node3D) -> void:
 	main.call("_send", {"type": "set_time_scale", "multiplier": 50000.0})
 	await _wait(3.0)
 	var prev := node.global_position
-	var max_delta := 0.0
-	var sum_delta := 0.0
-	var n := 0
+	var deltas: Array[float] = []
 	for i in 60:
 		await get_tree().process_frame
 		var p := node.global_position
-		var d := p.distance_to(prev)
-		if d > max_delta:
-			max_delta = d
-		sum_delta += d
+		deltas.append(p.distance_to(prev))
 		prev = p
-		n += 1
 	main.call("_send", {"type": "set_time_scale", "multiplier": 1.0})
+	var sorted := deltas.duplicate()
+	sorted.sort()
+	var n := sorted.size()
+	var max_delta: float = sorted[n - 1] if n > 0 else 0.0
+	# Median, not mean: at high warp the planet really does move fast, and the
+	# per-frame delta legitimately varies across the orbit. A SNAPSHOT SNAP (the
+	# bug this guards) shows up as one frame far above the typical frame, so the
+	# ratio to the MEDIAN is the signal, and motion must be present to judge.
+	var median: float = sorted[n / 2] if n > 0 else 0.0
+	var sum_delta := 0.0
+	for d in deltas:
+		sum_delta += d
 	var avg := sum_delta / float(maxi(n, 1))
-	# No single frame may jump far beyond the typical step (a jagged break
-	# between snapshots shows up as an outlier delta).
-	if max_delta <= avg * 3.0 + 0.02:
-		ok("warp: trajectory smooth (avg=%.4f max=%.4f)" % [avg, max_delta])
+	if median <= 1e-6:
+		bad("warp: planet not moving (median=%.6f) - nothing to measure" % median)
+	elif max_delta <= median * 4.0 + 0.05:
+		ok("warp: trajectory smooth (avg=%.4f med=%.4f max=%.4f)" % [avg, median, max_delta])
 	else:
-		bad("warp: jagged trajectory (avg=%.4f max=%.4f)" % [avg, max_delta])
+		bad("warp: jagged trajectory (avg=%.4f med=%.4f max=%.4f)" % [avg, median, max_delta])
 
 
 ## Fleet panel rows must be clickable (docked probes share their host's screen
