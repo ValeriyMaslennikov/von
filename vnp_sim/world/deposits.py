@@ -27,8 +27,13 @@ KIND_CONCENTRATION = {"regolith": 0.18, "metal_ore": 0.32, "silicates": 0.24}
 # Viewer colors (hex) per kind — presentation only, never logic.
 KIND_COLOR_HEX = {"regolith": "#8a7f6a", "metal_ore": "#4f83c2", "silicates": "#5da05b"}
 
-# How many deposit fields to generate per kind.
+# How many deposit fields to generate per kind on a 64x64 reference patch.
+# The whole-sphere grid is larger, so the count scales with area (the surface
+# DENSITY of fields -- and the per-cell abundance -- stay unchanged: a bigger
+# map honestly holds more ore, the deposits themselves are not inflated).
 _FIELDS_PER_KIND = {"regolith": 5, "metal_ore": 3, "silicates": 4}
+_REFERENCE_CELLS = 64 * 64
+_MARE_METAL_BIAS = 0.72  # share of metal fields that prefer mare provinces
 
 # Blob shape: abundance falls off with Chebyshev distance from the center.
 _BLOB_RADIUS = 6
@@ -47,30 +52,45 @@ class DepositField(NamedTuple):
 
 
 def generate_deposits(
-    rngs: RngRegistry, terrain: np.ndarray
+    rngs: RngRegistry,
+    terrain: np.ndarray,
+    mare: np.ndarray | None = None,
+    resource_rich: float = 1.0,
 ) -> tuple[list[DepositField], np.ndarray, np.ndarray]:
     """Generate deposit fields -> (fields, id_grid, abundance_grid).
 
     `id_grid[x, y]` is the deposit id covering that cell (-1 = none);
-    `abundance_grid[x, y]` is the remaining kg in that cell.
+    `abundance_grid[x, y]` is the remaining kg in that cell. The grid is the
+    whole sphere [x=lon, y=lat]: blobs wrap across the antimeridian, and
+    metal ore prefers mare basalt provinces (lunar maria are iron/titanium
+    rich). `resource_rich` scales the number of fields (a rich planet has
+    more deposits, not denser ones).
     """
-    size = terrain.shape[0]
-    id_grid = np.full((size, size), -1, dtype=np.int16)
+    width, height = terrain.shape
+    id_grid = np.full((width, height), -1, dtype=np.int16)
     # float64: mass conservation is a firewall-tested invariant (P1-T05);
     # float32 accumulation noise would blur it over long runs.
-    abundance = np.zeros((size, size), dtype=np.float64)
+    abundance = np.zeros((width, height), dtype=np.float64)
     passable = passable_mask(terrain)
+    mare_cells = (
+        np.argwhere(mare & passable) if mare is not None else np.zeros((0, 2), dtype=int)
+    )
+    area_scale = (width * height) / _REFERENCE_CELLS * max(0.25, resource_rich)
     fields: list[DepositField] = []
 
     rng = rngs.get("deposits")
     next_id = 0
     for kind in RESOURCE_KINDS:
+        target = max(1, int(round(_FIELDS_PER_KIND[kind] * area_scale)))
         placed = 0
         attempts = 0
-        while placed < _FIELDS_PER_KIND[kind] and attempts < 200:
+        while placed < target and attempts < 40 * target:
             attempts += 1
-            cx = int(rng.integers(_BLOB_RADIUS, size - _BLOB_RADIUS))
-            cy = int(rng.integers(_BLOB_RADIUS, size - _BLOB_RADIUS))
+            if kind == "metal_ore" and len(mare_cells) > 0 and rng.random() < _MARE_METAL_BIAS:
+                cx, cy = (int(v) for v in mare_cells[int(rng.integers(len(mare_cells)))])
+            else:
+                cx = int(rng.integers(0, width))
+                cy = int(rng.integers(_BLOB_RADIUS, height - _BLOB_RADIUS))
             if not passable[cx, cy]:
                 continue
             field = DepositField(
@@ -82,8 +102,8 @@ def generate_deposits(
             )
             for dx in range(-_BLOB_RADIUS, _BLOB_RADIUS + 1):
                 for dy in range(-_BLOB_RADIUS, _BLOB_RADIUS + 1):
-                    x, y = cx + dx, cy + dy
-                    if not (0 <= x < size and 0 <= y < size) or not passable[x, y]:
+                    x, y = (cx + dx) % width, cy + dy
+                    if not (0 <= y < height) or not passable[x, y]:
                         continue
                     if id_grid[x, y] != -1:
                         continue

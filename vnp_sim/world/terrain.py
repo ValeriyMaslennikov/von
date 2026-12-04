@@ -1,14 +1,28 @@
-"""Terrain generation: seeded heightmap + terrain classes (PLAN.md P1-T01; spec 2.3).
+"""Sphere-native terrain generation (spec 2.3; PLAN.md P1-T01, sphere upgrade 2026-12-04).
 
-Hand-rolled seeded value noise + fBm in numpy (ADR-001: every Python noise library
-is dead, archived, or has no wheels for our interpreter; a 64x64 grid is 4096
-samples). All randomness flows through the RngRegistry (invariant I-3), so the
-same episode seed always yields the same planet.
+A planet surface is an equirectangular lon/lat grid covering the WHOLE sphere
+(`width` x `height`, 2:1), indexed [x, y] = [lon, lat] like the MVP grid it
+replaces. Heights are sampled from 3D value noise on the unit sphere -- there
+is no seam at the antimeridian and no pole pinch, the standard practice for
+seamless planet textures (Gaia Sky's procedural planetary surfaces; spherical
+simplex/perlin sampling). Relief is PHYSICAL, in kilometres, and scales with
+surface gravity: mountains on a low-g world stand taller (Olympus Mons ~22 km
+at 3.72 m/s^2 vs Everest 8.8 km at 9.81 m/s^2). Impact craters follow a
+power-law size-frequency distribution (cumulative N(>D) ~ D^-2 near
+equilibrium) with bowl + rim profiles: simple craters have depth/diameter
+~1:5, larger craters are shallower (complex, gravity-driven collapse) above a
+gravity-dependent transition diameter.
+
+Hand-rolled seeded value noise in numpy (ADR-001: every Python noise library
+is dead, archived, or has no wheels for our interpreter). All randomness flows
+through the RngRegistry (invariant I-3), so the same episode seed always
+yields the same planet.
 """
 
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -19,75 +33,339 @@ TERRAIN_PLAINS = 0
 TERRAIN_HILLS = 1
 TERRAIN_ROCKS = 2
 TERRAIN_CLIFF = 3  # impassable
+TERRAIN_ICE = 4  # passable, slow (frost/ice fields of cold worlds)
 
-TERRAIN_NAMES = ("plains", "hills", "rocks", "cliff")
+TERRAIN_NAMES = ("plains", "hills", "rocks", "cliff", "ice")
 
 # Movement cost in ticks per tile (PLAN.md P2-T03; terrain -> movement cost).
-MOVE_DELAY_TICKS = {TERRAIN_PLAINS: 3, TERRAIN_HILLS: 5, TERRAIN_ROCKS: 8}
+MOVE_DELAY_TICKS = {
+    TERRAIN_PLAINS: 3,
+    TERRAIN_HILLS: 5,
+    TERRAIN_ROCKS: 8,
+    TERRAIN_ICE: 6,
+}
 
 MIN_MOVE_DELAY = min(MOVE_DELAY_TICKS.values())
 
-# Height thresholds for classification (tuned for a mid-size airless body).
-_ROCK_HEIGHT = 0.66
-_HILL_HEIGHT = 0.33
-_CLIFF_SLOPE = 0.045
+# Rover traversability: slopes steeper than ~31 degrees are obstacles for a
+# wheeled craft (class-C approximation of real planetary rover slope limits,
+# ~25-35 degrees on MER/ExoMars-class vehicles).
+_SLOPE_CLIFF = 0.60
 
-# fBm octaves: (lattice period, amplitude). SMALL period = LOW frequency
-# (continent-scale shape) and carries the LARGEST amplitude; high-frequency
-# octaves carry small amplitudes so per-tile slopes stay below the cliff
-# threshold except along ridge lines. Spectrum calibrated 2026-11-29 across
-# seeds 42/43/7: ~33-42% cliffs, one dominant connected region.
-_OCTAVES = ((4, 0.55), (8, 0.27), (16, 0.13), (32, 0.05))
+# fBm octaves on the unit sphere: (lattice period, amplitude). SMALL period =
+# LOW frequency (continent / province scale) and the LARGEST amplitude.
+# Period 3 spans ~120 degrees of arc, period 48 ~7.5 degrees.
+_OCTAVES = ((3, 1.00), (6, 0.50), (12, 0.25), (24, 0.12), (48, 0.06))
+
+# Mare (basalt province) mask: a separate, even lower frequency channel; mare
+# floors sit lower and smoother (lunar maria are lava plains). Metal ore
+# prefers them (basalt is iron/titanium rich) -- see deposits.py.
+_MARE_SCALE = 2
+_MARE_SHARE = 0.28  # share of the surface covered by mare provinces
+
+# Regional roughness channel: the grid cell is 40-180 km wide, far too coarse
+# for slope alone to decide trafficability (real 30-degree slopes live at
+# 10 m - 1 km scale). Local relief over a 5x5-cell window (~200 km on the
+# Moon: cratered highlands are rough, lava plains are smooth) stands in for
+# the broken ground; crater rims add to it (ejecta blocks). The top band of
+# the channel is the impassable "cliff" class, the next band is "rocks".
+_ROUGH_WINDOW = 2
+_ROUGH_NORM = 0.30  # local relief as a share of the gravity relief scale
+_ROUGH_BOOST_RIM = 0.45
+
+# Crater population (power law). Sizes in km (physical), converted per planet.
+_CRATER_DMIN_KM = 25.0
+_CRATER_DMAX_KM = 350.0
+_CRATER_COUNT_REF = 240.0  # craters on a 256x128 grid at age 4.5 Gyr
+_CRATER_AGE_REF_GYR = 4.5
+_SIMPLE_DEPTH_RATIO = 0.20  # depth = D/5 (Pike 1980; simple-crater morphology)
+_RIM_HEIGHT_RATIO = 0.04  # simple craters; complex rims grow ~D^0.3
+# Gravity-dependent simple->complex transition: ~18 km on the Moon (1.62 m/s^2),
+# ~3 km on Earth (9.81), ~8 km on Mars (3.72) -- roughly proportional to 1/g.
+_COMPLEX_TRANSITION_KM_AT_MOON = 29.2  # x (1.62 / g) -> 29 km Moon, 4.8 km Earth
+
+G_EARTH_MS2 = 9.81
+EVEREST_KM = 8.8
+
+# Default equirectangular resolution (2:1). 256x128 keeps the cell at ~50-180
+# km on the catalog radii (1800-7500 km) and multiplies the scout-era 64x64
+# patch area by 8 -- the honest way to give a tonnage fleet more ore.
+DEFAULT_WIDTH = 256
+DEFAULT_HEIGHT = 128
 
 
-def _bilinear(lat: np.ndarray, size: int) -> np.ndarray:
-    """Upsample a lattice to (size, size) with bilinear interpolation."""
-    p = lat.shape[0] - 1
-    xs = np.linspace(0.0, p, size, endpoint=False)
-    x0 = xs.astype(int)
-    fx = xs - x0
-    a = lat[np.ix_(x0, x0)]
-    b = lat[np.ix_(x0 + 1, x0)]
-    c = lat[np.ix_(x0, x0 + 1)]
-    d = lat[np.ix_(x0 + 1, x0 + 1)]
-    top = a * (1 - fx)[:, None] + b * fx[:, None]
-    bot = c * (1 - fx)[:, None] + d * fx[:, None]
-    return top * (1 - fx)[None, :] + bot * fx[None, :]
+@dataclass(frozen=True)
+class SurfaceParams:
+    """Physical facts of one planet's surface (spec 2.3: h, T, P, g, R, C).
+
+    Defaults model an Earth's-Moon-like airless body. The catalog builds one
+    per planet from its radius, density and equilibrium temperature.
+    """
+
+    radius_km: float = 1737.4
+    gravity_ms2: float = 1.62
+    temp_c: float = -20.0
+    age_gyr: float = 4.5
+    resource_rich: float = 1.0
+    landscape: str = "rocky"  # "hot" | "rocky" | "icy"
+
+    @property
+    def cell_km(self) -> tuple[float, float]:
+        """(equatorial lon-cell width km, lat-cell height km) at default grid."""
+        width_km = 2.0 * np.pi * self.radius_km
+        return width_km / DEFAULT_WIDTH, width_km / 2.0 / DEFAULT_HEIGHT
 
 
-def generate_heightmap(rngs: RngRegistry, size: int) -> np.ndarray:
-    """fBm value noise in [0, 1]; deterministic per (seed, "terrain" streams)."""
-    heights = np.zeros((size, size), dtype=np.float32)
+def landscape_for_temp(temp_c: float) -> str:
+    """Landscape class from equilibrium temperature (class-C banding).
+
+    Water ice is stable against sublimation over geological time below roughly
+    150 K (-123 C) in vacuum; Mars-class worlds (-60 C) keep polar caps only.
+    """
+    if temp_c > 150.0:
+        return "hot"
+    if temp_c < -110.0:
+        return "icy"
+    return "rocky"
+
+
+def gravity_ms2(radius_km: float, density_kg_m3: float) -> float:
+    """Surface gravity of a uniform-density sphere: g = (4/3) pi G rho R."""
+    g_const = 6.674e-11  # m^3 kg^-1 s^-2
+    return (4.0 / 3.0) * np.pi * g_const * density_kg_m3 * radius_km * 1000.0
+
+
+def lat_of_col(y: int, height: int) -> float:
+    """Latitude (deg) of a column's center: y = 0 is the north pole."""
+    return 90.0 - (y + 0.5) / height * 180.0
+
+
+def lon_of_row(x: int, width: int) -> float:
+    """Longitude (deg) of a row's center: 0 at x = width/2."""
+    return ((x + 0.5) / width * 360.0) - 180.0
+
+
+def row_of_lat(lat_deg: float, height: int) -> int:
+    return int(min(height - 1, max(0, (90.0 - lat_deg) / 180.0 * height)))
+
+
+def col_of_lon(lon_deg: float, width: int) -> int:
+    return int(((lon_deg + 180.0) / 360.0 * width)) % width
+
+
+def _fade(t: np.ndarray) -> np.ndarray:
+    """Smoothstep fade (Perlin) for trilinear interpolation."""
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _value_noise3(points: np.ndarray, scale: int, rng) -> np.ndarray:
+    """3D value noise sampled at unit-sphere points, lattice period `scale`."""
+    lattice = rng.random((2 * scale + 2, 2 * scale + 2, 2 * scale + 2)).astype(np.float32)
+    q = points * scale + scale + 1.0  # -> [1, 2*scale+1]
+    i = np.floor(q).astype(np.int32)
+    f = q - i
+    u = _fade(f[:, 0])
+    v = _fade(f[:, 1])
+    w = _fade(f[:, 2])
+
+    def corner(dx: int, dy: int, dz: int) -> np.ndarray:
+        return lattice[i[:, 0] + dx, i[:, 1] + dy, i[:, 2] + dz]
+
+    x00 = corner(0, 0, 0) * (1 - u) + corner(1, 0, 0) * u
+    x10 = corner(0, 1, 0) * (1 - u) + corner(1, 1, 0) * u
+    x01 = corner(0, 0, 1) * (1 - u) + corner(1, 0, 1) * u
+    x11 = corner(0, 1, 1) * (1 - u) + corner(1, 1, 1) * u
+    y0 = x00 * (1 - v) + x10 * v
+    y1 = x01 * (1 - v) + x11 * v
+    return y0 * (1 - w) + y1 * w
+
+
+def _sphere_points(width: int, height: int) -> np.ndarray:
+    """Unit-sphere Cartesian coordinates of every cell center, (W*H, 3)."""
+    lon = (np.arange(width) + 0.5) / width * 2.0 * np.pi - np.pi
+    lat = np.pi / 2.0 - (np.arange(height) + 0.5) / height * np.pi
+    lon_g, lat_g = np.meshgrid(lon, lat, indexing="ij")  # (W, H)
+    cos_lat = np.cos(lat_g)
+    return np.stack(
+        [cos_lat * np.cos(lon_g), np.sin(lat_g), cos_lat * np.sin(lon_g)], axis=-1
+    ).reshape(-1, 3)
+
+
+def relief_km_for(gravity: float) -> float:
+    """Gravity-scaled relief: supportable mountain height ~ 1/g (capped)."""
+    return float(np.clip(EVEREST_KM * G_EARTH_MS2 / gravity, 6.0, 20.0))
+
+
+def generate_surface(
+    rngs: RngRegistry, width: int, height: int, params: SurfaceParams
+) -> tuple[np.ndarray, np.ndarray]:
+    """Whole-sphere surface -> (heights_km float32 (W, H), mare_mask bool).
+
+    Deterministic per (seed, planet): the RNG streams are namespaced by the
+    caller (RngRegistry of the planet's surface seed). Heights are kilometres
+    above the mean level; the fBm is normalized to zero mean / unit spread and
+    scaled by the gravity-dependent relief amplitude.
+    """
+    points = _sphere_points(width, height)
     total_amp = sum(amp for _, amp in _OCTAVES)
-    for octave, (period, amp) in enumerate(_OCTAVES):
-        lattice = rngs.get(f"terrain:oct{octave}").random((period + 1, period + 1))
-        heights += (amp / total_amp) * _bilinear(lattice, size).astype(np.float32)
-    lo, hi = float(heights.min()), float(heights.max())
-    if hi > lo:
-        heights = (heights - lo) / (hi - lo)
-    return heights
+    fbm = np.zeros(points.shape[0], dtype=np.float32)
+    for octave, (scale, amp) in enumerate(_OCTAVES):
+        fbm += (amp / total_amp) * _value_noise3(points, scale, rngs.get(f"terrain:oct{octave}"))
+    # Normalize to zero mean, unit spread, then scale to physical relief.
+    fbm -= fbm.mean()
+    std = float(fbm.std())
+    if std > 1e-9:
+        fbm /= std
+    heights = (fbm * relief_km_for(params.gravity_ms2) * 0.18).reshape(width, height)
+
+    # Mare provinces: low, smooth lava plains. Their mask biases metal ore
+    # (deposits.py) and darkens the viewer palette.
+    # The mask is RELATIVE to the planet's own noise (top share): a fixed
+    # threshold on a 6^3 lattice is unstable across seeds (sample mean drifts).
+    mare_noise = _value_noise3(points, _MARE_SCALE, rngs.get("terrain:mare"))
+    mare = (mare_noise > np.quantile(mare_noise, 1.0 - _MARE_SHARE)).reshape(width, height)
+    heights[mare] -= 0.35  # km: mare floors sit below the highlands
+    heights[mare] *= 0.82  # and are smoother
+
+    # Regional roughness: crater-rim boosts + local relief of the heightmap.
+    rim = np.zeros((width, height), dtype=np.float32)
+    apply_craters(rngs, heights, rim, params)
+    norm = max(1e-6, _ROUGH_NORM * relief_km_for(params.gravity_ms2))
+    rough = _local_relief_km(heights) / norm + rim
+    return heights.astype(np.float32), mare, rough.astype(np.float32)
 
 
-def _slope(heights: np.ndarray) -> np.ndarray:
-    """Max absolute height difference to the 4 neighbors."""
-    padded = np.pad(heights, 1, mode="edge")
-    diffs = [
-        np.abs(padded[1:-1, 1:-1] - padded[1:-1, 0:-2]),
-        np.abs(padded[1:-1, 1:-1] - padded[1:-1, 2:]),
-        np.abs(padded[1:-1, 1:-1] - padded[0:-2, 1:-1]),
-        np.abs(padded[1:-1, 1:-1] - padded[2:, 1:-1]),
-    ]
-    return np.maximum.reduce(diffs)
+def apply_craters(
+    rngs: RngRegistry,
+    heights: np.ndarray,
+    rough: np.ndarray,
+    params: SurfaceParams,
+) -> None:
+    """Overlay an impact-crater population (power-law SFD, bowl + rim).
+
+    Cumulative counts follow N(>D) ~ D^-2 near geometric saturation; larger
+    craters are shallower (complex craters) above a gravity-dependent
+    transition diameter. Applied additively with antimeridian wrap. Crater
+    rims boost the sub-cell roughness channel (ejecta blocks are real
+    trafficability hazards).
+    """
+    width, height = heights.shape
+    rng = rngs.get("craters")
+    cell_lon_km, cell_lat_km = params.cell_km
+    area_factor = (width * height) / (DEFAULT_WIDTH * DEFAULT_HEIGHT)
+    n = int(_CRATER_COUNT_REF * area_factor * (0.5 + params.age_gyr / _CRATER_AGE_REF_GYR))
+    transition_km = _COMPLEX_TRANSITION_KM_AT_MOON * 1.62 / params.gravity_ms2
+    d_min_km = min(_CRATER_DMIN_KM, 0.5 * cell_lon_km)
+    d_max_km = min(_CRATER_DMAX_KM, 3.0 * cell_lon_km)
+    for _ in range(n):
+        # Uniform on the sphere: sin(lat) uniform.
+        lat_rad = float(np.arcsin(2.0 * rng.random() - 1.0))
+        lon_rad = float(rng.random() * 2.0 * np.pi - np.pi)
+        x = int((lon_rad + np.pi) / (2.0 * np.pi) * width) % width
+        y = int(min(height - 1, max(0, (np.pi / 2.0 - lat_rad) / np.pi * height)))
+        # Power-law diameter (km): pdf ~ D^-3 -> D = dmin / sqrt(1 - u).
+        d_km = d_min_km / np.sqrt(max(1e-6, 1.0 - 0.985 * rng.random()))
+        d_km = float(min(d_km, d_max_km))
+        if d_km < transition_km:
+            depth_km = _SIMPLE_DEPTH_RATIO * d_km
+            rim_km = _RIM_HEIGHT_RATIO * d_km
+        else:
+            # Complex crater: shallower with size (gravity-driven collapse).
+            depth_km = _SIMPLE_DEPTH_RATIO * transition_km * np.sqrt(transition_km / d_km)
+            rim_km = _RIM_HEIGHT_RATIO * transition_km * (d_km / transition_km) ** 0.3
+        cos_lat = max(0.15, float(np.cos(lat_rad)))
+        rx = max(0.7, d_km / 2.0 / (cell_lon_km * cos_lat))
+        ry = max(0.7, d_km / 2.0 / cell_lat_km)
+        x_span = int(np.ceil(rx * 1.7))
+        y_span = int(np.ceil(ry * 1.7))
+        for dy in range(-y_span, y_span + 1):
+            yy = y + dy
+            if not (0 <= yy < height):
+                continue
+            for dx in range(-x_span, x_span + 1):
+                xx = (x + dx) % width
+                r = np.sqrt((dx / rx) ** 2 + (dy / ry) ** 2)
+                if r >= 1.7:
+                    continue
+                if r < 1.0:
+                    dh = depth_km * (r * r - 1.0)  # parabolic bowl
+                else:
+                    dh = rim_km * np.exp(-(((r - 1.0) / 0.22) ** 2))
+                    if 0.85 < r < 1.25:
+                        rough[xx, yy] += _ROUGH_BOOST_RIM * min(1.0, d_km / 100.0)
+                heights[xx, yy] += dh
 
 
-def classify_terrain(heights: np.ndarray) -> np.ndarray:
-    """Height + slope -> terrain class codes (uint8 grid)."""
-    size = heights.shape[0]
-    slope = _slope(heights)
-    terrain = np.full((size, size), TERRAIN_PLAINS, dtype=np.uint8)
-    terrain[heights >= _HILL_HEIGHT] = TERRAIN_HILLS
-    terrain[heights >= _ROCK_HEIGHT] = TERRAIN_ROCKS
-    terrain[slope > _CLIFF_SLOPE] = TERRAIN_CLIFF
+def _local_relief_km(heights: np.ndarray) -> np.ndarray:
+    """Max-minus-min height over a (2w+1)^2 window; x wraps, poles edge-clamped."""
+    width, height = heights.shape
+    hmax = heights.copy()
+    hmin = heights.copy()
+    for dx in range(-_ROUGH_WINDOW, _ROUGH_WINDOW + 1):
+        for dy in range(-_ROUGH_WINDOW, _ROUGH_WINDOW + 1):
+            if dx == 0 and dy == 0:
+                continue
+            shifted = np.roll(heights, (dx, dy), axis=(0, 1))
+            if dy != 0:
+                # do not wrap across the poles
+                if dy > 0:
+                    shifted[:, -dy:] = heights[:, -1:]
+                else:
+                    shifted[:, :-dy] = heights[:, :1]
+            np.maximum(hmax, shifted, out=hmax)
+            np.minimum(hmin, shifted, out=hmin)
+    return hmax - hmin
+
+
+def _slope_km_per_km(heights: np.ndarray, params: SurfaceParams) -> np.ndarray:
+    """Max absolute height gradient in km/km (per-column lat width, x wraps)."""
+    width, height = heights.shape
+    cell_lon_km, cell_lat_km = params.cell_km
+    lat_rad = np.pi / 2.0 - (np.arange(height) + 0.5) / height * np.pi
+    lon_km = np.maximum(0.15, cell_lon_km * np.cos(lat_rad))  # (H,)
+    left = np.roll(heights, 1, axis=0)
+    right = np.roll(heights, -1, axis=0)
+    up = np.concatenate([heights[:, :1], heights[:, :-1]], axis=1)
+    down = np.concatenate([heights[:, 1:], heights[:, -1:]], axis=1)
+    gx = np.maximum(np.abs(heights - left), np.abs(heights - right)) / lon_km[None, :]
+    gy = np.maximum(np.abs(heights - up), np.abs(heights - down)) / cell_lat_km
+    return np.maximum(gx, gy)
+
+
+# Roughness trafficability bands (broken ground, local-relief units).
+_ROUGH_CLIFF = 1.30
+_ROUGH_ROCKS = 0.95
+_ROUGH_HILLS = 0.55
+
+
+def classify_terrain(
+    heights_km: np.ndarray, rough: np.ndarray, params: SurfaceParams
+) -> np.ndarray:
+    """Height + slope + sub-cell roughness -> terrain class codes (uint8 (W, H))."""
+    width, height = heights_km.shape
+    relief_km = relief_km_for(params.gravity_ms2)
+    # Gravity also smooths the fine scale: high-g worlds slump their rubble
+    # (mass wasting), low-g worlds keep jagged ejecta blocks.
+    rough = rough * float(np.clip((G_EARTH_MS2 / params.gravity_ms2) ** 0.25, 0.8, 1.3))
+    hill_thr = 0.45 * relief_km
+    rock_thr = 0.85 * relief_km
+    terrain = np.full((width, height), TERRAIN_PLAINS, dtype=np.uint8)
+    terrain[(heights_km >= hill_thr) | (rough >= _ROUGH_HILLS)] = TERRAIN_HILLS
+    terrain[(heights_km >= rock_thr) | (rough >= _ROUGH_ROCKS)] = TERRAIN_ROCKS
+    slope = _slope_km_per_km(heights_km, params)
+    terrain[(slope > _SLOPE_CLIFF) | (rough >= _ROUGH_CLIFF)] = TERRAIN_CLIFF
+
+    # Cold worlds: ice fields (passable, slow). Icy landscapes keep ice down
+    # to +-55 deg latitude; Mars-class worlds only get polar caps.
+    lat = np.array([lat_of_col(y, height) for y in range(height)])[None, :]
+    if params.landscape == "icy":
+        icy = np.abs(lat) > 55.0
+    elif params.temp_c < -60.0:
+        icy = np.abs(lat) > 78.0
+    else:
+        icy = np.zeros((1, height), dtype=bool)
+    # Ice never overrides a cliff (a cliff is a cliff, frost or not).
+    terrain[icy & (terrain != TERRAIN_CLIFF)] = TERRAIN_ICE
     return terrain
 
 
@@ -96,13 +374,23 @@ def passable_mask(terrain: np.ndarray) -> np.ndarray:
     return terrain != TERRAIN_CLIFF
 
 
+def _neighbors(x: int, y: int, width: int, height: int):
+    """4-neighbors with antimeridian wrap (x) and clamped poles (y)."""
+    yield (x + 1) % width, y
+    yield (x - 1) % width, y
+    if y > 0:
+        yield x, y - 1
+    if y < height - 1:
+        yield x, y + 1
+
+
 def largest_component(terrain: np.ndarray) -> set[tuple[int, int]]:
     """Largest 4-connected passable region (deterministic BFS flood fill)."""
-    size = terrain.shape[0]
-    seen = np.zeros((size, size), dtype=bool)
+    width, height = terrain.shape
+    seen = np.zeros((width, height), dtype=bool)
     best: set[tuple[int, int]] = set()
-    for sx in range(size):
-        for sy in range(size):
+    for sx in range(width):
+        for sy in range(height):
             if seen[sx, sy] or terrain[sx, sy] == TERRAIN_CLIFF:
                 continue
             component: set[tuple[int, int]] = set()
@@ -111,14 +399,8 @@ def largest_component(terrain: np.ndarray) -> set[tuple[int, int]]:
             while queue:
                 cx, cy = queue.popleft()
                 component.add((cx, cy))
-                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                    nx_, ny_ = cx + dx, cy + dy
-                    if (
-                        0 <= nx_ < size
-                        and 0 <= ny_ < size
-                        and not seen[nx_, ny_]
-                        and terrain[nx_, ny_] != TERRAIN_CLIFF
-                    ):
+                for nx_, ny_ in _neighbors(cx, cy, width, height):
+                    if not seen[nx_, ny_] and terrain[nx_, ny_] != TERRAIN_CLIFF:
                         seen[nx_, ny_] = True
                         queue.append((nx_, ny_))
             if len(component) > len(best):
@@ -126,26 +408,28 @@ def largest_component(terrain: np.ndarray) -> set[tuple[int, int]]:
     return best
 
 
-def pick_landing_site(terrain: np.ndarray, heights: np.ndarray) -> tuple[int, int]:
-    """Nearest plains tile to the grid center WITHIN the largest component.
+def pick_landing_site(terrain: np.ndarray, heights_km: np.ndarray) -> tuple[int, int]:
+    """A plains tile in the largest connected region, preferring low latitudes.
 
-    A real mission lands in a safe region connected to the bulk of the terrain
-    (ALHAT-inspired, spec 12.3): guarantees the base is not walled in. Falls
-    back to the region tile nearest the center if the component has no plains.
+    Lower latitudes get more sun (power) and, on cold worlds, are warmer --
+    an honest proxy for the ALHAT-style safe-site selection (spec 12.3).
+    Falls back to the lowest-latitude passable tile of the region if the
+    region has no plains.
     """
-    size = terrain.shape[0]
-    cx, cy = size // 2, size // 2
+    width, height = terrain.shape
     region = largest_component(terrain)
     if not region:
-        return cx, cy  # degenerate all-cliff world
+        return width // 2, height // 2  # degenerate all-cliff world
     best: tuple[int, int] | None = None
-    best_dist: int | None = None
+    best_score = 1e18
     for x, y in sorted(region):
+        lat = abs(lat_of_col(y, height))
+        lon = abs(lon_of_row(x, width))
+        score = lat + 0.25 * lon
         if terrain[x, y] != TERRAIN_PLAINS:
-            continue
-        dist = abs(x - cx) + abs(y - cy)
-        if best_dist is None or dist < best_dist:
-            best, best_dist = (x, y), dist
-    if best is None:
-        best = min(sorted(region), key=lambda p: abs(p[0] - cx) + abs(p[1] - cy))
+            score += 90.0  # prefer plains strongly
+        if score < best_score:
+            best_score = score
+            best = (x, y)
+    assert best is not None
     return best

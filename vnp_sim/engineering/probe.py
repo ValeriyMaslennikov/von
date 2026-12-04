@@ -1,0 +1,219 @@
+"""The von Neumann probe as an ENGINEERED BUILD (owner directive 2026-12-04).
+
+Directive: the probe is a >=100 t DRY PAYLOAD machine — a self-replicating
+factory, not a cubesat. Its dry mass must be no less than 100 tonnes, and the
+ROVER COMPLEMENT is part of that mass (it rides aboard as payload components
+and rolls off on landing; see sim.deploy for the mass ledger).
+
+Mass budget (reference 120 t bus, mission: system-scale hops >= 20 km/s):
+  engine module        ~18 t   (per-family; scaled with the bus)
+  main tank            ~24 t   (hoop-stress sized for the propellant load)
+  replicator bay       ~39 t   (smelter, machine shop, printers, assembly
+                                cell, QC lab — ТЗ §3.8/§9-10: the production
+                                system rides ON the probe; it is no longer an
+                                abstract "depot")
+  power                ~12 t   (solar farm + buffer bank; a system-bound
+                                factory runs on starlight, class-B)
+  rovers aboard         2x3 t  (the working complement; payload components)
+  hull closes the rest (margin-allocation practice, as with the rover build)
+
+The build is the DESIGN DOCUMENT of the fleet: build_child charges a child by
+THIS component sum (x BUILD_LOSS_FACTOR, the §9.2 production waste), so the
+replication mass accounting is derived from hardware, not from a flat constant.
+
+Class-C honest simplification: the validator's power budget is a steady-state
+1 AU reference (the replicator plant runs near stars, not in deep transit);
+engine burn heat rides the open cycle like every other build here.
+"""
+
+from __future__ import annotations
+
+from vnp_sim.engineering.assembly import Assembly
+from vnp_sim.engineering.components import (
+    ComponentSpec,
+    antenna_component,
+    battery_component,
+    engine_component,
+    heat_shield_component,
+    radiator_component,
+    solar_component,
+    star_tracker_component,
+    tank_component,
+)
+from vnp_sim.engineering.drone import DRONE_TOTAL_DRY_KG
+from vnp_sim.engineering.materials import material
+from vnp_sim.universe.propulsion import (
+    BUILD_LOSS_FACTOR,
+    FUEL_CAP_KG,
+    SHIP_DRY_KG,
+)
+
+# --- Design targets (single source for the probe class) ---
+PROBE_TOTAL_DRY_KG = SHIP_DRY_KG  # 120 t reference; >= 100 t per the directive
+PROBE_PROPELLANT_KG = FUEL_CAP_KG  # 450 t at the reference fuel fraction 1.0
+PROBE_TANK_PRESSURE_MPA = 2.0
+PROBE_MISSION_DV_KMS = 20.0  # dearest intra-system hop + reserves (class req.)
+PROBE_ROVER_COUNT = 2  # the reference complement (heritable via the genome)
+
+# Engine module mass per family (t-scale pusher structures; scaled with the bus).
+ENGINE_MODULE_KG = {
+    "chemical": 12_000.0,
+    "nuclear-thermal": 16_000.0,
+    "nuclear-pulse": 18_000.0,
+    "fusion": 24_000.0,
+}
+
+# Reference bus fractions (kg at the 120 t design): everything but the tank
+# (physics) and the rover payload (per unit) scales linearly with the bus.
+_REF_BUS_KG = {
+    "solar": 1_550.0,       # ~700 m2 farm, eta 0.32 -> ~305 kW at 1 AU
+    "battery": 8_000.0,     # 2 MWh buffer bank (night-side plant ops)
+    "radiator": 2_000.0,    # ~100 m2 -> ~84 kW rejection at 300 K
+    "computer": 300.0,      # avionics + fault management
+    "sensor": 120.0,        # star tracker (interstellar navigation)
+    "antenna": 250.0,      # high-gain link to the fleet
+    "heatshield": 6_000.0,  # landing-burn protection
+    "furnace": 16_000.0,   # ore smelter + refinery (§9.1-9.2)
+    "machine": 9_000.0,    # machine shop: mill/lathe/rolling (§9.4)
+    "printer": 5_000.0,    # additive printers (§9.4)
+    "manipulator": 6_000.0,  # assembly cell (§9.5)
+    "qc": 3_000.0,         # metrology + test equipment (§16)
+    "cradle": 1_500.0,     # rover bay: cradles, charge line, dust locks
+}
+_REF_BUS_TOTAL = sum(_REF_BUS_KG.values())
+_REF_ROVER_KG = PROBE_ROVER_COUNT * DRONE_TOTAL_DRY_KG  # 6 t aboard
+
+
+def build_vn_probe(
+    dry_kg: float = PROBE_TOTAL_DRY_KG,
+    engine_name: str = "nuclear-pulse",
+    rover_count: int = PROBE_ROVER_COUNT,
+    propellant_kg: float = PROBE_PROPELLANT_KG,
+    stages: int = 1,
+) -> Assembly:
+    """Assemble the probe class for a (genome) design point.
+
+    Bus components scale linearly with the dry target (class-C: mass fractions
+    of a design family hold across its size range — documented practice), the
+    tank is sized from hoop stress for the propellant load, the rovers ride as
+    payload components, and the hull frame closes the budget. A design whose
+    budget does not close (hull <= 0) is returned anyway — `validate()` flags
+    it, and build_child refuses to print it (firewall I-1: no free mass).
+    """
+    rover_total = rover_count * DRONE_TOTAL_DRY_KG
+    scale = max(0.0, (dry_kg - rover_total)) / (PROBE_TOTAL_DRY_KG - _REF_ROVER_KG)
+    f = _REF_BUS_KG
+
+    tank = tank_component(
+        "p-tank", propellant_kg, PROBE_TANK_PRESSURE_MPA, material("Ti-6Al-4V")
+    )
+    rovers = [
+        ComponentSpec(
+            cid=f"p-rover-{i + 1}",
+            kind="payload",
+            label="industrial rover (research-drone build) aboard",
+            material=material("Al-6061-T6"),
+            mass_kg=DRONE_TOTAL_DRY_KG,
+            temp_min_c=-100.0,
+            temp_max_c=90.0,
+        )
+        for i in range(rover_count)
+    ]
+    fixed: list[ComponentSpec] = [
+        engine_component("p-engine", engine_name, ENGINE_MODULE_KG.get(engine_name, 18_000.0) * scale),
+        tank,
+        solar_component("p-solar", 700.0 * scale, 0.32, f["solar"] * scale),
+        battery_component("p-battery", 2_000.0 * scale, f["battery"] * scale),
+        radiator_component("p-radiator", 100.0 * scale, f["radiator"] * scale),
+        ComponentSpec(
+            cid="p-computer", kind="computer", label="avionics + fleet fault mgmt",
+            material=material("SiC-ceramic"), mass_kg=f["computer"] * scale,
+            power_draw_w=600.0 * scale, heat_w=600.0 * scale,
+            temp_min_c=-40.0, temp_max_c=85.0,
+        ),
+        star_tracker_component("p-nav", f["sensor"] * scale),
+        antenna_component("p-antenna", f["antenna"] * scale, gain_dbi=34.0),
+        heat_shield_component("p-shield", f["heatshield"] * scale),
+        # --- the replicator bay (§3.8): production rides ON the probe ---
+        ComponentSpec(
+            cid="p-smelter", kind="furnace", label="ore smelter + refinery",
+            material=material("Steel-304"), mass_kg=f["furnace"] * scale,
+            power_draw_w=400_000.0 * scale, heat_w=40_000.0 * scale,
+            temp_min_c=-80.0, temp_max_c=1_400.0,
+        ),
+        ComponentSpec(
+            cid="p-shop", kind="machine", label="machine shop (mill/lathe/roll)",
+            material=material("Steel-304"), mass_kg=f["machine"] * scale,
+            power_draw_w=150_000.0 * scale, heat_w=15_000.0 * scale,
+            temp_min_c=-60.0, temp_max_c=300.0,
+        ),
+        ComponentSpec(
+            cid="p-printers", kind="printer", label="additive printer bank",
+            material=material("Al-6061-T6"), mass_kg=f["printer"] * scale,
+            power_draw_w=120_000.0 * scale, heat_w=12_000.0 * scale,
+            temp_min_c=-40.0, temp_max_c=200.0,
+        ),
+        ComponentSpec(
+            cid="p-assembly", kind="manipulator", label="assembly cell + gantry",
+            material=material("Steel-304"), mass_kg=f["manipulator"] * scale,
+            power_draw_w=80_000.0 * scale, heat_w=8_000.0 * scale,
+            temp_min_c=-60.0, temp_max_c=150.0,
+        ),
+        ComponentSpec(
+            cid="p-qc", kind="computer", label="metrology + test lab (§16)",
+            material=material("SiC-ceramic"), mass_kg=f["qc"] * scale,
+            power_draw_w=20_000.0 * scale, heat_w=2_000.0 * scale,
+            temp_min_c=-40.0, temp_max_c=85.0,
+        ),
+        ComponentSpec(
+            cid="p-cradle", kind="cargo", label="rover bay: cradles + charge line",
+            material=material("Al-6061-T6"), mass_kg=f["cradle"] * scale,
+            cargo_cap_kg=rover_total,
+        ),
+        *rovers,
+    ]
+    hull_mass = dry_kg - sum(c.mass_kg for c in fixed)
+    hull = ComponentSpec(
+        cid="p-hull", kind="hull", label="load-carrying frame + panels",
+        material=material("Al-6061-T6"), mass_kg=hull_mass,
+        temp_min_c=-100.0, temp_max_c=90.0,
+    )
+    return Assembly(
+        name="vn-probe",
+        components=[hull, *fixed],
+        mission_dv_kms=PROBE_MISSION_DV_KMS,
+        propellant_kg=propellant_kg,
+        payload_kg=0.0,  # rovers ride as components; cargo rides in the hold
+        stages=max(1, int(stages)),
+        extra_checks={"landing": True, "comms": True, "interstellar": True},
+    )
+
+
+def probe_build_cost_kg(
+    dry_kg: float,
+    engine_name: str = "nuclear-pulse",
+    rover_count: int = PROBE_ROVER_COUNT,
+    propellant_kg: float = PROBE_PROPELLANT_KG,
+    stages: int = 1,
+) -> float:
+    """Ore price of one probe: its COMPONENT SUM x the §9.2 production loss.
+
+    This is the honest replication price (owner directive 2026-12-04): the
+    child is the sum of its component masses (the assembly guarantees the sum
+    equals the dry target when the budget closes) times the production-loss
+    factor — swarf, slag and failed prints. It replaces the old flat 240 kg
+    "print" that conjured a 500 kg bus + a free 300 kg rover out of nowhere.
+    """
+    build = build_vn_probe(dry_kg, engine_name, rover_count, propellant_kg, stages)
+    return build.dry_mass_kg * BUILD_LOSS_FACTOR
+
+
+__all__ = [
+    "PROBE_TOTAL_DRY_KG",
+    "PROBE_PROPELLANT_KG",
+    "PROBE_MISSION_DV_KMS",
+    "PROBE_ROVER_COUNT",
+    "ENGINE_MODULE_KG",
+    "build_vn_probe",
+    "probe_build_cost_kg",
+]

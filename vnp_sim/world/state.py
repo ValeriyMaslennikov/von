@@ -74,7 +74,7 @@ from vnp_sim.world import environment
 from vnp_sim.world import terrain as terrain_mod
 from vnp_sim.world.wrecks import Wreck
 
-_WORLD_VERSION = 2
+_WORLD_VERSION = 3  # 3: whole-sphere equirect grid (spec 2.3)
 
 # --- Wear model (spec 4.3 D(t+dt)=D(t)+k*dt; class-C constants, P2-T01/T05) ---
 THERMAL_WEAR_PER_TICK = 5e-5  # power stress while the bus is colder than THERMAL_COLD_C
@@ -85,9 +85,11 @@ MINE_MANIP_WEAR = 1e-3  # manipulator per mining op
 SALVAGE_MANIP_WEAR = 1e-3  # manipulator per salvage op
 
 # --- Salvage (P2-T05) ---
+# 2026-12-04: the manipulator is industrial-scale (6 t craft): one
+# salvage op strips what a 60 kg op stripped on the scout.
 SALVAGE_TICKS = 25
-SALVAGE_COST_KWH = 0.06
-SALVAGE_OP_CAP_KG = 60.0
+SALVAGE_COST_KWH = 1.2
+SALVAGE_OP_CAP_KG = 1_200.0
 
 # ISRU power gate (bug fix, 2026-12-03): the propellant plant may spend this
 # tick's solar income and may draw the battery down to the SAME survival
@@ -100,19 +102,32 @@ REFUEL_RESERVE_KWH = 0.25 * BATTERY_KWH
 class WorldState:
     """Mutable world truth + action executor. Mutated only inside sim/world/."""
 
-    scenario_id = "p2-planet-v2"
+    scenario_id = "p3-planet-sphere"
 
-    def __init__(self, rngs: RngRegistry, size: int = 64) -> None:
+    def __init__(
+        self,
+        rngs: RngRegistry,
+        params: terrain_mod.SurfaceParams | None = None,
+        width: int = terrain_mod.DEFAULT_WIDTH,
+        height: int = terrain_mod.DEFAULT_HEIGHT,
+    ) -> None:
         self._rngs = rngs
-        self.size = int(size)
+        self.params = params or terrain_mod.SurfaceParams()
+        self.width = int(width)
+        self.height = int(height)
         self.tick = 0
 
-        # Planet (P1-T01/T02).
-        self.heights = terrain_mod.generate_heightmap(rngs, self.size)
-        self.terrain = terrain_mod.classify_terrain(self.heights)
+        # Planet (P1-T01/T02): the WHOLE sphere as an equirectangular grid
+        # [x=lon, y=lat]; physical relief scales with gravity (spec 2.3).
+        self.heights, self.mare, self.rough = terrain_mod.generate_surface(
+            rngs, self.width, self.height, self.params
+        )
+        self.terrain = terrain_mod.classify_terrain(self.heights, self.rough, self.params)
         self.landing_site = terrain_mod.pick_landing_site(self.terrain, self.heights)
         self.deposit_fields, self.deposit_ids, self.deposit_abundance = (
-            deposits_mod.generate_deposits(rngs, self.terrain)
+            deposits_mod.generate_deposits(
+                rngs, self.terrain, mare=self.mare, resource_rich=self.params.resource_rich
+            )
         )
         self._graph: nx.Graph = pathfinding.build_graph(self.terrain)
 
@@ -127,6 +142,7 @@ class WorldState:
         self._spawn_counter = 0
         self._wreck_counter = 0
         self._spawned_bodies = 0
+        self._spawned_body_mass = 0.0  # mass credited to scripted G0 units
         self._exported_kg = 0.0  # mass that left this surface (e.g. rover boarding)
         self._imported_kg = 0.0  # mass that arrived living (DRONE-F hop arrival)
         self._pending: list[dict[str, Any]] = []  # events raised outside advance()
@@ -139,20 +155,52 @@ class WorldState:
         self.temperature_c = environment.temperature_c(self.sun_flux)
 
     # ---------------- Units ----------------
-    def spawn_unit(self, unit_id: str | None = None) -> Unit:
-        """Spawn a G0 scripted unit at the landing site (death is I-2 final)."""
+    def spawn_unit(
+        self,
+        unit_id: str | None = None,
+        body_mass_kg: float = BODY_MASS_KG,
+        *,
+        source: str = "spawn",
+    ) -> Unit:
+        """Spawn a unit at the landing site (death is I-2 final).
+
+        source="spawn" (a G0 scripted unit): the body mass is credited
+        on the SPAWN side of the ledger (the world created it).
+        source="fleet" (a rover rolling off its mothership, or a
+        replacement fabricated from the ship's hold stock): the body
+        is booked on the IMPORT side -- the mass came from off-world
+        hardware, and creating it here would double-count (directive
+        2026-12-04: no mass out of nothing).
+        """
         self._spawn_counter += 1
-        self._spawned_bodies += 1
         uid = unit_id or f"u-{self._spawn_counter:03d}"
         if uid in self.units:
             raise ValueError(f"duplicate unit id: {uid}")
-        unit = Unit(uid, self.landing_site[0], self.landing_site[1], ScriptedBrain())
+        unit = Unit(
+            uid, self.landing_site[0], self.landing_site[1], ScriptedBrain(),
+            body_mass_kg=body_mass_kg,
+        )
         # PHYS stage 3: the bus starts soaked to the local environment.
         unit.temp_c = self.temperature_c
         self.units[uid] = unit
-        self._pending.append(
-            {"event": "UNIT_SPAWNED", "unit_id": uid, "x": unit.x, "y": unit.y}
-        )
+        if source == "fleet":
+            self._imported_kg += unit.body_mass_kg
+            self._pending.append(
+                {
+                    "event": "UNIT_LANDED",
+                    "unit_id": uid,
+                    "x": unit.x,
+                    "y": unit.y,
+                    "body_mass_kg": round(unit.body_mass_kg, 3),
+                    "source": "fleet",
+                }
+            )
+        else:
+            self._spawned_bodies += 1
+            self._spawned_body_mass += unit.body_mass_kg
+            self._pending.append(
+                {"event": "UNIT_SPAWNED", "unit_id": uid, "x": unit.x, "y": unit.y}
+            )
         return unit
 
     def _unit_view(self, unit: Unit) -> UnitView:
@@ -183,17 +231,18 @@ class WorldState:
         """Frozen sensor-bounded observation for one unit (spec 9.1)."""
         radius = SENSOR_RADIUS
         visible: list[tuple[int, int, str, float]] = []
-        for x in range(max(0, unit.x - radius), min(self.size, unit.x + radius + 1)):
-            for y in range(max(0, unit.y - radius), min(self.size, unit.y + radius + 1)):
-                dep_id = int(self.deposit_ids[x, y])
+        for x in range(unit.x - radius, unit.x + radius + 1):
+            xw = x % self.width  # antimeridian wrap
+            for y in range(max(0, unit.y - radius), min(self.height, unit.y + radius + 1)):
+                dep_id = int(self.deposit_ids[xw, y])
                 if dep_id < 0:
                     continue  # no deposit here at all
                 # Depleted cells are REPORTED with their true low abundance:
                 # the agent must be able to observe depletion and update its
                 # beliefs (spec 6.2); hiding them would trap its memory forever.
-                ab = float(self.deposit_abundance[x, y])
+                ab = float(self.deposit_abundance[xw, y])
                 kind = self.deposit_fields[dep_id].kind
-                visible.append((x, y, kind, ab))  # raw value: brain and world must agree
+                visible.append((xw, y, kind, ab))  # raw value: brain and world must agree
         visible.sort(key=lambda v: (v[0], v[1]))
         wrecks = [
             (w.x, w.y, w.mass_kg)
@@ -209,6 +258,8 @@ class WorldState:
             temperature_c=self.temperature_c,
             landing_site=self.landing_site,
             unit=self._unit_view(unit),
+            grid_width=self.width,
+            grid_height=self.height,
             visible_deposits=tuple(visible[:256]),
             visible_wrecks=tuple((x, y, round(m, 3)) for x, y, m in wrecks[:64]),
             last_result=last_result,
@@ -343,7 +394,7 @@ class WorldState:
             unit_id=unit.id,
             x=unit.x,
             y=unit.y,
-            mass_kg=unit.cargo_kg + BODY_MASS_KG,
+            mass_kg=unit.cargo_kg + unit.body_mass_kg,
             died_tick=self.tick,
             cause=cause,
         )
@@ -441,9 +492,10 @@ class WorldState:
         if unit.parts["chassis"].failed:
             self._fail(unit, "part_failed_chassis", events)
             return False
-        if not (0 <= tx < self.size and 0 <= ty < self.size):
+        if not (0 <= ty < self.height):
             self._fail(unit, "target_out_of_bounds", events)
             return False
+        tx %= self.width  # antimeridian wrap
         path = pathfinding.find_path(self._graph, (unit.x, unit.y), (tx, ty))
         if path is None or len(path) < 2:
             self._fail(unit, "unreachable", events)
@@ -474,6 +526,10 @@ class WorldState:
         # A worn drill takes longer (class-C degradation; spec 4.3).
         duration = MINE_BASE_TICKS + hardness * MINE_TICKS_PER_HARDNESS
         duration *= 1.0 + 2.0 * unit.parts["drill"].wear
+        # The op time scales with the mass actually extracted: the nominal
+        # duration is for a full MINE_OP_CAP bite; a small cell is eaten
+        # proportionally faster (drill rate, not per-cell ritual).
+        duration *= min(1.0, max(0.12, ab / MINE_OP_CAP_KG))
         unit.action_ticks_left = int(duration)
         unit.state_label = "mining"
         return True
@@ -992,7 +1048,7 @@ class WorldState:
         cargo = sum(u.cargo_kg for u in self.units.values() if u.alive)
         stored = sum(self.stored_kg.values())
         wrecks = sum(w.mass_kg for w in self.wrecks.values())
-        alive_bodies = sum(BODY_MASS_KG for u in self.units.values() if u.alive)
+        alive_bodies = sum(u.body_mass_kg for u in self.units.values() if u.alive)
         return deposits + cargo + stored + wrecks + alive_bodies
 
     @property
@@ -1001,7 +1057,11 @@ class WorldState:
 
     @property
     def spawned_body_mass_kg(self) -> float:
-        return self._spawned_bodies * BODY_MASS_KG
+        """Mass credited to units this world CREATED (scripted G0 units).
+        Fleet-delivered rovers book on the IMPORT side instead -- a
+        deploy must never conjure mass out of nothing (directive 2026-12-04).
+        """
+        return self._spawned_body_mass
 
     @property
     def mass_balance_error(self) -> float:
@@ -1059,14 +1119,14 @@ class WorldState:
         if not unit.alive:
             raise ValueError(f"cannot export a dead unit: {unit_id}")
         cargo_kg = unit.cargo_kg
-        self._exported_kg += cargo_kg + BODY_MASS_KG
+        self._exported_kg += cargo_kg + unit.body_mass_kg
         del self.units[unit_id]
         self._pending.append(
             {
                 "event": "UNIT_EXPORTED",
                 "unit_id": unit_id,
                 "cargo_kg": round(cargo_kg, 3),
-                "body_mass_kg": BODY_MASS_KG,
+                "body_mass_kg": round(unit.body_mass_kg, 3),
             }
         )
         return cargo_kg
@@ -1113,14 +1173,14 @@ class WorldState:
         # The body + cargo enter this planet's books through the IMPORT side of
         # the ledger (they were exported by the origin planet, spec 17.1); a
         # fresh-spawn body credit would double-count them.
-        self._imported_kg += unit.cargo_kg + BODY_MASS_KG
+        self._imported_kg += unit.cargo_kg + unit.body_mass_kg
         self.units[unit.id] = unit
         self._pending.append(
             {
                 "event": "UNIT_IMPORTED",
                 "unit_id": unit.id,
                 "cargo_kg": round(unit.cargo_kg, 3),
-                "body_mass_kg": BODY_MASS_KG,
+                "body_mass_kg": round(unit.body_mass_kg, 3),
                 "fuel_kg": round(unit.fuel_kg, 3),
                 "hops": unit.hops,
             }
@@ -1152,7 +1212,18 @@ class WorldState:
         return {
             "world_version": _WORLD_VERSION,
             "scenario_id": self.scenario_id,
-            "size": self.size,
+            "width": self.width,
+            "height": self.height,
+            "params": {
+                "radius_km": self.params.radius_km,
+                "gravity_ms2": self.params.gravity_ms2,
+                "temp_c": self.params.temp_c,
+                "age_gyr": self.params.age_gyr,
+                "resource_rich": self.params.resource_rich,
+                "landscape": self.params.landscape,
+            },
+            "mare": self.mare.tolist(),
+            "rough": self.rough.tolist(),
             "tick": self.tick,
             "heights": self.heights.tolist(),
             "terrain": self.terrain.tolist(),
@@ -1191,6 +1262,7 @@ class WorldState:
             "spawn_counter": self._spawn_counter,
             "wreck_counter": self._wreck_counter,
             "spawned_bodies": self._spawned_bodies,
+            "spawned_body_mass_kg": self._spawned_body_mass,
             "exported_kg": self._exported_kg,
             "imported_kg": self._imported_kg,
         }
@@ -1201,7 +1273,11 @@ class WorldState:
             raise ValueError(f"unsupported world version: {data['world_version']}")
         world = cls.__new__(cls)
         world._rngs = RngRegistry.from_state(data["rng_state"])
-        world.size = int(data["size"])
+        world.params = terrain_mod.SurfaceParams(**data["params"])
+        world.width = int(data["width"])
+        world.height = int(data["height"])
+        world.mare = np.asarray(data["mare"], dtype=bool)
+        world.rough = np.asarray(data["rough"], dtype=np.float32)
         world.tick = int(data["tick"])
         world.heights = np.asarray(data["heights"], dtype=np.float32)
         world.terrain = np.asarray(data["terrain"], dtype=np.uint8)
@@ -1240,6 +1316,7 @@ class WorldState:
         world._spawn_counter = int(data["spawn_counter"])
         world._wreck_counter = int(data["wreck_counter"])
         world._spawned_bodies = int(data["spawned_bodies"])
+        world._spawned_body_mass = float(data.get("spawned_body_mass_kg", 0.0))
         world._exported_kg = float(data.get("exported_kg", 0.0))
         world._imported_kg = float(data.get("imported_kg", 0.0))
         world._pending = []

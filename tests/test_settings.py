@@ -10,7 +10,7 @@ def test_defaults_match_plan() -> None:
     assert s.EPISODE_SEED == 42
     assert s.SIM_SECONDS_PER_TICK == 60
     assert s.DAY_NIGHT_CYCLE_TICKS == 1440
-    assert s.WORLD_SIZE == 64
+    assert s.WORLD_SIZE == 256  # whole-sphere equirect grid (2026-12-04)
     assert s.DECIDE_EVERY_TICKS == 20
     assert s.REFLECTION_EVERY_TICKS == 200
     assert s.SNAPSHOT_HZ == 2.0

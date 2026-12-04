@@ -40,7 +40,9 @@ def test_salvage_moves_wreck_mass_to_cargo() -> None:
     salvager.queue = [Salvage(x=wreck.x, y=wreck.y)]
     events = _advance(w, 30)
     assert any(e["event"] == "SALVAGE_COMPLETED" for e in events)
-    assert salvager.cargo["scrap"] > 0
+    # The salvager stands at the base here (the wreck died on the landing
+    # site), so its brain unloads the scrap to the depot right away.
+    assert salvager.cargo.get("scrap", 0.0) + w.stored_kg.get("scrap", 0.0) > 0
     assert abs(w.mass_balance_error) < 1e-6
 
     # Repeated salvage eventually clears the wreck (mass is finite).

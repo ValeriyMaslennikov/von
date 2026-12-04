@@ -48,7 +48,11 @@ def configure_logging(level: str = "INFO") -> None:
 
 def build_world(settings: Settings) -> WorldState:
     """Deterministic world from the episode seed (P1-T01/T02/T04)."""
-    return WorldState(RngRegistry(settings.EPISODE_SEED), size=settings.WORLD_SIZE)
+    return WorldState(
+        RngRegistry(settings.EPISODE_SEED),
+        width=settings.WORLD_SIZE,
+        height=max(1, settings.WORLD_SIZE // 2),
+    )
 
 
 def run_demo(

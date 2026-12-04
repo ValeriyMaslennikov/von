@@ -37,6 +37,7 @@ from vnp_sim.universe.propulsion import (
     UE_LOSS_MAX,
     burn_time_s,
     fuel_for_dv,
+    staged_fuel_for_dv,
     ue_degradation_factor,
 )
 from vnp_sim.universe.sim import (
@@ -47,7 +48,7 @@ from vnp_sim.universe.sim import (
 )
 
 
-def _seed_depot(sim: SimState, planet_id: str, kg: float = 3000.0) -> None:
+def _seed_depot(sim: SimState, planet_id: str, kg: float = 30_000.0) -> None:
     surface = sim.get_surface(planet_id)
     surface.stored_kg["ore"] = kg
     surface.stored_kg["silicates"] = kg
@@ -66,7 +67,9 @@ def _refuel_full(sim: SimState, planet_id: str, unit_id: str, ticks: int = 20000
             return fuel
         if abs(fuel - seen) < 1e-9:
             stall += 1
-            if stall > 1440:
+            # The whole-sphere map (2026-12-04) has longer haul cycles than the
+            # old 64x64 patch: allow three day-night cycles without progress.
+            if stall > 3 * 1440:
                 break
         else:
             stall = 0
@@ -105,9 +108,11 @@ def test_ship_burn_hours_accumulate_on_every_burn() -> None:
     dv_land = LOSS_LANDING * low_orbit_speed_ms(planet)
     dv_asc = LOSS_ASCENT * low_orbit_speed_ms(planet)
     # The ignition mass counts the propellant ABOUT to burn (Tsiolkovsky);
-    # fuel moves to the rover tank are a fuel line, not engine hours.
-    t_land = dv_land * (stack + fuel_for_dv(stack, dv_land, ue_nom)) / ship.thrust_n
-    t_asc = dv_asc * (stack + fuel_for_dv(stack, dv_asc, ue_nom)) / ship.thrust_n
+    # fuel moves to the rover tank are a fuel line, not engine hours. The
+    # seed design is a 2-stage stack (2026-12-04): the sim prices burns by
+    # the staged equation, so the test must too.
+    t_land = dv_land * (stack + staged_fuel_for_dv(stack, dv_land, ue_nom, ship.stages)) / ship.thrust_n
+    t_asc = dv_asc * (stack + staged_fuel_for_dv(stack, dv_asc, ue_nom, ship.stages)) / ship.thrust_n
     assert sim.deploy("probe-1") is True  # landing burn
     assert ship.engine_s == pytest.approx(t_land)
     assert sim.recall("probe-1") is True  # ascent burn on top
@@ -196,7 +201,15 @@ def test_drone_hop_banks_engine_wear_and_soaks_heat() -> None:
     # Engine wear priced by the delivered dv (+ any hot soak on the drive).
     dv_kms = plan.dv_ascent_kms + plan.dv_transfer_kms + plan.dv_landing_kms
     assert unit.parts["engine"].wear >= DRONE_ENGINE_WEAR_PER_DV_KMS * dv_kms
-    assert unit.parts["engine"].wear <= DRONE_ENGINE_WEAR_PER_DV_KMS * dv_kms + 0.01
+    # Upper bound is structural: dv share + the hot-ticks share priced from
+    # the ACTUAL departure temperature (the hotter the pad, the longer the
+    # bus rides above the clamp -> the hot-wear part of the same event).
+    hot_ticks = max(0.0, flight.temp_depart_c - DRONE_HOT_CLAMP_C) / DRONE_COOL_K_PER_TICK
+    assert unit.parts["engine"].wear <= (
+        DRONE_ENGINE_WEAR_PER_DV_KMS * dv_kms
+        + hot_ticks * DRONE_HOT_WEAR_PER_TICK
+        + 1e-9
+    )
     # The arrival is resolved exactly: cooled to the cruise floor, plus the
     # landing burn's own soak (months of coast -> decay ~ 0).
     while sim.drone_flights:
@@ -299,7 +312,14 @@ def test_surface_cools_hot_bus_and_wears_it_while_above_the_clamp() -> None:
     assert temps[-1] == pytest.approx(-20.0, abs=0.5)
     # It took hot-soak wear on the way down (started 35 K above the clamp).
     assert unit.parts["chassis"].wear > 0.0
-    # No new wear once below the clamp: the last 100 ticks are wear-free.
+    # No new THERMAL wear once below the clamp: park the rover (a Wait
+    # action) so only thermal physics acts during the measured window --
+    # driving around would add legitimate chassis movement wear.
+    from vnp_sim.units.actions import Wait
+
+    unit.queue = []
+    unit.current = Wait(ticks=150)
+    unit.action_ticks_left = 150
     chassis = unit.parts["chassis"].wear
     for _ in range(100):
         surface.advance(surface.tick + 1)
@@ -312,10 +332,11 @@ def test_thermal_constants_come_from_the_reference_assembly() -> None:
     assert DRONE_HOT_CLAMP_C == pytest.approx(hi)
     rad_area = sum(c.area_m2 for c in ref.components if c.kind == "radiator")
     assert DRONE_COOL_POWER_W == pytest.approx(radiator_capacity_w(rad_area), rel=1e-3)
-    assert DRONE_BUS_CP_J_K == pytest.approx(300.0 * 700.0)
-    # Sanity: the dearest hop must actually overheat the bus in warm weather.
-    soak = 650.0 * DRONE_BURN_SOAK_J_PER_KG / DRONE_BUS_CP_J_K
-    assert soak > 60.0  # ~65 K over ambient: past the 45 C clamp on warm ground
+    assert DRONE_BUS_CP_J_K == pytest.approx(6_000.0 * 700.0)
+    # Sanity: the dearest hop must actually overheat the bus in warm weather
+    # (the 6 t reference craft burns ~9 t of propellant departing p1->p2).
+    soak = 9_000.0 * DRONE_BURN_SOAK_J_PER_KG / DRONE_BUS_CP_J_K
+    assert soak > 60.0  # ~69 K over ambient: past the 45 C clamp on warm ground
 
 
 # ---------------- mission compatibility (§5, stage 2 cont.) ----------------
@@ -356,8 +377,8 @@ def test_reference_drone_carries_antenna_and_heat_shield() -> None:
     assert "antenna" in kinds and "heatshield" in kinds
     assert ref.validate() == []
     # The pinned craft numbers survive the new components (hull closes budget).
-    assert ref.dry_mass_kg == pytest.approx(300.0)
-    assert ref.propellant_capacity_kg == pytest.approx(800.0)
+    assert ref.dry_mass_kg == pytest.approx(6_000.0)
+    assert ref.propellant_capacity_kg == pytest.approx(24_000.0)
 
 
 def test_validator_demands_heat_shield_for_landing_missions() -> None:

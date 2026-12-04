@@ -32,6 +32,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from vnp_sim.universe.propulsion import (
+    BUILD_LOSS_FACTOR,
     DEFAULT_ENGINE,
     ENGINES,
     FUEL_CAP_KG,
@@ -41,11 +42,16 @@ from vnp_sim.universe.propulsion import (
 )
 
 # --- Bounds of the design space (class-B: plausible, not optimized) ---
+# Owner directive 2026-12-04: a von Neumann probe is a >=100 t DRY machine
+# (replicator bay + rover complement + power plant; engineering/probe.py).
 STAGES_MIN, STAGES_MAX = 1, 5
-DRY_MIN, DRY_MAX = 380.0, 1_400.0  # kg: a lean scout vs a heavy hauler
+# Dry range coherence: the max-hold parent (200 t x hold_frac 2.0 = 400 t of
+# stock) must be able to PAY for a max-dry child (dry x 1.25), so the ceiling
+# is 400/1.25 = 320 t -- a design no parent could ever feed is not a design.
+DRY_MIN, DRY_MAX = 100_000.0, 320_000.0  # kg: >=100 t per directive; buildable
+ROVER_MIN, ROVER_MAX = 1, 4  # working rovers aboard (part of the dry mass)
 FUEL_FRAC_MIN, FUEL_FRAC_MAX = 0.35, 1.6  # x FUEL_CAP_KG
 HOLD_FRAC_MIN, HOLD_FRAC_MAX = 0.35, 2.0  # x HOLD_CAP_KG
-BUILD_COST_BASE_KG = 240.0  # ore needed to print the seed bus
 
 TRAIT_KEYS = ("boldness", "drive", "patience", "curiosity")
 TRAIT_MUTATION_SIGMA = 0.12
@@ -59,6 +65,7 @@ class Genome:
     engine_name: str = DEFAULT_ENGINE
     stages: int = 1
     dry_kg: float = SHIP_DRY_KG
+    rover_count: int = 2
     fuel_frac: float = 1.0
     hold_frac: float = 1.0
     traits: dict[str, float] = field(default_factory=dict)
@@ -82,8 +89,15 @@ class Genome:
 
     @property
     def build_cost_kg(self) -> float:
-        """Printing a child costs mass proportional to its dry bus."""
-        return BUILD_COST_BASE_KG * (self.dry_kg / SHIP_DRY_KG)
+        """Ore price of printing this design: component sum x production loss.
+
+        The Assembly in engineering/probe.py guarantees dry == component sum
+        (the hull closes the budget), so dry_kg x BUILD_LOSS_FACTOR IS the
+        sum-of-components x loss price; a test pins the two together. It
+        replaces the old flat 240 kg that conjured a 500 kg bus + a free
+        rover out of nowhere (owner directive 2026-12-04).
+        """
+        return self.dry_kg * BUILD_LOSS_FACTOR
 
     @property
     def tier(self) -> int:
@@ -97,8 +111,10 @@ class Genome:
             "engine": self.engine_name,
             "stages": self.stages,
             "dry_kg": round(self.dry_kg, 1),
+            "rover_count": self.rover_count,
             "fuel_cap_kg": round(self.fuel_cap_kg, 1),
             "hold_cap_kg": round(self.hold_cap_kg, 1),
+            "build_cost_kg": round(self.build_cost_kg, 1),
             "exhaust_velocity_kms": round(self.ue_kms, 1),
             "thrust_kn": round(self.thrust_kn, 1),
             "tier": self.tier,
@@ -108,11 +124,20 @@ class Genome:
     # ---------------- evolution ----------------
     @staticmethod
     def seed_genome() -> Genome:
-        """Generation 1: exactly the v3 probe (keeps the physics tests true)."""
+        """Generation 1: the reference probe build (engineering/probe.py).
+
+        A DESIGNED two-stage stack (ТЗ §7: the controller chooses the stage
+        count): a single-stage 120 t probe cannot buy ascent + an
+        interstellar ticket + landing on one 450 t tank (27 + 418 + ~20 t =
+        465 t > 450 t, Tsiolkovsky with the nuclear-pulse drive), so the seed
+        design sheds a spent stage on the way -- the same blueprint rule the
+        sim prices for every child.
+        """
         return Genome(
             engine_name=DEFAULT_ENGINE,
-            stages=1,
+            stages=2,
             dry_kg=SHIP_DRY_KG,
+            rover_count=2,
             fuel_frac=1.0,
             hold_frac=1.0,
             traits={
@@ -145,6 +170,11 @@ class Genome:
             max(STAGES_MIN, min(STAGES_MAX, self.stages + (1 if rng.random() < 0.28 else 0)))
         )
         dry = self._jitter(rng, self.dry_kg, HARDWARE_MUTATION_SIGMA, DRY_MIN, DRY_MAX)
+        # Rover complement mutates in whole units: a heavier complement is a
+        # bigger part of the dry mass (the hull budget closes around it).
+        rover_count = int(
+            max(ROVER_MIN, min(ROVER_MAX, self.rover_count + (-1 if rng.random() < 0.18 else (1 if rng.random() < 0.18 else 0))))
+        )
         fuel = self._jitter(
             rng, self.fuel_frac, HARDWARE_MUTATION_SIGMA, FUEL_FRAC_MIN, FUEL_FRAC_MAX
         )
@@ -159,7 +189,7 @@ class Genome:
                 4,
             )
         return replace(self, engine_name=name, stages=stages, dry_kg=dry,
-                       fuel_frac=fuel, hold_frac=hold, traits=traits)
+                       rover_count=rover_count, fuel_frac=fuel, hold_frac=hold, traits=traits)
 
     def clamp_to_tech(self, tech: int) -> Genome:
         """Never let a genome claim a drive the fleet cannot build yet."""
@@ -215,11 +245,13 @@ def fitness(ship: Any) -> float:
     hops = int(getattr(ship, "hops", 0))
     fuel_left = float(getattr(ship, "fuel_kg", 0.0))
     gen = int(getattr(ship, "gen", 1))
+    # Fuel term scaled to the tonnage tank (2026-12-04): ~9 points at a full
+    # 450 t tank, the same weight the old 2 t tank carried at 0.004/kg.
     return (
         10.0 * stars
         + 6.0 * children
         + 1.5 * hops
-        + 0.004 * fuel_left
+        + 2.0e-5 * fuel_left
         + 2.0 * gen
     )
 

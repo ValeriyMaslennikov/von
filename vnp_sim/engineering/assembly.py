@@ -19,7 +19,7 @@ from vnp_sim.engineering.components import (
     radiator_capacity_w,
     solar_power_w,
 )
-from vnp_sim.universe.propulsion import fuel_for_dv
+from vnp_sim.universe.propulsion import fuel_for_dv, staged_delta_v_kms
 
 # Required subsystems (owner instruction §5: "наличие всех обязательных
 # подсистем"; the minimal set a working craft cannot go without).
@@ -60,6 +60,7 @@ class Assembly:
     mission_dv_kms: float = 40.0  # the Δv the design must be able to deliver
     propellant_kg: float = 0.0  # loaded on top of the dry mass
     payload_kg: float = 0.0  # carried cargo (part of the final mass)
+    stages: int = 1  # 2026-12-04: staged designs are evaluated AS DESIGNED
     extra_checks: dict = field(default_factory=dict)
 
     # ---------------- derived characteristics ----------------
@@ -91,13 +92,20 @@ class Assembly:
         return self.dry_mass_kg + self.payload_kg
 
     def delta_v_kms(self) -> float:
-        """Tsiolkovsky with the LOADED propellant (single stage, class-C)."""
+        """Tsiolkovsky with the LOADED propellant, staged AS DESIGNED.
+
+        stages == 1 is the textbook equation; stages > 1 sheds spent modules
+        (the same staged_delta_v_kms the fleet flies), so a staged blueprint is
+        validated at the Δv it will actually deliver — never less.
+        """
         if self.ue_ms <= 0.0:
             return 0.0
         m0 = self.final_mass_kg() + self.propellant_kg
         m1 = self.final_mass_kg()
         if m1 <= 0.0:
             return 0.0
+        if self.stages > 1:
+            return staged_delta_v_kms(m1, self.propellant_kg, self.stages, self.ue_ms / 1000.0)
         return self.ue_ms * math.log(m0 / m1) / 1000.0
 
     def fuel_for_dv_kg(self, dv_ms: float) -> float:
@@ -156,7 +164,11 @@ class Assembly:
         for c in self.components:
             if c.kind == "solar" or c.kind == "radiator":
                 continue
-            duty = DUTY_PAYLOAD if c.kind in ("drill", "manipulator") else DUTY_AVIONICS
+            duty = (
+                DUTY_PAYLOAD
+                if c.kind in ("drill", "manipulator", "furnace", "machine", "printer")
+                else DUTY_AVIONICS
+            )
             draw += c.power_draw_w * duty
         if gen + 1e-9 < draw:
             return [
@@ -198,7 +210,7 @@ class Assembly:
                 continue
             sigma_mpa = c.rated_pressure_mpa * r / (2.0 * t)
             allow = c.material.yield_mpa / 2.0
-            if sigma_mpa > allow:
+            if sigma_mpa > allow + 1e-6:  # float identity, not a real overpressure
                 out.append(
                     Violation(
                         "tank_overpressure",

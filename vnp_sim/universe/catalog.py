@@ -17,7 +17,9 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from vnp_sim.core.rng import RngRegistry, stream_seed
+from vnp_sim.core.rng import RngRegistry
+from vnp_sim.world import terrain
+from vnp_sim.core.rng import stream_seed
 
 # One sim tick = 1 minute (PLAN.md 4.2) -> minutes per Earth year.
 TICKS_PER_YEAR = 525_600
@@ -79,7 +81,11 @@ class Planet:
     phase0_rad: float  # seeded orbital phase at tick 0 (ephemeris epoch)
     radius_km: float
     temp_c: float  # equilibrium temperature (real formula, class-C)
-    resource_rich: float  # seeded richness multiplier (future surface params)
+    resource_rich: float  # seeded richness multiplier (deposit field density)
+    density_kg_m3: float  # seeded rocky density (Moon 3344 .. Earth 5514)
+    age_gyr: float  # seeded geological age (crater population)
+    gravity_ms2: float  # g = (4/3) pi G rho R (uniform-density sphere)
+    landscape: str  # "hot" | "rocky" | "icy" from the equilibrium temperature
 
 
 # Real nearby stars (masses/luminosities/distances rounded; RA/Dec approximate).
@@ -127,6 +133,10 @@ def generate_planets(rngs: RngRegistry) -> dict[str, tuple[Planet, ...]]:
         )
         planets = []
         for i, a_au in enumerate(a_values):
+            radius_km = round(float(rng.uniform(1800.0, 7500.0)), 0)
+            temp_c = round(equilibrium_temp_c(a_au, star.luminosity_solar), 1)
+            density = round(float(rng.uniform(3300.0, 5500.0)), 0)
+            gravity = round(terrain.gravity_ms2(radius_km, density), 3)
             planets.append(
                 Planet(
                     id=f"{star.id}-p{i + 1}",
@@ -135,11 +145,13 @@ def generate_planets(rngs: RngRegistry) -> dict[str, tuple[Planet, ...]]:
                     a_au=a_au,
                     period_years=round(kepler_period_years(a_au, star.mass_solar), 4),
                     phase0_rad=round(float(rng.random() * 2.0 * math.pi), 4),
-                    radius_km=round(float(rng.uniform(1800.0, 7500.0)), 0),
-                    temp_c=round(
-                        equilibrium_temp_c(a_au, star.luminosity_solar), 1
-                    ),
+                    radius_km=radius_km,
+                    temp_c=temp_c,
                     resource_rich=round(float(rng.uniform(0.5, 1.5)), 3),
+                    density_kg_m3=density,
+                    age_gyr=round(float(rng.uniform(1.5, 4.5)), 2),
+                    gravity_ms2=gravity,
+                    landscape=terrain.landscape_for_temp(temp_c),
                 )
             )
         by_star[star.id] = tuple(planets)

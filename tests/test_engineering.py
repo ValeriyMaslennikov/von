@@ -65,7 +65,7 @@ def test_reference_drone_delta_v_covers_the_mission() -> None:
     heavy = Assembly(
         name="loaded", components=list(a.components),
         mission_dv_kms=DRONE_MISSION_DV_KMS,
-        propellant_kg=DRONE_PROPPELLANT_KG, payload_kg=120.0,
+        propellant_kg=DRONE_PROPPELLANT_KG, payload_kg=12_000.0,
     )
     assert heavy.delta_v_kms() < DRONE_MISSION_DV_KMS
     assert any(v.code == "delta_v_short" for v in heavy.validate())
@@ -133,7 +133,7 @@ def test_thin_tank_wall_is_caught_by_hoop_stress() -> None:
     r = float(tank.extra["radius_m"])
     t = float(tank.extra["wall_mm"]) / 1000.0
     sigma = tank.rated_pressure_mpa * r / (2.0 * t)
-    assert sigma <= tank.material.yield_mpa / 2.0
+    assert sigma <= tank.material.yield_mpa / 2.0 + 1e-6  # float identity
     # And the wall really is thin-wall (the applicability of the formula).
     assert t < 0.05 * r
     # A physically impossible design: same volume, ten times thinner wall,

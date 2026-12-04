@@ -28,18 +28,25 @@ from vnp_sim.units.unit import MIN_USABLE_ABUNDANCE
 if TYPE_CHECKING:
     from vnp_sim.world.state import ObservationSnapshot
 
-# Deterministic exploration: expanding rings of waypoints around the map center,
-# visited in order. Clamped to the MVP-frozen 64x64 grid (invariant I-7); out-of-
-# range proposals are harmlessly rejected by the world if size ever changes.
-_EXPLORE_POINTS: list[tuple[int, int]] = list(
-    dict.fromkeys(
-        (
-            (min(max(int(32 + r * dx), 0), 63), min(max(int(32 + r * dy), 0), 63))
-            for r in (8, 16, 24, 32, 40, 48, 56)
-            for dx, dy in ((0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1))
-        )
-    )
-)
+# Deterministic exploration: expanding rings of waypoints around the landing
+# site, visited in order. Ring radii are FRACTIONS of the planet grid (the
+# sphere is 256x128; a rover explores its own region first). Out-of-range
+# proposals are harmlessly rejected by the world if the grid ever changes.
+_EXPLORE_RING_FRACTIONS = (0.06, 0.12, 0.18, 0.24, 0.32, 0.40, 0.48)
+_EXPLORE_DIRECTIONS = ((0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1))
+
+
+def _explore_points(width: int, height: int, home: tuple[int, int]) -> list[tuple[int, int]]:
+    """Ring waypoints around `home`, wrapped/clamped to the planet grid."""
+    points: list[tuple[int, int]] = []
+    for frac in _EXPLORE_RING_FRACTIONS:
+        rx = max(1, int(round(width * frac)))
+        ry = max(1, int(round(height * frac)))
+        for dx, dy in _EXPLORE_DIRECTIONS:
+            x = (home[0] + dx * rx) % width
+            y = min(max(home[1] + dy * ry, 0), height - 1)
+            points.append((x, y))
+    return list(dict.fromkeys(points))
 # Action-result failures after which the current target is abandoned (spec 9.2).
 _ABANDON_ON = {"unreachable", "target_out_of_bounds"}
 # Repair policy (PHYS stage 6): a part is sent to the workshop once its wear
@@ -107,6 +114,17 @@ class ScriptedBrain:
             self.target = None
             self.proposal = None
             self.cool_polls = 3
+        elif obs.last_result in ("cell_depleted", "no_yield") and self.target is not None:
+            # 2026-12-04: the world PROVED the mined-out cell dead (ground
+            # truth; the sensor's 256-cell cut can hide it from re-observation
+            # at industrial deposit density). Trust the verdict, blacklist the
+            # target and prune the belief -- otherwise the rover spins on the
+            # same dead cell forever (39k refusals in a 60k-tick window).
+            self.failed_targets.add(self.target)
+            self.known_deposits.discard(self.target)
+            self.target = None
+            self.proposal = None
+            self.cool_polls = 1
         else:
             self.proposal = None
         # The depot was empty last time we tried: stop re-proposing refuel
@@ -162,6 +180,11 @@ class ScriptedBrain:
             self.proposal = "home"
             return (ReturnHome(),)
 
+        # 2.1 Standing at the base with ANY cargo and nothing better to do:
+        #     unload it (the depot grows with every haul, not only full ones).
+        if at_home and obs.unit.cargo_kg > 1e-6:
+            return (Unload(),)
+
         # 2.5 DRONE-F: standing idle at the base with tank room -> run the ISRU
         #     plant. The world decides how much ore actually converts (it may
         #     answer no_ore — then we go mining instead of spinning wheels).
@@ -216,6 +239,16 @@ class ScriptedBrain:
             self.proposal = "move"
             return (MoveTo(x=tx, y=ty),)
 
+        # 4.4. No usable deposit in memory: haul a meaningful load home first
+        #      (a bay 15% full is worth delivering; wandering the whole planet
+        #      with cargo aboard while exploring is wasted energy).
+        if obs.unit.cargo_kg >= 0.15 * obs.unit.cargo_cap_kg:
+            if at_home:
+                return (Unload(),)
+            if not self.home_blocked:
+                self.proposal = "home"
+                return (ReturnHome(),)
+
         # 4.5. No usable deposits in memory -> nearest visible wreck is free mass.
         if wrecks:
             wreck_list = sorted(
@@ -229,14 +262,19 @@ class ScriptedBrain:
             return (MoveTo(x=tx, y=ty),)
 
         # 5. Nothing known in range -> explore the next ring waypoint.
-        while self.explore_index < len(_EXPLORE_POINTS):
-            wx, wy = _EXPLORE_POINTS[self.explore_index]
+        points = _explore_points(obs.grid_width, obs.grid_height, home)
+        while self.explore_index < len(points):
+            wx, wy = points[self.explore_index]
             self.explore_index += 1
             if (wx, wy) != (ux, uy):
                 self.target = (wx, wy)
                 self.proposal = "move"
                 return (MoveTo(x=wx, y=wy),)
-        # Rings exhausted: hold position, wait for daylight.
+        # Rings exhausted: haul whatever we hold to the base (a stranded load
+        # is worthless), then hold position and wait for daylight.
+        if obs.unit.cargo_kg > 1e-6 and not self.home_blocked:
+            self.proposal = "home"
+            return (ReturnHome(),)
         return (Wait(ticks=30),)
 
     @staticmethod

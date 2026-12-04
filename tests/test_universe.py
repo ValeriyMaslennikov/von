@@ -15,13 +15,14 @@ from vnp_sim.universe.catalog import (
     equilibrium_temp_c,
     kepler_period_years,
 )
+from vnp_sim.universe.propulsion import BUILD_LOSS_FACTOR, staged_fuel_for_dv
 from vnp_sim.universe.sim import (
     ENGINES,
     FUEL_CAP_KG,
+    HOLD_CAP_KG,
     LOSS_ASCENT,
     LOSS_LANDING,
     MAX_SHIPS,
-    SHIP_BUILD_COST_KG,
     SHIP_DRY_KG,
     START_FUEL_KG,
     SimState,
@@ -72,16 +73,16 @@ def test_tsiolkovsky_numbers() -> None:
     assert abs(fuel_for_dv(500.0, ue, ue) - 500.0 * (math.e - 1)) < 1e-6
     # Interstellar hop budget: dv = 2*30 km/s, ue = 40 km/s.
     fuel = fuel_for_dv(SHIP_DRY_KG, 2.0 * 30_000.0, ue)
-    assert 1700.0 < fuel < 1800.0  # ~1741 kg: within the 2000 kg tank
+    assert 410_000.0 < fuel < 425_000.0  # ~418 t: within the 450 t tank
     # Intra-system hop: dv = 2*8 km/s.
     fuel_intra = fuel_for_dv(SHIP_DRY_KG, 2.0 * 8_000.0, ue)
-    assert 230.0 < fuel_intra < 260.0  # ~246 kg
+    assert 55_000.0 < fuel_intra < 62_000.0  # ~59.6 t
 
 
 def test_mass_flow_meschersky() -> None:
-    # mdot = F/ue (Мещерский): 15 kN / 40 km/s = 0.375 kg/s.
+    # mdot = F/ue (Мещерский): 3 MN / 40 km/s = 75 kg/s.
     engine = ENGINES["nuclear-pulse"]
-    assert abs(engine.thrust_n / engine.exhaust_velocity_ms - 0.375) < 1e-9
+    assert abs(engine.thrust_n / engine.exhaust_velocity_ms - 75.0) < 1e-9
 
 
 def test_travel_physics_alpha_cen_realistic() -> None:
@@ -92,7 +93,7 @@ def test_travel_physics_alpha_cen_realistic() -> None:
     assert abs(plan.dist_ly - 4.37) < 0.05
     assert 40_000.0 < plan.duration_years < 48_000.0
     assert abs(plan.v_max_kms - 30.0) < 0.1
-    assert 1700.0 < plan.fuel_kg < 1800.0
+    assert 410_000.0 < plan.fuel_kg < 425_000.0
 
 
 def test_hop_speed_by_scope() -> None:
@@ -107,6 +108,11 @@ def test_speed_profile_phases() -> None:
     assert speed_at(v / a / 2.0, total, v, a) == v / 2.0  # boost: v = a*t
     assert speed_at(v / a * 10.0, total, v, a) == v  # cruise
     assert speed_at(total, total, v, a) == 0.0  # arrived: braking ended at rest
+
+
+# A parent stock that covers ANY single-generation child mutation of
+# the 120 t seed genome (dry in [108, 132] t -> cost <= 165 t).
+CHILD_STOCK_KG = 1.7 * SHIP_DRY_KG * BUILD_LOSS_FACTOR
 
 
 def _sim(seed: int = 42, bots: int = 0) -> SimState:
@@ -131,13 +137,15 @@ def test_landing_and_ascent_burn_fuel() -> None:
     ship = next(iter(sim.ships.values()))
     planet = sim.planet(ship.planet_id)
     ue = ENGINES["nuclear-pulse"].exhaust_velocity_ms
-    land_fuel = fuel_for_dv(
-        SHIP_DRY_KG, LOSS_LANDING * low_orbit_speed_ms(planet), ue,
+    land_fuel = staged_fuel_for_dv(
+        SHIP_DRY_KG, LOSS_LANDING * low_orbit_speed_ms(planet), ue, ship.stages
     )
     # DRONE-F: deploy also tops the rover's tank up from the bus (one fuel
     # line); the ship keeps its own ascent reserve. The bus pays real
     # propellant for the rover's range — nothing appears from nothing.
-    reserve = fuel_for_dv(SHIP_DRY_KG, LOSS_ASCENT * low_orbit_speed_ms(planet), ue)
+    reserve = staged_fuel_for_dv(
+        SHIP_DRY_KG, LOSS_ASCENT * low_orbit_speed_ms(planet), ue, ship.stages
+    )
     grant = max(0.0, min(DRONE_FUEL_CAP_KG, START_FUEL_KG - land_fuel - reserve))
     assert sim.deploy(ship.id)
     assert ship.fuel_kg == pytest.approx(START_FUEL_KG - land_fuel - grant, rel=1e-6)
@@ -152,15 +160,17 @@ def test_landing_and_ascent_burn_fuel() -> None:
     # rover's tank is dry (its deploy grant was spent) so the fuel line
     # pumps nothing back and the ISRU bookkeeping below stays exact.
     surface = sim.get_surface(ship.planet_id)
-    surface.stored_kg["metal_ore"] = 1200.0
+    surface.stored_kg["metal_ore"] = HOLD_CAP_KG + 120_000.0
     sim.get_surface(ship.planet_id).units[rover_unit_id(ship.id)].fuel_kg = 0.0
     ship.fuel_kg = 10.0
     ue = ENGINES["nuclear-pulse"].exhaust_velocity_ms
-    # Recall loads the HOLD first (cap 300), then the tanks; the ascent burn
-    # is computed on dry+cargo (you launch with the cargo aboard).
-    hold_load = 300.0
-    fuel_pumped = 1200.0 - hold_load
-    ascend_fuel = fuel_for_dv(SHIP_DRY_KG + hold_load, LOSS_ASCENT * low_orbit_speed_ms(planet), ue)
+    # Recall loads the HOLD first (cap 200 t), then the tanks; the ascent
+    # burn is computed on dry+cargo (you launch with the cargo aboard).
+    hold_load = HOLD_CAP_KG
+    fuel_pumped = 120_000.0
+    ascend_fuel = staged_fuel_for_dv(
+        SHIP_DRY_KG + hold_load, LOSS_ASCENT * low_orbit_speed_ms(planet), ue, ship.stages
+    )
     assert sim.recall(ship.id)
     assert ship.hold_kg == pytest.approx(hold_load, rel=1e-6)
     assert ship.fuel_kg == pytest.approx(10.0 + fuel_pumped - ascend_fuel, rel=1e-6)
@@ -174,7 +184,7 @@ def test_recall_without_ascent_fuel_stays_landed() -> None:
     sim.deploy(ship.id)
     surface = sim.get_surface(ship.planet_id)
     # Fill the hold to its cap first, so the remainder goes to the tanks.
-    surface.stored_kg["metal_ore"] = 300.0 + 30.0
+    surface.stored_kg["metal_ore"] = HOLD_CAP_KG + 30_000.0
     ship.fuel_kg = 0.0
     ship.hold_kg = 0.0
     # The scenario is "no propellant anywhere": the rover's own tank (filled
@@ -184,10 +194,10 @@ def test_recall_without_ascent_fuel_stays_landed() -> None:
     assert not sim.recall(ship.id)
     assert ship.state == "LANDED"  # still on the surface: no teleport to orbit
     assert ship.last_result == "not_enough_fuel"
-    # Pump-before-ignition: hold full (300) and the 30 kg remainder IS in
+    # Pump-before-ignition: hold full (200 t) and the 30 t remainder IS in
     # the tanks — but the ascent needs more, so the ship stays planetside.
-    assert ship.hold_kg == pytest.approx(300.0, rel=1e-6)
-    assert ship.fuel_kg == pytest.approx(30.0, rel=1e-6)
+    assert ship.hold_kg == pytest.approx(HOLD_CAP_KG, rel=1e-6)
+    assert ship.fuel_kg == pytest.approx(30_000.0, rel=1e-6)
 
 
 def test_probe_can_strand_in_orbit_without_landing_fuel() -> None:
@@ -216,7 +226,10 @@ def test_intra_hop_is_hohmann_with_window() -> None:
     dep = sim.planet(ship.depart_planet_id)
     tgt = sim.planet(others[0].id)
     dv_ms, t_h_s = hohmann(dep.a_au, tgt.a_au, star_mu(sim.stars["sol"]))
-    expected_fuel = fuel_for_dv(SHIP_DRY_KG, dv_ms, ENGINES["nuclear-pulse"].exhaust_velocity_ms)
+    # The seed design sheds a spent stage (2-stage stack, 2026-12-04).
+    expected_fuel = staged_fuel_for_dv(
+        SHIP_DRY_KG, dv_ms, ENGINES["nuclear-pulse"].exhaust_velocity_ms, ship.stages
+    )
     assert ship.fuel_kg == pytest.approx(START_FUEL_KG - expected_fuel, rel=1e-6)
     # Duration = window wait + transfer time (exact closed form).
     assert ship.wait_ticks >= 0
@@ -231,14 +244,17 @@ def test_intra_hop_is_hohmann_with_window() -> None:
 def test_interstellar_hop_takes_tens_of_thousands_of_years() -> None:
     sim = _sim(bots=1)
     ship = next(iter(sim.ships.values()))
-    # Start fuel (1500) cannot cover the 1741 kg interstellar burn: the sim
-    # must REFUSE (no propellant from nothing) until the probe mines more.
+    # The viable 2-stage seed (2026-12-04) CAN buy the ~239 t ticket from its
+    # 340 t start fuel -- the physics no longer refuses. Pin the refusal arm
+    # on a 1-stage stack: its ~418 t ticket exceeds the start fuel (no
+    # propellant from nothing).
+    ship.stages = 1
     assert not sim.travel_to(ship.id, "alpha-cen")
-    ship.fuel_kg = 2000.0  # white-box: a fully tanked probe
+    ship.fuel_kg = FUEL_CAP_KG  # white-box: a fully tanked probe
     assert sim.travel_to(ship.id, "alpha-cen")
     span_years = (ship.arrival_tick - ship.depart_tick) / TICKS_PER_YEAR
     assert 40_000.0 < span_years < 48_000.0
-    assert ship.fuel_kg < 2000.0 - 1700.0  # the big burn happened
+    assert ship.fuel_kg < FUEL_CAP_KG - 410_000.0  # the big burn happened
 
 
 def test_travel_rejected_without_fuel() -> None:
@@ -259,21 +275,23 @@ def test_recall_loads_ore_and_refuels_isru() -> None:
     sim.deploy(ship.id)
     surface = sim.get_surface(ship.planet_id)
     # White-box: the rover hauled this to the depot.
-    surface.stored_kg["metal_ore"] = 800.0
+    surface.stored_kg["metal_ore"] = HOLD_CAP_KG + 50_000.0
     err_before = surface.mass_balance_error  # baseline after the injection
-    ship.fuel_kg = 100.0
+    ship.fuel_kg = 100_000.0
     # The scenario is "the rover spent its deploy grant": its tank is dry, so
     # the fuel line pumps nothing back and the ISRU bookkeeping below holds.
     sim.get_surface(ship.planet_id).units[rover_unit_id(ship.id)].fuel_kg = 0.0
     ue = ENGINES["nuclear-pulse"].exhaust_velocity_ms
     planet = sim.planet(ship.planet_id)
-    ascend_fuel = fuel_for_dv(SHIP_DRY_KG + 300.0, LOSS_ASCENT * low_orbit_speed_ms(planet), ue)
+    ascend_fuel = staged_fuel_for_dv(
+        SHIP_DRY_KG + HOLD_CAP_KG, LOSS_ASCENT * low_orbit_speed_ms(planet), ue, ship.stages
+    )
     assert sim.recall(ship.id)
     assert ship.state == "ORBITING"
-    assert ship.hold_kg == pytest.approx(300.0)  # hold loads first, to cap
-    # ISRU: the other 500 ore -> propellant, then the ascent burn is paid
+    assert ship.hold_kg == pytest.approx(HOLD_CAP_KG)  # hold loads first, to cap
+    # ISRU: the other 50 t ore -> propellant, then the ascent burn is paid
     # on dry+cargo mass (you launch with the cargo aboard).
-    assert ship.fuel_kg == pytest.approx(100.0 + 500.0 - ascend_fuel)
+    assert ship.fuel_kg == pytest.approx(100_000.0 + 50_000.0 - ascend_fuel)
     # Exports are booked exactly: the depot drained and the balance is
     # unchanged relative to the pre-recall baseline (spec 17.1).
     assert surface.mass_balance_error == pytest.approx(err_before)
@@ -283,24 +301,31 @@ def test_recall_loads_ore_and_refuels_isru() -> None:
 def test_build_child_transfers_fuel_and_generation() -> None:
     sim = _sim(bots=1)
     parent = next(iter(sim.ships.values()))
-    parent.hold_kg = SHIP_BUILD_COST_KG + 10.0
-    parent.fuel_kg = 1000.0
+    parent.hold_kg = CHILD_STOCK_KG
+    parent.fuel_kg = 500_000.0
     fuel_total_before = parent.fuel_kg
     assert sim.build_child(parent.id)
     child = sim.ships[f"{parent.id}-c1"]
     assert child.gen == parent.gen + 1
-    assert child.fuel_kg == pytest.approx(400.0)  # 40% endowment
-    assert parent.fuel_kg == pytest.approx(600.0)  # conservation: transferred
+    assert child.fuel_kg == pytest.approx(200_000.0)  # 40% endowment
+    assert parent.fuel_kg == pytest.approx(300_000.0)  # conservation: transferred
     assert abs(parent.fuel_kg + child.fuel_kg - fuel_total_before) < 1e-6
 
 
 def test_fleet_limit_enforced() -> None:
     sim = _sim(bots=1)
     ship = next(iter(sim.ships.values()))
+    # An unbuildable mutation (e.g. a chemical-drive child that cannot fly
+    # the class mission) is honestly refused -- the parent redraws next
+    # attempt (build_attempts), so the wave still fills the fleet.
+    attempts = 0
     while len(sim.ships) < MAX_SHIPS:
-        ship.hold_kg = SHIP_BUILD_COST_KG
-        assert sim.build_child(ship.id)
-    ship.hold_kg = SHIP_BUILD_COST_KG
+        assert attempts < 500  # every draw is fresh: this must terminate
+        ship.hold_kg = CHILD_STOCK_KG
+        sim.build_child(ship.id)
+        attempts += 1
+    assert len(sim.ships) == MAX_SHIPS
+    ship.hold_kg = CHILD_STOCK_KG
     assert not sim.build_child(ship.id)
     assert ship.last_result == "fleet_limit"
 
@@ -342,20 +367,37 @@ def test_rover_death_is_permanent() -> None:
 def test_demo_bot_full_cycle_lands_mines_flies() -> None:
     sim = _sim(seed=42, bots=1)
     bot_ship = next(iter(sim.ships.values()))
+    # Tonnage-scale Sol: the ONLY intra-system hop (p2 1.26 AU <-> p1 0.2 AU)
+    # is a 33.6 km/s monster, and a single-stage probe with a full 200 t hold
+    # cannot buy it after paying the ascent (Tsiolkovsky says so). The pilot
+    # therefore flies a DESIGNED 3-stage stack (ТЗ §7: the controller chooses
+    # the stage count) -- the same blueprint rule the sim prices.
+    from dataclasses import replace as _dc_replace
+
+    bot_ship.genome = _dc_replace(bot_ship.genome, stages=3)
+    bot_ship.stages = 3
     for _ in range(240):  # first decision at tick 60
         sim.step()
         if bot_ship.state == "LANDED":
             break
     assert bot_ship.state == "LANDED"
 
-    for _ in range(6000):
+    # Tonnage economy: the rover hauls ~12 t/trip on the whole-sphere map and
+    # the depot must cover hold + full tank + landing (~375 t) -- the cycle
+    # needs a six-figure tick budget (the sphere upgrade 2026-12-04 made the
+    # hauls longer but the map honest).
+    for _ in range(350_000):
         sim.step()
         if bot_ship.state == "ORBITING":
             break
     assert bot_ship.state == "ORBITING"
-    assert bot_ship.hold_kg > 0 or bot_ship.fuel_kg > START_FUEL_KG - 300.0
+    assert bot_ship.hold_kg > 0 or bot_ship.fuel_kg > START_FUEL_KG - 300_000.0
 
-    for _ in range(3000):
+    # After cycle 1 the probe BUILT a child (40% fuel endowment) and still
+    # cannot afford the 0.2 <-> 1.26 AU Hohmann + landing (~250 t): the honest
+    # move is to land and mine ANOTHER full cycle (the tonnage economy runs
+    # ~260 rover trips per refuel), then fly. Budget it.
+    for _ in range(400_000):
         sim.step()
         if bot_ship.state == "TRANSIT":
             break
@@ -365,8 +407,8 @@ def test_demo_bot_full_cycle_lands_mines_flies() -> None:
 def test_bot_gets_last_result_feedback() -> None:
     sim = _sim(bots=1)
     ship = next(iter(sim.ships.values()))
-    # Enough to land (~116 kg), far from enough for an interstellar hop.
-    ship.fuel_kg = 200.0
+    # Enough to land (~42 t on this Earth-class body), far from enough for a hop.
+    ship.fuel_kg = 60_000.0
     assert not sim.travel_to_planet(ship.id, "alpha-cen-p1")
     obs = sim._bot_observation(ship)
     assert obs["last_result"] == "not_enough_fuel"  # one-shot feedback delivered
@@ -459,6 +501,7 @@ def test_staged_ship_pays_less_for_the_same_interstellar_hop() -> None:
     sim = _sim(bots=0)
     planet = str(sim._intel["planets"][0]["id"])
     single = sim.spawn_ship("s1", "sol", planet, is_bot=False)
+    single.stages = 1  # the textbook arm (the seed design is 2-stage now)
     staged = sim.spawn_ship("s5", "sol", planet, is_bot=False)
     staged.stages = 5
     menu1 = {t["planet_id"]: t for t in sim.reachable_targets(single)

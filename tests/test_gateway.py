@@ -90,7 +90,7 @@ async def _test_autonomous_fleet_and_views(app) -> None:
     assert probe["engine"] == "nuclear-pulse"
     assert probe["exhaust_velocity_kms"] == 40.0
     assert probe["gen"] == 1
-    assert probe["fuel_cap_kg"] == 2000.0
+    assert probe["fuel_cap_kg"] == 450_000.0
     probe_id = str(probe["id"])
 
     # 2) bots act on their own: one lands within a couple of decisions.
@@ -117,7 +117,7 @@ async def _test_autonomous_fleet_and_views(app) -> None:
     some_planet = str(info["planets"][0]["id"])
     sock.send_frame({"type": "view_planet", "planet_id": some_planet})
     world = await sock.wait_for(lambda m: m["type"] == "world_info")
-    assert world["size"] == 64
+    assert world["width"] == 256 and world["height"] == 128
     surf = await sock.wait_for(
         lambda m: m["type"] == "snapshot" and m.get("planet_id") == some_planet
     )

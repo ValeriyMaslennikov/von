@@ -43,9 +43,11 @@ def test_snapshot_is_frozen_and_sensor_bounded() -> None:
     snap = w.snapshot_for(unit)
     with pytest.raises(ValidationError):
         snap.tick = 99  # type: ignore[misc]
-    # Every visible deposit cell lies within the sensor radius (spec 9.1).
+    # Every visible deposit cell lies within the sensor radius (spec 9.1);
+    # x distances wrap across the antimeridian.
     for x, y, _kind, _ab in snap.visible_deposits:
-        assert max(abs(x - unit.x), abs(y - unit.y)) <= 12
+        dx = min(abs(x - unit.x), w.width - abs(x - unit.x))
+        assert max(dx, abs(y - unit.y)) <= 12
 
 
 # ---------------- Firewall (I-1): proposals are validated ----------------
@@ -56,8 +58,8 @@ def test_move_into_cliff_rejected() -> None:
     # Find any cliff cell.
     cliffs = [
         (x, y)
-        for x in range(w.size)
-        for y in range(w.size)
+        for x in range(w.width)
+        for y in range(w.height)
         if w.terrain[x, y] == 3
     ]
     if not cliffs:
@@ -94,7 +96,10 @@ def test_mass_is_conserved_while_refueling() -> None:
     # (the seeded 1000 kg are an outside gift, hence the tolerance).
     seeded = 1000.0
     assert abs(w.mass_balance_error - seeded) < 1e-6
-    assert unit.fuel_kg <= seeded + 1e-6  # nothing from nothing
+    # Nothing from nothing: the tank may hold the seed PLUS the ore the
+    # rover itself mined during the advance (deposits are industrial-scale
+    # now, so the scripted brain digs while it refuels).
+    assert unit.fuel_kg <= seeded + unit.mined_total_kg + 1e-6
 
 
 # ---------------- Scripted G0 ladder (VIS-T03, Gate-2 preview) ----------------

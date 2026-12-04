@@ -23,7 +23,7 @@ from vnp_sim.universe.propulsion import ENGINES, Engine
 Kind = Literal[
     "hull", "engine", "tank", "solar", "battery", "radiator", "computer",
     "drill", "manipulator", "cargo", "payload", "antenna", "sensor",
-    "heatshield",
+    "heatshield", "furnace", "machine", "printer",
 ]
 
 # Design margins (engineering practice, class-B constants).

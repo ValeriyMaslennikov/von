@@ -324,18 +324,23 @@ func _t_pick_planet_over_docked(main: Node3D) -> void:
 	else:
 		ok("pick: map button visible -> %s" % main.get("btn_map").text)
 
-	# Second click must open the surface map.
+	# Second click opens the WHOLE-PLANET Mercator map first (owner flow
+	# 2026-12-04); the surface region is chosen from that map.
 	main.call("_pick_at", scr)
 	await _wait(2.5)
-	if main.get("mode") == "surface":
-		ok("pick: second click opened surface map (mode=surface)")
+	if main.get("mode") == "planet_map":
+		ok("pick: second click opened the planet map (mode=planet_map)")
 		if main.get("map_panel").visible:
 			ok("map: mercator panel is visible")
 		else:
 			bad("map: mode switched but panel hidden")
+		if main.get("btn_open_region") != null:
+			ok("map: region button present")
+		else:
+			bad("map: region button missing")
 		main.call("_send", {"type": "view_planet", "planet_id": null})
 	else:
-		bad("pick: second click did not open map (mode=%s)" % str(main.get("mode")))
+		bad("pick: second click did not open the planet map (mode=%s)" % str(main.get("mode")))
 
 
 ## Vertical camera movement must be wired.

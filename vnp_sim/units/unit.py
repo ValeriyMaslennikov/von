@@ -14,25 +14,28 @@ from vnp_sim.units.parts import PART_NAMES, PartState
 from vnp_sim.universe.propulsion import ENGINES
 
 # --- Body constants (catalog stub until P2-T01/P3-T01) ---
-BODY_MASS_KG = 300.0  # full dry mass; becomes a wreck on death (mass conserved)
-BATTERY_KWH = 12.0
-SOLAR_M2 = 3.0
+# Owner directive 2026-12-04: the rover complement of a >=100 t probe
+# is an industrial 3 t miner (the engineering build in
+# vnp_sim/engineering/drone.py closes at this figure).
+BODY_MASS_KG = 6_000.0  # full dry mass; becomes a wreck on death (mass conserved)
+BATTERY_KWH = 120.0
+SOLAR_M2 = 24.0
 SOLAR_ETA = 0.40  # spec 5.1: P = eta * A * flux
-CARGO_CAP_KG = 120.0
+CARGO_CAP_KG = 12_000.0
 SENSOR_RADIUS = 12  # Chebyshev tiles; spec 2.3: "AI must not see the whole map"
 
 # --- DRONE-F (2026-12): a drone is a rocket too ---
 # The hop math lives at the universe level (sim.drone_travel_to_planet); these
 # are the craft's own parameters, derived from the reference assembly in
 # vnp_sim/engineering/drone.py (components, materials, wall thickness).
-# Tank: an UNLOADED drone (300 kg residual) affords the dearest intra-Sol
-# Hohmann hop (p1->p2 ~46 km/s total dv => ~650 kg); a LOADED drone honestly
-# cannot (~911 kg > tank) — it flies light after unloading at the base.
-DRONE_FUEL_CAP_KG = 800.0
+# Tank: an UNLOADED drone (6 t residual) affords the dearest intra-Sol
+# Hohmann hop (p1->p2 ~46 km/s total dv => ~21 t); a LOADED drone honestly
+# cannot (~30 t > tank) — it flies light after unloading at the base.
+DRONE_FUEL_CAP_KG = 24_000.0
 DRONE_ENGINE_NAME = "nuclear-pulse"  # propulsion.ENGINES roster (ue 40 km/s)
 # ISRU propellant plant: rate and specific energy (class-C engineering
 # approximation of electrolysis + liquefaction; documented in the roadmap).
-DRONE_REFUEL_KG_PER_TICK = 2.0
+DRONE_REFUEL_KG_PER_TICK = 40.0
 DRONE_REFUEL_KWH_PER_KG = 0.02
 # Launch/landing burns stress the structure (chassis wear per burn event).
 DRONE_BURN_WEAR = 0.002
@@ -50,10 +53,13 @@ DRONE_UE_LOSS_MAX = 0.10
 # shed it afterwards. Jet power itself is NOT modelled (the exhaust carries
 # it away; a first-principles number for a nuclear drive would vaporize any
 # structure) -- instead the soak is priced per kilogram of propellant burned,
-# calibrated so the dearest intra-Sol hop (46 km/s, ~650 kg) overheats the
+# calibrated so the dearest intra-Sol hop (46 km/s, ~6.5 t) overheats the
 # reference bus ~65-70 K above the surface ambient: hours above the tightest
 # component limit, i.e. real accelerated wear (§13 consequences).
-DRONE_BURN_SOAK_J_PER_KG = 22_500.0
+# 2026-12-04 tonnage rework: recalibrated for the 6 t industrial rover (the
+# dearest intra-Sol departure burn is ~9 t of propellant on a 4.2 MJ/K bus,
+# so ~32 kJ/kg keeps the reference craft in the same ~69 K soak regime).
+DRONE_BURN_SOAK_J_PER_KG = 32_000.0
 DRONE_BUS_CP_J_K = BODY_MASS_KG * 700.0  # 210 kJ/K: Al/Ti structural mix
 # Radiators of the reference assembly reject (Stefan-Boltzmann, both sides):
 REF_DRONE = build_research_drone()
@@ -84,8 +90,8 @@ DRONE_COOL_FLOOR_C = float(REF_DRONE.temperature_clamp_c()[0])
 # floor the heaters quit, the bus soaks to ambient and the power part takes
 # the cold wear again — death from cold becomes an ENERGY-economy outcome
 # (no energy -> no thermal control), not an automatic timer.
-HEATER_KWH_PER_TICK = 0.002  # ~12% of the daily solar income over a full night
-HEATER_ENERGY_FLOOR_KWH = 0.5  # heaters quit at/below this: survival reserve
+HEATER_KWH_PER_TICK = 0.02  # ~12% of the daily solar income over a full night
+HEATER_ENERGY_FLOOR_KWH = 5.0  # heaters quit at/below this: survival reserve
 
 # --- PHYS stage 6 (§15/§16): the repair economy ---
 # A workshop visit at the depot restores a worn part: depot stock is drawn
@@ -93,27 +99,33 @@ HEATER_ENERGY_FLOOR_KWH = 0.5  # heaters quit at/below this: survival reserve
 # BODY_MASS_KG is a catalog stub until P3-T01 grows real part mass) and shop
 # energy is spent. Rates are class-C engineering approximations, documented.
 REPAIR_WEAR_PER_TICK = 0.01  # shop speed: wear removed per tick (~100 ticks/half-wear)
-REPAIR_ORE_KG_PER_WEAR = 2.0  # depot stock per 1.0 wear (a 300 kg machine's spares)
-REPAIR_KWH_PER_WEAR = 2.5  # workshop energy per 1.0 wear (remelt + refit)
+REPAIR_ORE_KG_PER_WEAR = 40.0  # depot stock per 1.0 wear (a 6 t machine's spares)
+REPAIR_KWH_PER_WEAR = 50.0  # workshop energy per 1.0 wear (remelt + refit)
 
 # --- Energy costs (kWh) ---
-MOVE_COST_PER_TILE = 0.015
-MINE_COST_PER_OP = 0.08
-UNLOAD_COST = 0.02
-IDLE_DRAIN_PER_TICK = 0.0003  # heaters/avionics
+MOVE_COST_PER_TILE = 0.1
+MINE_COST_PER_OP = 1.6
+UNLOAD_COST = 0.4
+IDLE_DRAIN_PER_TICK = 0.003  # heaters/avionics
 
 # --- Mining tuning ---
 MINE_BASE_TICKS = 20.0
 MINE_TICKS_PER_HARDNESS = 8.0
-MINE_OP_CAP_KG = 30.0
-MIN_USABLE_ABUNDANCE = 5.0  # below this a cell is not worth mining
+MINE_OP_CAP_KG = 6_000.0  # industrial drill head: one op fills the ore bay
+MIN_USABLE_ABUNDANCE = 50.0  # below this a cell is not worth one drill op
 
 
 class Unit:
     """Mutable unit state + current action progress. Mutated only by the world."""
 
-    def __init__(self, unit_id: str, x: int, y: int, brain) -> None:
+    def __init__(self, unit_id: str, x: int, y: int, brain,
+                 body_mass_kg: float = BODY_MASS_KG) -> None:
         self.id = unit_id
+        # Owner directive 2026-12-04: body mass is PER-UNIT (the craft is
+        # heritable hardware; a rover may be heavier or lighter than the
+        # catalog reference). The surface ledger books THIS value, not the
+        # global, so mass conservation holds for any generation.
+        self.body_mass_kg = float(body_mass_kg)
         self.x = x
         self.y = y
         self.alive = True
@@ -246,6 +258,7 @@ class Unit:
             "fuel_cap_kg": self.fuel_cap_kg,
             "engine_name": self.engine_name,
             "hops": self.hops,
+            "body_mass_kg": round(self.body_mass_kg, 3),
             "temp_c": round(self.temp_c, 3),
             "repair_part": self.repair_part,
             "repair_wear_before": self.repair_wear_before,
@@ -280,6 +293,7 @@ class Unit:
         unit.fuel_cap_kg = float(data.get("fuel_cap_kg", DRONE_FUEL_CAP_KG))
         unit.engine_name = str(data.get("engine_name", DRONE_ENGINE_NAME))
         unit.hops = int(data.get("hops", 0))
+        unit.body_mass_kg = float(data.get("body_mass_kg", BODY_MASS_KG))
         unit.temp_c = float(data.get("temp_c", 20.0))
         unit.repair_part = data.get("repair_part")
         unit.repair_wear_before = float(data.get("repair_wear_before", 0.0))

@@ -92,7 +92,7 @@ def phase_a() -> None:
 
     # 4) document: a cross-star ROVER dispatch is refused (rovers are surface
     #    craft; whether/where rovers fly is the probes' evolution business)
-    ship.fuel_kg = 200.0
+    ship.fuel_kg = 60_000.0  # tonnage scale: the landing burn alone is ~28 t
     sim.deploy(ship.id)
     sol_planet = sim.best_planet_of("sol").id
     ok = sim.drone_travel_to_planet(

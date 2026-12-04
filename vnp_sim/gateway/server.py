@@ -236,9 +236,20 @@ class SimSession:
             {
                 "type": "world_info",
                 "protocol_version": PROTOCOL_VERSION,
-                "size": world.size,
-                "heights": [[round(float(v), 4) for v in row] for row in world.heights],
+                # Whole-sphere equirectangular grid [x=lon, y=lat] (spec 2.3).
+                "width": world.width,
+                "height": world.height,
+                "planet": {
+                    "radius_km": world.params.radius_km,
+                    "gravity_ms2": world.params.gravity_ms2,
+                    "temp_c": world.params.temp_c,
+                    "age_gyr": world.params.age_gyr,
+                    "landscape": world.params.landscape,
+                    "resource_rich": world.params.resource_rich,
+                },
+                "heights": [[round(float(v), 4) for v in col] for col in world.heights],
                 "terrain": world.terrain.tolist(),
+                "mare": world.mare.tolist(),
                 "deposit_ids": world.deposit_ids.tolist(),
                 "deposit_fields": fields,
                 "landing_site": [world.landing_site[0], world.landing_site[1]],

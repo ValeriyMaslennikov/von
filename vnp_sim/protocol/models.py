@@ -118,6 +118,10 @@ class ObservationSnapshot(_Frozen):
     temperature_c: float
     landing_site: tuple[int, int]
     unit: UnitView
+    # The grid extents are part of the observation: the rover plans its own
+    # exploration rings from them (the sphere wraps in x, clamps in y).
+    grid_width: int = 64
+    grid_height: int = 64
     visible_deposits: tuple[tuple[int, int, str, float], ...]
     visible_wrecks: tuple[tuple[int, int, float], ...] = ()  # (x, y, mass_kg)
     last_result: str | None = None  # action-result feedback (spec 9.2)

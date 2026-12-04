@@ -3,6 +3,75 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — whole-sphere planets, honest tonnage economy (2026-12-04)
+
+Owner directives: «не нужно масштабировать месторождения, нужно масштабировать
+карту» (whole planet surface in Mercator, realistic), «зонды фон Неймана >=100 т
+сухой массы, честная цена репликации», «симуляция должна быть максимально
+реалистичной». Spec 2.3 (W(x,y,z) = h, T, P, g, R, C).
+
+### Added — whole-sphere planetary surfaces (spec 2.3)
+
+- **Equirectangular 256x128 sphere grid** replaces the 64x64 square patch:
+  longitude wraps across the antimeridian, poles clamp. 3D value noise
+  sampled on the unit sphere (no seam, no pole pinch), heights in physical
+  kilometres with gravity-scaled relief (Everest 8.8 km at 1 g -> ~23 km at
+  Mars g, capped), mare provinces (top-28% basalt mask, metal ore prefers
+  them), power-law crater population with bowl+rim profiles (simple craters
+  depth/diameter ~1:5, complex shallower above a gravity-dependent
+  transition), regional roughness channel from local relief + crater rims.
+- **Per-planet physics from the catalog**: seeded density (3300-5500 kg/m^3),
+  gravity g = (4/3) pi G rho R (2.35-9.55 m/s^2 on the current catalog),
+  geological age (crater density), landscape class from equilibrium
+  temperature (hot / rocky / icy; ice fields on cold worlds, polar caps on
+  Mars-class ones). Terrain classes now include TERRAIN_ICE (passable, slow).
+- **Client**: planet click opens the WHOLE-PLANET Mercator map first (square
+  web Mercator, one pixel per cell, linear upscale, realistic palette by
+  landscape + height shading + mare darkening + ice); a map click selects the
+  region, "Открыть участок" opens the surface view centered there; ESC walks
+  surface -> planet map -> space. world_info carries width/height/planet
+  physics/mare.
+- Deposits: per-cell abundance unchanged (owner directive); field COUNT
+  scales with map area (an honest x8 ore per planet), metal fields prefer
+  mare basalt (72%).
+
+### Changed — honest mass economy consequences
+
+- **Seed genome is a designed 2-stage stack** (ТЗ §7: the controller chooses
+  the stage count): a single-stage 120 t probe cannot buy ascent + an
+  interstellar ticket + landing on one 450 t tank (27 + 418 + ~20 = 465 t >
+  450 t, Tsiolkovsky, nuclear-pulse ue 40 km/s). Two stages: 270 t total.
+- **`recall` takes an optional `hold_kg`** (the pilot's planned ore load):
+  a pioneer loads no balast and buys a much cheaper ticket; a builder loads
+  exactly the child's ore price. The old unconditional fill-to-cap made
+  every ascent heavier and every ticket bigger than the plan.
+- **Rover exhaustion telemetry**: the ship's own rover reports
+  `deposits_known` / `exploring` (its BELIEF, not world truth); the pilot
+  leaves a planet whose rover has nothing left to mine.
+- Warp surface budget raised to 200k surface ticks per kyr-scale stride
+  (the honest ~600 t-per-cycle economy needs surface work to keep pace).
+
+### Fixed
+
+- G0 brain: hauls a meaningful load home when the local blob is exhausted
+  (15% bay) instead of wandering with cargo; unloads any cargo at the base;
+  exploration rings are fractions of the planet grid, not a hardcoded 64x64.
+- Mine op time scales with the extracted mass (drill rate, not per-cell
+  ritual): a 170 kg cell is eaten proportionally faster than a 6 t bite.
+- `MIN_USABLE_ABUNDANCE` 250 -> 50 kg: a decision threshold of the agent,
+  not physics (a 50 kg cell is worth one drill op).
+- Bot stall/stay clocks are poll-based again (sim-tick clocks break under
+  warp coarsening); the honest leave signal is the rover's telemetry.
+
+### Known result — galaxy conquest NOT achieved under honest mass
+
+`reports/GALAXY_CONQUEST.md` iteration 3: 0 of 10 stars in 9,100 years. Sol
+holds ~1.6 kt of extractable ore; one star cycle costs ~600 t; the current
+my_bot spends it on 4 children (the old economy's "free copies" habit) and
+depot races, leaving every tank too dry for a ticket. The physics allows the
+capture (270 t of 450); the strategy must evolve ("ticket before copies",
+serialized depots) -- the research question of RESEARCH.md H3/H4.
+
 ## [Unreleased] — fleet limit 24, honest staged fuel spend, jettison (2026-12-03, portion 4)
 
 Owner directive: «лимит флота нужно увеличить, пробуй еще раз, фикси баги,

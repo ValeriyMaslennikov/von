@@ -28,7 +28,7 @@ from vnp_sim.universe.sim import (
 )
 
 
-def _seed_depot(sim: SimState, planet_id: str, kg: float = 3000.0) -> None:
+def _seed_depot(sim: SimState, planet_id: str, kg: float = 30_000.0) -> None:
     surface = sim.get_surface(planet_id)
     surface.stored_kg["ore"] = kg
     surface.stored_kg["silicates"] = kg
@@ -102,8 +102,8 @@ def test_drone_hop_budget_fits_the_tank_in_sol() -> None:
     """An unloaded drone affords the dearest intra-Sol hop; a loaded one does not.
 
     Honest physics, not a gameplay dial: propellant scales with the residual
-    mass, so a drone with a full bay (420 kg residual) needs ~911 kg for the
-    p1->p2 hop and its 800 kg tank cannot carry it. The craft must fly LIGHT
+    mass, so a drone with a full bay (18 t residual) needs ~31 t for the
+    p1->p2 hop and its 24 t tank cannot carry it. The craft must fly LIGHT
     (unload at the base first) — the G0 loop and the bot dispatch both do.
     """
     sim = SimState.create(42)
@@ -115,7 +115,7 @@ def test_drone_hop_budget_fits_the_tank_in_sol() -> None:
     assert unloaded.fuel_kg <= DRONE_FUEL_CAP_KG, (
         "the Sol system must stay flyable for an unloaded drone"
     )
-    unit.cargo["ore"] = 120.0  # full bay
+    unit.cargo["ore"] = 12_000.0  # full bay
     loaded = sim.drone_hop_plan(dep, tgt, unit)
     assert loaded is not None
     assert loaded.fuel_kg > DRONE_FUEL_CAP_KG, (
@@ -139,12 +139,12 @@ def test_refuel_converts_depot_ore_into_propellant() -> None:
     sim = SimState.create(42)
     pid = "sol-p1"
     unit = sim.spawn_drone(pid)
-    _seed_depot(sim, pid, 3000.0)
+    _seed_depot(sim, pid, 30_000.0)
     fuel = _refuel_full(sim, pid, unit.id)
     assert fuel == pytest.approx(DRONE_FUEL_CAP_KG, rel=1e-3)
     surface = sim.get_surface(pid)
     # 1:1 conversion: the depot lost exactly what the tank gained.
-    assert surface.stored_kg["ore"] == pytest.approx(3000.0 - fuel, rel=1e-3)
+    assert surface.stored_kg["ore"] == pytest.approx(30_000.0 - fuel, rel=1e-3)
 
 
 def test_refuel_refuses_off_base_full_tank_and_empty_depot() -> None:
@@ -271,7 +271,7 @@ def test_mass_balance_holds_on_both_surfaces_across_a_round_trip() -> None:
     assert sim.drone_travel_to_planet(dst, unit.id, src)
     while sim.drone_flights:
         sim.step(5000, extra_active_planet=dst)
-    seeded = 6000.0
+    seeded = 2 * 30_000.0  # _seed_depot gifts ore + silicates, 30 t each
     assert sim.get_surface(src).mass_balance_error == pytest.approx(seeded, abs=1e-6)
     assert sim.get_surface(dst).mass_balance_error == pytest.approx(seeded, abs=1e-6)
 
@@ -318,6 +318,7 @@ def test_rover_dispatch_updates_pairing_and_reunion() -> None:
     assert sim.deploy("probe-77") is True
     assert "ROVER_REDEPLOYED" in [e["event"] for e in sim.drain_events()]
     assert ship.rover_planet_id == "sol-p2"
+    ship.fuel_kg = ship.fuel_cap_kg  # test setup: the ascent reserve
     assert sim.recall("probe-77") is True  # boards its own rover again
     assert ship.rover_planet_id == ""
 

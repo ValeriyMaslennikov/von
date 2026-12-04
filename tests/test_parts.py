@@ -17,7 +17,9 @@ def _advance(world: WorldState, ticks: int) -> list[dict]:
 def _deposit_cell(w: WorldState) -> tuple[int, int]:
     import numpy as np
 
-    xs, ys = np.where(w.deposit_abundance >= 10.0)
+    from vnp_sim.units.unit import MIN_USABLE_ABUNDANCE
+
+    xs, ys = np.where(w.deposit_abundance >= MIN_USABLE_ABUNDANCE)
     return int(xs[0]), int(ys[0])
 
 

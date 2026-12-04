@@ -45,7 +45,7 @@ class Settings(BaseSettings):
     DAY_NIGHT_CYCLE_TICKS: int = 1440
 
     # --- World (PLAN.md 4.3; MVP scope freeze, invariant I-7) ---
-    WORLD_SIZE: int = 64  # 64x64 heightmap grid
+    WORLD_SIZE: int = 256  # whole-sphere equirect grid width (height = width/2)
 
     # --- Agent decision cadence (PLAN.md 4.2, primary cost-control lever) ---
     DECIDE_EVERY_TICKS: int = 20

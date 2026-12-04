@@ -5,12 +5,12 @@ staging, so the Tsiolkovsky budget for a 4+ ly hop never fit the tank and no
 probe could leave Sol. This module keeps the SAME equation (Мещерский's
 consequence) but gives the designer a real choice:
 
-  engine family      ue (km/s)   thrust (kN)   note
-  -----------------  ---------   -----------   --------------------------------
-  chemical              4.4         700        current tech, useless interstellar
-  nuclear-thermal       9.2         150        NERVA-class, current-ish
-  nuclear-pulse        40.0          15        Orion-class (the v3 default)
-  fusion              110.0           5        Daedalus-class, near-future
+  engine family      ue (km/s)   thrust (MN)   note
+  -----------------  ---------   ------------   --------------------------------
+  chemical              4.4          12.0        current tech, useless interstellar
+  nuclear-thermal       9.2           6.0        NERVA-class, current-ish
+  nuclear-pulse        40.0           3.0        Orion-class (the fleet default)
+  fusion              110.0           4.0        Daedalus-class, near-future
 
 STAGING. A rocket may split into 1..n modules; every module but the last is
 jettisoned once its propellant is spent, so later stages push a lighter stack:
@@ -32,10 +32,13 @@ import math
 from dataclasses import dataclass
 
 # --- Mass model (kg) ---
-SHIP_DRY_KG = 500.0  # the von Neumann seed: a small self-replicating bus
-HOLD_CAP_KG = 300.0  # ore/child-stock carried in the cargo bay (v3 value)
-FUEL_CAP_KG = 2_000.0
-SHIP_BUILD_COST_KG = 240.0
+SHIP_DRY_KG = 120_000.0  # the von Neumann seed bus (>= 100 t, directive 2026-12-04)
+HOLD_CAP_KG = 200_000.0  # ore/child-stock: one 150 t child build fits aboard
+FUEL_CAP_KG = 450_000.0  # mass ratio 4.75 on the seed bus (Tsiolkovsky-honest)
+# Build cost is DERIVED, not flat: a child is the sum of its component masses
+# (the Assembly in engineering/probe.py guarantees dry == component sum)
+# times a production-loss factor (swarf, slag, failed prints; §9.2 waste).
+BUILD_LOSS_FACTOR = 1.25  # ore kg per kg of finished dry mass
 CHILD_FUEL_SHARE = 0.4  # a parent endows its child with 40% of its propellant
 
 # Cruise-speed caps per family (m/s). Physics: you must be able to brake with
@@ -87,13 +90,17 @@ class Engine:
         return CRUISE_CAP_MS.get(self.name, 30_000.0)
 
 
+# Thrusts are sized for the 100-500 t seed-ship class (owner directive
+# 2026-12-04: the fleet is tonnage-scale). kN-class drives under a 500+
+# tonne stack would put the boost phase at months of burn and blow every
+# rated resource on a single departure.
 ENGINES: dict[str, Engine] = {
     e.name: e
     for e in (
-        Engine("chemical", 4_400.0, 700_000.0, 0, "chemical", rated_burn_s=36_000.0),
-        Engine("nuclear-thermal", 9_200.0, 150_000.0, 1, "NTP", rated_burn_s=108_000.0),
-        Engine("nuclear-pulse", 40_000.0, 15_000.0, 2, "Orion pulse", rated_burn_s=180_000.0),
-        Engine("fusion", 110_000.0, 5_000.0, 3, "DDG fusion", rated_burn_s=360_000.0),
+        Engine("chemical", 4_400.0, 12_000_000.0, 0, "chemical", rated_burn_s=36_000.0),
+        Engine("nuclear-thermal", 9_200.0, 6_000_000.0, 1, "NTP", rated_burn_s=108_000.0),
+        Engine("nuclear-pulse", 40_000.0, 3_000_000.0, 2, "Orion pulse", rated_burn_s=180_000.0),
+        Engine("fusion", 110_000.0, 4_000_000.0, 3, "DDG fusion", rated_burn_s=360_000.0),
     )
 }
 

@@ -31,8 +31,12 @@ from vnp_sim.universe.sim import SimState
 # the departure-phase economics can be cross-checked unmodified.
 STRIDE = 48_000_000  # ~91 sim-years per stride
 if STRIDE > 20_000_000:
-    simmod.WARP_MAX_SURFACE_STEPS = 5
-    simmod.WARP_MAX_SURFACE_TICKS = 5_000
+    # 2026-12-04: the honest tonnage economy (~600 t of depot per star
+    # cycle) needs more surface work per stride than the scout-era budget;
+    # 200k surface ticks/stride keeps the rovers' delivery rate within ~2.5x
+    # of real time (measured: ~50 us per surface tick).
+    simmod.WARP_MAX_SURFACE_STEPS = 20
+    simmod.WARP_MAX_SURFACE_TICKS = 10_000
     simmod.WARP_MAX_DECIDE_ROUNDS = 4
 
 ALL_STARS = (

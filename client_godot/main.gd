@@ -16,10 +16,9 @@ extends Node3D
 
 const WS_URL := "ws://127.0.0.1:8765/ws"
 const TICKS_PER_YEAR := 525600.0
-const HEIGHT_SCALE := 3.0
+const HEIGHT_SCALE := 0.05  # km -> world units (a 12 km peak stands ~0.6 cells tall)
 const PICK_RADIUS_PX := 26.0
 const TRAIL_LEN := 300
-const MAP_PX := 8
 
 const COL_TEXT := Color(0.91, 0.93, 0.99)
 const COL_SEC := Color(0.62, 0.69, 0.82)
@@ -86,7 +85,13 @@ var drone_msg: Label
 var _drone_msg_left := 0.0
 
 # ---- surface ----
-var world_size := 64
+var world_w := 256
+var world_h := 128
+var mare: Array = []
+var planet_info: Dictionary = {}
+var selected_region := Vector2i(-1, -1)
+var planet_view_pending := "planet_map"
+var map_press_pos := Vector2.ZERO
 var heights: Array = []
 var terrain: Array = []
 var deposit_ids: Array = []
@@ -130,6 +135,7 @@ var btn_pause: Button
 var btn_nav: Button
 var btn_map: Button
 var btn_map3d: Button
+var btn_open_region: Button
 var btn_collapse: Button
 var speed_slider: HSlider
 var slider_label: Label
@@ -624,6 +630,9 @@ func _build_hud() -> void:
 	btn_map3d = _mk_button("3D", _on_map3d_btn)
 	btn_map3d.visible = false
 	hud_top.add_child(btn_map3d)
+	btn_open_region = _mk_button("Открыть участок", _on_open_region_btn)
+	btn_open_region.visible = false
+	hud_top.add_child(btn_open_region)
 	btn_collapse = _mk_button("Свернуть", _on_collapse_btn)
 	hud_top.add_child(btn_collapse)
 	btn_fly = _mk_button("Перелёт", _on_fly_btn)
@@ -810,10 +819,16 @@ func _on_message(data: Variant) -> void:
 			_switch_mode("space")
 			_on_space_snapshot(data)
 		"world_info":
-			_switch_mode("surface")
+			# Owner flow (2026-12-04): a planet click opens its FULL Mercator
+			# map first; the surface (robots) is a region chosen from that map.
+			_switch_mode(planet_view_pending)
+			planet_view_pending = "planet_map"
 			_on_world_info(data)
 		"snapshot":
-			_switch_mode("surface")
+			# The whole-planet map (planet_map) keeps receiving snapshots for
+			# its markers; only a region view is the surface mode.
+			if mode != "planet_map":
+				_switch_mode("surface")
 			_on_snapshot(data)
 		"drone_cmd_result":
 			_drone_notice("Перелёт дрона: %s" % ("принято" if bool(data.get("ok")) else "отказано — проверьте бак и окно"))
@@ -833,13 +848,14 @@ func _switch_mode(new_mode: String) -> void:
 	_apply_surface_layout()
 	btn_map3d.visible = mode == "surface"
 	btn_fly.visible = mode == "surface"
+	btn_open_region.visible = mode == "planet_map" and selected_region.x >= 0
 	btn_map.visible = mode == "space" and selected_planet != ""
 	if mode == "space":
 		sun.light_energy = 0.9
 	else:
 		surface_show_3d = false
 		btn_map3d.text = "3D"
-		_set_camera(58.0, Vector3.ZERO, false)
+		_set_camera(_surface_camera_distance(), Vector3.ZERO, false)
 
 
 # ===================== galaxy =====================
@@ -1918,24 +1934,44 @@ func _build_map_layer() -> void:
 	hint.add_theme_font_size_override("font_size", 12)
 	hint.add_theme_color_override("font_color", COL_SEC)
 	hint.position = Vector2(140, 762)
-	hint.text = "колесо: зум · ЛКМ-драг: пан · точки: роверы · тёмные: обломки"
+	hint.text = "клик: выбрать участок · колесо: зум · ЛКМ-драг: пан · точки: роверы · тёмные: обломки"
 	map_panel.add_child(hint)
 
 
 func _apply_surface_layout() -> void:
-	map_panel.visible = mode == "surface" and not surface_show_3d
+	# The same Mercator panel serves both the whole-planet view and the
+	# surface 2D view; the 3D robot view is a surface-mode toggle.
+	map_panel.visible = mode in ["planet_map", "surface"] and not surface_show_3d
 	surface_root.visible = mode == "surface" and surface_show_3d
 
 
+func _surface_camera_distance() -> float:
+	# Frame the whole grid (the box field is world_w x world_h cells).
+	return maxf(58.0, float(world_w) * 0.55)
+
+
 func _on_world_info(d: Dictionary) -> void:
-	world_size = int(d["size"])
+	world_w = int(d.get("width", 256))
+	world_h = int(d.get("height", 128))
+	planet_info = d.get("planet", {})
 	heights = d["heights"]
+	var h_lo := 1e9
+	var h_hi := -1e9
+	for col in heights:
+		for v in col:
+			var fv := float(v)
+			h_lo = minf(h_lo, fv)
+			h_hi = maxf(h_hi, fv)
+	planet_info["h_min"] = h_lo
+	planet_info["h_max"] = h_hi
 	terrain = d["terrain"]
+	mare = d.get("mare", [])
 	deposit_ids = d["deposit_ids"]
 	deposit_colors.clear()
 	for f in d["deposit_fields"]:
 		deposit_colors[int(f["id"])] = Color(str(f["color"]))
 	landing_site = Vector2i(int(d["landing_site"][0]), int(d["landing_site"][1]))
+	selected_region = Vector2i(int(landing_site.x), int(landing_site.y))
 	_clear_units()
 	_clear_wrecks()
 	_rebuild_terrain()
@@ -1943,26 +1979,28 @@ func _on_world_info(d: Dictionary) -> void:
 
 
 func _rebuild_terrain() -> void:
-	var half := world_size / 2.0
+	var half_w := world_w / 2.0
+	var half_h := world_h / 2.0
 	var mm := MultiMesh.new()
 	mm.transform_format = MultiMesh.TRANSFORM_3D
 	mm.use_colors = true
 	var box := BoxMesh.new()
 	box.size = Vector3(0.98, 1.0, 0.98)
 	mm.mesh = box
-	mm.instance_count = world_size * world_size
+	mm.instance_count = world_w * world_h
 	var colors := [
-		Color("#c9b18a"), Color("#8f7a55"), Color("#6f6f78"), Color("#2f2f3a")
+		Color("#c9b18a"), Color("#8f7a55"), Color("#6f6f78"), Color("#2f2f3a"),
+		Color("#dfe8f2"),
 	]
-	for x in world_size:
-		for y in world_size:
-			var i := x * world_size + y
+	for x in world_w:
+		for y in world_h:
+			var i := x * world_h + y
 			var h: float = float(heights[x][y])
 			mm.set_instance_transform(
 				i,
 				Transform3D(
 					Basis(),
-					Vector3(x - half + 0.5, h * HEIGHT_SCALE - 0.6, y - half + 0.5)
+					Vector3(x - half_w + 0.5, h * HEIGHT_SCALE - 0.6, y - half_h + 0.5)
 				)
 			)
 			mm.set_instance_color(i, colors[int(terrain[x][y])])
@@ -1972,8 +2010,8 @@ func _rebuild_terrain() -> void:
 	terrain_mmi.material_override = mat
 
 	var cells := []
-	for x in world_size:
-		for y in world_size:
+	for x in world_w:
+		for y in world_h:
 			var id := int(deposit_ids[x][y])
 			if id >= 0:
 				cells.append([x, y, id])
@@ -1992,7 +2030,9 @@ func _rebuild_terrain() -> void:
 			Transform3D(
 				Basis(),
 				Vector3(
-					c[0] - half + 0.5, h * HEIGHT_SCALE - 0.6 + 0.55, c[1] - half + 0.5
+					c[0] - half_w + 0.5,
+					h * HEIGHT_SCALE - 0.6 + 0.55,
+					c[1] - half_h + 0.5,
 				)
 			)
 		)
@@ -2006,46 +2046,45 @@ func _rebuild_terrain() -> void:
 
 	var bh: float = float(heights[landing_site.x][landing_site.y])
 	base_marker.position = Vector3(
-		landing_site.x - half + 0.5, bh * HEIGHT_SCALE - 0.6 + 0.54, landing_site.y - half + 0.5
+		landing_site.x - half_w + 0.5,
+		bh * HEIGHT_SCALE - 0.6 + 0.54,
+		landing_site.y - half_h + 0.5,
 	)
 
 
 func _build_mercator() -> void:
 	if heights.is_empty():
 		return
+	# Square web Mercator (+-85.05 deg), ONE pixel per grid cell: the texture
+	# is upscaled with linear filtering, so the map reads as a continuous
+	# surface instead of a blocky mosaic (256x128 cells -> 256x256 px).
 	merc_row_y.clear()
-	var total_w := float(world_size)
-	var weights := []
-	var wsum := 0.0
-	for r in world_size:
-		var lat_top := 84.0 - (float(r) / total_w) * 168.0
-		var lat_bot := 84.0 - ((float(r) + 1.0) / total_w) * 168.0
-		var w := maxf(0.35, _merc_y(lat_top) - _merc_y(lat_bot))
-		weights.append(w)
-		wsum += w
-	var bands := []
-	var img_h := 0
-	for r in world_size:
-		var band := maxi(1, int(round(90.0 * weights[r] / wsum)))
-		bands.append(band)
-		img_h += band
-	var img_w := world_size * MAP_PX
-	var big_h := img_h * MAP_PX
-	map_img = Image.create(img_w, big_h, false, Image.FORMAT_RGB8)
-	var y := 0
-	for r in world_size:
-		merc_row_y.append((y + bands[r] * 0.5) * MAP_PX)
-		for yy in bands[r]:
-			for x in world_size:
-				var col := _map_cell_color(x, r)
-				for dx in MAP_PX:
-					for dy in MAP_PX:
-						var py: int = (y + yy) * MAP_PX + dy
-						if py < big_h:
-							map_img.set_pixel(x * MAP_PX + dx, py, col)
-		y += bands[r]
+	var img_w := world_w
+	var img_h := world_w  # square: the Mercator y range equals the x range
+	map_img = Image.create(img_w, img_h, false, Image.FORMAT_RGB8)
+	# Inverse Mercator: for each destination row, its source latitude row.
+	var src_row_of_py := PackedInt32Array()
+	src_row_of_py.resize(img_h)
+	var y_top := _merc_y(85.0511)
+	for py in img_h:
+		var my := y_top * (1.0 - 2.0 * (float(py) + 0.5) / float(img_h))
+		var lat := rad_to_deg(2.0 * atan(exp(my)) - PI / 2.0)
+		src_row_of_py[py] = clampi(
+			int((90.0 - lat) / 180.0 * float(world_h)), 0, world_h - 1
+		)
+	for py in img_h:
+		var r := src_row_of_py[py]
+		for x in img_w:
+			map_img.set_pixel(x, py, _map_cell_color(x, r))
+	# Marker anchor: the destination row of each SOURCE row's center.
+	merc_row_y.resize(world_h)
+	for r in world_h:
+		var lat := 90.0 - (float(r) + 0.5) / float(world_h) * 180.0
+		var my := _merc_y(lat)
+		merc_row_y[r] = (1.0 - my / y_top) * 0.5 * float(img_h)
 	map_tex = ImageTexture.create_from_image(map_img)
 	map_texture.texture = map_tex
+	map_texture.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
 	var vp := get_viewport().get_visible_rect().size
 	map_zoom = clampf((vp.x - 160.0) / float(img_w), 1.0, 12.0)
 	map_offset = Vector2.ZERO
@@ -2058,13 +2097,37 @@ func _merc_y(lat_deg: float) -> float:
 
 
 func _map_cell_color(x: int, y_row: int) -> Color:
-	var palette: Array = [
-		Color(0.55, 0.47, 0.33), Color(0.42, 0.38, 0.28),
-		Color(0.36, 0.36, 0.40), Color(0.16, 0.16, 0.20),
-	]
+	# Realistic palette: terrain class sets the hue, HEIGHT shades it
+	# (valleys dark, peaks bright), mare basalt darkens, ice brightens.
+	var landscape := str(planet_info.get("landscape", "rocky"))
+	var palette: Array
+	if landscape == "hot":
+		palette = [
+			Color(0.76, 0.60, 0.42), Color(0.63, 0.45, 0.29),
+			Color(0.49, 0.35, 0.27), Color(0.20, 0.14, 0.12),
+			Color(0.85, 0.88, 0.92),
+		]
+	elif landscape == "icy":
+		palette = [
+			Color(0.73, 0.76, 0.80), Color(0.58, 0.63, 0.69),
+			Color(0.43, 0.48, 0.55), Color(0.14, 0.15, 0.18),
+			Color(0.93, 0.96, 1.0),
+		]
+	else:
+		palette = [
+			Color(0.72, 0.66, 0.53), Color(0.56, 0.48, 0.33),
+			Color(0.43, 0.41, 0.38), Color(0.18, 0.17, 0.19),
+			Color(0.87, 0.91, 0.95),
+		]
 	var bc: Color = palette[int(terrain[x][y_row])]
-	var shade: float = 0.6 + 0.55 * float(heights[x][y_row])
+	var h: float = float(heights[x][y_row])
+	var h_min: float = float(planet_info.get("h_min", -10.0))
+	var h_max: float = float(planet_info.get("h_max", 10.0))
+	var h_norm: float = clampf((h - h_min) / maxf(0.1, h_max - h_min), 0.0, 1.0)
+	var shade: float = 0.55 + 0.65 * h_norm
 	var col := Color(bc.r * shade, bc.g * shade, bc.b * shade)
+	if x < mare.size() and y_row < (mare[x] as Array).size() and bool(mare[x][y_row]):
+		col = Color(col.r * 0.82, col.g * 0.82, col.b * 0.88)
 	var dep := int(deposit_ids[x][y_row])
 	if dep >= 0:
 		var dc: Color = deposit_colors.get(dep, Color.WHITE)
@@ -2092,7 +2155,7 @@ func _layout_map() -> void:
 
 
 func _sync_map_markers(units_arr: Array, wrecks: Array) -> void:
-	if map_img == null or merc_row_y.size() < world_size:
+	if map_img == null or merc_row_y.size() < world_h:
 		return
 	for child in map_markers.get_children():
 		child.queue_free()
@@ -2100,7 +2163,7 @@ func _sync_map_markers(units_arr: Array, wrecks: Array) -> void:
 		var x := int(u["x"])
 		var y_row := int(u["y"])
 		var pos := Vector2(
-			(float(x) + 0.5) * MAP_PX * map_zoom, merc_row_y[y_row] * map_zoom
+			(float(x) + 0.5) * map_zoom, merc_row_y[y_row] * map_zoom
 		)
 		var dot := ColorRect.new()
 		dot.color = Color(0.2, 0.9, 1.0) if bool(u["alive"]) else Color(0.9, 0.15, 0.1)
@@ -2120,7 +2183,7 @@ func _sync_map_markers(units_arr: Array, wrecks: Array) -> void:
 			map_markers.add_child(lbl)
 	for w in wrecks:
 		var pos := Vector2(
-			(float(w[0]) + 0.5) * MAP_PX * map_zoom, merc_row_y[int(w[1])] * map_zoom
+			(float(w[0]) + 0.5) * map_zoom, merc_row_y[int(w[1])] * map_zoom
 		)
 		var dot := ColorRect.new()
 		dot.color = Color(0.75, 0.12, 0.08)
@@ -2128,6 +2191,29 @@ func _sync_map_markers(units_arr: Array, wrecks: Array) -> void:
 		dot.size = Vector2(ds2, ds2)
 		dot.position = pos - dot.size * 0.5
 		map_markers.add_child(dot)
+	# The selected region (whole-planet view): a crosshair with a label.
+	if mode == "planet_map" and selected_region.x >= 0 and selected_region.y < merc_row_y.size():
+		var rpos := Vector2(
+			(float(selected_region.x) + 0.5) * map_zoom,
+			merc_row_y[selected_region.y] * map_zoom,
+		)
+		var frame := ColorRect.new()
+		frame.color = Color(0.2, 0.95, 0.9, 0.9)
+		var fs: float = 14.0 * clampf(map_zoom, 1.0, 3.0)
+		frame.size = Vector2(fs, 2.0)
+		frame.position = rpos - Vector2(fs * 0.5, 1.0)
+		map_markers.add_child(frame)
+		var frame2 := ColorRect.new()
+		frame2.color = Color(0.2, 0.95, 0.9, 0.9)
+		frame2.size = Vector2(2.0, fs)
+		frame2.position = rpos - Vector2(1.0, fs * 0.5)
+		map_markers.add_child(frame2)
+		var rlbl := Label.new()
+		rlbl.text = "участок"
+		rlbl.add_theme_font_size_override("font_size", 11)
+		rlbl.add_theme_color_override("font_color", Color(0.2, 0.95, 0.9))
+		rlbl.position = rpos + Vector2(9, -7)
+		map_markers.add_child(rlbl)
 
 
 func _on_snapshot(d: Dictionary) -> void:
@@ -2149,7 +2235,8 @@ func _on_snapshot(d: Dictionary) -> void:
 	if not surface_show_3d:
 		_sync_map_markers(_last_units, _last_wrecks)
 
-	var half := world_size / 2.0
+	var half_w := world_w / 2.0
+	var half_h := world_h / 2.0
 	var seen := {}
 	for u in d["units"]:
 		var uid := str(u["id"])
@@ -2161,7 +2248,7 @@ func _on_snapshot(d: Dictionary) -> void:
 		var y := int(u["y"])
 		var h: float = float(heights[x][y])
 		info["node"].position = Vector3(
-			x - half + 0.5, h * HEIGHT_SCALE - 0.6 + 0.85, y - half + 0.5
+			x - half_w + 0.5, h * HEIGHT_SCALE - 0.6 + 0.85, y - half_h + 0.5
 		)
 		var state := str(u["state"])
 		var col := Color(0.2, 0.75, 1.0)
@@ -2220,7 +2307,8 @@ func _clear_wrecks() -> void:
 
 
 func _sync_wrecks(wrecks: Array) -> void:
-	var half := world_size / 2.0
+	var half_w := world_w / 2.0
+	var half_h := world_h / 2.0
 	var seen := {}
 	for w in wrecks:
 		var key := "%d|%d" % [int(w[0]), int(w[1])]
@@ -2239,7 +2327,9 @@ func _sync_wrecks(wrecks: Array) -> void:
 			wreck_nodes[key] = mesh
 		var h: float = float(heights[int(w[0])][int(w[1])])
 		wreck_nodes[key].position = Vector3(
-			int(w[0]) - half + 0.5, h * HEIGHT_SCALE - 0.6 + 0.35, int(w[1]) - half + 0.5
+			int(w[0]) - half_w + 0.5,
+			h * HEIGHT_SCALE - 0.6 + 0.35,
+			int(w[1]) - half_h + 0.5,
 		)
 	for key in wreck_nodes.keys():
 		if not seen.has(key):
@@ -2351,7 +2441,9 @@ func _unhandled_input(event: InputEvent) -> void:
 					btn_map3d.text = "3D"
 					_apply_surface_layout()
 				else:
-					_send({"type": "view_planet", "planet_id": null})
+					_switch_mode("planet_map")
+			elif mode == "planet_map":
+				_send({"type": "view_planet", "planet_id": null})
 			elif view_level == "system":
 				_switch_level("galaxy")
 		elif cam_live:
@@ -2376,9 +2468,57 @@ func _map_input(event: InputEvent) -> void:
 			_sync_map_markers(_last_units, _last_wrecks)
 		elif event.button_index == MOUSE_BUTTON_LEFT:
 			map_dragging = event.pressed
+			if event.pressed:
+				map_press_pos = event.position
+			elif mode == "planet_map" and event.position.distance_to(map_press_pos) < 6.0:
+				_select_region_at(event.position)
 	elif event is InputEventMouseMotion and map_dragging:
 		map_offset += event.relative
 		_layout_map()
+
+
+func _select_region_at(screen_pos: Vector2) -> void:
+	"""A click on the whole-planet map picks the region to open."""
+	if map_tex == null:
+		return
+	var origin := Vector2(140, 60)
+	var local := (screen_pos - origin - map_offset) / map_zoom
+	var gx := int(local.x)
+	if gx < 0 or gx >= world_w or local.y < 0.0 or local.y >= float(map_img.get_height()):
+		return
+	# Inverse Mercator: destination row -> latitude -> source grid row.
+	var y_top := _merc_y(85.0511)
+	var my := y_top * (1.0 - 2.0 * local.y / float(map_img.get_height()))
+	var lat := rad_to_deg(2.0 * atan(exp(my)) - PI / 2.0)
+	var gy := clampi(int((90.0 - lat) / 180.0 * float(world_h)), 0, world_h - 1)
+	selected_region = Vector2i(gx, gy)
+	btn_open_region.visible = true
+	btn_open_region.text = "Открыть участок (%d, %d)" % [gx, gy]
+	_sync_map_markers(_last_units, _last_wrecks)
+
+
+func _on_open_region_btn() -> void:
+	if mode != "planet_map":
+		return
+	_switch_mode("surface")
+	# Center the 2D map on the chosen region.
+	var vp := get_viewport().get_visible_rect().size
+	var origin := Vector2(140, 60)
+	map_zoom = clampf(maxf(map_zoom, 3.0), 1.0, 40.0)
+	var py: float = 0.0
+	if selected_region.y < merc_row_y.size():
+		py = merc_row_y[selected_region.y]
+	var px := Vector2((float(selected_region.x) + 0.5) * map_zoom, py * map_zoom)
+	map_offset = (vp - origin - Vector2(20, 20)) * 0.5 - px
+	_layout_map()
+	_sync_map_markers(_last_units, _last_wrecks)
+	# Center the 3D camera there too (the robot view opens on the region).
+	cam_target = Vector3(
+		float(selected_region.x) - world_w / 2.0,
+		0.0,
+		float(selected_region.y) - world_h / 2.0,
+	)
+	_update_cam_transform()
 
 
 func _pick_at(screen_pos: Vector2) -> void:

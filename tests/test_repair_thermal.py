@@ -99,8 +99,8 @@ def test_repair_only_runs_at_the_depot() -> None:
     w = _world(42)
     u = _worn_unit(w, "power", 0.5)
     # Walk the rover somewhere else first.
-    for x in range(w.size):
-        for y in range(w.size):
+    for x in range(w.width):
+        for y in range(w.height):
             if (x, y) != w.landing_site and int(w.terrain[x, y]) < 3:
                 u.x, u.y = x, y
                 break
@@ -142,7 +142,11 @@ def test_repair_waits_for_stock_and_reports_it() -> None:
         e.get("event") == "ACTION_FAILED" and e.get("reason") == "no_ore"
         for e in events
     )
-    assert u.parts["chassis"].wear == pytest.approx(0.4)  # nothing was repaired
+    # Nothing was REPAIRED (the shop cannot run without stock). The rover may
+    # still drive around the base meanwhile, so chassis wear may grow slightly
+    # from movement -- it must never drop.
+    assert not any(e.get("event") == "REPAIR_COMPLETED" for e in events)
+    assert u.parts["chassis"].wear >= 0.4
 
 
 def test_brain_repairs_a_failed_chassis_at_base() -> None:
@@ -206,8 +210,8 @@ def test_failed_move_blacklists_the_proposed_cell_only_once() -> None:
             (sx + dx, sy + dy)
             for dx in range(-r, r + 1)
             for dy in range(-r, r + 1)
-            if 0 <= sx + dx < w.size
-            and 0 <= sy + dy < w.size
+            if 0 <= sx + dx < w.width
+            and 0 <= sy + dy < w.height
             and int(w.terrain[sx + dx, sy + dy]) < 3
             and int(w.deposit_ids[sx + dx, sy + dy]) < 0
         ]

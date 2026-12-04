@@ -30,14 +30,17 @@
 
 import math
 
-# --- Константы мира (ТЗ §5–§6) ---
-DRY_KG = 500.0                 # сухая масса корабля, кг
+# --- Константы мира (ТЗ §5–§6; директива 2026-12-04: тонnage-масштаб) ---
+DRY_KG = 120_000.0             # сухая масса корабля, кг (>=100 t)
 UE_KMS = 40.0                  # nuclear-pulse: скорость истечения, км/с
 CRUISE_SYS_KMS = 8.0           # крейсерская внутри системы, км/с
 CRUISE_STAR_KMS = 30.0         # крейсерская межзвёздная, км/с
-HOLD_CAP_KG = 300.0            # трюм, кг
-FUEL_CAP_KG = 2000.0           # бак, кг
-BUILD_COST_KG = 240.0          # руда на копию, кг
+HOLD_CAP_KG = 200_000.0         # трюм, кг
+FUEL_CAP_KG = 450_000.0        # бак, кг
+# Руда на копию: сумма масс компонент потомка x коэффициент потерь
+# (1.25). Точная цена приходит в наблюдении (genome.build_cost_kg);
+# это запасное значение для старых версий протокола.
+BUILD_COST_KG = 150_000.0      # руда на копию, кг
 # Директива владельца 2026-12-03: лимит 12 = тупик воспроизводства (3 матки +
 # 9 детей — и стройки навсегда останавливаются). 24 слота дают волне
 # колонизации избыточное покрытие каталога из 10 звёзд.
@@ -47,12 +50,17 @@ TICKS_PER_POLL = 60
 TICKS_PER_YEAR = 525600
 POLLS_PER_YEAR = TICKS_PER_YEAR // TICKS_PER_POLL
 
-MIN_FUEL_KG = 500.0            # мобильный запас: ~2 перелёта внутри системы
+MIN_FUEL_KG = 70_000.0         # мобильный запас: ~2 перелёта внутри системы
 POOR_RICH = 0.7                # планета с resource_rich ниже — «бедная»
 RICH_GAIN = 1.5                # перелетать ради добычи только на настолько же более богатую
 MAX_STAY_POLLS = 3 * POLLS_PER_YEAR   # предельный срок одного сидения на планете (3 года)
 STALL_POLLS = 24 * 30                  # 30 суток без роста склада — ровер, похоже, застрял
-EPS_KG = 1.0                   # абсолютный запас сверх расчётной стоимости перелёта
+# Честный сигнал от собственного ровера (телеметрия, не истина мира): Broker
+# «месторождения в памяти кончились» — pilот уводит корабль, не дожидаясь,
+# пока склад замрёт (фикс 2026-12-04: warp-огрубление оставляло флот на
+# выработанной планете).
+ROVER_IDLE_POLLS = 3
+EPS_KG = 1_000.0               # абсолютный запас сверх расчётной стоимости перелёта
 
 _K_SYS = math.exp(2.0 * CRUISE_SYS_KMS / UE_KMS) - 1.0     # ≈ 0.4918
 _K_STAR = math.exp(2.0 * CRUISE_STAR_KMS / UE_KMS) - 1.0   # ≈ 3.4817
@@ -164,7 +172,8 @@ class Bot:
         # EVO-V1: чертёж потомка. Симулятор присылает design_limits и
         # tech_unlocked в каждом опросе; без них — консервативные границы v3.
         self.design_limits = {
-            "stages": [1, 5], "dry_kg": [380.0, 1400.0],
+            "stages": [1, 5], "dry_kg": [100_000.0, 400_000.0],
+            "rover_count": [1, 4],
             "fuel_frac": [0.35, 1.6], "hold_frac": [0.35, 2.0],
         }
         self.tech_unlocked = {"chemical": True, "nuclear-thermal": True,
@@ -578,7 +587,8 @@ class Bot:
                 elif got_fuel:
                     self.rule = RULE_FUEL_FIRST
         elif (ps["state"] == "ORBITING" and s["state"] == "ORBITING"
-              and abs((ps["hold"] - s["hold"]) - BUILD_COST_KG) <= 1.0 and ps["fuel"] > 0.0):
+              and abs((ps["hold"] - s["hold"]) - BUILD_COST_KG) <= 0.15 * BUILD_COST_KG
+              and ps["fuel"] > 0.0):
             ratio = s["fuel"] / ps["fuel"]            # прошла стройка: 0.6 — родитель платит
             if ratio <= 0.7:
                 self.build_costs_fuel = True
@@ -586,6 +596,25 @@ class Bot:
                 self.build_costs_fuel = False
 
     # --- Сидим на планете ---
+
+    def _planned_hold_kg(self, o):
+        """Сколько руды реально нужно в трюме на этот вылет (команда recall).
+
+        Первопроходцу руда — балласт (0): пустой трюм покупает заметно более
+        дешёвый билет. Строитель грузит ровно цену копии. Симулятор принимает
+        эту величину в recall.hold_kg (bug fix 2026-12-04: прежняя загрузка
+        трюма «до отказа» делала каждый взлёт тяжелее и каждый билет дороже
+        плана).
+        """
+        ship = o["ship"]
+        hold = ship["hold"]
+        pioneer = self.role == "pioneer" and ship["star"] != self.target_star
+        if pioneer:
+            return 0.0
+        if o["ships_total"] >= FLEET_LIMIT:
+            return 0.0
+        build_cost = _num(o.get("genome", {}).get("build_cost_kg"), BUILD_COST_KG)
+        return max(0.0, build_cost - hold)
 
     def _when_landed(self, o, prev):
         ship = o["ship"]
@@ -600,6 +629,22 @@ class Bot:
             else:
                 self.race_cut = 0.0
         depot = ship["depot"]
+        # Ровер telegrafирует «в памяти не осталось месторождений» —
+        # честный сигнал выработанной планеты: ждать склада бессмысленно.
+        info = ship.get("rover_info") or {}
+        if (
+            ship["rover"]
+            and not self.no_rover
+            and info.get("deposits_known") == 0
+            and not info.get("exploring", True)
+        ):
+            self.rover_idle_polls = getattr(self, "rover_idle_polls", 0) + 1
+            if self.rover_idle_polls >= ROVER_IDLE_POLLS:
+                self.rover_idle_polls = 0
+                self.slow_planet = ship["planet"]
+                return {"type": "recall"}
+        else:
+            self.rover_idle_polls = 0
         if self.stall_ref is None or self.stall_ref[0] != depot:
             self.stall_ref = (depot, self.polls)
         # DRONE-F: ровер улетел работать на другую планету — здесь копать нечем,
@@ -618,13 +663,13 @@ class Bot:
             return {"type": "recall"}                # здесь чередование deploy/recall ничего не даёт
         target = self._depot_target(o)
         if depot >= target * (1.0 - self.race_cut):
-            return {"type": "recall"}
+            return {"type": "recall", "hold_kg": self._planned_hold_kg(o)}
         if self._contested(prev, o, depot, target):
-            return {"type": "recall"}
+            return {"type": "recall", "hold_kg": self._planned_hold_kg(o)}
         stalled = self.polls - self.stall_ref[1] >= STALL_POLLS
         if stalled or self.polls - self.land_poll >= MAX_STAY_POLLS:
             self.slow_planet = ship["planet"]        # здесь копают медленно — после взлёта уйдём
-            return {"type": "recall"}
+            return {"type": "recall", "hold_kg": self._planned_hold_kg(o)}
         return None
 
     def _drone_dispatch(self, o):
@@ -730,7 +775,10 @@ class Bot:
         ship = o["ship"]
         hold, fuel = ship["hold"], ship["fuel"]
         rover = ship["rover"] and not self.no_rover
-        can_build = o["ships_total"] < FLEET_LIMIT and hold >= BUILD_COST_KG
+        # 2026-12-04: цена копии — сумма компонент потомка x 1.25; точное
+        # значение приходит в наблюдении (genome.build_cost_kg).
+        build_cost = _num(o.get("genome", {}).get("build_cost_kg"), BUILD_COST_KG)
+        can_build = o["ships_total"] < FLEET_LIMIT and hold >= build_cost
         # Bug fix (2026-12-03): a downgraded pioneer may go back to its star
         # target when the tank geometry allows the flight again (a bigger
         # tank, a lighter hold). Before this, the first-generation downgrade
@@ -836,11 +884,19 @@ class Bot:
                 best_pri = ENGINE_DESIREE.get(name, -1)
                 best_engine = name
         engine = best_engine or g.get("engine", DEFAULT_ENGINE)
-        dry_lo, dry_hi = lim.get("dry_kg", [380.0, 1400.0])
+        dry_lo, dry_hi = lim.get("dry_kg", [100_000.0, 320_000.0])
         stages_lo, stages_hi = lim.get("stages", [1, 5])
         fuel_lo, fuel_hi = lim.get("fuel_frac", [0.35, 1.6])
         hold_lo, hold_hi = lim.get("hold_frac", [0.35, 2.0])
         own_stages = max(stages_lo, int(_num(g.get("stages"), 1) or 1))
+        # 2026-12-04: бюджет стройки. Потомок стоит dry x 1.25 руды, и руду
+        # берёт из ТРЮМА родителя — проектировать сухую массу дороже трюма
+        # бессмысленно (not_enough_mass навсегда). Клампим по своему трюму с
+        # запасом на мутацию (±10%) и на подкачку склада.
+        hold_budget = (
+            _num(g.get("hold_cap_kg"), HOLD_CAP_KG) or HOLD_CAP_KG
+        ) * 0.95 / 1.25 / 1.1
+        dry_hi = min(dry_hi, max(dry_lo, hold_budget))
         if self.role == "local":
             # Грузовик своей системы: Δv почти не нужен, важен трюм.
             dry = round(dry_lo + 0.5 * (dry_hi - dry_lo), 1)
@@ -853,7 +909,13 @@ class Bot:
             lean = 0.15 if self.role == "pioneer" else 0.25
             dry = round(dry_lo + lean * (dry_hi - dry_lo), 1)
             stages = stages_hi
-            fuel = round(fuel_hi, 2)
+            # Бак масштабируется с корпусом: у референс-зонда 450 т топлива на
+            # 120 т сухой массы (бак ~20% сухой массы). Просить fuel_frac 1.6
+            # на лёгком корпусе — конструктивно несходящийся бюджет (симулятор
+            # честно откажет: корпус не закрывает массу). Ограничиваем бак
+            # отношением 3.75:1 к сухой массе потомка.
+            tank_frac_cap = min(fuel_hi, 3.75 * dry / FUEL_CAP_KG)
+            fuel = round(max(fuel_lo, tank_frac_cap), 2)
             hold = round(hold_lo + 0.2 * (hold_hi - hold_lo), 2)
         traits = dict(g.get("traits", {}))
         # Первопроходец выбирает межзвёздную цель — ему нужны смелость и напор.
@@ -977,12 +1039,13 @@ class Bot:
             if prices:
                 f_target = min(prices) * self.margin + EPS_KG
             else:
-                h_launch = max(0.0, hold_cap - BUILD_COST_KG) if filled else hold
+                h_launch = max(0.0, hold_cap - build_cost) if filled else hold
                 f_target = self._star_cost(h_launch) * self.margin + EPS_KG
         else:
-            ore_want = 0.0 if fleet_full else max(0.0, BUILD_COST_KG - hold)
-            will_build = (not fleet_full) and (ore_want > 0.0 or hold >= BUILD_COST_KG)
-            h_after = max(0.0, hold + ore_want - BUILD_COST_KG) if will_build else hold + ore_want
+            build_cost = _num(o.get("genome", {}).get("build_cost_kg"), BUILD_COST_KG)
+            ore_want = 0.0 if fleet_full else max(0.0, build_cost - hold)
+            will_build = (not fleet_full) and (ore_want > 0.0 or hold >= build_cost)
+            h_after = max(0.0, hold + ore_want - build_cost) if will_build else hold + ore_want
             hop = self._hop_candidate(o)
             reserve = self._hop_cost(0.0) + EPS_KG if (ship["rover"] and not self.no_rover) else 0.0
             need_hop = self._hop_cost(h_after) * self.margin + EPS_KG + reserve if hop is not None else 0.0

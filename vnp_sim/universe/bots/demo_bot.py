@@ -22,9 +22,11 @@ from __future__ import annotations
 import math
 from typing import Any
 
-DEPOT_TARGET_KG = 200.0
-BUILD_COST_KG = 240.0
-FLEET_LIMIT = 12
+DEPOT_TARGET_KG = 300_000.0  # one ascent + ISRU margin on an Earth-class body
+BUILD_LOSS = 1.25  # published world rule: child = component sum x production loss
+FLEET_LIMIT = 24
+DEFAULT_DRY_KG = 120_000.0  # published world rule: the >=100 t probe class
+HOLD_CAP_KG = 200_000.0
 
 # Physics constants mirrored from the brief (bots may hardcode these: they
 # are part of the published world rules, not secrets).
@@ -38,8 +40,36 @@ LOSS_LANDING = 1.0
 LOSS_ASCENT = 1.3
 
 
-def _fuel_for(dry_kg: float, dv_ms: float) -> float:
-    return dry_kg * (math.expm1(dv_ms / UE_MS))
+def _fuel_for(dry_kg: float, dv_ms: float, stages: int = 1) -> float:
+    """Tsiolkovsky fuel for the ship AS DESIGNED (published world rule).
+
+    stages == 1 is the textbook equation; a staged stack sheds spent modules
+    (each stage burns fuel/n and drops dry/n of structure), so the same ticket
+    costs LESS propellant. The demo pilot plans with its own blueprint's stage
+    count -- the sim re-validates and charges the same formula.
+    """
+    if stages <= 1:
+        return dry_kg * (math.expm1(dv_ms / UE_MS))
+    # The SEQUENTIAL staged model the sim flies (PHYS stage 4): a stage
+    # burns its propellant share on the CURRENT stack, and only then sheds
+    # its structure -- jettison never enters the rocket equation.
+    n = float(stages)
+    lo, hi = 0.0, max(1.0, dry_kg) * 10.0
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        per_fuel = mid / n
+        per_struct = dry_kg / n
+        mass = dry_kg + mid
+        total = 0.0
+        for _j in range(stages - 1):
+            total += UE_MS * math.log(mass / (mass - per_fuel))
+            mass -= per_fuel + per_struct
+        total += UE_MS * math.log(mass / (mass - per_fuel))
+        if total < dv_ms:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
 
 
 def _v_orbit_ms(radius_km: float) -> float:
@@ -82,6 +112,20 @@ class Bot:
         }
         self.harvested: set[str] = set()
         self.genome = genome or {}  # may be absent on pre-EVO bots
+        # The pilot plans with the blueprint it actually flies (stages matter:
+        # a staged stack flies cheaper than the textbook single stage). The
+        # constructor receives a Genome object (or a dict snapshot, or None).
+        self.stages = 1
+        stg = getattr(self.genome, "stages", None)
+        if stg is None and isinstance(self.genome, dict):
+            try:
+                stg = self.genome.get("stages", 1)
+            except AttributeError:
+                stg = 1
+        try:
+            self.stages = max(1, int(stg or 1))
+        except (TypeError, ValueError):
+            self.stages = 1
 
     # -- cost model (from intel alone; the sim re-validates) ----------------
     def hop_fuel(self, p_from: dict, p_to: dict, dry_kg: float) -> float:
@@ -90,13 +134,13 @@ class Bot:
             dv = _hohmann_dv(float(p_from["a_au"]), float(p_to["a_au"]), mu)
         else:
             dv = 2.0 * (30_000.0 if p_from["star_id"] != p_to["star_id"] else 8_000.0)
-        return _fuel_for(dry_kg, dv)
+        return _fuel_for(dry_kg, dv, self.stages)
 
     def landing_fuel(self, planet: dict, dry_kg: float) -> float:
-        return _fuel_for(dry_kg, LOSS_LANDING * _v_orbit_ms(float(planet["radius_km"])))
+        return _fuel_for(dry_kg, LOSS_LANDING * _v_orbit_ms(float(planet["radius_km"])), self.stages)
 
     def ascent_fuel(self, planet: dict, dry_kg: float) -> float:
-        return _fuel_for(dry_kg, LOSS_ASCENT * _v_orbit_ms(float(planet["radius_km"])))
+        return _fuel_for(dry_kg, LOSS_ASCENT * _v_orbit_ms(float(planet["radius_km"])), self.stages)
 
     def _find_planet(self, planet_id: str) -> dict | None:
         for p in self.planets:
@@ -109,18 +153,25 @@ class Bot:
         ship = obs["ship"]
         state = ship["state"]
         here = self._find_planet(ship["planet_id"])
-        dry = 500.0 + ship["hold_kg"]
+        # The design the pilot flies NOW (the observed blueprint, not a guess):
+        # dry mass + stage count come from the genome the sim reports.
+        g = obs.get("genome", {})
+        try:
+            self.stages = max(1, int(g.get("stages", self.stages)))
+        except (TypeError, ValueError):
+            pass
+        dry = float(g.get("dry_kg", DEFAULT_DRY_KG)) + ship["hold_kg"]
         land_here = self.landing_fuel(here, dry) if here else 1e9
         ascend_here = self.ascent_fuel(here, dry) if here else 1e9
 
         if state == "LANDED":
-            # Recall when the depot covers the ascent burn + a margin. If the
-            # tank is low, mine longer: the hold drinks the first 300 kg of
-            # depot, so propellant needs the surplus above that.
-            if ship["fuel_kg"] < land_here + ascend_here + 100.0:
-                need = 300.0 + ascend_here + 100.0
-            else:
-                need = ascend_here + 100.0
+            # Mine until the depot can BOTH refill the hold AND FILL THE TANK
+            # (2026-12-04): tonnage-scale hops cost hundreds of tonnes, so an
+            # "ascent-only" surplus is a fuel-poverty loop -- the probe would
+            # orbit, build a child, give away 40% of its tank and land again,
+            # forever. The depot target is hold + full tank + landing margin.
+            tank_short = max(0.0, ship["fuel_cap_kg"] - ship["fuel_kg"])
+            need = HOLD_CAP_KG + tank_short + land_here
             if ship["depot_kg"] >= max(DEPOT_TARGET_KG, need):
                 return {"type": "recall"}
             return None  # the rover keeps working
@@ -158,8 +209,12 @@ class Bot:
 
         # Build a copy only if we can still afford the next hop AFTER giving
         # the child its 40% fuel endowment (never strand yourself to breed).
+        # The price is the OBSERVED genome's component sum x loss (the sim
+        # re-derives it from the child's actual blueprint and refuses if the
+        # hold is short).
+        build_cost = float(obs.get("genome", {}).get("build_cost_kg", DEFAULT_DRY_KG * BUILD_LOSS))
         can_build = (
-            ship["hold_kg"] >= BUILD_COST_KG
+            ship["hold_kg"] >= build_cost
             and obs.get("ships_total", 0) < FLEET_LIMIT
         )
         if best is not None and can_build and ship["fuel_kg"] * 0.6 >= best[1]:

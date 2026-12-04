@@ -48,6 +48,7 @@ from vnp_sim.units.unit import (
     DRONE_HOT_WEAR_PARTS,
     DRONE_HOT_WEAR_PER_TICK,
 )
+from vnp_sim.world import terrain as terrain_mod
 from vnp_sim.universe.catalog import (
     AU_PER_LY,
     TICKS_PER_YEAR,
@@ -65,8 +66,12 @@ from vnp_sim.universe.genome import (
     tech_level,
 )
 from vnp_sim.universe.propulsion import (
+    BUILD_LOSS_FACTOR,
     CRUISE_CAP_MS,
     Engine,
+    FUEL_CAP_KG,
+    HOLD_CAP_KG,
+    SHIP_DRY_KG,
     burn_time_s,
     engine,
     staged_delta_v_kms,
@@ -81,7 +86,6 @@ SOLAR_MASS_KG = 1.989e30
 AU_M = 1.495978707e11
 LIGHT_YEAR_M = 9.4607e15
 YEAR_S = 3600.0 * 24.0 * 365.25
-PLANET_DENSITY_KG_M3 = 5500.0  # rocky-body assumption for local orbit speeds
 TICK_SECONDS = 60.0  # 1 tick = 1 sim minute (PLAN.md 4.2)
 # Landing burns kill the orbital velocity exactly (airless bodies, propulsive);
 # ascent pays gravity/steering losses on top (class-B margin consistent with
@@ -97,10 +101,17 @@ def star_mu(star: Star) -> float:
     return G_MS2 * star.mass_solar * SOLAR_MASS_KG
 
 
+def _explore_points_count(brain: Any) -> int:
+    """How many ring waypoints the rover's brain can still walk (telemetry)."""
+    from vnp_sim.units.brain import _explore_points
+
+    return len(_explore_points(256, 128, (0, 0)))
+
+
 def planet_mass_kg(planet: Planet) -> float:
-    """Rocky-body mass from radius (uniform density assumption, class-B)."""
+    """Rocky-body mass from radius x the planet's own density (class-B)."""
     r_m = planet.radius_km * 1000.0
-    return (4.0 / 3.0) * math.pi * r_m**3 * PLANET_DENSITY_KG_M3
+    return (4.0 / 3.0) * math.pi * r_m**3 * planet.density_kg_m3
 
 
 def low_orbit_speed_ms(planet: Planet) -> float:
@@ -143,12 +154,10 @@ ENGINES: dict[str, EngineSpec] = dict(ENGINE_ROSTER)
 
 # --- Ship + travel economy ---
 SHIP_ID = "vnp-01"
-SHIP_DRY_KG = 500.0  # a von Neumann seed is small by design
-HOLD_CAP_KG = 300.0
-FUEL_CAP_KG = 2000.0
-SHIP_BUILD_COST_KG = 240.0  # ore from the hold
-CHILD_FUEL_SHARE = 0.4  # parent endows a child with 40% of its propellant
-START_FUEL_KG = 1500.0  # first generation launches fully fueled
+# SHIP_DRY_KG / HOLD_CAP_KG / FUEL_CAP_KG live in propulsion.py (single
+# source, 2026-12-04 tonnage rework: 120 t bus, 200 t hold, 450 t tank).
+from vnp_sim.universe.propulsion import CHILD_FUEL_SHARE  # noqa: E402
+START_FUEL_KG = 340_000.0  # first generation launches ~3/4 fueled
 # Owner directive 2026-12-03: 12 slots dead-locked reproduction (3 roots + 9
 # children -> builds stop, grandchildren never exist, half the catalog stars
 # never get a probe). 24 slots give the colonization wave redundant coverage
@@ -373,7 +382,9 @@ class Ship:
     hold_kg: float = 0.0
     fuel_kg: float = START_FUEL_KG
     rover_available: bool = True
+    rover_slots: int = 2  # 2026-12-04: rover complement still owned (aboard)
     rover_planet_id: str = ""  # DRONE-F: where the rover works ("" = aboard)
+    build_attempts: int = 0  # every build attempt draws a fresh mutation
     children: int = 0
     last_result: str | None = None  # one-shot action feedback (spec 9.2)
     engine_name: str = "nuclear-pulse"
@@ -502,10 +513,36 @@ class Ship:
                     f"parking orbit of {dep.name}",
                     "window wait",
                 )
-            v = hop_cruise_ms(dep_star, tgt_star, self.engine_name)
-            a = engine.thrust_n / max(1.0, self.dry_kg + self.hold_kg + self.fuel_kg)
             total_s = (self.arrival_tick - self.depart_tick) * TICK_SECONDS
             t_since = (tick - self.depart_tick) * TICK_SECONDS
+            if dep_star == tgt_star:
+                # Intra-system: the craft is ON the Hohmann transfer
+                # ellipse — vis-viva gives the true speed (2026-12-04:
+                # this replaces the fictitious 8 km/s cruise cap).
+                dep = sim.planet(self.depart_planet_id)
+                tgt = sim.planet(self.target_planet_id)
+                mu = star_mu(sim.stars[dep_star])
+                r1 = dep.a_au * AU_M
+                r2 = tgt.a_au * AU_M
+                a_t = 0.5 * (r1 + r2)
+                ecc = abs(r2 - r1) / (r1 + r2)
+                f = (t_since - self.wait_ticks * TICK_SECONDS) / max(
+                    1.0, total_s - self.wait_ticks * TICK_SECONDS
+                )
+                f = min(1.0, max(0.0, f))
+                # Kepler: M = pi*f on the transfer half-orbit, Newton for E.
+                mean_a = math.pi * f
+                ex_anom = mean_a
+                for _ in range(4):
+                    ex_anom -= (ex_anom - ecc * math.sin(ex_anom) - mean_a) / (
+                        1.0 - ecc * math.cos(ex_anom)
+                    )
+                r_now = a_t * (1.0 - ecc * math.cos(ex_anom))
+                spd = math.sqrt(mu * (2.0 / r_now - 1.0 / a_t))
+                phase = "boost" if f < 0.02 else ("braking" if f > 0.98 else "coast")
+                return spd / 1000.0, "star frame (Hohmann)", phase
+            v = hop_cruise_ms(dep_star, tgt_star, self.engine_name)
+            a = engine.thrust_n / max(1.0, self.dry_kg + self.hold_kg + self.fuel_kg)
             spd = speed_at(t_since, total_s, v, a)
             t_boost = v / a
             if t_since < t_boost:
@@ -522,9 +559,7 @@ class Ship:
         planet = sim.planet(self.planet_id)
         v_star_ms = 2.0 * math.pi * planet.a_au * AU_M / (planet.period_years * YEAR_S)
         r_m = (planet.radius_km + 500.0) * 1000.0
-        m_planet = (
-            (4.0 / 3.0) * math.pi * (planet.radius_km * 1000.0) ** 3 * PLANET_DENSITY_KG_M3
-        )
+        m_planet = planet_mass_kg(planet)
         v_local_ms = math.sqrt(G_MS2 * m_planet / r_m)
         v_total = math.hypot(v_star_ms, v_local_ms)
         ref = f"orbit of {planet.name}"
@@ -532,12 +567,13 @@ class Ship:
         return v_total / 1000.0, ref, phase
 
 
+
 class SimState:
     """Universe + fleet + lazily-generated per-planet surfaces (decision 16)."""
 
     scenario_id = "astro-v3"
 
-    def __init__(self, seed: int, size: int = 64) -> None:
+    def __init__(self, seed: int, size: int = terrain_mod.DEFAULT_WIDTH) -> None:
         self.seed = int(seed)
         self.size = int(size)
         self.tick = 0  # epoch: the first-generation launch (owner directive)
@@ -548,10 +584,14 @@ class SimState:
         self._spawn_counter = 0
         self._drone_counter = 0  # DRONE-F: globally unique standalone drone ids
         self.drone_flights: dict[str, DroneFlight] = {}  # unit_id -> in transit
+        # 2026-12-04: fleet-level production waste (§9.2 swarf/slag; vented
+        # in orbit like jettisoned cargo, and counted so a test can pin
+        # ore_in == hardware_out + waste).
+        self.production_waste_kg = 0.0
         self._intel = self._build_intel()
 
     @classmethod
-    def create(cls, seed: int, size: int = 64) -> SimState:
+    def create(cls, seed: int, size: int = terrain_mod.DEFAULT_WIDTH) -> SimState:
         return cls(seed, size)
 
     # ---------------- intel (the bots' starting scouting data) ----------------
@@ -642,13 +682,13 @@ class SimState:
             color=SHIP_COLORS[self._spawn_counter % len(SHIP_COLORS)],
             gen=gen,
         )
-        # EVO-V1: the genome defines the vehicle. Generation 1 uses the seed
-        # genome, which reproduces the v3 numbers exactly (500 kg dry, 2 t
-        # tanks, 300 kg bay, single stage, nuclear-pulse).
+        # EVO-V1: the genome defines the vehicle (2026-12-04: a >=100 t
+        # tonnage machine; the seed genome is the reference probe build).
         ship.genome = (genome or Genome.seed_genome()).clamp_to_tech(tech_level(self))
         ship.engine_name = ship.genome.engine_name
         ship.stages = ship.genome.stages
         ship.dry_kg = ship.genome.dry_kg
+        ship.rover_slots = ship.genome.rover_count
         ship.fuel_cap_kg = ship.genome.fuel_cap_kg
         ship.hold_cap_kg = ship.genome.hold_cap_kg
         ship.fuel_kg = min(ship.fuel_cap_kg, max(0.0, fuel_kg))
@@ -697,8 +737,21 @@ class SimState:
         if planet_id not in self.surfaces:
             from vnp_sim.world.state import WorldState
 
+            planet = self.planet(planet_id)
             rngs = RngRegistry(stream_seed(self.seed, f"surface:{planet_id}"))
-            self.surfaces[planet_id] = WorldState(rngs, size=self.size)
+            self.surfaces[planet_id] = WorldState(
+                rngs,
+                terrain_mod.SurfaceParams(
+                    radius_km=planet.radius_km,
+                    gravity_ms2=planet.gravity_ms2,
+                    temp_c=planet.temp_c,
+                    age_gyr=planet.age_gyr,
+                    resource_rich=planet.resource_rich,
+                    landscape=planet.landscape,
+                ),
+                width=self.size,
+                height=max(1, self.size // 2),
+            )
         return self.surfaces[planet_id]
 
     def _ship_planet(self, ship: Ship) -> Planet:
@@ -749,8 +802,9 @@ class SimState:
         # A trip must leave the ship able to DEORBIT at the destination, not
         # just to reach it: a probe that arrives in orbit with no landing fuel
         # is stranded (it can mine nothing and can neither build nor leave).
-        landing_fuel = fuel_for_dv(
-            final_mass, LOSS_LANDING * low_orbit_speed_ms(target), ship.ue_ms
+        landing_fuel = staged_fuel_for_dv(
+            final_mass, LOSS_LANDING * low_orbit_speed_ms(target),
+            ship.ue_ms, ship.stages,
         )
 
         if dep.star_id == target.star_id:
@@ -854,7 +908,7 @@ class SimState:
         eng = ENGINES.get(getattr(unit, "engine_name", ""), ENGINES[DRONE_ENGINE_NAME])
         # PHYS stage 3: a worn drive pays MORE (effective ue, §6).
         ue = getattr(unit, "effective_ue_ms", None) or eng.exhaust_velocity_ms
-        final_mass = BODY_MASS_KG + unit.cargo_kg
+        final_mass = unit.body_mass_kg + unit.cargo_kg
         dv_asc = LOSS_ASCENT * low_orbit_speed_ms(dep)
         dv_land = LOSS_LANDING * low_orbit_speed_ms(tgt)
         mu = star_mu(self.stars[dep.star_id])
@@ -1173,9 +1227,17 @@ class SimState:
             if rover is not None and not rover.alive:
                 ship.rover_planet_id = ""
         rover_away = ship.rover_planet_id not in ("", ship.planet_id)
+        # 2026-12-04: a rover is HARDWARE the ship owns, not free mass. A
+        # spare rolls off the ship's books (the surface books an IMPORT);
+        # with no spares left the replicator bay fabricates a replacement
+        # from hold stock at component-sum x loss — never out of nothing.
         planet = self._ship_planet(ship)
         dv_ms = LOSS_LANDING * low_orbit_speed_ms(planet)
-        fuel_req = fuel_for_dv(ship.dry_kg + ship.hold_kg, dv_ms, ship.ue_ms)
+        # The ship burns AS DESIGNED: a staged stack pays the staged
+        # (sequential) price for the landing too -- same physics as hops.
+        fuel_req = staged_fuel_for_dv(
+            ship.dry_kg + ship.hold_kg, dv_ms, ship.ue_ms, ship.stages
+        )
         if ship.fuel_kg + 1e-9 < fuel_req:
             return self._fail(ship, "not_enough_fuel")
         ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
@@ -1208,14 +1270,37 @@ class SimState:
                 # is already in the wreck, the corpse carries nothing).
                 del surface.units[rid]
             ship.rover_planet_id = ship.planet_id
-            surface.spawn_unit(unit_id=rid)
+            # 2026-12-04: the rover rides the descent ABOARD (the burn above
+            # was paid on the full bus); it rolls off the books only now. A
+            # spare leaves the hull budget; with no spares left the replicator
+            # bay fabricates a replacement from hold stock (component sum x
+            # loss) — never out of nothing.
+            if ship.rover_slots > 0:
+                ship.rover_slots -= 1
+                ship.dry_kg -= BODY_MASS_KG  # the hull budget carried it
+            else:
+                from vnp_sim.engineering.drone import DRONE_TOTAL_DRY_KG
+
+                fab_cost = DRONE_TOTAL_DRY_KG * BUILD_LOSS_FACTOR
+                if ship.hold_kg + 1e-9 < fab_cost:
+                    return self._fail(ship, "no_rover_aboard")
+                ship.hold_kg -= fab_cost
+                self.production_waste_kg += fab_cost - DRONE_TOTAL_DRY_KG
+                self._emit(
+                    "ROVER_FABRICATED",
+                    ship_id=ship_id,
+                    planet_id=ship.planet_id,
+                    cost_kg=round(fab_cost, 1),
+                )
+            surface.spawn_unit(unit_id=rid, source="fleet")
             # The bus tops the rover's tank up from its own before landing ops
             # end (a fuel line, not magic): the rover must never be stranded
             # with an empty tank, and the ship keeps its own ascent reserve.
-            reserve = fuel_for_dv(
+            reserve = staged_fuel_for_dv(
                 ship.dry_kg + ship.hold_kg,
                 LOSS_ASCENT * low_orbit_speed_ms(planet),
                 ship.ue_ms,
+                ship.stages,
             )
             grant = max(0.0, min(DRONE_FUEL_CAP_KG, ship.fuel_kg - reserve))
             ship.fuel_kg -= grant
@@ -1230,8 +1315,15 @@ class SimState:
         self._emit("SHIP_LANDED", ship_id=ship_id, planet_id=ship.planet_id)
         return True
 
-    def recall(self, ship_id: str) -> bool:
+    def recall(self, ship_id: str, hold_kg: float | None = None) -> bool:
         """LANDED -> ORBITING: rover boards (if here); hold loads ore; ISRU.
+
+        `hold_kg` (optional): how much ore the pilot actually wants in the
+        hold for this trip (0 .. hold_cap - hold). The default fills the bay
+        to capacity. A pioneer that needs no balast loads nothing and buys a
+        much cheaper ticket; a builder loads exactly the child's ore price
+        (the old unconditional fill-to-cap made every ascent heavier and
+        every ticket bigger than the plan -- bug fix 2026-12-04).
 
         DRONE-F: the rover is an independent craft. If it is away on its own
         hop, the probe bus ascends WITHOUT it (the rover keeps working on its
@@ -1262,7 +1354,12 @@ class SimState:
                     unit_id=rid,
                     fuel_kg=round(moved, 1),
                 )
+            boarded = surface.units[rid]
             surface.export_unit(rid)  # body mass leaves the planet's books
+            # 2026-12-04: the boarding rover is hardware AGAIN — its mass
+            # returns to the ship's dry books (it left them at deploy).
+            ship.dry_kg += boarded.body_mass_kg
+            ship.rover_slots += 1
             ship.rover_planet_id = ""  # the rover is aboard again
             self._emit("ROVER_RECALLED", ship_id=ship_id, unit_id=rid)
         elif ship.rover_planet_id not in ("", ship.planet_id):
@@ -1290,8 +1387,10 @@ class SimState:
             # True -- a rover accident must not permanently ground the ship.
             ship.rover_planet_id = ""
             self._emit("ROVER_LOST", ship_id=ship_id, planet_id=ship.planet_id)
-        # 1) Cargo: depot ore -> hold.
-        hold_load = self._take_from_depot(surface, ship.hold_cap_kg - ship.hold_kg)
+        # 1) Cargo: depot ore -> hold (the pilot's planned load, capped by the bay).
+        hold_space = max(0.0, ship.hold_cap_kg - ship.hold_kg)
+        want_hold = hold_space if hold_kg is None else max(0.0, min(float(hold_kg), hold_space))
+        hold_load = self._take_from_depot(surface, want_hold)
         ship.hold_kg += hold_load
         # 2) ISRU: depot ore -> propellant, pumped into the tanks BEFORE
         #    ignition (you fill up on the surface, then launch).
@@ -1311,7 +1410,9 @@ class SimState:
         #    step for atmospheric ascents; airless bodies pay somewhat less).
         planet = self._ship_planet(ship)
         dv_ms = LOSS_ASCENT * low_orbit_speed_ms(planet)
-        fuel_req = fuel_for_dv(ship.dry_kg + ship.hold_kg, dv_ms, ship.ue_ms)
+        fuel_req = staged_fuel_for_dv(
+            ship.dry_kg + ship.hold_kg, dv_ms, ship.ue_ms, ship.stages
+        )
         if ship.fuel_kg + 1e-9 < fuel_req:
             # Not enough propellant even after pumping: stay LANDED, keep
             # mining (the depot grows). No teleport to orbit, ever.
@@ -1376,20 +1477,52 @@ class SimState:
         ship = self.ships[ship_id]
         if ship.state != "ORBITING":
             return self._fail(ship, "not_in_orbit")
-        if ship.hold_kg < SHIP_BUILD_COST_KG:
-            return self._fail(ship, "not_enough_mass")
         if len(self.ships) >= MAX_SHIPS:
             return self._fail(ship, "fleet_limit")
-        ship.hold_kg -= SHIP_BUILD_COST_KG
-        ship.children += 1
-        child_id = f"{ship.id}-c{ship.children}"
+        child_id = f"{ship.id}-c{ship.children + 1}"
         from vnp_sim.universe.bots import DeterministicRng
 
-        mut_rng = DeterministicRng(generator(stream_seed(self.seed, f"genome:{child_id}")))
+        # Every ATTEMPT draws a fresh mutation (build_attempts): a refused
+        # blueprint (an unbuildable mutation) must not lock the parent onto
+        # the same dead draw forever -- the next attempt redraws.
+        ship.build_attempts += 1
+        mut_rng = DeterministicRng(
+            generator(
+                stream_seed(self.seed, f"genome:{child_id}a{ship.build_attempts}")
+            )
+        )
         # A pilot may steer the blueprint; replication noise is applied on top,
         # so even a designed child is not an exact copy (that is the evolution).
         base = self.apply_design(ship, design) if design else ship.genome
         child_genome = base.mutate(mut_rng, tech_level(self))
+        # 2026-12-04: the price is the ACTUAL child's component sum (the
+        # assembly in engineering/probe.py; dry == sum of its components)
+        # times the §9.2 production loss — replacing the flat 240 kg that
+        # conjured a 500 kg bus + a free rover out of nothing. The blueprint
+        # must also be ASSEMBLABLE: a mutation whose budget does not close
+        # (hull <= 0) or whose power does not balance is honestly unbuildable
+        # (ТЗ §20: mutations may make production impossible).
+        from vnp_sim.engineering.probe import build_vn_probe
+
+        design_build = build_vn_probe(
+            child_genome.dry_kg,
+            child_genome.engine_name,
+            child_genome.rover_count,
+            child_genome.fuel_cap_kg,
+            child_genome.stages,
+        )
+        violations = design_build.validate()
+        if violations:
+            return self._fail(
+                ship,
+                "design_invalid:" + ",".join(v.code for v in violations),
+            )
+        cost = design_build.dry_mass_kg * BUILD_LOSS_FACTOR
+        if ship.hold_kg < cost:
+            return self._fail(ship, "not_enough_mass")
+        ship.hold_kg -= cost
+        self.production_waste_kg += cost - design_build.dry_mass_kg
+        ship.children += 1
         # Fuel: the 40% endowment, then a viability top-up. A child that cannot
         # even afford the deorbit burn is a permanently dead fleet slot (it can
         # neither mine nor build from orbit), so the parent feeds it up to at
@@ -1399,13 +1532,24 @@ class SimState:
         try:
             planet = self.planet(ship.planet_id)
             v_orb = low_orbit_speed_ms(planet)
-            need_land = fuel_for_dv(
-                child_genome.dry_kg, LOSS_LANDING * v_orb, child_genome.ue_kms * 1000.0
+            # 2026-12-04: viability is LAND + ASCEND. A child that can land
+            # but never take off again (a heavy low-ue mutation) is a dead
+            # fleet slot that squats on the depot -- the top-up must cover the
+            # full round trip, not just the deorbit burn.
+            need_land = (
+                staged_fuel_for_dv(
+                    child_genome.dry_kg, LOSS_LANDING * v_orb,
+                    child_genome.ue_kms * 1000.0, child_genome.stages,
+                )
+                + staged_fuel_for_dv(
+                    child_genome.dry_kg, LOSS_ASCENT * v_orb,
+                    child_genome.ue_kms * 1000.0, child_genome.stages,
+                )
             )
             # Reserve the parent's own landing fuel: the top-up may never strand
             # the builder to feed the child.
-            parent_keep = fuel_for_dv(
-                ship.dry_kg, LOSS_LANDING * v_orb, ship.ue_ms
+            parent_keep = staged_fuel_for_dv(
+                ship.dry_kg, LOSS_LANDING * v_orb, ship.ue_ms, ship.stages
             )
             spare = max(0.0, ship.fuel_kg - child_fuel - parent_keep)
             headroom = min(spare, child_genome.fuel_cap_kg - child_fuel, need_land - child_fuel)
@@ -1428,7 +1572,8 @@ class SimState:
             "SHIP_BUILT",
             parent_id=ship_id,
             child_id=child_id,
-            cost_kg=SHIP_BUILD_COST_KG,
+            cost_kg=round(cost, 1),
+            waste_kg=round(cost - design_build.dry_mass_kg, 1),
             child_fuel_kg=round(child_fuel, 1),
             child_gen=ship.gen + 1,
             parent_genome=ship.genome.as_dict(),
@@ -1481,8 +1626,9 @@ class SimState:
                 )
                 # Reserve the deorbit burn at the target: a hop must leave the
                 # ship able to land, not merely to arrive in orbit.
-                land_req = fuel_for_dv(
-                    dry, LOSS_LANDING * low_orbit_speed_ms(tgt), ship.ue_ms
+                land_req = staged_fuel_for_dv(
+                    dry, LOSS_LANDING * low_orbit_speed_ms(tgt),
+                    ship.ue_ms, ship.stages,
                 )
                 fuel_req += land_req
             except (KeyError, ValueError, OverflowError):
@@ -1536,6 +1682,13 @@ class SimState:
                         "engine_wear": round(rover_unit.parts["engine"].wear, 4),
                         "temp_c": round(rover_unit.temp_c, 1),
                         "hops": self.drone_hop_menu(ship.rover_planet_id, rover_unit.id),
+                        # Honest telemetry from the ship's own craft: the
+                        # rover's BELIEF that nothing is left to mine (its
+                        # memory holds no usable deposit). Not world truth --
+                        # the pilot decides what to do with it.
+                        "deposits_known": len(rover_unit.brain.known_deposits),
+                        "exploring": rover_unit.brain.explore_index
+                        < _explore_points_count(rover_unit.brain),
                     }
             except KeyError:
                 rover_info = None
@@ -1549,9 +1702,13 @@ class SimState:
             planet = self._ship_planet(ship)
             v_orb = low_orbit_speed_ms(planet)
             ue = ship.ue_ms  # effective: an old drive pays more (PHYS stage 3)
-            landing_fuel = fuel_for_dv(ship.dry_kg + ship.hold_kg, LOSS_LANDING * v_orb, ue)
+            landing_fuel = staged_fuel_for_dv(
+                ship.dry_kg + ship.hold_kg, LOSS_LANDING * v_orb, ue, ship.stages
+            )
             # Ascent is quoted worst-case: return with a full cargo bay aboard.
-            ascent_fuel = fuel_for_dv(ship.dry_kg + ship.hold_cap_kg, LOSS_ASCENT * v_orb, ue)
+            ascent_fuel = staged_fuel_for_dv(
+                ship.dry_kg + ship.hold_cap_kg, LOSS_ASCENT * v_orb, ue, ship.stages
+            )
             can_land = ship.fuel_kg + 1e-9 >= landing_fuel
             can_ascend = ship.fuel_kg + 1e-9 >= ascent_fuel
         return {
@@ -1596,7 +1753,8 @@ class SimState:
             },
             "design_limits": {
                 "stages": [1, 5],
-                "dry_kg": [380.0, 1400.0],
+                "dry_kg": [100_000.0, 400_000.0],  # >=100 t (directive)
+                "rover_count": [1, 4],
                 "fuel_frac": [0.35, 1.6],
                 "hold_frac": [0.35, 2.0],
             },
@@ -1630,7 +1788,7 @@ class SimState:
             elif atype == "deploy":
                 self.deploy(ship.id)
             elif atype == "recall":
-                self.recall(ship.id)
+                self.recall(ship.id, action.get("hold_kg"))
             elif atype == "drone_send":
                 # DRONE-F: dispatch THIS ship's rover on an intra-system hop.
                 # The environment validates fuel/window; refusals come back as
@@ -1694,11 +1852,16 @@ class SimState:
                         traits[k] = min(1.0, max(0.0, float(raw_traits[k])))
                     except (TypeError, ValueError):
                         pass
+        try:
+            rover_count = int(design.get("rover_count", g.rover_count))
+        except (TypeError, ValueError):
+            rover_count = g.rover_count
         return replace(
             g,
             engine_name=name,
             stages=max(1, min(5, stages)),
-            dry_kg=max(380.0, min(1400.0, dry)),
+            dry_kg=max(100_000.0, min(400_000.0, dry)),
+            rover_count=max(1, min(4, rover_count)),
             fuel_frac=max(0.35, min(1.6, fuel_frac)),
             hold_frac=max(0.35, min(2.0, hold_frac)),
             traits=traits,
