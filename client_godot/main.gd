@@ -686,14 +686,14 @@ func _build_hud() -> void:
 	fleet_box.offset_bottom = -12
 	fleet_box.add_theme_stylebox_override("panel", _panel_style())
 	hud_root.add_child(fleet_box)
-	var fv := VBoxContainer.new()
-	fv.add_theme_constant_override("separation", 4)
-	fleet_box.add_child(fv)
-	_mk_label(fv, "ФЛОТ", 13, COL_TEXT)
+	var fbox := VBoxContainer.new()
+	fbox.add_theme_constant_override("separation", 4)
+	fleet_box.add_child(fbox)
+	_mk_label(fbox, "ФЛОТ", 13, COL_TEXT)
 	var scroll := ScrollContainer.new()
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	scroll.custom_minimum_size = Vector2(300, 0)
-	fv.add_child(scroll)
+	fbox.add_child(scroll)
 	fleet_rows = VBoxContainer.new()
 	fleet_rows.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	fleet_rows.add_theme_constant_override("separation", 2)
