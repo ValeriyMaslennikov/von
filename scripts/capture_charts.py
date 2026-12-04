@@ -69,14 +69,18 @@ def main() -> int:
     ax.text(2000, 10.15, "все 10 звёзд (захват)", fontsize=9, color="0.2")
     ax.set_xlabel("Годы симуляции")
     ax.set_ylabel("Звёзд в visited-объединении флота")
-    ax.set_title("Захват окрестности: честная масса, стратегии сценарного свипа")
+    ax.set_title(
+        "Экспансия после снятия блокировок (2026-12-05): пионер в транзите;\n"
+        "крейсерская 30 км/с -> прибытие к соседней звезде ~44 тыс. лет (физика)"
+    )
     ax.set_ylim(0.5, 10.8)
     ax.grid(alpha=0.25)
     ax.legend(fontsize=9, loc="upper left")
     fig.savefig(f"{OUT}/von_capture_curves.png", dpi=130)
     plt.close(fig)
 
-    # Chart 2: fleet size vs time (репликация идёт даже там, где вылетов нет).
+    # Chart 2: fleet size vs time (после разморозки флот жив: добыча,
+    # стройки, фабрикация роверов, перелёты внутри системы).
     fig, ax = plt.subplots(figsize=(9, 5.2), constrained_layout=True)
     for sc, st, nv in scs:
         hist = st["history"]
@@ -85,7 +89,10 @@ def main() -> int:
         ax.plot([p[0] for p in hist], [p[2] for p in hist], lw=1.4, label=sc.id)
     ax.set_xlabel("Годы симуляции")
     ax.set_ylabel("Кораблей во флоте")
-    ax.set_title("Репликация без экспансии: флот растёт, звёзды не захватываются")
+    ax.set_title(
+        "Флот после снятия блокировок: разморозка (роверы не гибнут от варп-ночи,\n"
+        "фабрикация из склада/обломков, ISRU трюм->бак) — рост и перелёты идут"
+    )
     ax.grid(alpha=0.25)
     ax.legend(fontsize=8, ncol=2, loc="upper left")
     fig.savefig(f"{OUT}/von_fleet_growth.png", dpi=130)
