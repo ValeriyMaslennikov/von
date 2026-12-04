@@ -12,7 +12,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 
 
 class _Frozen(BaseModel):
@@ -38,6 +38,7 @@ class Command(_Frozen):
         "build",
         "spawn_bot",
         "view_planet",  # open a planet's surface map (null planet = back to space)
+        "view_region",  # open a small true-scale 3D section of the viewed planet
         # DRONE-F: interplanetary drone hops (manual/researcher control)
         "drone_travel",
     ]
@@ -48,6 +49,9 @@ class Command(_Frozen):
     planet_id: str | None = None
     ship_id: str | None = None  # programmatic control target
     unit_id: str | None = None  # DRONE-F: drone control target
+    # view_region: sim-grid cell (col=lon index, row=lat index) clicked on the map
+    cx: int | None = None
+    cy: int | None = None
 
 
 class StarView(_Frozen):

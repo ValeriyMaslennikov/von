@@ -74,7 +74,7 @@ from vnp_sim.world import environment
 from vnp_sim.world import terrain as terrain_mod
 from vnp_sim.world.wrecks import Wreck
 
-_WORLD_VERSION = 3  # 3: whole-sphere equirect grid (spec 2.3)
+_WORLD_VERSION = 4  # 4: shared crater list kept on the world (map/patch renderers)
 
 # --- Wear model (spec 4.3 D(t+dt)=D(t)+k*dt; class-C constants, P2-T01/T05) ---
 THERMAL_WEAR_PER_TICK = 5e-5  # power stress while the bus is colder than THERMAL_COLD_C
@@ -102,7 +102,7 @@ REFUEL_RESERVE_KWH = 0.25 * BATTERY_KWH
 class WorldState:
     """Mutable world truth + action executor. Mutated only inside sim/world/."""
 
-    scenario_id = "p3-planet-sphere"
+    scenario_id = "p4-planet-realmap"  # 4: crater list + true-scale map renderers
 
     def __init__(
         self,
@@ -119,8 +119,11 @@ class WorldState:
 
         # Planet (P1-T01/T02): the WHOLE sphere as an equirectangular grid
         # [x=lon, y=lat]; physical relief scales with gravity (spec 2.3).
-        self.heights, self.mare, self.rough = terrain_mod.generate_surface(
-            rngs, self.width, self.height, self.params
+        # `craters` is the shared impact population: the survey map and the
+        # local 3D patch re-render it at their own resolution (mapgen.py,
+        # invariant I-3: no extra draws from the surface's rng streams).
+        self.heights, self.mare, self.rough, self.craters = (
+            terrain_mod.generate_surface(rngs, self.width, self.height, self.params)
         )
         self.terrain = terrain_mod.classify_terrain(self.heights, self.rough, self.params)
         self.landing_site = terrain_mod.pick_landing_site(self.terrain, self.heights)
@@ -699,182 +702,6 @@ class WorldState:
         if wear <= 1e-9:
             self._complete_repair(unit, events)
             return
-        # Shop energy first (the battery cannot go below zero via consume).
-        fix = min(REPAIR_WEAR_PER_TICK, wear)
-        if not unit.consume(fix * REPAIR_KWH_PER_WEAR):
-            unit.action_ticks_left += 1  # stall: waiting for daylight
-            return
-        taken = self.draw_depot(fix * REPAIR_ORE_KG_PER_WEAR)
-        if taken <= 1e-9:
-            # Depot dry: hand back the energy, finish with one-shot feedback.
-            unit.energy_kwh += fix * REPAIR_KWH_PER_WEAR
-            unit.repair_wear(part_name, 0.0)  # no-op, keeps bookkeeping symmetric
-            self._complete_repair(unit, events)
-            self._fail(unit, "no_ore", events)
-            return
-        share = taken / (fix * REPAIR_ORE_KG_PER_WEAR)  # stock may be short
-        unit.repair_wear(part_name, fix * share)
-        unit.repair_ore_kg += taken
-        unit.repair_kwh += fix * REPAIR_KWH_PER_WEAR * share
-        self.export_mass(taken)
-        # _tick_action already decremented the counter; completion is physical
-        # (part restored), the counter is only a stall bound (mirrors refuel).
-        if unit.parts[part_name].wear <= 1e-9 or unit.action_ticks_left <= 0:
-            self._complete_repair(unit, events)
-
-    def _complete_repair(self, unit: Unit, events: list) -> None:
-        part_name = getattr(unit, "repair_part", None)
-        unit.current = None
-        unit.state_label = "idle"
-        unit.action_ticks_left = 0
-        if part_name is None:
-            return
-        removed = max(
-            0.0, unit.repair_wear_before - unit.parts[part_name].wear
-        )
-        unit.repair_part = None
-        if removed > 1e-9:
-            events.append(
-                {
-                    "event": "PART_REPAIRED",
-                    "unit_id": unit.id,
-                    "part": part_name,
-                    "wear_removed": round(removed, 4),
-                    "wear_left": round(unit.parts[part_name].wear, 4),
-                    "ore_kg": round(unit.repair_ore_kg, 3),
-                    "kwh": round(unit.repair_kwh, 3),
-                }
-            )
-
-    def _start_repair(
-        self, unit: Unit, action: Repair, events: list
-    ) -> bool:
-        """Workshop visit (PHYS stage 6): only at the depot, part must be worn.
-
-        The world decides whether the depot can feed the shop (checked per
-        tick, like the ISRU plant) and how long the job takes.
-        """
-        if (unit.x, unit.y) != self.landing_site:
-            self._fail(unit, "not_at_base", events)
-            return False
-        if action.part not in unit.parts:
-            self._fail(unit, "bad_part", events)
-            return False
-        wear = unit.parts[action.part].wear
-        if wear <= 1e-9:
-            self._fail(unit, "nothing_to_repair", events)
-            return False
-        unit.action_ticks_left = max(1, int(-(-wear // REPAIR_WEAR_PER_TICK)))
-        unit.state_label = "repairing"
-        unit.repair_part = action.part
-        unit.repair_wear_before = wear
-        unit.repair_ore_kg = 0.0
-        unit.repair_kwh = 0.0
-        return True
-
-    def _tick_repair(self, unit: Unit, events: list) -> None:
-        """One tick of workshop work: stock-limited, energy-limited, wear-limited.
-
-        Depot stock leaves the books through the export ledger (the fresh
-        material becomes part of the unit body; BODY_MASS_KG is a catalog
-        stub — same convention as the ISRU plant, spec 17.1).
-        """
-        part_name = getattr(unit, "repair_part", None)
-        if part_name is None or part_name not in unit.parts:
-            self._complete_repair(unit, events)
-            return
-        wear = unit.parts[part_name].wear
-        if wear <= 1e-9:
-            self._complete_repair(unit, events)
-            return
-        # Shop energy first (consume cannot push the battery below zero).
-        fix = min(REPAIR_WEAR_PER_TICK, wear)
-        shop_kwh = fix * REPAIR_KWH_PER_WEAR
-        if not unit.consume(shop_kwh):
-            unit.action_ticks_left += 1  # stall: waiting for daylight
-            return
-        taken = self.draw_depot(fix * REPAIR_ORE_KG_PER_WEAR)
-        if taken <= 1e-9:
-            # Depot dry: hand the energy back, finish with one-shot feedback.
-            unit.energy_kwh += shop_kwh
-            self._complete_repair(unit, events)
-            self._fail(unit, "no_ore", events)
-            return
-        share = taken / (fix * REPAIR_ORE_KG_PER_WEAR)  # stock may be short
-        unit.repair_wear(part_name, fix * share)
-        unit.repair_ore_kg += taken
-        unit.repair_kwh += shop_kwh * share
-        self.export_mass(taken)
-        # _tick_action already decremented the counter; completion is physical
-        # (the part is restored), the counter is only a stall bound (refuel).
-        if unit.parts[part_name].wear <= 1e-9 or unit.action_ticks_left <= 0:
-            self._complete_repair(unit, events)
-
-    def _complete_repair(self, unit: Unit, events: list) -> None:
-        part_name = getattr(unit, "repair_part", None)
-        unit.current = None
-        unit.state_label = "idle"
-        unit.action_ticks_left = 0
-        if part_name is None:
-            return
-        removed = max(
-            0.0, getattr(unit, "repair_wear_before", 0.0) - unit.parts[part_name].wear
-        )
-        unit.repair_part = None
-        if removed > 1e-9:
-            events.append(
-                {
-                    "event": "PART_REPAIRED",
-                    "unit_id": unit.id,
-                    "part": part_name,
-                    "wear_removed": round(removed, 4),
-                    "wear_left": round(unit.parts[part_name].wear, 4),
-                    "ore_kg": round(getattr(unit, "repair_ore_kg", 0.0), 3),
-                    "kwh": round(getattr(unit, "repair_kwh", 0.0), 3),
-                }
-            )
-
-    def _start_repair(
-        self, unit: Unit, action: Repair, events: list
-    ) -> bool:
-        """Workshop visit (PHYS stage 6): only at the depot, part must be worn.
-
-        The world decides whether the depot can feed the shop (checked per
-        tick, like the ISRU plant) and how long the job takes.
-        """
-        if (unit.x, unit.y) != self.landing_site:
-            self._fail(unit, "not_at_base", events)
-            return False
-        if action.part not in unit.parts:
-            self._fail(unit, "bad_part", events)
-            return False
-        wear = unit.parts[action.part].wear
-        if wear <= 1e-9:
-            self._fail(unit, "nothing_to_repair", events)
-            return False
-        unit.action_ticks_left = max(1, int(-(-wear // REPAIR_WEAR_PER_TICK)))
-        unit.state_label = "repairing"
-        unit.repair_part = action.part
-        unit.repair_wear_before = wear
-        unit.repair_ore_kg = 0.0
-        unit.repair_kwh = 0.0
-        return True
-
-    def _tick_repair(self, unit: Unit, events: list) -> None:
-        """One tick of workshop work: stock-limited, energy-limited, wear-limited.
-
-        Depot stock leaves the books through the export ledger (the fresh
-        material becomes part of the unit body; BODY_MASS_KG is a catalog
-        stub — same convention as the ISRU plant, spec 17.1).
-        """
-        part_name = getattr(unit, "repair_part", None)
-        if part_name is None or part_name not in unit.parts:
-            self._complete_repair(unit, events)
-            return
-        wear = unit.parts[part_name].wear
-        if wear <= 1e-9:
-            self._complete_repair(unit, events)
-            return
         # Shop energy first (consume cannot push the battery below zero).
         fix = min(REPAIR_WEAR_PER_TICK, wear)
         shop_kwh = fix * REPAIR_KWH_PER_WEAR
@@ -1224,6 +1051,10 @@ class WorldState:
             },
             "mare": self.mare.tolist(),
             "rough": self.rough.tolist(),
+            "craters": [
+                [round(lat, 6), round(lon, 6), round(d, 3)]
+                for lat, lon, d in self.craters
+            ],
             "tick": self.tick,
             "heights": self.heights.tolist(),
             "terrain": self.terrain.tolist(),
@@ -1278,6 +1109,9 @@ class WorldState:
         world.height = int(data["height"])
         world.mare = np.asarray(data["mare"], dtype=bool)
         world.rough = np.asarray(data["rough"], dtype=np.float32)
+        world.craters = [
+            (float(c[0]), float(c[1]), float(c[2])) for c in data.get("craters", [])
+        ]
         world.tick = int(data["tick"])
         world.heights = np.asarray(data["heights"], dtype=np.float32)
         world.terrain = np.asarray(data["terrain"], dtype=np.uint8)

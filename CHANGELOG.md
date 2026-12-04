@@ -3,6 +3,80 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — true-scale planetary chart + local 3D sections (2026-12-04b)
+
+Owner directives: «карта должна быть как настоящая... несколько тысяч километров
+в радиусе», «моделировать все сразу не нужно — при клике показывается небольшой
+3D-участок, а сама карта — просто плоскость», «дроны ничего не добывают — где-то
+баг», «навигация по карте не работает — вместо карты месиво», «проводи тесты
+всевозможные перед тем, как отдавать проект в бандл».
+
+### Added — world/render split: the chart is flat truth, the section is local
+
+- **`vnp_sim/world/mapgen.py`**: the planet map is now a REAL-SCALE flat chart
+  of the whole surface, rendered by the sim (client only displays, I-8).
+  Web-Mercator square 2048x2048 px (~5.5-23 km/px for catalog radii) shipped as
+  a base64 PNG inside `world_info` (~1.5 MB, stdlib-zlib encoder, Up-filtered
+  scanlines — no new dependencies). Everything it shows is the world's own
+  truth re-rendered at pixel scale: sim heights bilinearly upsampled + one
+  finer noise octave + the planet's OWN crater population drawn per-pixel,
+  hypsometric coloring (continuous height ramp per landscape), slope-darkened
+  escarpments, polar ice bands, soft mare dimming, soft ore-province tints,
+  analytic hillshade. Crater list refactored out of the grid applier
+  (`terrain.generate_craters` + `terrain.apply_craters(craters, ...)`): the
+  same list renders onto the grid, the chart and the 3D section — no rng draws
+  in any renderer (invariant I-3), world version 4 (`p4-planet-realmap`).
+- **`view_region {cx, cy}` -> `region_info`**: the small true-scale 3D section
+  ("небольшой 3д участок") on a chart click — 6x6 mining cells subdivided 16x
+  (96x96 true-aspect subcells, ~2.8-11 km each, heights in km at 1:1 vertical
+  scale), detail noise amplitude driven by the sim's own roughness channel,
+  per-subcell terrain codes, deposits with live abundance. Own rng streams per
+  (seed, planet, cell); the truth fingerprint is untouched by any rendering
+  (tested). The rover state machine stays on the mining grid (class-C, spec
+  11.3) — the section is presentation, not a second simulation.
+- **Client**: the chart panel is click-transparent (the old STOP filters ate
+  every mouse event — "навигация не работает"), pan/zoom/click work on the
+  chart, a click selects the section and `view_region` opens the 3D patch
+  (96x96 boxes, true aspect, rovers/wrecks/ore slabs stand on its terrain,
+  units outside it are not drawn). ESC: section -> chart -> space.
+  Protocol version 3; world_info no longer ships the 256x128 grid JSON.
+
+### Fixed — "дроны ничего не добывают"
+
+- **Warp sub-step windows could kill every rover**: a window up to 6000 ticks
+  could land a waiting pack inside one long dark stretch (~0.023 kWh/tick ->
+  more than a whole battery) — rovers died of energy_starvation at warp and
+  the fleet mined nothing. Surface sub-steps are now window-capped at 720
+  ticks (< half a sol) and spread evenly across the stride with a bounded
+  budget (WARP_SURFACE_WINDOW / _BUDGET / _DUTY / _BUDGET_MAX): mining stays
+  alive at any multiplier, small strides run at full speed, huge strides hold
+  a 1-in-64 sampling duty (documented class-C artifact). A 1M-tick warp run
+  now takes ~1.8 s wall with hundreds of mining ops and zero rover deaths.
+- **A LANDED probe never replaced a dead rover** (deploy runs from orbit
+  only): after one rover loss the depot froze forever. New
+  `SimState.maintain_rovers()` rebuilds a lost rover on the spot through the
+  same honest ledger as deploy (spare off the hull budget, else hold stock at
+  component sum x loss — never out of nothing), polled at every bot round.
+- Duplicate `_start_repair` / `_tick_repair` / `_complete_repair` definitions
+  in WorldState (three copies; Python silently used the last) — deduplicated.
+
+### Tests
+
+- `tests/test_mapgen.py` (12): chart determinism, PNG validity/size, seam
+  continuity across the antimeridian (filter-decoded), geographic scale,
+  crater splat determinism, patch determinism/true-scale/sim-consistency/
+  wrap/terrain codes, truth-fingerprint invariance under rendering.
+- `tests/test_warp_mining.py` (3): sub-sol window bound, 800k-tick warp run
+  with mining and no starvation deaths, on-the-spot rover replacement with a
+  balanced mass ledger.
+- `tests/test_gateway.py`: world_info carries the chart (proj/PNG size),
+  view_region returns the 96x96 section; `scripts/e2e_gateway_check.py` the
+  same against a live gateway (websockets client frame limit raised to 32 MB).
+- Full suite: 188 tests green; demo determinism (same seed -> same event sha)
+  verified; client `verify.gd` extended to 14 checks (chart decode, map
+  navigation flow, click-transparent panel) — all pass headless against a
+  live gateway under Godot 4.7.2.
+
 ## [Unreleased] — whole-sphere planets, honest tonnage economy (2026-12-04)
 
 Owner directives: «не нужно масштабировать месторождения, нужно масштабировать

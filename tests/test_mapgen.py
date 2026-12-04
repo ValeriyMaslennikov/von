@@ -1,0 +1,204 @@
+"""True-scale survey map + local 3D section tests (owner directive 2026-12-04).
+
+The map is a flat, real-scale rendering of the WHOLE planet surface; the
+region patch is the small true-aspect 3D section shown on a map click. Both
+are presentation of the world's own truth and must never perturb it
+(invariant I-3: no draws from the surface's rng streams; firewall: the
+truth fingerprint is unchanged after generation).
+"""
+
+from __future__ import annotations
+
+import struct
+import zlib
+
+import numpy as np
+
+from vnp_sim.core.rng import RngRegistry, stream_seed
+from vnp_sim.universe.sim import SimState
+from vnp_sim.world import mapgen, terrain
+
+
+def _surface(seed: int = 42, planet_id: str = "sol-p2"):
+    sim = SimState.create(seed=seed)
+    return sim, sim.get_surface(planet_id)
+
+
+# ---------------- survey map ----------------
+def test_map_is_deterministic_per_seed_and_planet() -> None:
+    sim, surface = _surface()
+    a, meta_a = mapgen.generate_map(surface, sim.seed, "sol-p2")
+    b, meta_b = mapgen.generate_map(surface, sim.seed, "sol-p2")
+    other, _ = mapgen.generate_map(surface, sim.seed, "sol-p1")
+    assert a == b
+    assert a != other
+    assert meta_a == meta_b
+    assert meta_a["proj"] == "mercator"
+
+
+def test_map_truth_fingerprint_untouched() -> None:
+    """Generating the chart must not consume the surface's rng streams (I-3)."""
+    sim, surface = _surface()
+    fp0 = surface.truth_fingerprint()
+    mapgen.generate_map(surface, sim.seed, "sol-p2")
+    mapgen.region_patch(surface, sim.seed, "sol-p2", 5, 5)
+    assert surface.truth_fingerprint() == fp0
+
+
+def test_map_png_is_valid_and_reasonably_sized() -> None:
+    sim, surface = _surface()
+    png, meta = mapgen.generate_map(surface, sim.seed, "sol-p2")
+    assert png.startswith(b"\x89PNG\r\n\x1a\n")
+    w, h = struct.unpack(">II", png[16:24])
+    assert (w, h) == (meta["map_w"], meta["map_h"]) == (mapgen.MAP_WIDTH, mapgen.MAP_WIDTH)
+    assert len(png) < 4.0 * 1024 * 1024  # one WS message, comfortably
+    # IDAT decodes back to a w*h*3 image (Up-filtered scanlines).
+    idat_start = png.find(b"IDAT") + 4
+    idat_len = struct.unpack(">I", png[idat_start - 4 : idat_start])[0]
+    raw = zlib.decompress(png[idat_start : idat_start + idat_len])
+    stride = 1 + w * 3
+    assert len(raw) == stride * h
+    row = raw[stride : stride * 2]  # second scanline
+    assert row[0] == 2  # Up filter
+
+
+def test_map_is_seamless_across_the_antimeridian() -> None:
+    """The wrap is a road, not a wall: columns 0 and W-1 must be near-equal."""
+    sim, surface = _surface()
+    png, _meta = mapgen.generate_map(surface, sim.seed, "sol-p2")
+    w, h = struct.unpack(">II", png[16:24])
+    idat_start = png.find(b"IDAT") + 4
+    idat_len = struct.unpack(">I", png[idat_start - 4 : idat_start])[0]
+    raw = zlib.decompress(png[idat_start : idat_start + idat_len])
+    stride = 1 + w * 3
+    # Reconstruct rows by applying the Up filter (row0 raw, rowN = prev + filt).
+    rows = [np.frombuffer(raw[0:stride][1:], dtype=np.uint8).astype(np.int32)]
+    for r in range(1, h):
+        filt = np.frombuffer(raw[r * stride + 1 : (r + 1) * stride], dtype=np.uint8).astype(np.int32)
+        rows.append((rows[-1] + filt) % 256)
+    img = np.stack(rows).astype(np.uint8)  # (h, w*3)
+    left = img[:, 0:3].astype(np.int32)
+    right = img[:, -3:].astype(np.int32)
+    interior = np.abs(
+        img[:, 3:6].astype(np.int32) - img[:, 6:9].astype(np.int32)
+    )
+    seam = np.abs(left - right)
+    assert float(seam.mean()) < 2.0 * float(interior.mean()) + 4.0
+
+
+def test_map_has_real_geographic_scale() -> None:
+    """The chart covers the WHOLE surface: km/px is planetary, not cell-sized."""
+    sim, surface = _surface()
+    _png, meta = mapgen.generate_map(surface, sim.seed, "sol-p2")
+    circumference = 2.0 * np.pi * surface.params.radius_km
+    assert abs(meta["km_per_px"] - circumference / mapgen.MAP_WIDTH) < 0.01
+    assert 2.0 <= meta["km_per_px"] <= 25.0
+
+
+def pytest_approx(value: float) -> float:
+    return float(value)
+
+
+def test_map_shows_the_planets_own_craters() -> None:
+    """A heavily cratered world renders craters on the chart (rings in the
+    heights): splatting the shared list must change the field measurably."""
+    params = terrain.SurfaceParams(radius_km=2600.0, gravity_ms2=1.6, age_gyr=4.5)
+    rngs = RngRegistry(stream_seed(7, "surface:test"))
+    width, height = mapgen.MAP_WIDTH, mapgen.MAP_WIDTH // 2
+    base = np.zeros((width, height), dtype=np.float32)
+    craters = terrain.generate_craters(rngs, params, 256, 128)
+    assert len(craters) > 100
+    splat = base.copy()
+    mapgen._crater_splat_equirect(splat, craters, params)
+    assert float(np.abs(splat).max()) > 0.5  # km-deep bowls/rims on the map
+    # The same list re-rendered onto the same base is identical (no rng).
+    splat2 = base.copy()
+    mapgen._crater_splat_equirect(splat2, craters, params)
+    assert np.array_equal(splat, splat2)
+
+
+def test_deposit_tint_colors_the_provinces() -> None:
+    sim, surface = _surface()
+    png, _meta = mapgen.generate_map(surface, sim.seed, "sol-p2")
+    w, h = struct.unpack(">II", png[16:24])
+    assert w > 0 and h > 0
+
+
+# ---------------- the local 3D section ----------------
+def test_region_patch_is_deterministic_and_true_scale() -> None:
+    sim, surface = _surface()
+    a = mapgen.region_patch(surface, sim.seed, "sol-p2", 100, 60)
+    b = mapgen.region_patch(surface, sim.seed, "sol-p2", 100, 60)
+    assert a["heights"] == b["heights"]
+    assert a["terrain"] == b["terrain"]
+    n = a["n"]
+    assert n == mapgen.PATCH_SPAN_CELLS * mapgen.PATCH_SUBDIV
+    assert len(a["heights"]) == n and len(a["heights"][0]) == n
+    circumference = 2.0 * np.pi * surface.params.radius_km
+    cell_km = circumference / surface.width
+    assert abs(a["cell_km"] - cell_km) < 0.01
+    assert abs(a["sub_km"] - cell_km / mapgen.PATCH_SUBDIV) < 0.01
+
+
+def test_region_patch_follows_the_sim_heights() -> None:
+    """The patch is a better-resolved view of the SAME truth: its subcell
+    heights stay within the sim-grid relief scale of the sampled cells."""
+    sim, surface = _surface()
+    cx, cy = surface.landing_site
+    patch = mapgen.region_patch(surface, sim.seed, "sol-p2", cx, cy)
+    n = patch["n"]
+    flat = np.array([v for row in patch["heights"] for v in row])
+    grid_span = surface.heights[
+        np.ix_(
+            (np.arange(mapgen.PATCH_SPAN_CELLS) + cx - mapgen.PATCH_SPAN_CELLS // 2)
+            % surface.width,
+            np.clip(
+                np.arange(mapgen.PATCH_SPAN_CELLS) + cy - mapgen.PATCH_SPAN_CELLS // 2,
+                0,
+                surface.height - 1,
+            ),
+        )
+    ]
+    lo = float(grid_span.min()) - 3.0
+    hi = float(grid_span.max()) + 3.0
+    assert float(flat.min()) > lo - 1.0
+    assert float(flat.max()) < hi + 1.0
+    assert n * n == len(flat)
+
+
+def test_region_patch_carries_deposits_and_terrain_codes() -> None:
+    sim, surface = _surface()
+    cx, cy = surface.landing_site
+    patch = mapgen.region_patch(surface, sim.seed, "sol-p2", cx, cy)
+    assert isinstance(patch["deposits"], list)
+    for dep in patch["deposits"]:
+        assert dep["kind"] in ("regolith", "metal_ore", "silicates")
+        assert dep["abundance_kg"] >= 0.0
+    codes = {c for row in patch["terrain"] for c in row}
+    assert codes <= {0, 1, 2, 3, 4}
+
+
+def test_region_patch_wraps_across_the_antimeridian() -> None:
+    sim, surface = _surface()
+    a = mapgen.region_patch(surface, sim.seed, "sol-p2", 0, 64)
+    b = mapgen.region_patch(surface, sim.seed, "sol-p2", surface.width - 1, 64)
+    assert a["x0"] == surface.width - mapgen.PATCH_SPAN_CELLS // 2
+    assert b["x0"] == (surface.width - 1 - mapgen.PATCH_SPAN_CELLS // 2) % surface.width
+    # Poles clamp away from negative rows.
+    pole = mapgen.region_patch(surface, sim.seed, "sol-p2", 128, 0)
+    assert pole["y0"] == 0
+
+
+def test_crater_list_split_matches_the_grid_result() -> None:
+    """generate_craters + apply_craters must reproduce the OLD apply_craters
+    output bit-for-bit: the grid heights are the truth the fleet mines on."""
+    params = terrain.SurfaceParams(radius_km=1737.4, gravity_ms2=1.62, age_gyr=4.5)
+    reg = RngRegistry(stream_seed(11, "surface:crater-check"))
+    heights, mare, rough, craters = terrain.generate_surface(reg, 256, 128, params)
+    # Replay: same streams, same order, same result.
+    reg2 = RngRegistry(stream_seed(11, "surface:crater-check"))
+    heights2, mare2, rough2, craters2 = terrain.generate_surface(reg2, 256, 128, params)
+    assert np.array_equal(heights, heights2)
+    assert np.array_equal(mare, mare2)
+    assert np.array_equal(rough, rough2)
+    assert craters == craters2

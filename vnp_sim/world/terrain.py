@@ -198,13 +198,15 @@ def relief_km_for(gravity: float) -> float:
 
 def generate_surface(
     rngs: RngRegistry, width: int, height: int, params: SurfaceParams
-) -> tuple[np.ndarray, np.ndarray]:
-    """Whole-sphere surface -> (heights_km float32 (W, H), mare_mask bool).
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[tuple[float, float, float]]]:
+    """Whole-sphere surface -> (heights_km (W, H), mare bool, rough, craters).
 
     Deterministic per (seed, planet): the RNG streams are namespaced by the
     caller (RngRegistry of the planet's surface seed). Heights are kilometres
     above the mean level; the fBm is normalized to zero mean / unit spread and
-    scaled by the gravity-dependent relief amplitude.
+    scaled by the gravity-dependent relief amplitude. The returned crater
+    list lets the map/patch renderers re-draw the SAME impacts at their own
+    resolution without consuming the stream again (invariant I-3).
     """
     points = _sphere_points(width, height)
     total_amp = sum(amp for _, amp in _OCTAVES)
@@ -229,50 +231,71 @@ def generate_surface(
 
     # Regional roughness: crater-rim boosts + local relief of the heightmap.
     rim = np.zeros((width, height), dtype=np.float32)
-    apply_craters(rngs, heights, rim, params)
+    craters = generate_craters(rngs, params, width, height)
+    apply_craters(craters, heights, rim, params)
     norm = max(1e-6, _ROUGH_NORM * relief_km_for(params.gravity_ms2))
     rough = _local_relief_km(heights) / norm + rim
-    return heights.astype(np.float32), mare, rough.astype(np.float32)
+    return heights.astype(np.float32), mare, rough.astype(np.float32), craters
 
 
-def apply_craters(
-    rngs: RngRegistry,
-    heights: np.ndarray,
-    rough: np.ndarray,
-    params: SurfaceParams,
-) -> None:
-    """Overlay an impact-crater population (power-law SFD, bowl + rim).
+def crater_geometry(d_km: float, transition_km: float) -> tuple[float, float]:
+    """(depth_km, rim_km) of one crater — Pike-style bowl + gravity collapse.
 
-    Cumulative counts follow N(>D) ~ D^-2 near geometric saturation; larger
-    craters are shallower (complex craters) above a gravity-dependent
-    transition diameter. Applied additively with antimeridian wrap. Crater
-    rims boost the sub-cell roughness channel (ejecta blocks are real
-    trafficability hazards).
+    Shared by the grid, the global map and the local 3D patch renderers so all
+    three picture the SAME impact population at their own resolutions.
     """
-    width, height = heights.shape
+    if d_km < transition_km:
+        return _SIMPLE_DEPTH_RATIO * d_km, _RIM_HEIGHT_RATIO * d_km
+    # Complex crater: shallower with size (gravity-driven collapse).
+    depth_km = _SIMPLE_DEPTH_RATIO * transition_km * np.sqrt(transition_km / d_km)
+    rim_km = _RIM_HEIGHT_RATIO * transition_km * (d_km / transition_km) ** 0.3
+    return float(depth_km), float(rim_km)
+
+
+def generate_craters(
+    rngs: RngRegistry, params: SurfaceParams, width: int, height: int
+) -> list[tuple[float, float, float]]:
+    """Draw the impact population -> [(lat_rad, lon_rad, d_km), ...].
+
+    The ONLY rng consumer of the "craters" stream (three draws per crater:
+    position, position, size), so every renderer can re-draw the same list at
+    its own resolution without touching the stream again (invariant I-3).
+    """
     rng = rngs.get("craters")
-    cell_lon_km, cell_lat_km = params.cell_km
+    cell_lon_km, _cell_lat_km = params.cell_km
     area_factor = (width * height) / (DEFAULT_WIDTH * DEFAULT_HEIGHT)
     n = int(_CRATER_COUNT_REF * area_factor * (0.5 + params.age_gyr / _CRATER_AGE_REF_GYR))
-    transition_km = _COMPLEX_TRANSITION_KM_AT_MOON * 1.62 / params.gravity_ms2
     d_min_km = min(_CRATER_DMIN_KM, 0.5 * cell_lon_km)
     d_max_km = min(_CRATER_DMAX_KM, 3.0 * cell_lon_km)
+    craters: list[tuple[float, float, float]] = []
     for _ in range(n):
         # Uniform on the sphere: sin(lat) uniform.
         lat_rad = float(np.arcsin(2.0 * rng.random() - 1.0))
         lon_rad = float(rng.random() * 2.0 * np.pi - np.pi)
-        x = int((lon_rad + np.pi) / (2.0 * np.pi) * width) % width
-        y = int(min(height - 1, max(0, (np.pi / 2.0 - lat_rad) / np.pi * height)))
         # Power-law diameter (km): pdf ~ D^-3 -> D = dmin / sqrt(1 - u).
         d_km = d_min_km / np.sqrt(max(1e-6, 1.0 - 0.985 * rng.random()))
-        d_km = float(min(d_km, d_max_km))
-        if d_km < transition_km:
-            depth_km = _SIMPLE_DEPTH_RATIO * d_km
-            rim_km = _RIM_HEIGHT_RATIO * d_km
-        else:
-            # Complex crater: shallower with size (gravity-driven collapse).
-            depth_km = _SIMPLE_DEPTH_RATIO * transition_km * np.sqrt(transition_km / d_km)
-            rim_km = _RIM_HEIGHT_RATIO * transition_km * (d_km / transition_km) ** 0.3
+        craters.append((lat_rad, lon_rad, float(min(d_km, d_max_km))))
+    return craters
+
+
+def apply_craters(
+    craters: list[tuple[float, float, float]],
+    heights: np.ndarray,
+    rough: np.ndarray,
+    params: SurfaceParams,
+) -> None:
+    """Overlay the crater population onto a cell grid (bowl + rim, wrap in x).
+
+    `rough` (optional grid) receives the rim/ejecta roughness boost that feeds
+    the trafficability classification. No rng draws (see generate_craters).
+    """
+    width, height = heights.shape
+    cell_lon_km, cell_lat_km = params.cell_km
+    transition_km = _COMPLEX_TRANSITION_KM_AT_MOON * 1.62 / params.gravity_ms2
+    for lat_rad, lon_rad, d_km in craters:
+        x = int((lon_rad + np.pi) / (2.0 * np.pi) * width) % width
+        y = int(min(height - 1, max(0, (np.pi / 2.0 - lat_rad) / np.pi * height)))
+        depth_km, rim_km = crater_geometry(d_km, transition_km)
         cos_lat = max(0.15, float(np.cos(lat_rad)))
         rx = max(0.7, d_km / 2.0 / (cell_lon_km * cos_lat))
         ry = max(0.7, d_km / 2.0 / cell_lat_km)
@@ -291,7 +314,7 @@ def apply_craters(
                     dh = depth_km * (r * r - 1.0)  # parabolic bowl
                 else:
                     dh = rim_km * np.exp(-(((r - 1.0) / 0.22) ** 2))
-                    if 0.85 < r < 1.25:
+                    if 0.85 < r < 1.25 and rough is not None:
                         rough[xx, yy] += _ROUGH_BOOST_RIM * min(1.0, d_km / 100.0)
                 heights[xx, yy] += dh
 

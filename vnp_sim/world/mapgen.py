@@ -1,0 +1,599 @@
+"""Real-scale planetary survey map + local 3D terrain patch (owner directive
+2026-12-04: "карта должна быть как настоящая... сама карта — просто плоскость").
+
+The planet map is a FLAT, true-scale chart of the WHOLE surface — a web-
+Mercator square rendered by the sim (the client only displays it, I-8). Its
+resolution is geographic (MAP_WIDTH px around the equator: ~5.5-23 km/px for
+the catalog radii), not the mining grid's 256x128 cells: the survey chart is
+what a probe's orbital imagery would look like.
+
+Everything the map shows is the WORLD's own truth, re-rendered at a higher
+resolution:
+  - heights: the sim grid bilinearly upsampled + one finer noise octave +
+    the planet's own crater population drawn at pixel scale;
+  - terrain classes: the sim's classification, upsampled;
+  - mare provinces and deposits: the sim's masks/fields, softly tinted;
+  - hillshade: analytic slope shading (a real survey-map look).
+
+The local 3D patch (`region_patch`) is the "small 3D section" shown on a map
+click: PATCH_SPAN_CELLS x PATCH_SPAN_CELLS sim cells subdivided PATCH_SUBDIV
+times, true-aspect kilometre heights, the same craters, per-subcell terrain
+codes. It is PRESENTATION of the same truth: the rover state machine still
+lives on the coarse mining grid (documented class-C, spec 11.3).
+
+Array convention (both renderers): (axis0 = east / x, axis1 = north / y),
+matching the sim grid [x=lon, y=lat].
+
+RNG discipline (invariant I-3): both renderers own their RngRegistry
+(stream_seed(seed, "map:<planet>") / "region:<planet>:<cx>:<cy>") and NEVER
+draw from the surface's registry -- generating a map or a patch must not
+perturb the simulation's determinism (tested by tests/test_mapgen.py).
+"""
+
+from __future__ import annotations
+
+import struct
+import zlib
+from typing import Any
+
+import numpy as np
+
+from vnp_sim.core.rng import RngRegistry, stream_seed
+from vnp_sim.world import deposits as deposits_mod
+from vnp_sim.world import terrain as terrain_mod
+
+# --- Map geometry (web Mercator square, like every slippy-map viewer) ---
+MAP_WIDTH = 2048  # square side; equator resolution = circumference / MAP_WIDTH
+MAP_LAT_CAP_DEG = 85.0511  # web-Mercator latitude cap (EPSG:3857)
+
+# --- Local 3D patch geometry ---
+PATCH_SPAN_CELLS = 6  # sim cells across the patch
+PATCH_SUBDIV = 16  # subcells per sim cell -> 96x96 height samples
+# Detail octaves on the local tangent plane: (frequency, amplitude share).
+_PATCH_OCTAVES = ((2, 1.0), (4, 0.5), (8, 0.25), (16, 0.12), (32, 0.06), (64, 0.03))
+# Sub-cell relief amplitude: the sim's roughness channel (broken-ground
+# units) times this factor, km. Highlands (~rough 1.0) get ~0.55 km hills
+# on a ~5 km subcell; lava-smooth plains (~rough 0.2) stay almost flat.
+_PATCH_AMP_KM = 0.55
+
+# --- Survey-map palette (single source; the client displays, never computes) ---
+# Per landscape, 5 terrain classes: plains, hills, rocks, cliff, ice.
+_PALETTES: dict[str, list[tuple[float, float, float]]] = {
+    "hot": [
+        (0.76, 0.60, 0.42), (0.63, 0.45, 0.29), (0.49, 0.35, 0.27),
+        (0.20, 0.14, 0.12), (0.85, 0.88, 0.92),
+    ],
+    "icy": [
+        (0.73, 0.76, 0.80), (0.58, 0.63, 0.69), (0.43, 0.48, 0.55),
+        (0.14, 0.15, 0.18), (0.93, 0.96, 1.00),
+    ],
+    "rocky": [
+        (0.72, 0.66, 0.53), (0.56, 0.48, 0.33), (0.43, 0.41, 0.38),
+        (0.18, 0.17, 0.19), (0.87, 0.91, 0.95),
+    ],
+}
+_MARE_DIM = np.array([0.82, 0.82, 0.88])  # basalt provinces render darker
+_DEPOSIT_BLEND = 0.50  # survey tint weight of the ore kind over the base color
+
+
+def _hex_to_rgb01(hex_color: str) -> tuple[float, float, float]:
+    """'#rrggbb' -> (r, g, b) in 0..1."""
+    h = hex_color.lstrip("#")
+    return (
+        int(h[0:2], 16) / 255.0,
+        int(h[2:4], 16) / 255.0,
+        int(h[4:6], 16) / 255.0,
+    )
+
+
+_KIND_RGB: dict[str, tuple[float, float, float]] = {
+    kind: _hex_to_rgb01(code) for kind, code in deposits_mod.KIND_COLOR_HEX.items()
+}
+
+
+def merc_y(lat_deg: float) -> float:
+    """Web-Mercator ordinate y = ln(tan(45 deg + lat/2))."""
+    rad = np.deg2rad(lat_deg)
+    return float(np.log(np.tan(np.pi / 4.0 + rad / 2.0)))
+
+
+def lat_of_merc_y(my: float) -> float:
+    """Inverse web-Mercator: ordinate -> latitude in degrees."""
+    return float(np.degrees(2.0 * np.arctan(np.exp(my)) - np.pi / 2.0))
+
+
+# ---------------- PNG encoding (stdlib zlib; no new dependencies) ------------
+def encode_png_rgb(rgb: np.ndarray, level: int = 9) -> bytes:
+    """Minimal RGB8 PNG writer: Up-filtered scanlines (compresses smooth
+    shaded relief 2-3x better than raw), zlib IDAT."""
+    h, w, _ = rgb.shape
+    prev = np.zeros_like(rgb[0])
+    rows: list[bytes] = []
+    for y in range(h):
+        filt = (rgb[y].astype(np.int16) - prev.astype(np.int16)) % 256
+        rows.append(b"\x02" + filt.astype(np.uint8).tobytes())  # 2 = Up filter
+        prev = rgb[y]
+    raw = b"".join(rows)
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        head = struct.pack(">I", len(data)) + tag + data
+        return head + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(raw, level))
+        + chunk(b"IEND", b"")
+    )
+
+
+# ---------------- shared sampling helpers ----------------
+def _sphere_points(width: int, height: int) -> np.ndarray:
+    """Unit-sphere Cartesian coordinates of every equirect pixel, (W*H, 3) f32."""
+    lon = (np.arange(width) + 0.5) / width * 2.0 * np.pi - np.pi
+    lat = np.pi / 2.0 - (np.arange(height) + 0.5) / height * np.pi
+    lon_g, lat_g = np.meshgrid(lon, lat, indexing="ij")
+    cos_lat = np.cos(lat_g)
+    pts = np.stack(
+        [cos_lat * np.cos(lon_g), np.sin(lat_g), cos_lat * np.sin(lon_g)], axis=-1
+    ).reshape(-1, 3)
+    return pts.astype(np.float32)
+
+
+def _value_noise3(points: np.ndarray, scale: int, rng) -> np.ndarray:
+    """3D value noise on unit-sphere points (same construction as terrain.py)."""
+    lattice = rng.random((2 * scale + 2, 2 * scale + 2, 2 * scale + 2)).astype(np.float32)
+    q = points * scale + scale + 1.0
+    i = np.floor(q).astype(np.int32)
+    f = q - i
+    u = terrain_mod._fade(f[:, 0])
+    v = terrain_mod._fade(f[:, 1])
+    w = terrain_mod._fade(f[:, 2])
+
+    def corner(dx: int, dy: int, dz: int) -> np.ndarray:
+        return lattice[i[:, 0] + dx, i[:, 1] + dy, i[:, 2] + dz]
+
+    x00 = corner(0, 0, 0) * (1 - u) + corner(1, 0, 0) * u
+    x10 = corner(0, 1, 0) * (1 - u) + corner(1, 1, 0) * u
+    x01 = corner(0, 0, 1) * (1 - u) + corner(1, 0, 1) * u
+    x11 = corner(0, 1, 1) * (1 - u) + corner(1, 1, 1) * u
+    y0 = x00 * (1 - v) + x10 * v
+    y1 = x01 * (1 - v) + x11 * v
+    return (y0 * (1 - w) + y1 * w).astype(np.float32)
+
+
+def _value_noise2(points: np.ndarray, scale: int, rng) -> np.ndarray:
+    """2D value noise for points in [1, 2*scale+1]^2, (P,) float32."""
+    lattice = rng.random((2 * scale + 2, 2 * scale + 2)).astype(np.float32)
+    i = np.floor(points).astype(np.int32)
+    f = points - i
+    u = terrain_mod._fade(f[:, 0])
+    v = terrain_mod._fade(f[:, 1])
+    x00 = lattice[i[:, 0], i[:, 1]]
+    x10 = lattice[i[:, 0] + 1, i[:, 1]]
+    x01 = lattice[i[:, 0], i[:, 1] + 1]
+    x11 = lattice[i[:, 0] + 1, i[:, 1] + 1]
+    y0 = x00 * (1 - u) + x10 * u
+    y1 = x01 * (1 - u) + x11 * u
+    return (y0 * (1 - v) + y1 * v).astype(np.float32)
+
+
+def _upsample_xwrap(field: np.ndarray, width: int, height: int) -> np.ndarray:
+    """Bilinear upsample of a (W, H) grid to (width, height); x wraps, y clamps.
+
+    Sample positions are pixel centers; the antimeridian is seamless (the
+    neighbor across x=0 is x=W-1), poles clamp to the edge rows.
+    """
+    sw, sh = field.shape
+    fx = (np.arange(width) + 0.5) / width * sw - 0.5
+    fy = (np.arange(height) + 0.5) / height * sh - 0.5
+    x0 = np.floor(fx).astype(np.int64)
+    y0 = np.floor(fy).astype(np.int64)
+    tx = (fx - x0)[:, None]
+    ty = (fy - y0)[None, :]
+    x0w = x0 % sw
+    x1w = (x0 + 1) % sw
+    y0c = np.clip(y0, 0, sh - 1)
+    y1c = np.clip(y0 + 1, 0, sh - 1)
+    a = field[np.ix_(x0w, y0c)]  # (width, height)
+    b = field[np.ix_(x1w, y0c)]
+    c = field[np.ix_(x0w, y1c)]
+    d = field[np.ix_(x1w, y1c)]
+    out = a * (1 - tx) * (1 - ty) + b * tx * (1 - ty) + c * (1 - tx) * ty + d * tx * ty
+    return out.astype(np.float32)
+
+
+def _hillshade(heights: np.ndarray, km_per_px_y: float, km_per_px_x: np.ndarray) -> np.ndarray:
+    """Analytic slope shading, light from WNW; x wraps, poles clamp."""
+    left = np.roll(heights, 1, axis=0)
+    right = np.roll(heights, -1, axis=0)
+    up = np.concatenate([heights[:, :1], heights[:, :-1]], axis=1)
+    down = np.concatenate([heights[:, 1:], heights[:, -1:]], axis=1)
+    gx = (right - left) / (2.0 * km_per_px_x)[None, :]
+    gy = (down - up) / (2.0 * km_per_px_y)
+    slope = np.sqrt(gx * gx + gy * gy)
+    return np.clip(0.72 + 3.0 * (-gx * 0.6 - gy * 0.5) - 0.15 * slope, 0.42, 1.22)
+
+
+def _crater_splat_equirect(
+    heights: np.ndarray,
+    craters: list[tuple[float, float, float]],
+    params: terrain_mod.SurfaceParams,
+) -> None:
+    """Render the shared crater population into a map-resolution grid (km).
+
+    Per-crater numpy windows (km-sized) keep this fast: a 350 km crater
+    touches ~90x90 px, not the whole 2048x1024 plate. x wraps, poles clamp.
+    """
+    radius_m = params.radius_km
+    width, height = heights.shape
+    circumference = 2.0 * np.pi * radius_m
+    px_lon_km = circumference / width
+    px_lat_km = circumference / 2.0 / height
+    lon_deg = (np.arange(width) + 0.5) / width * 360.0 - 180.0
+    lat_deg = 90.0 - (np.arange(height) + 0.5) / height * 180.0
+    transition_km = terrain_mod._COMPLEX_TRANSITION_KM_AT_MOON * 1.62 / params.gravity_ms2
+    for lat_c, lon_c, d_km in craters:
+        depth_km, rim_km = terrain_mod.crater_geometry(d_km, transition_km)
+        cos_lat = max(0.12, float(np.cos(np.deg2rad(lat_c))))
+        rx_km = max(px_lon_km, d_km / 2.0 / cos_lat)
+        ry_km = max(px_lat_km, d_km / 2.0)
+        span_lat = ry_km * 1.75 / radius_m
+        lo_y = max(0, int((90.0 - lat_c - span_lat) / 180.0 * height) - 1)
+        hi_y = min(height, int((90.0 - lat_c + span_lat) / 180.0 * height) + 2)
+        if lo_y >= hi_y:
+            continue
+        # Local window: rows x ALL columns (x wrap is free with np.roll-free
+        # indexing via modular arithmetic on a column-index vector).
+        dy_km = (lat_deg[lo_y:hi_y] - lat_c) * radius_m
+        ok_rows = np.abs(dy_km) <= ry_km * 1.75
+        if not np.any(ok_rows):
+            continue
+        # Column window (with wrap): dlon in degrees around the center.
+        span_lon = rx_km * 1.75 / (radius_m * cos_lat)
+        lo_x = int(np.floor((lon_c - span_lon + 180.0) / 360.0 * width)) - 1
+        n_x = int(np.ceil((span_lon * 2.0) / 360.0 * width)) + 3
+        n_x = min(n_x, width)
+        cols = (lo_x + np.arange(n_x)) % width
+        dlon_deg = lon_deg[cols] - lon_c
+        dlon_deg -= 360.0 * np.round(dlon_deg / 360.0)
+        dx_km = dlon_deg * radius_m * cos_lat
+        r = np.sqrt(
+            (dx_km[:, None] / rx_km) ** 2 + (dy_km[None, :] / ry_km) ** 2
+        )
+        dh = np.where(
+            r < 1.0,
+            depth_km * (r * r - 1.0),
+            np.where(r < 1.7, rim_km * np.exp(-(((r - 1.0) / 0.22) ** 2)), 0.0),
+        )
+        heights[np.ix_(cols, np.arange(lo_y, hi_y)[ok_rows])] += dh[
+            :, ok_rows
+        ].astype(np.float32)
+
+
+def _deposit_tint_equirect(
+    rgb: np.ndarray,
+    fields: list,
+    params: terrain_mod.SurfaceParams,
+) -> None:
+    """Soft ore-province tint (survey-chart style), from the fields' centers.
+
+    One numpy window per field; x wraps, poles clamp.
+    """
+    if not fields:
+        return
+    radius_m = params.radius_km
+    width, height, _ = rgb.shape
+    lon_deg = (np.arange(width) + 0.5) / width * 360.0 - 180.0
+    lat_deg = 90.0 - (np.arange(height) + 0.5) / height * 180.0
+    blob_km = deposits_mod._BLOB_RADIUS * (2.0 * np.pi * radius_m / terrain_mod.DEFAULT_WIDTH)
+    for field in fields:
+        lat_c = 90.0 - (field.center[1] + 0.5) / terrain_mod.DEFAULT_HEIGHT * 180.0
+        lon_c = (field.center[0] + 0.5) / terrain_mod.DEFAULT_WIDTH * 360.0 - 180.0
+        cos_lat = max(0.12, float(np.cos(np.deg2rad(lat_c))))
+        span_lat = blob_km * 1.4 / radius_m
+        lo_y = max(0, int((90.0 - lat_c - span_lat) / 180.0 * height) - 1)
+        hi_y = min(height, int((90.0 - lat_c + span_lat) / 180.0 * height) + 2)
+        if lo_y >= hi_y:
+            continue
+        dy_km = (lat_deg[lo_y:hi_y] - lat_c) * radius_m
+        span_lon = blob_km * 1.4 / (radius_m * cos_lat)
+        lo_x = int(np.floor((lon_c - span_lon + 180.0) / 360.0 * width)) - 1
+        n_x = min(width, int(np.ceil((span_lon * 2.0) / 360.0 * width)) + 3)
+        cols = (lo_x + np.arange(n_x)) % width
+        dlon_deg = lon_deg[cols] - lon_c
+        dlon_deg -= 360.0 * np.round(dlon_deg / 360.0)
+        dx_km = dlon_deg * radius_m * cos_lat
+        r = np.sqrt(
+            (dx_km[:, None] / blob_km) ** 2 + (dy_km[None, :] / blob_km) ** 2
+        )
+        w = (np.clip(1.0 - r, 0.0, 1.0) ** 1.5 * _DEPOSIT_BLEND)[..., None]
+        col = np.array(_KIND_RGB[field.kind], dtype=np.float32) * 255.0
+        target = rgb[np.ix_(cols, np.arange(lo_y, hi_y))].astype(np.float32)
+        rgb[np.ix_(cols, np.arange(lo_y, hi_y))] = (
+            target * (1.0 - w[None, :, :]) + col[None, None, :] * w[None, :, :]
+        ).astype(np.uint8)
+
+
+def _terrain_rgb(
+    heights: np.ndarray,
+    shade: np.ndarray,
+    mare_f: np.ndarray,
+    params: terrain_mod.SurfaceParams,
+) -> np.ndarray:
+    """Hypsometric survey coloring: continuous height ramp over the planet's
+    own relief range, slope-darkened escarpments, polar ice, darker mare
+    floors. No per-cell class boundaries: the chart reads as physiography,
+    not as the mining grid (classes stay in the patch and the HUD).
+    """
+    stops = np.array(_PALETTES.get(params.landscape, _PALETTES["rocky"]), dtype=np.float32)
+    width, height = heights.shape
+    h_lo = float(heights.min())
+    h_span = max(1e-6, float(heights.max()) - h_lo)
+    h_norm = np.clip((heights - h_lo) / h_span, 0.0, 1.0)
+    xp = np.linspace(0.0, 1.0, len(stops))
+    col = np.stack(
+        [np.interp(h_norm, xp, stops[:, c]) for c in range(3)], axis=-1
+    )  # (W, H, 3) continuous ramp
+    # Steep escarpments darken (rocks -> cliff); hillshade adds the light.
+    left = np.roll(heights, 1, axis=0)
+    right = np.roll(heights, -1, axis=0)
+    up = np.concatenate([heights[:, :1], heights[:, :-1]], axis=1)
+    down = np.concatenate([heights[:, 1:], heights[:, -1:]], axis=1)
+    circumference = 2.0 * np.pi * params.radius_km
+    km_x = np.maximum(
+        0.2, circumference / width * np.cos(np.deg2rad(lat_deg_rows(height)))
+    )
+    gx = (right - left) / (2.0 * km_x)[None, :]
+    gy = (down - up) / (2.0 * circumference / 2.0 / height)
+    slope = np.sqrt(gx * gx + gy * gy)
+    rock_w = np.clip((slope - 0.35) / 0.25, 0.0, 1.0) * 0.30
+    cliff_w = np.clip((slope - terrain_mod._SLOPE_CLIFF) / 0.2, 0.0, 1.0) * 0.45
+    dark = 1.0 - np.clip(rock_w + cliff_w, 0.0, 0.6)
+    col = col * dark[..., None]
+    # Polar ice (physiographic: the same latitude rules as classify_terrain).
+    lat = lat_deg_rows(height)[None, :]
+    if params.landscape == "icy":
+        icy = np.abs(lat) > 55.0
+    elif params.temp_c < -60.0:
+        icy = np.abs(lat) > 78.0
+    else:
+        icy = np.zeros((1, height), dtype=bool)
+    ice_col = np.array(_PALETTES["rocky"][4], dtype=np.float32)
+    icy_w = np.broadcast_to(icy.astype(np.float32), (width, height))[..., None]
+    icy_f = icy_w * 0.75  # (W, H, 1)
+    col = col * (1.0 - icy_f) + ice_col[None, None, :] * icy_f
+    # Mare floors darken (soft mask, so province edges stay smooth).
+    dim = 1.0 - (1.0 - _MARE_DIM)[None, None, :] * mare_f[..., None]
+    col = col * dim
+    col = col * (0.72 + 0.48 * h_norm[..., None]) * shade[..., None]
+    return np.clip(col * 255.0, 0, 255).astype(np.uint8)
+
+
+def lat_deg_rows(height: int) -> np.ndarray:
+    """Center latitude (deg) of every equirect row."""
+    return 90.0 - (np.arange(height) + 0.5) / height * 180.0
+
+
+def generate_map(
+    surface,  # WorldState (duck-typed: heights/mare/rough/terrain/craters/...)
+    seed: int,
+    planet_id: str,
+) -> tuple[bytes, dict[str, Any]]:
+    """Whole-planet web-Mercator survey chart -> (png_bytes, meta).
+
+    Deterministic per (seed, planet); consumes only its own rng streams
+    ("map:<planet>": fine detail). One-time cost of a few seconds per planet,
+    cached by the gateway for the session.
+    """
+    params: terrain_mod.SurfaceParams = surface.params
+    width = MAP_WIDTH
+    height = MAP_WIDTH // 2
+    rngs = RngRegistry(stream_seed(seed, f"map:{planet_id}"))
+
+    # 1) Base field: the sim grid (the TRUTH) bilinearly upsampled.
+    heights = _upsample_xwrap(surface.heights, width, height)
+    # 2) One finer octave the mining grid cannot resolve (~60-240 km features).
+    pts = _sphere_points(width, height)
+    detail = _value_noise3(pts, 96, rngs.get("map:detail")).reshape(width, height)
+    detail -= detail.mean()
+    std = float(detail.std())
+    if std > 1e-9:
+        detail /= std
+    heights += detail * terrain_mod.relief_km_for(params.gravity_ms2) * 0.018
+    del pts
+    # 3) The planet's OWN craters at pixel scale (no rng draws, I-3).
+    _crater_splat_equirect(heights, surface.craters, params)
+
+    # 4) Shading + hypsometric survey colors (continuous, physiographic).
+    circumference = 2.0 * np.pi * params.radius_km
+    px_lon_km = circumference / width
+    px_lat_km = circumference / 2.0 / height
+    lat_deg_rows = 90.0 - (np.arange(height) + 0.5) / height * 180.0
+    km_per_px_x = np.maximum(0.2, px_lon_km * np.cos(np.deg2rad(lat_deg_rows)))
+    shade = _hillshade(heights, px_lat_km, km_per_px_x)
+    mare_f = _upsample_xwrap(surface.mare.astype(np.float32), width, height)
+    rgb = _terrain_rgb(heights, shade, mare_f, params)
+    # 5) Soft ore-province tint on top (survey-chart convention).
+    _deposit_tint_equirect(rgb, list(surface.deposit_fields), params)
+
+    # 6) Equirect -> web-Mercator square (bilinear row blend; columns 1:1).
+    y_top = merc_y(MAP_LAT_CAP_DEG)
+    dest = (np.arange(MAP_WIDTH) + 0.5) / MAP_WIDTH
+    my = y_top * (1.0 - 2.0 * dest)
+    lat = np.degrees(2.0 * np.arctan(np.exp(my)) - np.pi / 2.0)
+    src = np.clip((90.0 - lat) / 180.0 * height, 0.0, height - 1.0)
+    r0 = np.floor(src).astype(np.int64)
+    r1 = np.clip(r0 + 1, 0, height - 1)
+    t = (src - r0)[None, :, None]
+    blended = rgb[:, r0, :] * (1.0 - t) + rgb[:, r1, :] * t  # (W, MAP_W, 3)
+    img = np.transpose(blended, (1, 0, 2))  # (rows=MAP_W, cols=W, 3)
+
+    png = encode_png_rgb(np.ascontiguousarray(img))
+    meta = {
+        "proj": "mercator",
+        "lat_cap_deg": MAP_LAT_CAP_DEG,
+        "map_w": MAP_WIDTH,
+        "map_h": MAP_WIDTH,
+        "km_per_px": round(circumference / MAP_WIDTH, 3),
+        "radius_km": params.radius_km,
+    }
+    return png, meta
+
+
+# ---------------- the local 3D patch ----------------
+def region_patch(
+    surface,
+    seed: int,
+    planet_id: str,
+    cx: int,
+    cy: int,
+) -> dict[str, Any]:
+    """Small true-scale 3D terrain section around sim cell (cx, cy).
+
+    Heights are kilometres on a true-aspect grid (1 subcell = sub_km km), so
+    the client renders them WITHOUT vertical exaggeration. Deterministic per
+    (seed, planet, cell); owns its rng streams and never touches the surface's
+    (invariant I-3). Arrays are [i=east][j=north] like the sim grid.
+    """
+    params: terrain_mod.SurfaceParams = surface.params
+    width, height = surface.width, surface.height
+    cx = int(cx) % width
+    cy = int(cy) % height
+    span = PATCH_SPAN_CELLS
+    sub = PATCH_SUBDIV
+    n = span * sub
+    rngs = RngRegistry(stream_seed(seed, f"region:{planet_id}:{cx}:{cy}"))
+
+    circumference = 2.0 * np.pi * params.radius_km
+    cell_km = circumference / width  # equatorial cell size (lat cells match)
+    sub_km = cell_km / sub
+
+    # Patch origin (x wraps, y clamped away from the poles).
+    x0 = (cx - span // 2) % width
+    y0 = int(np.clip(cy - span // 2, 0, max(0, height - span)))
+
+    # --- base: bilinear sample of the sim grid at subcell centers ---
+    fx = x0 + 0.5 + (np.arange(n) + 0.5) / sub  # cell-center coordinates, east
+    fy = y0 + 0.5 + (np.arange(n) + 0.5) / sub  # north (clamped by y0 above)
+    fx = fx % width
+    fy = np.clip(fy, 0.0, height - 1.0)
+    ix = np.floor(fx).astype(np.int64)
+    tx = fx - ix
+    ix1 = (ix + 1) % width
+    iy = np.floor(fy).astype(np.int64)
+    ty = fy - iy
+    iy1 = np.clip(iy + 1, 0, height - 1)
+    h = surface.heights
+    base = (
+        h[np.ix_(ix, iy)] * (1 - tx[:, None]) * (1 - ty[None, :])
+        + h[np.ix_(ix1, iy)] * tx[:, None] * (1 - ty[None, :])
+        + h[np.ix_(ix, iy1)] * (1 - tx[:, None]) * ty[None, :]
+        + h[np.ix_(ix1, iy1)] * tx[:, None] * ty[None, :]
+    ).astype(np.float32)  # (n east, n north)
+
+    # --- detail: local-tangent 2D value noise; amplitude comes from the sim's
+    #     own roughness channel per cell (broken ground shows as broken relief).
+    gx_cells = (x0 + np.arange(span)) % width
+    gy_cells = np.clip(y0 + np.arange(span), 0, height - 1)
+    rough_cell = surface.rough[np.ix_(gx_cells, gy_cells)].astype(np.float32)
+    amp = _upsample_xwrap(rough_cell, n, n).clip(0.15, 2.5) * _PATCH_AMP_KM
+    u = (np.arange(n) + 0.5) / n
+    gu, gv = np.meshgrid(u, u, indexing="ij")  # (east, north)
+    detail = np.zeros((n, n), dtype=np.float32)
+    total = sum(a for _, a in _PATCH_OCTAVES)
+    for oi, (scale, share) in enumerate(_PATCH_OCTAVES):
+        q = np.stack(
+            [gu * scale + scale + 1.0, gv * scale + scale + 1.0], axis=-1
+        ).reshape(-1, 2)
+        detail += (share / total) * _value_noise2(
+            q, scale, rngs.get(f"region:oct{oi}")
+        ).reshape(n, n)
+    std = float(detail.std())
+    if std > 1e-9:
+        detail /= std
+    heights = base + detail * amp
+
+    # --- the planet's own craters, rendered in the local tangent frame ---
+    lat0 = 90.0 - (cy + 0.5) / height * 180.0
+    lon0 = (cx + 0.5) / width * 360.0 - 180.0
+    cos_lat0 = max(0.12, float(np.cos(np.deg2rad(lat0))))
+    transition_km = terrain_mod._COMPLEX_TRANSITION_KM_AT_MOON * 1.62 / params.gravity_ms2
+    local_east = ((np.arange(n) + 0.5) * sub_km) - (n / 2.0) * sub_km  # km, +east
+    local_north = ((n / 2.0) * sub_km) - (np.arange(n) + 0.5) * sub_km  # km, +north
+    patch_half_km = n * sub_km / 2.0
+    for lat_c, lon_c, d_km in surface.craters:
+        dlon = lon_c - lon0
+        dlon -= 360.0 * round(dlon / 360.0)
+        px = dlon * params.radius_km * cos_lat0
+        py = (lat_c - lat0) * params.radius_km
+        if abs(px) > patch_half_km or abs(py) > patch_half_km:
+            continue
+        depth_km, rim_km = terrain_mod.crater_geometry(d_km, transition_km)
+        rx = max(sub_km, d_km / 2.0 / max(0.12, float(np.cos(np.deg2rad(lat_c)))))
+        ry = max(sub_km, d_km / 2.0)
+        r = np.sqrt(
+            ((local_east[:, None] - px) / rx) ** 2
+            + ((local_north[None, :] - py) / ry) ** 2
+        )
+        heights += np.where(r < 1.0, depth_km * (r * r - 1.0), 0.0)
+        heights += np.where(
+            (r >= 1.0) & (r < 1.7), rim_km * np.exp(-(((r - 1.0) / 0.22) ** 2)), 0.0
+        )
+
+    # --- per-subcell terrain codes (slope + the cell's own roughness class) ---
+    gx_grad = np.gradient(heights, sub_km, axis=0)  # east gradient
+    gy_grad = np.gradient(heights, sub_km, axis=1)  # north gradient
+    slope = np.sqrt(gx_grad * gx_grad + gy_grad * gy_grad)
+    rough_up = _upsample_xwrap(rough_cell, n, n)
+    codes = np.zeros((n, n), dtype=np.uint8)  # plains
+    codes[(slope > 0.15) | (rough_up >= terrain_mod._ROUGH_HILLS)] = terrain_mod.TERRAIN_HILLS
+    codes[(slope > 0.35) | (rough_up >= terrain_mod._ROUGH_ROCKS)] = terrain_mod.TERRAIN_ROCKS
+    codes[(slope > terrain_mod._SLOPE_CLIFF) | (rough_up >= terrain_mod._ROUGH_CLIFF)] = (
+        terrain_mod.TERRAIN_CLIFF
+    )
+    if params.landscape == "icy":
+        lat_rows = 90.0 - (fy / height) * 180.0  # per north subcell
+        cold = np.abs(lat_rows)[None, :] > 55.0
+        codes[cold & (codes != terrain_mod.TERRAIN_CLIFF)] = terrain_mod.TERRAIN_ICE
+
+    # --- deposits inside the patch (live abundance, may be depleted) ---
+    deposits: list[dict[str, Any]] = []
+    for sx in range(span):
+        gx_cell = (x0 + sx) % width
+        for sy in range(span):
+            gy_cell = y0 + sy
+            dep_id = int(surface.deposit_ids[gx_cell, gy_cell])
+            if dep_id < 0:
+                continue
+            field = surface.deposit_fields[dep_id]
+            deposits.append(
+                {
+                    "x": int(gx_cell),
+                    "y": int(gy_cell),
+                    "id": dep_id,
+                    "kind": field.kind,
+                    "abundance_kg": round(float(surface.deposit_abundance[gx_cell, gy_cell]), 1),
+                }
+            )
+
+    return {
+        "planet_id": planet_id,
+        "cx": int(cx),
+        "cy": int(cy),
+        "x0": int(x0),
+        "y0": int(y0),
+        "span": span,
+        "sub": sub,
+        "n": n,
+        "cell_km": round(cell_km, 3),
+        "sub_km": round(sub_km, 4),
+        "radius_km": params.radius_km,
+        "gravity_ms2": params.gravity_ms2,
+        "landscape": params.landscape,
+        "heights": [[round(float(v), 3) for v in row] for row in heights],
+        "terrain": codes.tolist(),
+        "deposits": deposits,
+        "landing_site": [int(surface.landing_site[0]), int(surface.landing_site[1])],
+    }

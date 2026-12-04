@@ -31,7 +31,8 @@ async def recv_until(ws, pred, timeout=120.0):
 
 
 async def _check(uri: str) -> int:
-    async with websockets.connect(uri) as ws:
+    # The chart (~1-3 MB) exceeds websockets' 1 MB default frame limit.
+    async with websockets.connect(uri, max_size=32 * 1024 * 1024) as ws:
         info = await recv_until(ws, lambda m: m["type"] == "universe_info")
         assert len(info["stars"]) == 10, len(info["stars"])
         assert info["stars"][0]["id"] == "sol"
@@ -72,14 +73,27 @@ async def _check(uri: str) -> int:
             and any(s["id"] == sid and s["state"] == "ORBITING" for s in m["ships"]),
         )
 
-        # Surface view: open a planet map, see its terrain and its drones.
+        # Surface view: open a planet -> true-scale Mercator chart (PNG).
         await ws.send(json.dumps({"type": "view_planet", "planet_id": "sol-p1"}))
         world = await recv_until(ws, lambda m: m["type"] == "world_info")
-        assert world["size"] == 64
+        assert world["width"] == 256 and world["height"] == 128
+        assert world["map_meta"]["proj"] == "mercator"
+        assert len(world["map_png"]) > 100_000  # base64 survey chart
         surf = await recv_until(
             ws, lambda m: m["type"] == "snapshot" and m.get("mode") == "surface"
         )
         assert "hop_menus" in surf  # DRONE-F: sim-priced menus for the viewer
+
+        # The small true-scale 3D section ("сам небольшой 3д участок").
+        landing = world["landing_site"]
+        await ws.send(
+            json.dumps({"type": "view_region", "cx": landing[0], "cy": landing[1]})
+        )
+        region = await recv_until(ws, lambda m: m["type"] == "region_info")
+        assert region["n"] == region["span"] * region["sub"]
+        assert len(region["heights"]) == region["n"]
+        assert len(region["heights"][0]) == region["n"]
+        assert region["sub_km"] > 0.0
 
         # Commands: step -> speed -> resume; leave the fleet running.
         await ws.send(json.dumps({"type": "set_speed", "ticks_per_second": 30}))

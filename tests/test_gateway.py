@@ -113,15 +113,25 @@ async def _test_autonomous_fleet_and_views(app) -> None:
     sock.send_frame({"type": "set_time_scale", "multiplier": 60.0})
     await sock.wait_for(lambda m: m.get("multiplier") == 60.0)
 
-    # 4) view_planet: any planet's surface map opens (terrain first).
+    # 4) view_planet: the true-scale survey chart opens (map PNG included).
     some_planet = str(info["planets"][0]["id"])
     sock.send_frame({"type": "view_planet", "planet_id": some_planet})
     world = await sock.wait_for(lambda m: m["type"] == "world_info")
     assert world["width"] == 256 and world["height"] == 128
+    assert world["map_meta"]["proj"] == "mercator"
+    assert len(world["map_png"]) > 100_000
     surf = await sock.wait_for(
         lambda m: m["type"] == "snapshot" and m.get("planet_id") == some_planet
     )
     assert surf["planet_id"] == some_planet
+
+    # 4b) view_region: the small true-scale 3D section.
+    landing = world["landing_site"]
+    sock.send_frame({"type": "view_region", "cx": landing[0], "cy": landing[1]})
+    region = await sock.wait_for(lambda m: m["type"] == "region_info")
+    assert region["n"] == region["span"] * region["sub"] == 96
+    assert len(region["heights"]) == 96 and len(region["heights"][0]) == 96
+    assert region["sub_km"] > 0.0
 
     # 5) programmatic control still exists for research/tests (not user UI).
     sock.send_frame({"type": "view_planet", "planet_id": None})

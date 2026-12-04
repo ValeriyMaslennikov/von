@@ -220,7 +220,16 @@ class SimSession:
         )
 
     def surface_world_info(self, planet_id: str) -> str:
+        """Per-planet viewer packet: params + the true-scale survey chart.
+
+        The map is a web-Mercator PNG rendered by the sim (mapgen) — the
+        client only displays it (I-8). The 256x128 mining grid itself is NOT
+        shipped (it is the rover state machine's abstraction, not a map);
+        deposit provinces and the landing site are on the chart, live units
+        arrive in every snapshot.
+        """
         world = self.sim.get_surface(planet_id)
+        png, meta = self.sim.get_map_png(planet_id)
         fields = [
             {
                 "id": f.id,
@@ -232,11 +241,13 @@ class SimSession:
             }
             for f in world.deposit_fields
         ]
+        import base64
+
         return json.dumps(
             {
                 "type": "world_info",
                 "protocol_version": PROTOCOL_VERSION,
-                # Whole-sphere equirectangular grid [x=lon, y=lat] (spec 2.3).
+                # Mining-grid extents [x=lon, y=lat] — cells map onto the chart.
                 "width": world.width,
                 "height": world.height,
                 "planet": {
@@ -247,12 +258,22 @@ class SimSession:
                     "landscape": world.params.landscape,
                     "resource_rich": world.params.resource_rich,
                 },
-                "heights": [[round(float(v), 4) for v in col] for col in world.heights],
-                "terrain": world.terrain.tolist(),
-                "mare": world.mare.tolist(),
-                "deposit_ids": world.deposit_ids.tolist(),
+                # True-scale survey chart (web Mercator, base64 PNG).
+                "map_png": base64.b64encode(png).decode("ascii"),
+                "map_meta": meta,
                 "deposit_fields": fields,
                 "landing_site": [world.landing_site[0], world.landing_site[1]],
+            }
+        )
+
+    def region_info(self, planet_id: str, cx: int, cy: int) -> str:
+        """The small true-scale 3D section for a map click (mapgen)."""
+        patch = self.sim.region_patch(planet_id, cx, cy)
+        return json.dumps(
+            {
+                "type": "region_info",
+                "protocol_version": PROTOCOL_VERSION,
+                **patch,
             }
         )
 
@@ -362,14 +383,30 @@ async def _apply_command(app: FastAPI, cmd: Command) -> None:
         if planet_id and planet_id not in known:
             _broadcast(app, json.dumps({"type": "error", "detail": "unknown planet_id"}))
         else:
+            changed = session.view_planet != (planet_id or None)
             session.view_planet = planet_id or None
-            # world_info goes out on EVERY view_planet (not only on change):
-            # a second viewer clicking the same planet must still receive the
-            # terrain, or it would sit in space mode with no map (bug seen in
-            # verify 2026-12-04 -- the gateway state is shared per session).
+            # world_info goes out when the view CHANGES (and on client join):
+            # it carries the survey chart (~1-3 MB), so it must not ride
+            # along with every command; snapshots keep the live state fresh.
+            if session.view_planet is not None and changed:
+                _broadcast(app, session.surface_world_info(session.view_planet))
+    elif cmd.type == "view_region":
+        # The small true-scale 3D section ("сам небольшой 3д участок"):
+        # rendered by the sim from the planet's own truth, presentation only.
+        if session.view_planet is None:
+            _broadcast(
+                app,
+                json.dumps({"type": "error", "detail": "view_region requires a surface view"}),
+            )
+        elif cmd.cx is None or cmd.cy is None:
+            _broadcast(app, json.dumps({"type": "error", "detail": "view_region needs cx/cy"}))
+        else:
+            try:
+                _broadcast(app, session.region_info(session.view_planet, int(cmd.cx), int(cmd.cy)))
+            except Exception as exc:
+                log.error("region_error", error=str(exc))
+                _broadcast(app, json.dumps({"type": "error", "detail": "region failed"}))
     _publish_events(session)
-    if session.view_planet is not None:
-        _broadcast(app, session.surface_world_info(session.view_planet))
     _broadcast(app, session.snapshot_msg())
 
 

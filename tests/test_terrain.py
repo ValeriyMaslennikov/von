@@ -11,7 +11,10 @@ MOON = SurfaceParams()  # 1737 km, 1.62 m/s^2, -20 C, rocky
 
 
 def _surface(seed: int, params: SurfaceParams = MOON):
-    return terrain.generate_surface(RngRegistry(seed), 256, 128, params)
+    heights, mare, rough, _craters = terrain.generate_surface(
+        RngRegistry(seed), 256, 128, params
+    )
+    return heights, mare, rough
 
 
 def test_surface_deterministic_per_seed() -> None:

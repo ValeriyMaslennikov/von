@@ -175,13 +175,25 @@ WARP_FAST_THRESHOLD = 600  # strides above this take the bounded-work path
 # much work a single huge stride is allowed to do, so millions of years per
 # second stay cheap while bots keep deciding and rovers keep digging.
 WARP_MAX_DECIDE_ROUNDS = 8
-WARP_MAX_SURFACE_STEPS = 16
 # A rover is a tick-wise state machine (energy gates every action, path
-# following is stepwise), so warp cannot multiply its production by dt — it has
-# to sub-step. This is how many ticks of real rover work one surface step is
-# allowed to do: enough for a full mine -> return -> unload cycle, so the depot
-# actually grows at high warp instead of crawling at 1 tick per 25 000.
-WARP_MAX_SURFACE_TICKS = 6_000
+# following is stepwise), so warp cannot multiply its production by dt — it
+# has to sub-step. Two hard bounds keep the sub-step honest AND the rover
+# ALIVE (bug fix 2026-12-04):
+#   - WINDOW: one surface sub-step advances at most WARP_SURFACE_WINDOW
+#     sim-minutes (< half a sol). At v3 the 6000-tick windows could land a
+#     waiting pack inside one long dark stretch — more drain than a whole
+#     battery — and rovers died of energy_starvation at warp, after which
+#     the fleet mined nothing.
+#   - BUDGET: one warp stride gives each active surface at most
+#     WARP_SURFACE_BUDGET ticks of rover work (spread as window-sized steps
+#     across the stride), so multi-million-tick strides stay cheap while the
+#     depot keeps growing. Small strides run at full speed (budget >= stride);
+#     huge strides hold a 1-in-WARP_SURFACE_DUTY sampling duty, the documented
+#     class-C warp artifact (spec 11.3).
+WARP_SURFACE_WINDOW = 720
+WARP_SURFACE_BUDGET = 720
+WARP_SURFACE_DUTY = 64
+WARP_SURFACE_BUDGET_MAX = 30_000
 
 ROVER_BODY_MASS_KG = 300.0  # must equal units.unit.BODY_MASS_KG
 
@@ -754,6 +766,34 @@ class SimState:
             )
         return self.surfaces[planet_id]
 
+    # ---------------- viewer imagery (survey map + local 3D patch) ----------
+    def get_map_png(self, planet_id: str) -> tuple[bytes, dict[str, Any]]:
+        """The planet's whole-surface survey chart, cached per session.
+
+        One-time generation cost of a few seconds per planet; the result is
+        presentation truth (the same crater population, heights and masks the
+        simulation runs on) and never touches the surface's rng streams.
+        """
+        cache: dict[str, tuple[bytes, dict[str, Any]]] = getattr(
+            self, "_map_cache", None
+        ) or {}
+        self._map_cache = cache
+        if planet_id not in cache:
+            from vnp_sim.world import mapgen
+
+            cache[planet_id] = mapgen.generate_map(
+                self.get_surface(planet_id), self.seed, planet_id
+            )
+        return cache[planet_id]
+
+    def region_patch(self, planet_id: str, cx: int, cy: int) -> dict[str, Any]:
+        """Small true-scale 3D terrain section (mapgen.region_patch wrapper)."""
+        from vnp_sim.world import mapgen
+
+        return mapgen.region_patch(
+            self.get_surface(planet_id), self.seed, planet_id, cx, cy
+        )
+
     def _ship_planet(self, ship: Ship) -> Planet:
         return self.planet(ship.planet_id)
 
@@ -1270,50 +1310,83 @@ class SimState:
                 # is already in the wreck, the corpse carries nothing).
                 del surface.units[rid]
             ship.rover_planet_id = ship.planet_id
-            # 2026-12-04: the rover rides the descent ABOARD (the burn above
-            # was paid on the full bus); it rolls off the books only now. A
-            # spare leaves the hull budget; with no spares left the replicator
-            # bay fabricates a replacement from hold stock (component sum x
-            # loss) — never out of nothing.
-            if ship.rover_slots > 0:
-                ship.rover_slots -= 1
-                ship.dry_kg -= BODY_MASS_KG  # the hull budget carried it
-            else:
-                from vnp_sim.engineering.drone import DRONE_TOTAL_DRY_KG
-
-                fab_cost = DRONE_TOTAL_DRY_KG * BUILD_LOSS_FACTOR
-                if ship.hold_kg + 1e-9 < fab_cost:
-                    return self._fail(ship, "no_rover_aboard")
-                ship.hold_kg -= fab_cost
-                self.production_waste_kg += fab_cost - DRONE_TOTAL_DRY_KG
-                self._emit(
-                    "ROVER_FABRICATED",
-                    ship_id=ship_id,
-                    planet_id=ship.planet_id,
-                    cost_kg=round(fab_cost, 1),
-                )
-            surface.spawn_unit(unit_id=rid, source="fleet")
-            # The bus tops the rover's tank up from its own before landing ops
-            # end (a fuel line, not magic): the rover must never be stranded
-            # with an empty tank, and the ship keeps its own ascent reserve.
-            reserve = staged_fuel_for_dv(
-                ship.dry_kg + ship.hold_kg,
-                LOSS_ASCENT * low_orbit_speed_ms(planet),
-                ship.ue_ms,
-                ship.stages,
-            )
-            grant = max(0.0, min(DRONE_FUEL_CAP_KG, ship.fuel_kg - reserve))
-            ship.fuel_kg -= grant
-            surface.units[rid].fuel_kg = grant
-            self._emit(
-                "ROVER_DEPLOYED",
-                ship_id=ship_id,
-                unit_id=rid,
-                planet_id=ship.planet_id,
-                fuel_transferred_kg=round(grant, 1),
-            )
+            if not self._fabricate_rover(ship, surface, planet):
+                return self._fail(ship, "no_rover_aboard")
         self._emit("SHIP_LANDED", ship_id=ship_id, planet_id=ship.planet_id)
         return True
+
+    def _fabricate_rover(self, ship: Ship, surface, planet: Planet) -> bool:
+        """Put a working rover on `surface` -- the replicator bay at work.
+
+        The honest ledger path shared by deploy() and maintain_rovers(): a
+        spare rolls off the hull budget; with no spares left the bay builds
+        one from hold stock at component sum x loss -- never out of nothing.
+        Returns False (and changes nothing) when the hold cannot pay.
+        """
+        rid = rover_unit_id(ship.id)
+        if ship.rover_slots > 0:
+            ship.rover_slots -= 1
+            ship.dry_kg -= BODY_MASS_KG  # the hull budget carried it
+        else:
+            from vnp_sim.engineering.drone import DRONE_TOTAL_DRY_KG
+
+            fab_cost = DRONE_TOTAL_DRY_KG * BUILD_LOSS_FACTOR
+            if ship.hold_kg + 1e-9 < fab_cost:
+                return False
+            ship.hold_kg -= fab_cost
+            self.production_waste_kg += fab_cost - DRONE_TOTAL_DRY_KG
+            self._emit(
+                "ROVER_FABRICATED",
+                ship_id=ship.id,
+                planet_id=ship.planet_id,
+                cost_kg=round(fab_cost, 1),
+            )
+        surface.spawn_unit(unit_id=rid, source="fleet")
+        # The bus tops the rover's tank up from its own before landing ops
+        # end (a fuel line, not magic): the rover must never be stranded
+        # with an empty tank, and the ship keeps its own ascent reserve.
+        reserve = staged_fuel_for_dv(
+            ship.dry_kg + ship.hold_kg,
+            LOSS_ASCENT * low_orbit_speed_ms(planet),
+            ship.ue_ms,
+            ship.stages,
+        )
+        grant = max(0.0, min(DRONE_FUEL_CAP_KG, ship.fuel_kg - reserve))
+        ship.fuel_kg -= grant
+        surface.units[rid].fuel_kg = grant
+        self._emit(
+            "ROVER_DEPLOYED",
+            ship_id=ship.id,
+            unit_id=rid,
+            planet_id=ship.planet_id,
+            fuel_transferred_kg=round(grant, 1),
+        )
+        return True
+
+    def maintain_rovers(self) -> None:
+        """The replicator bay keeps a LANDED probe's rover working (2026-12-04).
+
+        Bug: a rover that died on the planet where its bus stood LANDED was
+        replaced only on the NEXT landing (deploy runs from orbit only). The
+        depot froze and the fleet's mining output went to zero while the
+        pilot sat there -- the owner's "drones mine nothing". Now the bus
+        fabricates a replacement on the spot, through the same ledger path
+        as deploy(): no mass out of nothing, refusal when the hold is short.
+        """
+        for ship in self.ships.values():
+            if ship.state != "LANDED" or ship.rover_planet_id != ship.planet_id:
+                continue
+            rid = rover_unit_id(ship.id)
+            if rid in self.drone_flights:
+                continue
+            surface = self.get_surface(ship.planet_id)
+            rover = surface.units.get(rid)
+            if rover is not None and rover.alive:
+                continue
+            if rover is not None and not rover.alive:
+                del surface.units[rid]
+            if self._fabricate_rover(ship, surface, self._ship_planet(ship)):
+                ship.rover_planet_id = ship.planet_id
 
     def recall(self, ship_id: str, hold_kg: float | None = None) -> bool:
         """LANDED -> ORBITING: rover boards (if here); hold loads ore; ISRU.
@@ -1883,6 +1956,7 @@ class SimState:
                     self._drone_arrive(flight)
             if self.tick % DECIDE_EVERY_TICKS == 0:
                 self._run_bot_decisions()
+                self.maintain_rovers()
             active = {s.planet_id for s in self.ships.values() if s.state == "LANDED"}
             if extra_active_planet:
                 active.add(extra_active_planet)
@@ -1916,9 +1990,10 @@ class SimState:
           - bots are polled on a coarsened grid, at most WARP_MAX_DECIDE_ROUNDS
             times per call, so a million-year step costs a bounded number of
             decisions instead of one per sim hour;
-          - active surfaces advance a proportional number of steps, bounded by
-            MAX_SURFACE_TICKS, so mining/rover life keeps pace with sim-time
-            even at huge multipliers.
+          - active surfaces advance a bounded, proportional budget per stride
+            (window-sized sub-sol steps spread evenly), so mining/rover life
+            keeps pace with wall time at any multiplier and no sampled window
+            can drain a pack through an unnatural night.
         """
         target = self.tick + ticks
         if target <= self.tick:
@@ -1926,9 +2001,16 @@ class SimState:
         decide_every = max(
             DECIDE_EVERY_TICKS, ticks // max(1, WARP_MAX_DECIDE_ROUNDS)
         )
-        surface_every = max(decide_every, ticks // max(1, WARP_MAX_SURFACE_STEPS))
+        # Surface work budget for the whole stride: full speed when the stride
+        # is small, a 1-in-DUTY sampling when it is huge (window-capped).
+        budget = min(ticks, max(WARP_SURFACE_BUDGET, ticks // WARP_SURFACE_DUTY))
+        n_surface_steps = max(1, -(-budget // WARP_SURFACE_WINDOW))  # ceil
+        step_ticks = max(
+            1, min(WARP_SURFACE_WINDOW, -(-budget // n_surface_steps))  # ceil
+        )
+        surface_every = max(1, ticks // n_surface_steps)
         next_decide = ((self.tick // decide_every) + 1) * decide_every
-        next_surface = ((self.tick // surface_every) + 1) * surface_every
+        next_surface = self.tick + surface_every
         while self.tick < target:
             arrivals = [
                 s.arrival_tick
@@ -1950,6 +2032,7 @@ class SimState:
                     self._drone_arrive(flight)
             if self.tick >= next_decide:
                 self._run_bot_decisions()
+                self.maintain_rovers()
                 next_decide = ((self.tick // decide_every) + 1) * decide_every
             if self.tick >= next_surface:
                 active = {
@@ -1957,13 +2040,12 @@ class SimState:
                 }
                 if extra_active_planet:
                     active.add(extra_active_planet)
-                # Sub-step the rover state machine: one surface step carries up
-                # to WARP_MAX_SURFACE_TICKS ticks of real work, so the depot
-                # grows with sim-time instead of stalling (owner directive d).
-                n_ticks = min(max(1, surface_every), WARP_MAX_SURFACE_TICKS)
+                # Sub-step the rover state machine: step_ticks (< half a sol)
+                # of real work per surface step, spread evenly across the
+                # stride (see WARP_SURFACE_WINDOW / WARP_SURFACE_DUTY).
                 for pid in sorted(active):
-                    self._advance_surface(pid, n_ticks, self.tick)
-                next_surface = ((self.tick // surface_every) + 1) * surface_every
+                    self._advance_surface(pid, step_ticks, self.tick)
+                next_surface += surface_every
 
     def _arrive(self, ship: Ship) -> None:
         target = self.planet(ship.target_planet_id)
