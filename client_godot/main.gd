@@ -653,11 +653,11 @@ func _build_hud() -> void:
 	fv.add_theme_constant_override("separation", 6)
 	fv.custom_minimum_size = Vector2(360, 90)
 	fly_dialog.add_child(fv)
-	fv.add_child(_mk_label(fv, "Дрон:", 13, COL_TEXT))
+	_mk_label(fv, "Дрон:", 13, COL_TEXT)
 	fly_drone_opt = OptionButton.new()
 	fly_drone_opt.item_selected.connect(_on_fly_drone_picked)
 	fv.add_child(fly_drone_opt)
-	fv.add_child(_mk_label(fv, "Куда (та же система, по баку дрона):", 13, COL_TEXT))
+	_mk_label(fv, "Куда (та же система, по баку дрона):", 13, COL_TEXT)
 	fly_target_opt = OptionButton.new()
 	fv.add_child(fly_target_opt)
 	hud_root.add_child(fly_dialog)
@@ -800,6 +800,11 @@ func _on_collapse_btn() -> void:
 
 func _connect_ws() -> void:
 	peer = WebSocketPeer.new()
+	# The whole-sphere world_info (256x128 heights + terrain + mare) is
+	# ~0.8 MB -- far beyond the default 64 KB inbound buffer, which silently
+	# dropped the packet and left the viewer without a map (bug 2026-12-04).
+	peer.set_inbound_buffer_size(16 * 1024 * 1024)
+	peer.set_outbound_buffer_size(4 * 1024 * 1024)
 	if peer.connect_to_url(WS_URL) != OK:
 		hud_time.text = "нет шлюза — запустите start_von.bat"
 
@@ -1648,7 +1653,7 @@ func _render_space() -> void:
 		if view_level == "system":
 			var glyph := "⏳" if bool(dd.get("in_window_wait", false)) else "⇢"
 			overlay.add_label("%s %s" % [_human_name(uid), glyph], entry["scr"], 3, Color(1.0, 0.72, 0.40), 6.0)
-overlay.apply()
+	overlay.apply()
 
 
 func _draw_trails() -> void:

@@ -363,8 +363,12 @@ async def _apply_command(app: FastAPI, cmd: Command) -> None:
             _broadcast(app, json.dumps({"type": "error", "detail": "unknown planet_id"}))
         else:
             session.view_planet = planet_id or None
+            # world_info goes out on EVERY view_planet (not only on change):
+            # a second viewer clicking the same planet must still receive the
+            # terrain, or it would sit in space mode with no map (bug seen in
+            # verify 2026-12-04 -- the gateway state is shared per session).
     _publish_events(session)
-    if session.view_planet != view_before and session.view_planet is not None:
+    if session.view_planet is not None:
         _broadcast(app, session.surface_world_info(session.view_planet))
     _broadcast(app, session.snapshot_msg())
 
