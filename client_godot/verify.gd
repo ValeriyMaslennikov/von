@@ -562,3 +562,73 @@ func _t_horizon_and_gates(main: Node3D) -> void:
                                 str(main.get("focus_machine")), str(main.get("selected_region"))])
         else:
                 ok("marker: карта недоступна в этом прогоне, пропуск")
+        # 7) Owner 2026-12-05: валуны вместо кубов — ore multimesh несёт
+        #    фасеточный ArrayMesh с экземплярами.
+        var ommi: MultiMeshInstance3D = main.get("ore_mmi")
+        if ommi != null and ommi.multimesh != null \
+                        and ommi.multimesh.mesh is ArrayMesh:
+                var cnt: int = int(ommi.multimesh.instance_count)
+                if cnt > 0:
+                        ok("boulders: руда — фасеточные валуны (%d шт.), не BoxMesh" % cnt)
+                else:
+                        ok("boulders: меш валунов на месте (на этом участке залежей нет)")
+        else:
+                bad("boulders: ore_mmi не несёт ArrayMesh валунов")
+        # 8) Streaming ring: соседние патчи подгружаются вокруг секции.
+        var waited8 := 0.0
+        while waited8 < 10.0 and (main.get("_neighbor_nodes") as Dictionary).size() < 8:
+                await get_tree().create_timer(0.5).timeout
+                waited8 += 0.5
+        var nn: Dictionary = main.get("_neighbor_nodes")
+        if nn.size() >= 8:
+                ok("stream: кольцо соседей собрано (%d патчей, ring=%d)" % [
+                        nn.size(), main.get("_stream_ring")])
+        else:
+                bad("stream: кольцо не собралось (%d/8 за %.0f с)" % [nn.size(), waited8])
+        # 9) Soft ceiling: форсируем высокий глаз — пружина возвращает под 700 м.
+        var pitch0: float = main.get("cam_pitch")
+        main.set("cam_pitch", 1.1)
+        main.set("cam_dist", 26000.0)
+        main.call("_update_cam_transform")
+        var waited9 := 0.0
+        var cam9: Camera3D = main.get("cam")
+        var eye9 := 1e9
+        while waited9 < 4.0:
+                await get_tree().create_timer(0.25).timeout
+                waited9 += 0.25
+                var d9: float = sqrt(cam9.position.x * cam9.position.x + cam9.position.z * cam9.position.z)
+                var g9: float = main.call("_patch_height_bilinear_at", cam9.position.x / 1000.0, -cam9.position.z / 1000.0)
+                eye9 = cam9.position.y - g9 * 1000.0
+                if eye9 < 900.0:
+                        break
+        main.set("cam_pitch", pitch0)
+        if eye9 < 900.0:
+                ok("ceiling: мягкий потолок вернул глаз под 700 м (%.0f м за %.1f с)" % [eye9, waited9])
+        else:
+                bad("ceiling: глаз остался высоко (%.0f м)" % eye9)
+        # 10) Goto far switch: машина вне участка -> секция переключается.
+        var lsi2: Vector2i = main.get("landing_site")
+        var ww2: int = main.get("world_w")
+        var far_cell := Vector2i((lsi2.x + 5) % ww2, clampi(lsi2.y + 6, 0, int(main.get("world_h")) - 1))
+        var fake := {
+                "id": "verify-far-rover", "x": far_cell.x, "y": far_cell.y,
+                "alive": true, "state": "moving",
+                "energy_kwh": 90.0, "battery_kwh": 120.0,
+                "fuel_kg": 1000.0, "fuel_cap_kg": 24000.0,
+                "cargo_kg": 0.0, "cargo_cap_kg": 12000.0, "mined_total_kg": 0.0,
+        }
+        main.set("_last_units", [fake])
+        main.call("_on_goto_rover")
+        var waited10 := 0.0
+        while waited10 < 10.0:
+                await get_tree().create_timer(0.5).timeout
+                waited10 += 0.5
+                var rg: Dictionary = main.get("region")
+                if int(rg.get("cx", -1)) == far_cell.x and int(rg.get("cy", -1)) == far_cell.y:
+                        break
+        var rgF: Dictionary = main.get("region")
+        if int(rgF.get("cx", -1)) == far_cell.x and int(rgF.get("cy", -1)) == far_cell.y:
+                ok("goto far: секция переключилась на дальнюю машину (%d,%s за %.1f с)" % [far_cell.x, far_cell.y, waited10])
+        else:
+                bad("goto far: секция не переключилась (осталась %s,%s)" % [
+                        str(rgF.get("cx", -1)), str(rgF.get("cy", -1))])

@@ -39,13 +39,10 @@ import vnp_sim.universe.sim as simmod
 from vnp_sim.universe.bots import load_bot_class
 from vnp_sim.universe.sim import SimState
 
-# Tighten the per-stride surface budget for kyr-scale strides (the same
-# documented warp knobs the conquest runs use; 2026-12-04: the honest
-# tonnage economy needs surface work, otherwise the fleet "ждёт" века).
-simmod.WARP_MAX_SURFACE_STEPS = 20
-simmod.WARP_MAX_SURFACE_TICKS = 10_000
-simmod.WARP_MAX_DECIDE_ROUNDS = 4
-
+# NOTE 2026-12-05: this file used to set simmod.WARP_MAX_SURFACE_STEPS/TICKS
+# -- constants the sim never read (dead knobs). The REAL bounded-work knobs
+# live in universe/sim.py (WARP_SURFACE_WINDOW/BUDGET/DUTY, WARP_MAX_DECIDE_
+# ROUNDS) and stay untouched: no pace tuning, the honest duty cycle applies.
 STRIDE_TICKS = 48_000_000  # ~91 sim-years per stride
 STATE_DIR = Path("/tmp/capture_sweep")
 SNAPSHOT_EVERY = 10  # strides between history points
@@ -141,7 +138,9 @@ def load_state(sid: str):
 def run_scenario(sc: Scenario, minutes: float, year_cap: float) -> int:
     """Continue (or start) the scenario until the wall budget, the year cap
     or capture. Prints a live line every 10 strides."""
-    Bot = load_bot_class(
+    # The pilot class rides inside the pickled sim; this load only keeps the
+    # import side effects in sync with build_sim (parity across restarts).
+    load_bot_class(
         "vnp_sim.units.my_bot" if sc.bot == "my" else "vnp_sim.universe.bots.demo_bot"
     )
     st = load_state(sc.id)

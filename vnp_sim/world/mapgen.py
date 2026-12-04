@@ -643,6 +643,7 @@ def region_patch(
     planet_id: str,
     cx: int,
     cy: int,
+    lod: bool = False,
 ) -> dict[str, Any]:
     """True-scale 3D terrain section around sim cell (cx, cy).
 
@@ -654,12 +655,17 @@ def region_patch(
     streams and never touches the surface's (invariant I-3). Arrays are
     [i=east][j=north] like the sim grid; the fine detail fades to zero at
     the rim so the mesh edge stays smooth under fog.
+
+    lod=True (2026-12-05): a NEIGHBOUR patch for the client's streaming ring
+    -- quarter resolution, no horizon ring. The heights still come from the
+    SAME base field, so a lod patch meets the full patch edge within the
+    interpolation tolerance and the client hides the seam with skirts.
     """
     params: terrain_mod.SurfaceParams = surface.params
     width, height = surface.width, surface.height
     cx = int(cx) % width
     cy = int(cy) % height
-    n = PATCH_N
+    n = PATCH_N // 4 if lod else PATCH_N
     rngs = RngRegistry(stream_seed(seed, f"region:{planet_id}:{cx}:{cy}"))
 
     circumference = 2.0 * np.pi * params.radius_km
@@ -779,7 +785,12 @@ def region_patch(
         "atmosphere": atmosphere_for(
             params.radius_km, params.gravity_ms2, float(params.temp_c)
         ),
-        "far_ring": region_far_ring(surface, seed, planet_id, cx, cy),
+        # Marker for the client's stream router (lod payloads are neighbours,
+        # not the camera's centre section).
+        "lod": bool(lod),
+        # lod patches skip the horizon ring: the client draws it only around
+        # the full-resolution centre patch (neighbours fill out to ~240 km).
+        "far_ring": None if lod else region_far_ring(surface, seed, planet_id, cx, cy),
         "heights": [[round(float(v), 3) for v in row] for row in heights],
         "terrain": codes.tolist(),
         "ore": ore.tolist(),

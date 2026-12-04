@@ -266,9 +266,13 @@ class SimSession:
             }
         )
 
-    def region_info(self, planet_id: str, cx: int, cy: int) -> str:
-        """The small true-scale 3D section for a map click (mapgen)."""
-        patch = self.sim.region_patch(planet_id, cx, cy)
+    def region_info(self, planet_id: str, cx: int, cy: int, lod: bool = False) -> str:
+        """The small true-scale 3D section for a map click (mapgen).
+
+        lod=True (2026-12-05): a NEIGHBOUR patch for the client's streaming
+        ring -- quarter resolution, no horizon ring, a fraction of the JSON.
+        """
+        patch = self.sim.region_patch(planet_id, cx, cy, lod=lod)
         return json.dumps(
             {
                 "type": "region_info",
@@ -402,7 +406,12 @@ async def _apply_command(app: FastAPI, cmd: Command) -> None:
             _broadcast(app, json.dumps({"type": "error", "detail": "view_region needs cx/cy"}))
         else:
             try:
-                _broadcast(app, session.region_info(session.view_planet, int(cmd.cx), int(cmd.cy)))
+                _broadcast(
+                    app,
+                    session.region_info(
+                        session.view_planet, int(cmd.cx), int(cmd.cy), lod=bool(cmd.lod)
+                    ),
+                )
             except Exception as exc:
                 log.error("region_error", error=str(exc))
                 _broadcast(app, json.dumps({"type": "error", "detail": "region failed"}))

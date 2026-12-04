@@ -518,6 +518,10 @@ class Ship:
             "is_bot": self.is_bot,
             "children": self.children,
             "gen": self.gen,
+            # Selection channel (EVO-V2): how many stars this ship has
+            # actually reached -- the observable fitness its design is
+            # judged by, both by other pilots and by the viewer's HUD.
+            "visited_stars_n": len(self.visited_stars),
             "color": self.color,
             "engine": self.engine_name,
             "stages": self.stages,
@@ -820,12 +824,16 @@ class SimState:
             )
         return cache[planet_id]
 
-    def region_patch(self, planet_id: str, cx: int, cy: int) -> dict[str, Any]:
-        """Small true-scale 3D terrain section (mapgen.region_patch wrapper)."""
+    def region_patch(self, planet_id: str, cx: int, cy: int, lod: bool = False) -> dict[str, Any]:
+        """Small true-scale 3D terrain section (mapgen.region_patch wrapper).
+
+        lod=True: a quarter-resolution neighbour patch for the client's
+        streaming ring (no horizon ring, a fraction of the JSON).
+        """
         from vnp_sim.world import mapgen
 
         return mapgen.region_patch(
-            self.get_surface(planet_id), self.seed, planet_id, cx, cy
+            self.get_surface(planet_id), self.seed, planet_id, cx, cy, lod=lod
         )
 
     def _ship_planet(self, ship: Ship) -> Planet:
@@ -1355,13 +1363,81 @@ class SimState:
         self._emit("SHIP_LANDED", ship_id=ship_id, planet_id=ship.planet_id)
         return True
 
+    def _take_stored(self, surface, kg: float) -> None:
+        """Draw `kg` of stored mass from a planet depot (fab feedstock).
+
+        Order matters only for bookkeeping taste: metal ore first, then
+        salvaged scrap, then the rest. The depot is the base store the
+        landed bus is parked next to -- taking feedstock from it is the
+        same honest ledger as taking it from the hold.
+        """
+        remaining = float(kg)
+        for kind in ("metal_ore", "scrap", "silicates", "regolith"):
+            if remaining <= 1e-9:
+                break
+            have = float(surface.stored_kg.get(kind, 0.0))
+            take = min(have, remaining)
+            if take > 0.0:
+                surface.stored_kg[kind] = have - take
+                remaining -= take
+
+    def _recover_wreck_mass(self, surface, kg: float, ship_id: str, planet_id: str) -> float:
+        """Strip up to `kg` of body mass from wrecks into "scrap".
+
+        The replicator bay is a factory with manipulators: when the hold AND
+        the depot both fall short, it strips the heaviest dead machines on
+        this planet -- the very machines this bay once built -- for
+        feedstock (EVO-V2 2026-12-05: dead hardware feeds the next
+        generation). The recovered mass lands in the depot as "scrap"
+        (exactly what a rover salvage produces), so a partial recovery
+        never leaks: whatever was stripped stays on the planet's books.
+        Returns the mass actually recovered; an emptied wreck is cleared.
+        """
+        remaining = float(kg)
+        recovered = 0.0
+        for wid in sorted(
+            surface.wrecks.keys(), key=lambda w: (-float(surface.wrecks[w].mass_kg), w)
+        ):
+            if remaining <= 1e-9:
+                break
+            wr = surface.wrecks[wid]
+            take = min(float(wr.mass_kg), remaining)
+            if take <= 0.0:
+                continue
+            left = float(wr.mass_kg) - take
+            if left <= 1e-9:
+                del surface.wrecks[wid]
+            else:
+                surface.wrecks[wid] = wr._replace(mass_kg=left)
+            remaining -= take
+            recovered += take
+            self._emit(
+                "WRECK_RECOVERED",
+                ship_id=ship_id,
+                planet_id=planet_id,
+                wreck_id=int(wid),
+                unit_id=str(wr.unit_id),
+                mass_kg=round(take, 1),
+            )
+        if recovered > 0.0:
+            surface.stored_kg["scrap"] = surface.stored_kg.get("scrap", 0.0) + recovered
+        return recovered
+
     def _fabricate_rover(self, ship: Ship, surface, planet: Planet) -> bool:
         """Put a working rover on `surface` -- the replicator bay at work.
 
         The honest ledger path shared by deploy() and maintain_rovers(): a
         spare rolls off the hull budget; with no spares left the bay builds
         one from hold stock at component sum x loss -- never out of nothing.
-        Returns False (and changes nothing) when the hold cannot pay.
+        2026-12-05 (owner: "зонды всё же покидают планету"): when the hold
+        is short, the bay finishes the job from the PLANET DEPOT the bus is
+        parked on -- the mass the rovers hauled to the base, including
+        salvaged scrap of the machines this very bay replaces. Without this
+        a landed bus with an empty hold and a dead rover was a permanent
+        dead slot: mining income zero, no replacement ever possible, the
+        whole fleet frozen (diag 2026-12-05: 7 ships, holds 0-6 kg, depot
+        6 t of scrap 50 m away, refusals forever). Refusal only when the
+        whole base cannot pay either -- the honest dead end.
         """
         rid = rover_unit_id(ship.id)
         if ship.rover_slots > 0:
@@ -1371,15 +1447,49 @@ class SimState:
             from vnp_sim.engineering.drone import DRONE_TOTAL_DRY_KG
 
             fab_cost = DRONE_TOTAL_DRY_KG * BUILD_LOSS_FACTOR
-            if ship.hold_kg + 1e-9 < fab_cost:
-                return False
-            ship.hold_kg -= fab_cost
+            from_hold = min(max(0.0, ship.hold_kg), fab_cost)
+            need = fab_cost - from_hold
+            from_depot = 0.0
+            if need > 1e-9:
+                depot_total = sum(float(v) for v in surface.stored_kg.values())
+                if depot_total > 1e-9:
+                    from_depot = min(depot_total, need)
+                    self._take_stored(surface, from_depot)
+                    need -= from_depot
+            from_wrecks = 0.0
+            if need > 1e-9:
+                # Last honest source: strip the dead machines lying on this
+                # very planet (the bus is a factory; a casualty is feedstock).
+                # The mass flows through "scrap" into the depot, so a partial
+                # recovery stays on the books and simply feeds the next try;
+                # the draw happens only once the recovery is KNOWN sufficient
+                # (drawing first would leak mass into a failed build).
+                recovered = self._recover_wreck_mass(
+                    surface, need, ship.id, ship.planet_id
+                )
+                if recovered <= 0.0:
+                    return False  # neither the hold, nor the depot, nor wrecks
+                if recovered + 1e-9 < need:
+                    return False  # still short: recovered scrap waits in the depot
+                self._take_stored(surface, need)
+                from_wrecks = need
+                need = 0.0
+            if from_hold > 0.0:
+                ship.hold_kg -= from_hold
+            if from_depot + from_wrecks > 0.0:
+                # The feedstock left the planet's books into the ship's bay:
+                # book it as an export, or the conservation residual drifts by
+                # the drawn mass (the rover's own body arrives as an import).
+                surface.export_mass(from_depot + from_wrecks)
             self.production_waste_kg += fab_cost - DRONE_TOTAL_DRY_KG
             self._emit(
                 "ROVER_FABRICATED",
                 ship_id=ship.id,
                 planet_id=ship.planet_id,
                 cost_kg=round(fab_cost, 1),
+                from_hold_kg=round(from_hold, 1),
+                from_depot_kg=round(from_depot, 1),
+                from_wrecks_kg=round(from_wrecks, 1),
             )
         surface.spawn_unit(unit_id=rid, source="fleet")
         # The bus tops the rover's tank up from its own before landing ops
@@ -2077,6 +2187,10 @@ class SimState:
                 # level (firewall I-1: bots propose, the world decides).
                 design = action.get("design")
                 self.build_child(ship.id, design=design if isinstance(design, dict) else None)
+            elif atype == "refine":
+                self.refine(ship.id, action.get("kg"))
+            elif atype == "load_depot":
+                self.load_depot(ship.id, action.get("kg"))
             elif atype == "jettison":
                 # Owner bug 2026-12-03: vent cargo that strands the probe.
                 # The sim clamps the amount and keeps the ledger honest.
@@ -2089,6 +2203,74 @@ class SimState:
                 self.refine_propellant(ship.id)
             else:
                 self._emit("BOT_ERROR", ship_id=ship.id, error=f"unknown action type: {atype}")
+
+    def refine(self, ship_id: str, kg: float | None = None) -> bool:
+        """Bus ISRU plant: HOLD ORE -> PROPellant, in orbit or on the ground.
+
+        The bus carries the same 1:1 refining plant its rovers use (it built
+        them; recall() has always converted depot ore into the tank at
+        ascent). Refining needs no planet -- the limiting resource is the
+        ore itself, not plumbing. 2026-12-05 (owner: fleet freeze diag):
+        without this a bus that ascended and then spent its tank (child
+        endowment, a hop) starved in orbit with a FULL hold -- unable to
+        land, unable to refuel, a dead slot forever (5/7 ships were
+        orbiting with 3-21 t fuel and 36-80 t holds, not_enough_fuel x773).
+
+        `kg` clamps to [0, min(hold, tank space)]; None = as much as fits.
+        Mass moves hold -> tank (one substance ledger, never created).
+        """
+        ship = self.ships[ship_id]
+        if ship.state not in ("ORBITING", "LANDED"):
+            return self._fail(ship, "not_in_orbit")
+        space = ship.fuel_cap_kg - ship.fuel_kg
+        want = ship.hold_kg if kg is None else min(float(kg), ship.hold_kg)
+        conv = max(0.0, min(want, space))
+        if conv <= 1e-9:
+            return self._fail(ship, "nothing_to_refine")
+        ship.hold_kg -= conv
+        ship.fuel_kg += conv
+        self._emit(
+            "ISRU_REFINED",
+            ship_id=ship_id,
+            planet_id=ship.planet_id,
+            kg=round(conv, 3),
+            fuel_kg=round(ship.fuel_kg, 1),
+        )
+        return True
+
+    def load_depot(self, ship_id: str, kg: float | None = None) -> bool:
+        """LANDED housekeeping: move depot stock into the hold.
+
+        The landed bus is parked AT the landing site -- the depot pile is
+        the base store. recall() has always loaded the hold from the depot
+        at ascent; but a mother that needs 125 t for a child while the
+        trickle-fed depot only ever held it in slices could never afford
+        the ascent that came bundled with the only loading path. This is
+        the same ledger without the rocket attached.
+        """
+        ship = self.ships[ship_id]
+        if ship.state != "LANDED":
+            return self._fail(ship, "not_landed")
+        surface = self.get_surface(ship.planet_id)
+        space = ship.hold_cap_kg - ship.hold_kg
+        depot_total = sum(surface.stored_kg.values())
+        want = depot_total if kg is None else min(float(kg), depot_total)
+        load = max(0.0, min(want, space))
+        if load <= 1e-9:
+            return self._fail(ship, "nothing_to_load")
+        got = surface.draw_depot(load)
+        if got <= 1e-9:
+            return self._fail(ship, "nothing_to_load")
+        ship.hold_kg += got
+        surface.export_mass(got)
+        self._emit(
+            "DEPOT_LOADED",
+            ship_id=ship_id,
+            planet_id=ship.planet_id,
+            kg=round(got, 3),
+            hold_kg=round(ship.hold_kg, 1),
+        )
+        return True
 
     def apply_design(self, ship: Ship, design: dict[str, Any]) -> Genome:
         """Clamp a bot-proposed child blueprint into legal, buildable bounds."""
@@ -2207,6 +2389,26 @@ class SimState:
             1, min(WARP_SURFACE_WINDOW, -(-budget // n_surface_steps))  # ceil
         )
         surface_every = max(1, ticks // n_surface_steps)
+        # 2026-12-05 (owner: "почему зонды не покидают планету"): the raw
+        # quotient samples the sol with a near-one-sol step, so the window's
+        # time-of-day crawls by only ~15 min per window. A rover at the base
+        # over a night band then catches dozens of NIGHT windows in a row --
+        # the pack drains (idle + heaters) before a single DAY window ever
+        # recharges it, the miner dies of energy_starvation, the bay builds
+        # a replacement from its wreck, which dies the same night: the fleet
+        # ate itself to zero mass in ~365 years (diag 2026-12-05: 46
+        # energy_starvation deaths per stride, wrecks->fab->wreck churn).
+        # Snap the interval to half-sol offsets: window k lands at phase k/2
+        # of the sol, day and night windows strictly alternate, the sampled
+        # duty matches the real 50/50 sol split, and the average cadence
+        # (surface ticks per stride) stays the same -- no pace tuning.
+        _sol = 1440  # ticks per sol (world/environment.sun_state cycle)
+        _half = _sol // 2
+        if surface_every > _sol:
+            # m whole sols + exactly half a sol: window k lands at phase k/2
+            # of the sol, so day and night windows strictly alternate.
+            m = max(1, (surface_every - _half) // _sol)
+            surface_every = m * _sol + _half
         next_decide = ((self.tick // decide_every) + 1) * decide_every
         next_surface = self.tick + surface_every
         while self.tick < target:

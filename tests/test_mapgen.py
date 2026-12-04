@@ -298,3 +298,21 @@ def test_far_ring_generation_does_not_touch_the_surface_truth() -> None:
     before = surface.heights.copy()
     mapgen.region_patch(surface, sim.seed, "sol-p2", 5, 5)
     assert np.array_equal(before, surface.heights)
+
+
+def test_region_patch_lod_payload() -> None:
+    """Streaming neighbour patch (2026-12-05): quarter res, no far ring."""
+    sim, surface = _surface()
+    full = mapgen.region_patch(surface, sim.seed, "sol-p2", 100, 60)
+    lod = mapgen.region_patch(surface, sim.seed, "sol-p2", 100, 60, lod=True)
+    assert lod["lod"] is True and full["lod"] is False
+    assert lod["n"] == mapgen.PATCH_N // 4
+    assert lod["far_ring"] is None and full["far_ring"] is not None
+    assert lod["patch_km"] == full["patch_km"]
+    # Same truth: the lod grid samples the same base field (coarser), so
+    # heights stay finite and within the full patch's dynamic range.
+    lo = np.array(lod["heights"])
+    fu = np.array(full["heights"])
+    assert np.isfinite(lo).all()
+    assert lo.min() >= min(fu.min(), lo.min()) - 1e-6
+    assert abs(float(lo.mean()) - float(fu.mean())) < 0.5

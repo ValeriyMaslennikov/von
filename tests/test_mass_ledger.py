@@ -118,13 +118,77 @@ def test_replacement_rover_is_fabricated_from_hold_not_from_nothing() -> None:
     assert surface.units[rover_unit_id(ship.id)].alive
     assert surface.mass_balance_error == pytest.approx(0.0)
 
-    # And with no hold stock either, the honest refusal is no_rover_aboard.
+    # 2026-12-05: the honest chain is now hold -> depot -> wrecks. With the
+    # hold empty, the base (depot stock + the wreck of the rover that just
+    # died) may still cover the price; only a truly exhausted world refuses.
     surface.units[rover_unit_id(ship.id)].energy_kwh = 0.0
     sim.step()
     sim.recall(ship.id)
     ship.hold_kg = 0.0
-    assert not sim.deploy(ship.id)
-    assert ship.last_result == "no_rover_aboard"
+    surface = sim.get_surface(ship.planet_id)
+    available = sum(surface.stored_kg.values()) + sum(
+        w.mass_kg for w in surface.wrecks.values()
+    )
+    if available + 1e-9 >= fab_cost:
+        wrecks_before = len(surface.wrecks)
+        assert sim.deploy(ship.id)  # the base pays for the replacement
+        events = sim.drain_events()
+        fab = next(e for e in events if e.get("event") == "ROVER_FABRICATED")
+        assert fab["from_hold_kg"] == pytest.approx(0.0)
+        assert fab["from_depot_kg"] + fab["from_wrecks_kg"] == pytest.approx(fab_cost)
+        assert len(surface.wrecks) <= wrecks_before
+        assert surface.units[rover_unit_id(ship.id)].alive
+    else:
+        assert not sim.deploy(ship.id)
+        assert ship.last_result == "no_rover_aboard"
+    assert surface.mass_balance_error == pytest.approx(0.0)
+
+
+def test_rover_fabrication_draws_depot_then_wrecks_in_order() -> None:
+    """The bay prefers the hold, then the depot, then wreck stripping."""
+    from vnp_sim.engineering.drone import DRONE_TOTAL_DRY_KG
+
+    sim = _sim(bots=1)
+    ship = next(iter(sim.ships.values()))
+    fab_cost = DRONE_TOTAL_DRY_KG * BUILD_LOSS_FACTOR
+    surface = sim.get_surface(ship.planet_id)
+    rid = rover_unit_id(ship.id)
+
+    # Burn every spare so the bay must pay for the next body (same drill as
+    # the hold-stock test above).
+    def kill_deployed_rover() -> None:
+        rover = surface.units[rid]
+        rover.energy_kwh = 0.0
+        sim.step()
+        assert not rover.alive
+        assert sim.recall(ship.id)
+
+    while ship.rover_slots > 0:
+        assert sim.deploy(ship.id)
+        kill_deployed_rover()
+    assert ship.rover_slots == 0
+
+    # Stage the base: half the price in scrap, a wreck holding the rest.
+    surface.stored_kg["scrap"] = fab_cost * 0.5
+    from vnp_sim.world.wrecks import Wreck
+
+    surface.wrecks[9999] = Wreck(
+        id=9999, unit_id="old-rover", x=1, y=1, mass_kg=fab_cost,
+        died_tick=sim.tick, cause="test",
+    )
+    ship.hold_kg = 0.0
+    waste_before = sim.production_waste_kg
+    # The staged scrap+wreck break the absolute books by construction (the
+    # fixture conjures mass) -- the fab step itself must stay delta-neutral.
+    balance_before = surface.mass_balance_error
+    assert sim.deploy(ship.id)
+    # The depot covered half, the wreck the rest; the wreck keeps the surplus.
+    assert surface.stored_kg["scrap"] == pytest.approx(0.0)
+    assert surface.wrecks[9999].mass_kg == pytest.approx(fab_cost * 0.5)
+    assert sim.production_waste_kg == pytest.approx(
+        waste_before + fab_cost - DRONE_TOTAL_DRY_KG
+    )
+    assert surface.mass_balance_error == pytest.approx(balance_before)
 
 
 def test_genome_tonnage_bounds_and_component_price() -> None:
@@ -180,3 +244,40 @@ def test_fleet_mass_balance_over_a_full_colony_cycle() -> None:
     assert burned > 0.0  # the cycle really flew
     assert before - after == pytest.approx(sim.production_waste_kg + burned)
     assert sim.production_waste_kg > 0.0
+
+
+def test_refine_moves_hold_mass_into_the_tank() -> None:
+    """Bus ISRU (2026-12-05): hold ore -> propellant, ledger exact."""
+    sim = _sim(bots=1)
+    ship = next(iter(sim.ships.values()))
+    surface = sim.get_surface(ship.planet_id)
+    ship.hold_kg = 40_000.0
+    ship.fuel_kg = 10_000.0
+    tank_space = ship.fuel_cap_kg - ship.fuel_kg
+    assert sim.refine(ship.id, None)
+    assert ship.hold_kg == pytest.approx(40_000.0 - min(40_000.0, tank_space))
+    assert ship.fuel_kg == pytest.approx(
+        10_000.0 + min(40_000.0, tank_space)
+    )
+    assert sim.drain_events()  # ISRU_REFINED emitted
+    # An empty hold refines nothing.
+    ship.hold_kg = 0.0
+    assert not sim.refine(ship.id, None)
+    assert ship.last_result == "nothing_to_refine"
+
+
+def test_load_depot_moves_base_stock_into_the_hold() -> None:
+    """Landed housekeeping (2026-12-05): depot -> hold while parked."""
+    sim = _sim(bots=1)
+    ship = next(iter(sim.ships.values()))
+    surface = sim.get_surface(ship.planet_id)
+    assert sim.deploy(ship.id)  # land first: load_depot is a LANDED action
+    surface.stored_kg["scrap"] = 5_000.0
+    surface.stored_kg["metal_ore"] = 3_000.0
+    before = surface.mass_balance_error
+    ship.hold_kg = 0.0
+    assert sim.load_depot(ship.id, None)
+    assert ship.hold_kg == pytest.approx(8_000.0)
+    assert sum(surface.stored_kg.values()) == pytest.approx(0.0)
+    assert surface.mass_balance_error == pytest.approx(before)
+    assert sim.drain_events()  # DEPOT_LOADED emitted

@@ -688,6 +688,19 @@ class Bot:
         if send is not None:
             return send
         if not (ship["rover"] and not self.no_rover):
+            # 2026-12-05: базовое домоводство без ровера. Склад продолжает
+            # пополняться салважем и добычей других машин — трюм принимает
+            # его прямо на земле; если на взлёт не хватает топлива, завод
+            # буса перегоняет трюмную руду в бак (refine). Только после
+            # этого recall — раньше корабль без ровера замирал навсегда:
+            # recall отказывал not_enough_fuel, и некому было копать.
+            hspace = ship["hold_cap"] - ship["hold"]
+            if depot > 1e-9 and hspace > 1e-9:
+                return {"type": "load_depot"}
+            ascent = ship.get("ascent_fuel")
+            if ship["hold"] > 0.0 and ascent is not None and ascent > 0.0 \
+                    and ship["fuel"] < ascent:
+                return {"type": "refine"}
             return {"type": "recall"}                # добывать больше нечем: забираем что есть
         if ship["planet"] == self.bored:
             return {"type": "recall"}                # здесь чередование deploy/recall ничего не даёт
@@ -822,6 +835,18 @@ class Bot:
         ship = o["ship"]
         hold, fuel = ship["hold"], ship["fuel"]
         rover = ship["rover"] and not self.no_rover
+        # 2026-12-05: завод буса работает и в орбите. Застрявший корабль
+        # (топлива меньше посадочного билета, а строить не из чего) сначала
+        # перегоняет трюмную руду в бак: масса уходит в топливо, а не за борт.
+        # Диагностика 2026-12-05: 5 из 7 кораблей висели в орбите с баками
+        # 3-21 т при полных трюмах 36-80 т и отказами not_enough_fuel x773.
+        landing = ship.get("landing_fuel")
+        if (
+            landing is not None and landing > 0.0 and fuel < landing
+            and hold > 0.0
+        ):
+            need = min(hold, max(0.0, landing - fuel) * 1.1 + EPS_KG)
+            return {"type": "refine", "kg": need}
         # 2026-12-04: цена копии — сумма компонент потомка x 1.25; точное
         # значение приходит в наблюдении (genome.build_cost_kg).
         # 2026-12-06: сравниваем с ЧЕРТЕЖОМ, который реально предложим
@@ -899,6 +924,13 @@ class Bot:
             launch = self._launch_planet(o)
             if launch is not None:
                 return {"type": "travel_to_planet", "planet_id": launch}
+            # 2026-12-05: трюм первопроходца — это запас топлива, а не балласт:
+            # завод буса перегоняет руду в бак (refine), прежде чем сбрасывать
+            # её за борт или демотировать пионера. Демотация — только когда
+            # перегонять уже нечего (руда кончилась, топлива не хватает).
+            space = ship["fuel_cap"] - fuel
+            if hold > 0.0 and space > EPS_KG:
+                return {"type": "refine"}
             if rover:
                 hop = self._hop_candidate(o, mine_only=True)
                 if hop is not None and fuel >= self._hop_budget(hold, rover):
@@ -941,14 +973,48 @@ class Bot:
         g = self.genome0 if isinstance(self.genome0, dict) else {}
         lim = self.design_limits
         unlock = self.tech_unlocked
-        # Двигатель: берём самый желанный из открытых.
-        best_engine = None
-        best_pri = -1
-        for name in ("fusion", "nuclear-pulse", "nuclear-thermal", "chemical"):
-            if unlock.get(name) and ENGINE_DESIREE.get(name, -1) > best_pri:
-                best_pri = ENGINE_DESIREE.get(name, -1)
-                best_engine = name
-        engine = best_engine or g.get("engine", DEFAULT_ENGINE)
+        # --- EVO-V2 (2026-12-05): selection from OBSERVED outcomes ---------
+        # The fleet view the pilot already receives lists every ship's
+        # engine family, hop count and reached-star count -- honest
+        # telemetry of the pilot's own fleet, no world truth. Engine
+        # families whose carriers actually FLY (and reach other stars) are
+        # handed to the next generation preferentially; a fixed exploration
+        # share keeps probing the rest of the ladder so a family never gets
+        # locked out by one unlucky first draw. The draw goes through the
+        # constructor rng (the bot's only randomness source).
+        counts: dict = {}
+
+        def _score(fam: str) -> float:
+            c = counts.get(fam)
+            if not c or c["alive"] <= 0:
+                return 0.0
+            return (c["stars"] * 3.0 + c["hops"]) / c["alive"]
+
+        for s in o.get("fleet", []) if isinstance(o, dict) else []:
+            fam = str(s.get("engine", "")) if isinstance(s, dict) else ""
+            if not fam:
+                continue
+            c = counts.setdefault(fam, {"alive": 0, "hops": 0.0, "stars": 0.0})
+            c["alive"] += 1
+            c["hops"] += _num(s.get("hops"), 0)
+            c["stars"] += _num(s.get("visited_stars_n"), 0)
+        candidates = [
+            name for name in ("fusion", "nuclear-pulse", "nuclear-thermal", "chemical")
+            if unlock.get(name)
+        ]
+        if candidates:
+            # Observed success first; the static desire ladder breaks ties
+            # (an unflown family must not beat a proven one just on desire).
+            if self._rand() < 0.15:
+                ranked = candidates          # exploration share
+            else:
+                ranked = sorted(
+                    candidates,
+                    key=lambda n: (-_score(n), -ENGINE_DESIREE.get(n, -1)),
+                )
+            engine = ranked[0]
+        else:
+            engine = g.get("engine", DEFAULT_ENGINE)
         dry_lo, dry_hi = lim.get("dry_kg", [100_000.0, 320_000.0])
         stages_lo, stages_hi = lim.get("stages", [1, 5])
         fuel_lo, fuel_hi = lim.get("fuel_frac", [0.35, 1.6])
@@ -1107,7 +1173,13 @@ class Bot:
             if prices:
                 f_target = min(prices) * self.margin + EPS_KG
             else:
-                h_launch = max(0.0, hold_cap - build_cost) if filled else hold
+                # Базовая цена в меню не пришла: считаем сами (ruff-фикс
+                # 2026-12-05: build_cost здесь не был определён — NameError
+                # в ветке пионера без меню, бот молча терял ход решателя).
+                build_cost_p = _num(
+                    o.get("genome", {}).get("build_cost_kg"), BUILD_COST_KG
+                )
+                h_launch = max(0.0, hold_cap - build_cost_p) if filled else hold
                 f_target = self._star_cost(h_launch) * self.margin + EPS_KG
         else:
             build_cost = self._child_build_cost(o)   # цена чертежа, не генома

@@ -113,6 +113,21 @@ var deposit_colors: Dictionary = {}
 var landing_site := Vector2i(32, 32)
 var _last_units := []
 var _last_wrecks := []
+var _last_fleet := []  # last space snapshot ships (for the evolution HUD)
+
+# ---- patch streaming (owner 2026-12-05: подгружать новые участки по
+# направлению движения, старые выгружать; кольцо 3×3 в базе, 5×5 при FPS≥50)
+var _neighbor_data := {}     # "cx|cy" -> lod region payload (LRU-кэш данных)
+var _neighbor_nodes := {}    # "cx|cy" -> {root, n, sub_km}
+var _neighbor_pending := {}  # "cx|cy" -> true (запрос в полёте)
+var _stream_ring := 1        # 1 -> 3×3, 2 -> 5×5
+var _fps_avg := 60.0
+var _fps_clock := 0.0
+var _lod_clock := 0.0
+var _lod_budget := 0         # сколько lod-запросов можно отправить за секунду
+var _boulder_mesh: ArrayMesh = null
+const CAM_CEIL_M := 700.0    # мягкий потолок камеры над грунтом (владелец)
+const SKIRT_M := 40.0        # юбка кромки патча: прячет шов LOD-соседей
 
 # ---- nodes ----
 var sun: DirectionalLight3D
@@ -380,8 +395,27 @@ func _process(delta: float) -> void:
                 elif mode == "surface":
                         _navigate_keys(delta)
                         _update_cam_anim(delta)
+                        _apply_camera_ceiling(delta)
                         _update_surface_markers()
                         _update_sun_disc()
+                        # Стриминг: FPS-адаптивное кольцо 3×3 ↔ 5×5 и бюджет
+                        # lod-запросов (3 в секунду — шлюз не захлёбывается).
+                        _fps_avg = lerpf(_fps_avg, 1.0 / maxf(delta, 0.001), 0.04)
+                        _fps_clock += delta
+                        _lod_clock += delta
+                        if _lod_clock >= 1.0:
+                                _lod_clock = 0.0
+                                _lod_budget = 3
+                                _request_stream_ring()
+                        if _fps_clock >= 3.0:
+                                _fps_clock = 0.0
+                                if _fps_avg >= 50.0 and _stream_ring < 2:
+                                        _stream_ring = 2
+                                        _request_stream_ring()
+                                elif _fps_avg < 30.0 and _stream_ring > 1:
+                                        _stream_ring = 1
+                                        _shrink_stream()
+                                        _request_stream_ring()
         elif st == WebSocketPeer.STATE_CLOSED:
                 retry_clock += delta
                 if retry_clock > 2.0:
@@ -2191,13 +2225,42 @@ func _ship_card(s: Dictionary) -> String:
                         eta = "\n⏳ ждёт стартового окна"
                 else:
                         eta = "\nв полёте · ETA %s" % fmt_eta(float(s["arrival_tick"]) - sim_tick)
+        # EVO-V2 (владелец 2026-12-05: «должна быть эволюция» + HUD): чертёж,
+        # поколение и отличия от родителя — наблюдаемая телеметрия флота.
+        var evo := "\nэволюция: пок. %d · %s · ступени %s · сухая %.0f т · звёзд %d" % [
+                int(s["gen"]), str(s["engine"]), str(s["stages"]),
+                float(s["dry_kg"]) / 1000.0, int(s.get("visited_stars_n", 0)),
+        ]
+        var pid := _parent_ship_id(str(s["id"]))
+        if pid != "":
+                for p in _last_fleet:
+                        if str(p.get("id", "")) != pid:
+                                continue
+                        var diffs := []
+                        if str(p.get("engine")) != str(s["engine"]):
+                                diffs.append("%s→%s" % [str(p.get("engine")), str(s["engine"])])
+                        if int(p.get("stages", 0)) != int(s["stages"]):
+                                diffs.append("ступени %d→%d" % [int(p.get("stages", 0)), int(s["stages"])])
+                        if absf(float(p.get("dry_kg", 0.0)) - float(s["dry_kg"])) > 1000.0:
+                                diffs.append("сухая %.0f→%.0f т" % [
+                                        float(p.get("dry_kg", 0.0)) / 1000.0,
+                                        float(s["dry_kg"]) / 1000.0,
+                                ])
+                        if int(p.get("fuel_cap_kg", 0)) != int(float(s["fuel_cap_kg"])):
+                                diffs.append("бак %.0f→%.0f т" % [
+                                        float(p.get("fuel_cap_kg", 0)) / 1000.0,
+                                        float(s["fuel_cap_kg"]) / 1000.0,
+                                ])
+                        if not diffs.is_empty():
+                                evo += "\nΔ против родителя: " + ", ".join(diffs)
+                        break
         return (
                 "ЗОНД %s [поколение %d]\n"
                 + "двигатель %s · ue %s км/с · тяга %s кН\n"
                 + "скорость %s км/с [%s]\n"
                 + "фаза: %s\n"
                 + "топливо %d/%d · груз %d/%d кг · масса %s кг\n"
-                + "потомков: %d%s"
+                + "потомков: %d%s%s"
         ) % [
                 _human_name(str(s["id"])), int(s["gen"]),
                 str(s["engine"]), str(s["exhaust_velocity_kms"]), str(s["thrust_kn"]),
@@ -2205,8 +2268,16 @@ func _ship_card(s: Dictionary) -> String:
                 str(s["phase"]),
                 int(float(s["fuel_kg"])), int(float(s["fuel_cap_kg"])),
                 int(float(s["hold_kg"])), int(float(s["hold_cap_kg"])), str(s["mass_kg"]),
-                int(s["children"]), eta,
+                int(s["children"]), eta, evo,
         ]
+
+
+## "probe-01-c2-c1" -> "probe-01-c2" (родитель по родословной id).
+func _parent_ship_id(sid: String) -> String:
+        var idx := sid.rfind("-c")
+        if idx <= 0:
+                return ""
+        return sid.substr(0, idx)
 
 
 func fmt_eta(ticks_left: float) -> String:
@@ -2215,6 +2286,7 @@ func fmt_eta(ticks_left: float) -> String:
 
 ## Fleet panel: grouped by location, collapsible, bars, human names (req 5.1).
 func _update_fleet_panel(fleet: Array) -> void:
+        _last_fleet = fleet
         var sig := ""
         for s in fleet:
                 sig += "%s|%s|%s|%d|%d;" % [
@@ -2275,7 +2347,8 @@ func _update_fleet_panel(fleet: Array) -> void:
                         )
                         rows_box.add_child(row)
                         var name_l := Label.new()
-                        name_l.text = _human_name(sid)
+                        # EVO-V2 HUD: поколение прямо в строке флота.
+                        name_l.text = "%s ·G%d" % [_human_name(sid), int(s.get("gen", 1))]
                         name_l.add_theme_font_size_override("font_size", 12)
                         name_l.add_theme_color_override("font_color", COL_SEC)
                         name_l.custom_minimum_size = Vector2(96, 0)
@@ -2358,11 +2431,43 @@ func _apply_surface_layout() -> void:
 
 
 func _surface_camera_distance() -> float:
-        # Metres: an aerial view over the section — the landscape fills the
-        # frame, the horizon and sky stay above it (wheel zoom 4 m .. 400 km).
+        # Metres: a ~600 m aerial view over the section (the soft 700 m
+        # ceiling, owner 2026-12-05) — the landscape fills the frame and the
+        # deposits read from above.
         if mode == "surface" and not region.is_empty():
-                return 12000.0
+                return 2400.0
         return 90.0
+
+
+## Soft ceiling (owner 2026-12-05: запрет подниматься выше ~1 км, выбран
+## вариант «мягкий потолок»): after 700 m of eye height the camera is
+## gently pushed back down each frame — no hard wall, the eye simply cannot
+## STAY high. Distance and the target's own height both ease back.
+func _apply_camera_ceiling(delta: float) -> void:
+        if cam == null or region.is_empty() or mode != "surface":
+                return
+        var d_m := sqrt(cam.position.x * cam.position.x + cam.position.z * cam.position.z)
+        var ground := _patch_height_bilinear_at(
+                cam.position.x / 1000.0, -cam.position.z / 1000.0
+        ) * 1000.0 - _curv_drop_m(d_m)
+        var eye := cam.position.y - ground
+        if eye <= CAM_CEIL_M:
+                return
+        var over := eye - CAM_CEIL_M
+        var pitch_sin := maxf(sin(cam_pitch), 0.10)
+        var dist_max := CAM_CEIL_M / pitch_sin
+        # Exponential approach: small overshoots ease gently, big ones (a
+        # 26 km zoom-out) come back in under a second — the eye can never
+        # STAY high, but nothing snaps.
+        var rate := maxf(over * 2.2, 60.0) * delta
+        if cam_dist > dist_max:
+                cam_dist = maxf(dist_max, cam_dist - rate)
+        var tg := _patch_height_bilinear_at(
+                cam_target.x / 1000.0, -cam_target.z / 1000.0
+        ) * 1000.0
+        if cam_target.y > tg + 2.0:
+                cam_target.y = maxf(tg, cam_target.y - rate)
+        _update_cam_transform()
 
 
 func _on_world_info(d: Dictionary) -> void:
@@ -2414,18 +2519,23 @@ func _on_world_info(d: Dictionary) -> void:
 
 
 func _on_region_info(d: Dictionary) -> void:
+        # 2026-12-05: стриминг — lod-пейлоады идут в кэш соседей, полный —
+        # в центр секции (и старый центр остаётся соседним патчем).
+        if bool(d.get("lod", false)):
+                _on_neighbor_info(d)
+                return
+        var old := region
         region = d
         region_heights = d["heights"]
         region_terrain = d["terrain"]
         region_ore = d.get("ore", [])
         region_sub_km = maxf(0.05, float(d.get("sub_km", 1.0)))
+        _reanchor_stream(old)
         _build_region()
         _apply_env()  # the sky needs the landscape that arrived with the patch
-        # Aerial framing: a few kilometres above the clicked spot, looking
-        # down — the whole landscape reads below and the horizon and sky stay
-        # in the upper frame. The pivot is the CLICKED cell's ground (the
-        # rovers and the base stand there; the median can be a kilometre
-        # away vertically and would push them out of frame).
+        # Aerial framing: a few hundred metres above the clicked spot (the
+        # soft 700 m ceiling, owner 2026-12-05), looking down — the landscape
+        # fills the frame and the rovers/deposits read below.
         var n := int(region.get("n", 256))
         var gc := _subcell_of(0.0, 0.0)
         var h_center := _patch_height_at(gc.x, gc.y)
@@ -2444,6 +2554,362 @@ func _on_region_info(d: Dictionary) -> void:
                         Vector3(0.0, h_center * 1000.0, 0.0),
                         false,
                 )
+        _request_stream_ring()
+
+
+# ===================== patch streaming (владелец 2026-12-05) =====================
+# Кольцо соседних патчей вокруг центрального: подгрузка по направлению
+# движения, выгрузка дальних, LOD-соседи четвертного разрешения. Кромка
+# каждого патча — с юбкой (skirt), шов между разрешениями скрыт.
+
+func _patch_key(gx: int, gy: int) -> String:
+        return "%d|%d" % [gx, gy]
+
+
+func _wrap_dcell(d: int) -> int:
+        if d > world_w / 2:
+                return d - world_w
+        if d < -world_w / 2:
+                return d + world_w
+        return d
+
+
+## Patch-grid deltas (dx east, dy north) of a patch-local km offset.
+func _patch_coord_of_offset(off_km: Vector2) -> Vector2i:
+        var pk := float(region.get("patch_km", 160.0))
+        return Vector2i(
+                int(floorf((off_km.x + pk * 0.5) / pk)),
+                int(floorf((off_km.y + pk * 0.5) / pk)),
+        )
+
+
+## Bilinear height (km) on ANY patch payload (centre or neighbour).
+func _heights_bilinear(p: Dictionary, e_km: float, n_km: float) -> float:
+        var n := int(p.get("n", 96))
+        var sub := maxf(0.05, float(p.get("sub_km", 4.167)))
+        var hs: Array = p.get("heights", [])
+        if hs.is_empty():
+                return 0.0
+        var fx := e_km / sub + n / 2.0 - 0.5
+        var fy := n / 2.0 - 0.5 - n_km / sub
+        var i0 := clampi(int(floorf(fx)), 0, n - 1)
+        var j0 := clampi(int(floorf(fy)), 0, n - 1)
+        var i1 := clampi(i0 + 1, 0, n - 1)
+        var j1 := clampi(j0 + 1, 0, n - 1)
+        var tx := clampf(fx - float(i0), 0.0, 1.0)
+        var ty := clampf(fy - float(j0), 0.0, 1.0)
+        var r0: Array = hs[i0]
+        var r1: Array = hs[i1]
+        var h00 := float(r0[j0]) if j0 < r0.size() else 0.0
+        var h01 := float(r0[j1]) if j1 < r0.size() else 0.0
+        var h10 := float(r1[j0]) if j0 < r1.size() else 0.0
+        var h11 := float(r1[j1]) if j1 < r1.size() else 0.0
+        return lerpf(lerpf(h00, h10, tx), lerpf(h01, h11, tx), ty)
+
+
+func _on_neighbor_info(d: Dictionary) -> void:
+        var key := _patch_key(int(d.get("cx", -1)), int(d.get("cy", -1)))
+        _neighbor_pending.erase(key)
+        _neighbor_data[key] = d
+        _prune_neighbor_data()
+        if mode == "surface" and not region.is_empty() and _in_stream(key):
+                _build_neighbor_node(key)
+
+
+func _in_stream(key: String) -> bool:
+        var parts := key.split("|")
+        var dx := _wrap_dcell(int(parts[0]) - int(region.get("cx", 0)))
+        var dy := int(parts[1]) - int(region.get("cy", 0))
+        return maxi(absi(dx), absi(dy)) <= _stream_ring
+
+
+## Ask the sim for the missing neighbour patches (prefetch: the ring IS the
+## movement direction — the camera can cross into any of them).
+func _request_stream_ring() -> void:
+        if region.is_empty() or mode != "surface":
+                return
+        var cx := int(region.get("cx", 0))
+        var cy := int(region.get("cy", 0))
+        for dx in range(-_stream_ring, _stream_ring + 1):
+                for dy in range(-_stream_ring, _stream_ring + 1):
+                        if dx == 0 and dy == 0:
+                                continue
+                        var nx := (cx + dx + world_w) % world_w
+                        var ny := clampi(cy + dy, 0, world_h - 1)
+                        var key := _patch_key(nx, ny)
+                        if _neighbor_nodes.has(key) or _neighbor_pending.has(key):
+                                continue
+                        if _neighbor_data.has(key):
+                                _build_neighbor_node(key)
+                                continue
+                        if _lod_budget <= 0:
+                                continue
+                        _lod_budget -= 1
+                        _neighbor_pending[key] = true
+                        _send({"type": "view_region", "cx": nx, "cy": ny, "lod": true})
+
+
+## Re-anchor the neighbour nodes after the centre patch moved: nodes stay
+## when still inside the ring, the OLD centre mesh is rebuilt as a neighbour
+## (no void while the camera crosses the boundary).
+func _reanchor_stream(old: Dictionary) -> void:
+        if old.is_empty():
+                return
+        var okx := int(old.get("cx", -1))
+        var oky := int(old.get("cy", -1))
+        if okx == int(region.get("cx", -1)) and oky == int(region.get("cy", -1)):
+                return
+        _neighbor_data[_patch_key(okx, oky)] = old
+        _prune_neighbor_data()
+        for key in _neighbor_nodes.keys():
+                var node: Dictionary = _neighbor_nodes[key]
+                node["root"].queue_free()
+                _neighbor_nodes.erase(key)
+        for key in _neighbor_data.keys():
+                if _in_stream(key):
+                        _build_neighbor_node(key)
+
+
+## Drop meshes beyond the ring+1 halo (data cache keeps a small LRU).
+func _shrink_stream() -> void:
+        for key: String in _neighbor_nodes.keys():
+                if not _in_stream(key):
+                        var parts := key.split("|")
+                        var dx := _wrap_dcell(int(parts[0]) - int(region.get("cx", 0)))
+                        var dy := int(parts[1]) - int(region.get("cy", 0))
+                        if maxi(absi(dx), absi(dy)) > _stream_ring + 1:
+                                _neighbor_nodes[key]["root"].queue_free()
+                                _neighbor_nodes.erase(key)
+
+
+func _prune_neighbor_data() -> void:
+        if _neighbor_data.size() <= 40:
+                return
+        var cx := int(region.get("cx", 0)) if not region.is_empty() else 0
+        var cy := int(region.get("cy", 0)) if not region.is_empty() else 0
+        var keys := _neighbor_data.keys()
+        keys.sort_custom(
+                func(a: String, b: String) -> bool:
+                        var da := _ring_dist(a, cx, cy)
+                        var db := _ring_dist(b, cx, cy)
+                        return da > db  # farthest first
+        )
+        while _neighbor_data.size() > 40:
+                _neighbor_data.erase(keys.pop_back())
+
+
+func _ring_dist(key: String, cx: int, cy: int) -> int:
+        var parts := key.split("|")
+        var dx := _wrap_dcell(int(parts[0]) - cx)
+        var dy := int(parts[1]) - cy
+        return maxi(absi(dx), absi(dy))
+
+
+## Terrain ArrayMesh for ANY patch payload (neighbour LOD or the previous
+## centre). Vertices sit at the patch's OWN local frame; the curvature drop
+## is computed from the GLOBAL distance to the section origin, so adjacent
+## patches share one smooth planet curve. Edge skirts hide the LOD seam.
+func _build_patch_mesh(p: Dictionary, root_pos: Vector3) -> ArrayMesh:
+        var n := int(p.get("n", 96))
+        var sub_m := maxf(50.0, float(p.get("sub_km", 4.167))) * 1000.0
+        var half_m := float(n) * 0.5 * sub_m
+        var hs: Array = p.get("heights", [])
+        var terr: Array = p.get("terrain", [])
+        var ore: Array = p.get("ore", [])
+        var landscape := str(p.get("landscape", "rocky"))
+        var palette := _landscape_palette(landscape)
+        var verts := PackedVector3Array()
+        var norms := PackedVector3Array()
+        var cols := PackedColorArray()
+        for i in n:
+                for j in n:
+                        var row: Array = hs[i] if i < hs.size() else []
+                        var h := float(row[j]) if j < row.size() else 0.0
+                        var vx := float(i) * sub_m - half_m + sub_m * 0.5
+                        var vz := half_m - float(j) * sub_m - sub_m * 0.5
+                        var gx := root_pos.x + vx
+                        var gz := root_pos.z + vz
+                        verts.append(Vector3(
+                                vx,
+                                h * 1000.0 - _curv_drop_m(sqrt(gx * gx + gz * gz)),
+                                vz,
+                        ))
+                        var dhdx := (_height_at_payload(hs, n, i + 1, j) - _height_at_payload(hs, n, i - 1, j)) * 1000.0 / (2.0 * sub_m)
+                        var dhdz := -(_height_at_payload(hs, n, i, j + 1) - _height_at_payload(hs, n, i, j - 1)) * 1000.0 / (2.0 * sub_m)
+                        norms.append(Vector3(-dhdx, 1.0, -dhdz).normalized())
+                        var code := 0
+                        if i < terr.size():
+                                var trow: Array = terr[i]
+                                if j < trow.size():
+                                        code = int(trow[j])
+                        var col: Color = palette[2 + clampi(code, 0, 4)]
+                        var oid := -1
+                        if i < ore.size():
+                                var orow: Array = ore[i]
+                                if j < orow.size():
+                                        oid = int(orow[j])
+                        if oid >= 0 and deposit_colors.has(oid):
+                                col = col.lerp(deposit_colors[oid], 0.58)
+                        cols.append(col)
+        var indices := PackedInt32Array()
+        for i in n - 1:
+                for j in n - 1:
+                        var a := i * n + j
+                        var b := (i + 1) * n + j
+                        var c := i * n + j + 1
+                        var d := (i + 1) * n + j + 1
+                        indices.append_array([a, c, b, b, c, d])
+        # Skirt: duplicate the four borders N metres down and sew them shut —
+        # the quarter-resolution neighbour meets the full patch within the
+        # interpolation tolerance, and the skirt hides what tolerance cannot.
+        var base := verts.size()
+        var edge := []  # [i, j] pairs along the border, clockwise
+        for i in n:
+                edge.append([i, 0])
+        for j in range(1, n):
+                edge.append([n - 1, j])
+        for i in range(n - 2, -1, -1):
+                edge.append([i, n - 1])
+        for j in range(n - 2, 0, -1):
+                edge.append([0, j])
+        for e in edge.size():
+                var nxt: Array = edge[(e + 1) % edge.size()]
+                var cur: Array = edge[e]
+                var ci := int(cur[0]) * n + int(cur[1])
+                var ni := int(nxt[0]) * n + int(nxt[1])
+                verts.append(verts[ci] + Vector3(0.0, -SKIRT_M, 0.0))
+                verts.append(verts[ni] + Vector3(0.0, -SKIRT_M, 0.0))
+                norms.append(Vector3(0.0, 1.0, 0.0))
+                norms.append(Vector3(0.0, 1.0, 0.0))
+                cols.append(cols[ci].lerp(Color(0.3, 0.3, 0.32), 0.5))
+                cols.append(cols[ni].lerp(Color(0.3, 0.3, 0.32), 0.5))
+                var b0 := base + e * 2
+                var b1 := base + ((e + 1) % edge.size()) * 2
+                indices.append_array([ci, b0, ni, ni, b0, b1])
+        var arrays := []
+        arrays.resize(Mesh.ARRAY_MAX)
+        arrays[Mesh.ARRAY_VERTEX] = verts
+        arrays[Mesh.ARRAY_NORMAL] = norms
+        arrays[Mesh.ARRAY_COLOR] = cols
+        arrays[Mesh.ARRAY_INDEX] = indices
+        var am := ArrayMesh.new()
+        am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+        return am
+
+
+func _height_at_payload(hs: Array, n: int, i: int, j: int) -> float:
+        var ci := clampi(i, 0, n - 1)
+        var cj := clampi(j, 0, n - 1)
+        if hs.is_empty() or ci >= hs.size():
+                return 0.0
+        var row: Array = hs[ci]
+        if cj >= row.size():
+                return 0.0
+        return float(row[cj])
+
+
+## Build (or keep) the neighbour patch node: terrain + boulders, parented at
+## the patch's grid offset from the centre.
+func _build_neighbor_node(key: String) -> void:
+        if _neighbor_nodes.has(key) or region.is_empty():
+                return
+        var d: Dictionary = _neighbor_data.get(key, {})
+        if d.is_empty():
+                return
+        var parts := key.split("|")
+        var dx := _wrap_dcell(int(parts[0]) - int(region.get("cx", 0)))
+        var dy := int(parts[1]) - int(region.get("cy", 0))
+        if maxi(absi(dx), absi(dy)) > _stream_ring + 1:
+                return
+        var patch_km := float(d.get("patch_km", 160.0))
+        var root := Node3D.new()
+        root.position = Vector3(
+                float(dx) * patch_km * 1000.0, 0.0, -float(dy) * patch_km * 1000.0
+        )
+        surface_root.add_child(root)
+        var meshi := MeshInstance3D.new()
+        meshi.mesh = _build_patch_mesh(d, root.position)
+        meshi.material_override = _make_terrain_material()
+        root.add_child(meshi)
+        _build_neighbor_boulders(d, root)
+        _neighbor_nodes[key] = {"root": root, "n": int(d.get("n", 96)), "sub_km": float(d.get("sub_km", 4.167))}
+
+
+## Boulder scatter for a neighbour payload (same rocks as the centre patch).
+func _build_neighbor_boulders(p: Dictionary, root: Node3D) -> void:
+        if _boulder_mesh == null:
+                _boulder_mesh = _make_boulder_mesh()
+        var n := int(p.get("n", 96))
+        var sub_m := maxf(50.0, float(p.get("sub_km", 4.167))) * 1000.0
+        var half_m := float(n) * 0.5 * sub_m
+        var ore: Array = p.get("ore", [])
+        var hs: Array = p.get("heights", [])
+        var rocks := []
+        for i in n:
+                for j in n:
+                        var oid := -1
+                        if i < ore.size():
+                                var orow: Array = ore[i]
+                                if j < orow.size():
+                                        oid = int(orow[j])
+                        if oid < 0:
+                                continue
+                        if (i * 31 + j * 17) % 7 != 0:
+                                continue
+                        rocks.append([i, j, oid])
+        if rocks.is_empty():
+                return
+        var rmm := MultiMesh.new()
+        rmm.transform_format = MultiMesh.TRANSFORM_3D
+        rmm.use_colors = true
+        rmm.mesh = _boulder_mesh
+        rmm.instance_count = rocks.size()
+        for k in rocks.size():
+                var c: Array = rocks[k]
+                var seed_i := (int(c[0]) * 73856093) ^ (int(c[1]) * 19349663)
+                var ang := float(absi(seed_i) % 360) * 0.0174533
+                var s := 2.2 + float(absi(seed_i >> 4) % 90) / 10.0
+                var gx := float(c[0]) * sub_m - half_m + sub_m * 0.5
+                var gz := half_m - float(c[1]) * sub_m - sub_m * 0.5
+                var gyy := _height_at_payload(hs, n, int(c[0]), int(c[1])) * 1000.0
+                var basis := Basis(Vector3(0.0, 1.0, 0.0), ang)
+                basis = basis.rotated(Vector3(1.0, 0.0, 0.0), float(absi(seed_i >> 9) % 40 - 20) * 0.01745)
+                basis = basis.scaled(Vector3(s, s * (0.6 + float(absi(seed_i >> 7) % 60) / 100.0), s))
+                rmm.set_instance_transform(k, Transform3D(basis, Vector3(gx, gyy + s * 0.18, gz)))
+                var ore_col: Color = deposit_colors.get(int(c[2]), Color(0.5, 0.5, 0.5))
+                rmm.set_instance_color(k, ore_col.lerp(Color(0.35, 0.33, 0.30), 0.5))
+        var mmi := MultiMeshInstance3D.new()
+        var rmat := StandardMaterial3D.new()
+        rmat.vertex_color_use_as_albedo = true
+        rmat.roughness = 0.95
+        mmi.multimesh = rmm
+        mmi.material_override = rmat
+        root.add_child(mmi)
+
+
+## World placement for a unit/wreck whose offset lies on a neighbour patch.
+## Returns false when the patch is not streamed (caller hides the node).
+func _place_on_patch(node: Node3D, off: Vector2) -> bool:
+        var pk := float(region.get("patch_km", 160.0))
+        var pc := _patch_coord_of_offset(off)
+        if pc == Vector2i.ZERO:
+                return false  # центральный патч: обычный путь вызывающего
+        var gx := (int(region.get("cx", 0)) + pc.x + world_w) % world_w
+        var gy := clampi(int(region.get("cy", 0)) + pc.y, 0, world_h - 1)
+        var key := _patch_key(gx, gy)
+        if not _neighbor_nodes.has(key) or not _neighbor_data.has(key):
+                return false
+        var le := off.x - float(pc.x) * pk
+        var ln := off.y - float(pc.y) * pk
+        var root: Node3D = _neighbor_nodes[key]["root"]
+        var h := _heights_bilinear(_neighbor_data[key], le, ln)
+        var world := root.position + Vector3(le * 1000.0, 0.0, -ln * 1000.0)
+        node.position = Vector3(
+                world.x,
+                h * 1000.0 - _curv_drop_m(Vector2(world.x, world.z).length()) + 0.02,
+                world.z,
+        )
+        return true
 
 
 # ===================== the 3D section (true-scale landscape) =====================
@@ -2484,6 +2950,14 @@ func _clear_region() -> void:
         ore_mmi.multimesh = mm
         base_marker.visible = false
         drone_model.visible = false
+        # стриминг: новая планета/участок — узлы соседей и очередь запросов
+        # сбрасываются (кэш данных тоже: координаты той же планеты, но
+        # честнее перестроить), чтобы не висели патчи чужой местности.
+        for key in _neighbor_nodes.keys():
+                _neighbor_nodes[key]["root"].queue_free()
+        _neighbor_nodes.clear()
+        _neighbor_data.clear()
+        _neighbor_pending.clear()
 
 
 func _patch_height_at(i: int, j: int) -> float:
@@ -2550,7 +3024,10 @@ func _patch_box_color(i: int, j: int) -> Color:
         var out := Color(col.r * shade, col.g * shade, col.b * shade)
         var ore := _patch_ore_at(i, j)
         if ore >= 0 and deposit_colors.has(ore):
-                out = out.lerp(deposit_colors[ore], 0.42)
+                # 0.58 (было 0.42): залежи обязаны читаться сверху — с мягкого
+                # потолка камеры 700 м (замечание владельца 2026-12-05:
+                # «залежи не видны сверху»). Валуны дают рельеф вблизи.
+                out = out.lerp(deposit_colors[ore], 0.58)
         return out
 
 
@@ -2586,6 +3063,57 @@ func _landscape_palette(landscape: String) -> Array:
                 sky_top = Color(0.30, 0.40, 0.58)
                 sky_hor = Color(0.78, 0.86, 0.95)
         return [sky_top, sky_hor] + terrain
+
+
+## One faceted boulder (flat-shaded displaced sphere, radius ~1): the ore
+## outcrop mesh. Built once, instanced per patch with random tilt/scale.
+func _make_boulder_mesh() -> ArrayMesh:
+        var radial := 7
+        var rings := 4
+        var verts := PackedVector3Array()
+        var norms := PackedVector3Array()
+        for ri in rings:
+                for si in radial:
+                        var s1 := (si + 1) % radial
+                        var p00 := _boulder_pt(ri, si, radial, rings)
+                        var p10 := _boulder_pt(ri + 1, si, radial, rings)
+                        var p01 := _boulder_pt(ri, s1, radial, rings)
+                        var p11 := _boulder_pt(ri + 1, s1, radial, rings)
+                        if ri > 0:
+                                _push_tri(verts, norms, p00, p10, p01)
+                        if ri < rings - 1:
+                                _push_tri(verts, norms, p01, p10, p11)
+        var arrays := []
+        arrays.resize(Mesh.ARRAY_MAX)
+        arrays[Mesh.ARRAY_VERTEX] = verts
+        arrays[Mesh.ARRAY_NORMAL] = norms
+        var am := ArrayMesh.new()
+        am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+        return am
+
+
+func _boulder_pt(ri: int, si: int, radial: int, rings: int) -> Vector3:
+        var phi := PI * float(ri) / float(rings)
+        var th := TAU * float(si) / float(radial)
+        var h := absi(int(ri * 73856093) ^ int((si + ri * 3) * 19349663))
+        var r := 0.72 + float(h % 100) / 100.0 * 0.42  # 0.72..1.14: рваный камень
+        return Vector3(
+                sin(phi) * cos(th) * r, cos(phi) * r, sin(phi) * sin(th) * r
+        )
+
+
+func _push_tri(
+        verts: PackedVector3Array, norms: PackedVector3Array,
+        a: Vector3, b: Vector3, c: Vector3,
+) -> void:
+        # Flat shading: one face normal shared by the triangle's three verts
+        # (a low-poly rock must not look like a smooth sphere).
+        var n := (b - a).cross(c - a)
+        if n.length() < 1e-6:
+                n = Vector3.UP
+        n = n.normalized()
+        verts.append_array([a, b, c])
+        norms.append_array([n, n, n])
 
 
 ## Shared section/ring material: vertex albedo + world-anchored triplanar
@@ -2635,11 +3163,18 @@ func _build_far_ring() -> void:
         var pal := _landscape_palette(landscape)
         var half_km := float(region.get("patch_km", 160.0)) * 0.5
         var r_out := float(radii[nr - 1])
+        # Стриминг (2026-12-05): кольца под перекрытой соседями зоной не
+        # рисуем — реальный рельеф патчей их честно замещает (кольцо под
+        # рельефом протыкало бы холмы). 1.55× гасит кольца у диагонали
+        # покрытия кольца соседей; при пустом кольце соседей рисуем всё.
+        var cover_km := half_km * (1.0 + 2.0 * float(_stream_ring)) * 1.55
         var verts := PackedVector3Array()
         var norms := PackedVector3Array()
         var cols := PackedColorArray()
         for ri in nr:
                 var rk: float = float(radii[ri])
+                if rk < cover_km and not _neighbor_nodes.is_empty():
+                        continue
                 var dd := rk * 1000.0
                 # Inner ring is sunk 2 m under the section corners (they share
                 # the base field, so the seam stays closed without z-fighting).
@@ -2731,41 +3266,55 @@ func _build_region() -> void:
         terrain_mesh.material_override = _make_terrain_material()
         _build_far_ring()
 
-        # Ore outcrops: sparse rock props on the ore-bearing subcells (the
-        # ground tint above already shows the province; these give it relief).
+        # Ore outcrops: faceted boulders on the ore-bearing subcells (owner
+        # 2026-12-05: the old 26×14×20 m BoxMesh read as "квадратики,
+        # разбросанные по пустоте"). Half-buried, randomly tilted, scaled
+        # 2-11 m, tinted with the deposit colour so the province reads both
+        # from the air (tint) and up close (relief).
+        if _boulder_mesh == null:
+                _boulder_mesh = _make_boulder_mesh()
         var rocks := []
         for i in n:
                 for j in n:
                         if _patch_ore_at(i, j) < 0:
                                 continue
-                        if (i * 31 + j * 17) % 23 != 0:
+                        if (i * 31 + j * 17) % 7 != 0:
                                 continue
                         rocks.append([i, j])
         var rmm := MultiMesh.new()
         rmm.transform_format = MultiMesh.TRANSFORM_3D
         rmm.use_colors = true
-        var rock := BoxMesh.new()
-        rock.size = Vector3(26.0, 14.0, 20.0)
-        rmm.mesh = rock
+        rmm.mesh = _boulder_mesh
         rmm.instance_count = rocks.size()
         for k in rocks.size():
                 var c: Array = rocks[k]
                 var seed_i := (int(c[0]) * 73856093) ^ (int(c[1]) * 19349663)
                 var ang := float(absi(seed_i) % 360) * 0.0174533
-                var s := 0.6 + float(absi(seed_i >> 4) % 80) / 100.0
-                var pos := Vector3(
-                                float(c[0]) * sub_m - half_m + sub_m * 0.5,
-                                _patch_height_at(int(c[0]), int(c[1])) * 1000.0
-                                                - _curv_drop_m(sqrt(pow(float(c[0]) * sub_m - half_m + sub_m * 0.5, 2.0) + pow(half_m - float(c[1]) * sub_m - sub_m * 0.5, 2.0))) + 5.0 * s,
-                                half_m - float(c[1]) * sub_m - sub_m * 0.5,
-                )
+                var s := 2.2 + float(absi(seed_i >> 4) % 90) / 10.0  # 2.2..11 м
+                var gx := float(c[0]) * sub_m - half_m + sub_m * 0.5
+                var gz := half_m - float(c[1]) * sub_m - sub_m * 0.5
+                var gyy := _patch_height_at(int(c[0]), int(c[1])) * 1000.0 \
+                        - _curv_drop_m(sqrt(gx * gx + gz * gz))
                 var basis := Basis(Vector3(0.0, 1.0, 0.0), ang)
-                basis = basis.scaled(Vector3(s, s, s))
+                basis = basis.rotated(
+                        Vector3(1.0, 0.0, 0.0),
+                        float(absi(seed_i >> 9) % 40 - 20) * 0.01745,
+                )
+                basis = basis.rotated(
+                        Vector3(0.0, 0.0, 1.0),
+                        float(absi(seed_i >> 12) % 40 - 20) * 0.01745,
+                )
+                basis = basis.scaled(Vector3(
+                        s,
+                        s * (0.6 + float(absi(seed_i >> 7) % 60) / 100.0),
+                        s,
+                ))
+                var pos := Vector3(gx, gyy + s * 0.18, gz)  # полузарыт в грунт
                 rmm.set_instance_transform(k, Transform3D(basis, pos))
                 var ore_col: Color = deposit_colors.get(
                         _patch_ore_at(int(c[0]), int(c[1])), Color(0.5, 0.5, 0.5)
                 )
-                rmm.set_instance_color(k, ore_col.lerp(Color(0.35, 0.33, 0.30), 0.45))
+                rmm.set_instance_color(k, ore_col.lerp(Color(0.35, 0.33, 0.30), 0.5))
         var rmat := StandardMaterial3D.new()
         rmat.vertex_color_use_as_albedo = true
         rmat.roughness = 0.95
@@ -2934,7 +3483,11 @@ func _on_snapshot(d: Dictionary) -> void:
                 var uy := int(u["y"])
                 var off := _cell_offset_km(ux, uy)
                 if region.is_empty() or absf(off.x) > half_km or absf(off.y) > half_km:
-                        info["node"].visible = false
+                        # вне центрального патча: пробуем соседний из стрима
+                        if region.is_empty() or not _place_on_patch(info["node"], off):
+                                info["node"].visible = false
+                        else:
+                                info["node"].visible = true
                 else:
                         info["node"].visible = true
                         # Bilinear height at the machine's exact spot (see
@@ -3058,38 +3611,57 @@ func _sync_wrecks(wrecks: Array) -> void:
                 var key := "%d|%d" % [int(w[0]), int(w[1])]
                 seen[key] = true
                 if not wreck_nodes.has(key):
-                        # A dead rover: scorched chassis fragments, no glow.
+                        # A dead rover: a scorched hull plate + torn fragments,
+                        # half-buried, tilted (owner 2026-12-05: не «кубики»). 
                         var holder := Node3D.new()
                         var mat := StandardMaterial3D.new()
-                        mat.albedo_color = Color(0.22, 0.16, 0.13)
-                        mat.roughness = 0.95
+                        mat.albedo_color = Color(0.30, 0.24, 0.20)
+                        mat.metallic = 0.25
+                        mat.roughness = 0.9
+                        var dark := StandardMaterial3D.new()
+                        dark.albedo_color = Color(0.16, 0.13, 0.11)
+                        dark.roughness = 0.95
+                        # основной корпус: покорёженная плита
+                        var hull := MeshInstance3D.new()
+                        var hull_mesh := BoxMesh.new()
+                        hull_mesh.size = Vector3(1.7, 0.16, 0.95)
+                        hull.mesh = hull_mesh
+                        hull.material_override = mat
+                        hull.position = Vector3(0.0, 0.05, 0.0)
+                        hull.rotation = Vector3(0.16, 0.5, 0.24)
+                        holder.add_child(hull)
+                        # обрывки: рама и колёсная пара
                         for part in 3:
                                 var mesh := MeshInstance3D.new()
                                 var box := BoxMesh.new()
                                 box.size = Vector3(0.7, 0.18, 0.4)
                                 mesh.mesh = box
-                                mesh.material_override = mat
+                                mesh.material_override = dark if part % 2 == 0 else mat
                                 mesh.position = Vector3(
-                                        float(part - 1) * 0.35,
-                                        0.1 + float(part % 2) * 0.12,
-                                        float((part * 7) % 5 - 2) * 0.14,
+                                        float(part - 1) * 0.55,
+                                        0.02 + float(part % 2) * 0.10,
+                                        float((part * 7) % 5 - 2) * 0.16,
                                 )
-                                mesh.rotation = Vector3(0.1 * part, 0.6 * part, 0.2 * part)
+                                mesh.rotation = Vector3(0.2 * part, 0.6 * part, 0.3 * part)
                                 holder.add_child(mesh)
+                        holder.rotation.y = float(key.hash() % 360) * 0.01745
                         wreck_root.add_child(holder)
                         wreck_nodes[key] = holder
                 var off := _cell_offset_km(int(w[0]), int(w[1]))
                 if region.is_empty() or absf(off.x) > half_km or absf(off.y) > half_km:
-                        wreck_nodes[key].visible = false
-                        continue
-                wreck_nodes[key].visible = true
-                var h := _patch_height_bilinear_at(off.x, off.y)
-                var d_m := sqrt(pow(off.x * 1000.0, 2.0) + pow(off.y * 1000.0, 2.0))
-                wreck_nodes[key].position = Vector3(
-                        off.x * 1000.0,
-                        h * 1000.0 - _curv_drop_m(d_m) + 0.02,
-                        -off.y * 1000.0
-                )
+                        if region.is_empty() or not _place_on_patch(wreck_nodes[key], off):
+                                wreck_nodes[key].visible = false
+                                continue
+                        wreck_nodes[key].visible = true
+                else:
+                        wreck_nodes[key].visible = true
+                        var h := _patch_height_bilinear_at(off.x, off.y)
+                        var d_m := sqrt(pow(off.x * 1000.0, 2.0) + pow(off.y * 1000.0, 2.0))
+                        wreck_nodes[key].position = Vector3(
+                                off.x * 1000.0,
+                                h * 1000.0 - _curv_drop_m(d_m) + 0.02,
+                                -off.y * 1000.0
+                        )
         for key in wreck_nodes.keys():
                 if not seen.has(key):
                         wreck_nodes[key].queue_free()
@@ -3289,10 +3861,12 @@ func _unhandled_input(event: InputEvent) -> void:
         # True when the 3D camera (orbit/pan/zoom keys) should respond.
         var cam_live := mode == "space" or mode == "surface"
         # Zoom range: space is a few hundred units, the section is metres
-        # (from a 4 m close-up of a rover to a 150 km overview — capped at
-        # the horizon ring: beyond it the ring edge would read as a plate).
+        # (from a 4 m close-up of a rover to the soft 700 m ceiling — the
+        # far cap follows the pitch so the eye can never STAY above it).
         var zmin := 4.0 if mode == "surface" else 1.2
-        var zmax := 150000.0 if mode == "surface" else 420.0
+        var zmax := 420.0
+        if mode == "surface":
+                zmax = maxf(800.0, CAM_CEIL_M / maxf(0.10, sin(cam_pitch)))
         if event is InputEventMouseButton:
                 if event.button_index == MOUSE_BUTTON_LEFT and event.pressed:
                         if mode == "space":
@@ -3432,45 +4006,51 @@ func _select_region_at(screen_pos: Vector2) -> void:
         _sync_map_markers(_last_units, _last_wrecks)
 
 
-## "К дрону": the landed probe's section (the landing pad). From the
-## chart — request the section centred on it; from the section — fly the
-## camera to the pad.
-func _on_goto_drone() -> void:
+## Reference cell for "nearest": the current section centre in surface mode,
+## the landing site on the whole-planet chart.
+func _machine_ref_cell() -> Vector2i:
         if mode == "surface" and not region.is_empty():
-                var off := _cell_offset_km(landing_site.x, landing_site.y)
-                var half_km := float(region.get("patch_km", 160.0)) * 0.5
-                if absf(off.x) <= half_km and absf(off.y) <= half_km:
-                        var drop := _curv_drop_m(sqrt(pow(off.x * 1000.0, 2.0) + pow(off.y * 1000.0, 2.0)))
-                        cam_pitch = 0.18
-                        _set_camera(80.0, Vector3(
-                                off.x * 1000.0,
-                                _patch_height_bilinear_at(off.x, off.y) * 1000.0 - drop,
-                                -off.y * 1000.0,
-                        ))
-                        return
-        if mode == "planet_map":
-                selected_region = Vector2i(landing_site.x, landing_site.y)
-                focus_machine = true
-                btn_open_region.visible = true
-                btn_open_region.disabled = false
-                btn_open_region.text = "Открыть участок — дрон"
-                _on_open_region_btn()
+                return Vector2i(int(region.get("cx", 0)), int(region.get("cy", 0)))
+        return landing_site
 
 
-## "К роверу": the first alive rover of the last snapshot; same logic.
-func _on_goto_rover() -> void:
-        var target := Vector2i(-1, -1)
+## Nearest alive machine of `kind` ("rover" -> surface units, toroidal).
+func _nearest_machine(kind: String) -> Vector2i:
+        if kind == "drone":
+                return landing_site
+        var ref := _machine_ref_cell()
+        var best := Vector2i(-1, -1)
+        var best_d := 999999999
         for u in _last_units:
-                if bool(u.get("alive", true)):
-                        target = Vector2i(int(u["x"]), int(u["y"]))
-                        break
-        if target.x < 0:
-                return
+                if not bool(u.get("alive", true)):
+                        continue
+                var dx := int(u["x"]) - ref.x
+                var dy := int(u["y"]) - ref.y
+                if dx > world_w / 2:
+                        dx -= world_w
+                elif dx < -world_w / 2:
+                        dx += world_w
+                var d := dx * dx + dy * dy
+                if d < best_d:
+                        best_d = d
+                        best = Vector2i(int(u["x"]), int(u["y"]))
+        return best
+
+
+## Unified patch opener (owner 2026-12-05: переход к машине должен работать
+## ИЗ ЛЮБОГО режима — раньше в surface-режиме машина вне участка 160 км
+## молча ничего не делала: ни одна ветка не срабатывала). Внутри участка —
+## прямой подлёт 80 м; вне — переключение участка на лету (прибывший
+## region_info пересобирает секцию вокруг машины, focus_machine сажает
+## камеру рядом). С карты — старый путь через кнопку.
+func _open_region_at(cell: Vector2i, label: String) -> void:
         if mode == "surface" and not region.is_empty():
-                var off := _cell_offset_km(target.x, target.y)
+                var off := _cell_offset_km(cell.x, cell.y)
                 var half_km := float(region.get("patch_km", 160.0)) * 0.5
                 if absf(off.x) <= half_km and absf(off.y) <= half_km:
-                        var drop := _curv_drop_m(sqrt(pow(off.x * 1000.0, 2.0) + pow(off.y * 1000.0, 2.0)))
+                        var drop := _curv_drop_m(
+                                sqrt(pow(off.x * 1000.0, 2.0) + pow(off.y * 1000.0, 2.0))
+                        )
                         cam_pitch = 0.18
                         _set_camera(80.0, Vector3(
                                 off.x * 1000.0,
@@ -3478,13 +4058,30 @@ func _on_goto_rover() -> void:
                                 -off.y * 1000.0,
                         ))
                         return
+        selected_region = cell
+        focus_machine = true
         if mode == "planet_map":
-                selected_region = target
-                focus_machine = true
                 btn_open_region.visible = true
                 btn_open_region.disabled = false
-                btn_open_region.text = "Открыть участок — ровер"
+                btn_open_region.text = label
                 _on_open_region_btn()
+        else:
+                _send({"type": "view_region", "cx": cell.x, "cy": cell.y})
+
+
+## "К дрону": the landed probe itself (the pad) — the nearest drone machine.
+func _on_goto_drone() -> void:
+        _open_region_at(landing_site, "Открыть участок — дрон")
+
+
+## "К роверу": the NEAREST alive rover (owner 2026-12-05 choice), with the
+## automatic patch switch when it lies outside the current section.
+func _on_goto_rover() -> void:
+        var target := _nearest_machine("rover")
+        if target.x < 0:
+                _drone_notice("На поверхности нет роверов")
+                return
+        _open_region_at(target, "Открыть участок — ровер")
 
 
 func _on_open_region_btn() -> void:

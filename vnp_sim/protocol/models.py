@@ -52,6 +52,10 @@ class Command(_Frozen):
     # view_region: sim-grid cell (col=lon index, row=lat index) clicked on the map
     cx: int | None = None
     cy: int | None = None
+    # view_region: streaming LOD request (2026-12-05) — a NEIGHBOUR patch, not
+    # the section the camera opens: quarter resolution, no horizon ring. The
+    # client prefetches these around the camera for the 3x3/5x5 stream.
+    lod: bool = False
 
 
 class StarView(_Frozen):

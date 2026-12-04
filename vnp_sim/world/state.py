@@ -153,6 +153,7 @@ class WorldState:
         self.stored_kg: dict[str, float] = {k: 0.0 for k in deposits_mod.RESOURCE_KINDS}
         self._spawn_counter = 0
         self._wreck_counter = 0
+        self._last_draw: dict[str, float] = {}  # per-kind rollback record
         self._spawned_bodies = 0
         self._spawned_body_mass = 0.0  # mass credited to scripted G0 units
         self._exported_kg = 0.0  # mass that left this surface (e.g. rover boarding)
@@ -647,7 +648,7 @@ class WorldState:
             return
         if not unit.consume(taken * DRONE_REFUEL_KWH_PER_KG):
             # Rounding edge: put the ore back (world is the truth-owner).
-            self.stored_kg["ore"] = self.stored_kg.get("ore", 0.0) + taken
+            self.put_depot_exact()
             unit.action_ticks_left += 1
             return
         unit.fuel_kg += taken
@@ -929,20 +930,39 @@ class WorldState:
         """Move up to want_kg out of the depot, proportionally across kinds.
 
         Shared by the drone's ISRU plant and the ship's recall loading — the
-        depot is one physical pile, so one draw routine owns it.
+        depot is one physical pile, so one draw routine owns it. The per-kind
+        breakdown stays in `_last_draw` so a refused/rolled-back draw can be
+        put back EXACTLY (bug fix 2026-12-05: the old refund wrote into a
+        phantom "ore" key that does not exist in stored_kg, quietly leaking
+        the mass out of the depot's books on every brownout refund).
         """
         depot = sum(self.stored_kg.values())
         take = min(max(0.0, want_kg), depot)
         if take <= 0:
+            self._last_draw = {}
             return 0.0
         remaining = take
+        breakdown: dict[str, float] = {}
         for kind in sorted(self.stored_kg):
             part = min(self.stored_kg[kind], remaining)
             self.stored_kg[kind] -= part
             remaining -= part
+            if part > 0.0:
+                breakdown[kind] = part
             if remaining <= 0:
                 break
+        self._last_draw = breakdown
         return take
+
+    def put_depot_exact(self) -> None:
+        """Roll back the last draw_depot() call, kind by kind.
+
+        The paired undo for the ISRU plant's power-gate refund: mass returns
+        to the SAME kinds it came from (the depot is the truth owner).
+        """
+        for kind, kg in (self._last_draw or {}).items():
+            self.stored_kg[kind] = self.stored_kg.get(kind, 0.0) + kg
+        self._last_draw = {}
 
     def export_unit(self, unit_id: str) -> float:
         """A LIVING unit leaves this surface (boards a ship) — A-T03.

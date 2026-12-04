@@ -244,6 +244,132 @@ func _run() -> void:
                 await _wait(1.0)
                 await _shot("von_airless")
 
+        # Owner 2026-12-05, new-feature evidence (sol-p2 section is open):
+        # (a) залежи СВЕРХУ — камера под мягким потолком (~600 м), тинт
+        #     провинции + валуны обязаны читаться;
+        # (b) «К роверу» — переход к ближайшей машине с переключением участка;
+        # (c) стриминг — соседние патчи подгружаются вокруг секции;
+        # (d) потолок — из попытки подняться камера плавно возвращается.
+        main.call("_send", {"type": "view_planet", "planet_id": "sol-p2"})
+        waited = 0.0
+        # The mode switch to planet_map fires exactly on the sol-p2 world_info
+        # (the view changed from the airless section's planet), so waiting on
+        # the mode is sufficient; world_info carries no planet id field.
+        while waited < 15.0 and main.get("mode") != "planet_map":
+                await _wait(0.5)
+                waited += 0.5
+        if main.get("mode") == "planet_map":
+                var ls4: Vector2i = main.get("landing_site")
+                main.set("selected_region", ls4)
+                main.set("focus_machine", false)
+                main.call("_on_open_region_btn")
+        # Wait for the section payload itself (mode alone races: the previous
+        # section may still be open; the payload is the ground truth).
+        waited = 0.0
+        while waited < 15.0 and (
+                main.get("mode") != "surface"
+                or int((main.get("region") as Dictionary).get("n", 0)) == 0
+        ):
+                await _wait(0.5)
+                waited += 0.5
+        main.set("evidence_noon", true)  # дневной свет для снимков
+        await _wait(1.5)
+        if main.get("mode") == "surface":
+                # (a) deposits from above: the ore subcell nearest the patch
+                # CENTRE (an edge cell looks past the mesh rim into the void;
+                # the curvature drop at the rim is ~1 km).
+                var reg: Dictionary = main.get("region")
+                var n5: int = int(reg.get("n", 256))
+                var ore5: Array = main.get("region_ore")
+                var cell5 := Vector2i(-1, -1)
+                var best5 := 999999999
+                for i5 in range(n5 / 4, 3 * n5 / 4, 4):
+                        for j5 in range(n5 / 4, 3 * n5 / 4, 4):
+                                if i5 >= ore5.size() or j5 >= ore5[i5].size():
+                                        continue
+                                if int(ore5[i5][j5]) < 0:
+                                        continue
+                                var dd := (i5 - n5 / 2) * (i5 - n5 / 2) + (j5 - n5 / 2) * (j5 - n5 / 2)
+                                if dd < best5:
+                                        best5 = dd
+                                        cell5 = Vector2i(i5, j5)
+                var sub5: float = float(reg.get("sub_km", 0.417))
+                var e_km := 0.0
+                var n_km := 0.0
+                if cell5.x >= 0:
+                        e_km = (float(cell5.x) - n5 / 2.0 + 0.5) * sub5
+                        n_km = (n5 / 2.0 - 0.5 - float(cell5.y)) * sub5
+                var h5: float = main.call("_patch_height_bilinear_at", e_km, n_km)
+                main.set("cam_pitch", 1.25)
+                main.call("_set_camera", 500.0, Vector3(e_km * 1000.0, h5 * 1000.0, -n_km * 1000.0), false)
+                await _wait(0.6)
+                print("SHOT deposits_top: ore_cell=%s eye=%.0fm" % [str(cell5), main.get("cam").position.y - h5 * 1000.0])
+                await _shot("von_deposits_top")
+                # (c) streaming: wait for the neighbour ring, then a shot with
+                # the camera pulled back to ~ceiling (neighbours on the edges).
+                await _wait(4.0)
+                var nnodes: int = (main.get("_neighbor_nodes") as Dictionary).size()
+                var ndata: int = (main.get("_neighbor_data") as Dictionary).size()
+                print("SHOT stream: nodes=%d data=%d ring=%d" % [nnodes, ndata, main.get("_stream_ring")])
+                var gc6: Vector2i = main.call("_subcell_of", 0.0, 0.0)
+                var h6: float = main.call("_patch_height_at", gc6.x, gc6.y)
+                main.set("cam_pitch", 0.20)
+                main.call("_set_camera", 3000.0, Vector3(0.0, h6 * 1000.0, 0.0), false)
+                await _wait(0.6)
+                await _shot("von_stream_ring")
+                # (d) soft ceiling: force a high eye, the spring must bring it
+                # back under 700 m.
+                main.set("cam_dist", 26000.0)
+                main.set("cam_pitch", 1.1)
+                main.call("_update_cam_transform")
+                await _wait(2.5)
+                var cam7: Camera3D = main.get("cam")
+                var d7: float = sqrt(cam7.position.x * cam7.position.x + cam7.position.z * cam7.position.z)
+                var g7: float = main.call("_patch_height_bilinear_at", cam7.position.x / 1000.0, -cam7.position.z / 1000.0)
+                var eye7: float = cam7.position.y - g7 * 1000.0
+                print("SHOT ceiling: eye=%.0fm (limit 700)" % eye7)
+                await _shot("von_ceiling")
+                # (b) goto the nearest rover — TWO paths: the real nearest
+                # (inside the patch -> direct approach) and a forced FAR cell
+                # (outside 160 km -> the automatic patch switch, the owner's
+                # original complaint "не получается перейти к роверу").
+                var lu9: Array = main.get("_last_units")
+                if lu9.size() > 0:
+                        var reg0: Dictionary = main.get("region")
+                        print("SHOT goto pre: region=%s,%s units=%d ls=%s" % [
+                                int(reg0.get("cx", -1)), int(reg0.get("cy", -1)),
+                                lu9.size(), str(main.get("landing_site"))])
+                        main.call("_on_goto_rover")
+                        await _wait(1.0)
+                        await _shot("von_goto_rover")
+                else:
+                        print("SHOT goto_rover: no live units on this planet")
+                # Far-cell switch: inject a fake alive rover 5 cells east,
+                # 6 south of the pad (outside the current section).
+                var lsx: Vector2i = main.get("landing_site")
+                var ww: int = main.get("world_w")
+                var fake := {
+                        "id": "far-rover", "x": (lsx.x + 5) % ww, "y": lsx.y + 6,
+                        "alive": true, "state": "moving",
+                        "energy_kwh": 90.0, "battery_kwh": 120.0,
+                        "fuel_kg": 1000.0, "fuel_cap_kg": 24000.0,
+                        "cargo_kg": 0.0, "cargo_cap_kg": 12000.0, "mined_total_kg": 0.0,
+                }
+                var lu0: Array = main.get("_last_units")
+                lu0.append(fake)
+                # Only the fake rover: real machines near the pad would win
+                # the "nearest" contest and the shot would never exercise the
+                # outside-the-patch switch path.
+                main.set("_last_units", [fake])
+                main.call("_on_goto_rover")
+                await _wait(1.5)
+                var regF: Dictionary = main.get("region")
+                print("SHOT goto far +1.5s: region=%s,%s (want %s,%s)" % [
+                        int(regF.get("cx", -1)), int(regF.get("cy", -1)),
+                        (lsx.x + 5) % ww, lsx.y + 6])
+                await _wait(3.5)
+                await _shot("von_goto_far")
+
         print("done")
         await _wait(0.3)
         get_tree().quit(0)
