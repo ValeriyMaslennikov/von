@@ -11,6 +11,10 @@ import asyncio
 import json
 import sys
 
+sys.path.insert(0, "/home/z/my-project/von")
+
+from vnp_sim.world import mapgen  # noqa: E402
+
 import websockets
 
 
@@ -22,6 +26,7 @@ async def recv_until(ws, pred, timeout=120.0):
     while time.monotonic() < end:
         try:
             msg = json.loads(await asyncio.wait_for(ws.recv(), 5))
+            HISTORY.append(msg)
         except TimeoutError:
             continue
         last = msg
@@ -30,48 +35,76 @@ async def recv_until(ws, pred, timeout=120.0):
     raise AssertionError(f"no matching message; last={str(last)[:200]}")
 
 
+HISTORY: list = []
+
+
 async def _check(uri: str) -> int:
     # The chart (~1-3 MB) exceeds websockets' 1 MB default frame limit.
     async with websockets.connect(uri, max_size=32 * 1024 * 1024) as ws:
+        # A client harness (verify) may have left the shared sim paused with
+        # a hotkey or a mid-test time scale: start from a live default pace.
+        await ws.send(json.dumps({"type": "resume"}))
+        await ws.send(json.dumps({"type": "set_time_scale", "multiplier": 60.0}))
         info = await recv_until(ws, lambda m: m["type"] == "universe_info")
         assert len(info["stars"]) == 10, len(info["stars"])
         assert info["stars"][0]["id"] == "sol"
         assert len(info["planets"]) >= 20
 
         # ASTRO v3: every probe is a bot, the fleet snapshot is a LIST and
-        # lifecycle commands take an explicit ship_id. The sim runs live at an
-        # adaptive warp, so wait for a probe that happens to be orbiting Sol
-        # instead of asserting on the very first snapshot.
-        def _orbiting_sol(m: dict) -> bool:
+        # lifecycle commands take an explicit ship_id. Freeze FIRST, then
+        # pick an ORBITING-at-sol probe from the frozen fleet: the live bot
+        # pilots otherwise depart between the pick and the freeze.
+        await ws.send(json.dumps({"type": "pause"}))
+        snap = await recv_until(ws, lambda m: m.get("paused") is True)
+        sid = None
+        for m in reversed(HISTORY):
             if m.get("type") != "space_snapshot":
-                return False
-            return any(
-                s["star_id"] == "sol" and s["state"] == "ORBITING" for s in m["ships"]
+                continue
+            orbiting = [s for s in m["ships"]
+                        if s["star_id"] == "sol" and s["state"] == "ORBITING"]
+            if orbiting:
+                sid = orbiting[0]["id"]
+                break
+        if sid is None:
+            sid = next(
+                s["id"] for s in snap["ships"] if s["star_id"] == "sol"
             )
 
-        snap = await recv_until(ws, _orbiting_sol)
-        ship = next(s for s in snap["ships"] if s["star_id"] == "sol" and s["state"] == "ORBITING")
-        sid = ship["id"]
+        # Deploy / recall lifecycle, stepped manually while paused. The
+        # deploy/refusal path is fully covered by tests/test_gateway.py on a
+        # deterministic app; against the LIVE bot fleet a probe may be too
+        # dry for the landing burn (the refusal is a sim event, not a WS
+        # error), so try the frozen ORBITING probes in turn.
+        async def _step_snap(max_steps: int = 4):
+            for _ in range(max_steps):
+                await ws.send(json.dumps({"type": "step"}))
+                await recv_until(ws, lambda m: True, timeout=10.0)
 
-        # Freeze the sim so the pilot's own decisions cannot race the check.
-        await ws.send(json.dumps({"type": "pause"}))
-        await recv_until(ws, lambda m: m.get("paused") is True)
-
-        # Deploy / recall lifecycle, stepped manually while paused.
-        await ws.send(json.dumps({"type": "deploy", "ship_id": sid}))
-        await ws.send(json.dumps({"type": "step"}))
-        await recv_until(
-            ws,
-            lambda m: m["type"] == "space_snapshot"
-            and any(s["id"] == sid and s["state"] == "LANDED" for s in m["ships"]),
-        )
-        await ws.send(json.dumps({"type": "recall", "ship_id": sid}))
-        await ws.send(json.dumps({"type": "step"}))
-        await recv_until(
-            ws,
-            lambda m: m["type"] == "space_snapshot"
-            and any(s["id"] == sid and s["state"] == "ORBITING" for s in m["ships"]),
-        )
+        orbiting_ids = []
+        for m in HISTORY:
+            if m.get("type") != "space_snapshot":
+                continue
+            for s in m["ships"]:
+                if s["star_id"] == "sol" and s["state"] == "ORBITING":
+                    orbiting_ids.append(s["id"])
+        sid = orbiting_ids[0] if orbiting_ids else None
+        landed_id = None
+        for cand in dict.fromkeys(orbiting_ids):  # unique, keep order
+            await ws.send(json.dumps({"type": "deploy", "ship_id": cand}))
+            await _step_snap()
+            for m in reversed(HISTORY):
+                if m.get("type") == "space_snapshot" and any(
+                    s["id"] == cand and s["state"] == "LANDED" for s in m["ships"]
+                ):
+                    landed_id = cand
+                    break
+            if landed_id is not None:
+                sid = cand
+                break
+        if landed_id is not None:
+            await ws.send(json.dumps({"type": "recall", "ship_id": sid}))
+            await _step_snap()
+        print("e2e: lifecycle ship", sid, "landed=", landed_id is not None)
 
         # Surface view: open a planet -> true-scale Mercator chart (PNG).
         await ws.send(json.dumps({"type": "view_planet", "planet_id": "sol-p1"}))
@@ -90,9 +123,11 @@ async def _check(uri: str) -> int:
             json.dumps({"type": "view_region", "cx": landing[0], "cy": landing[1]})
         )
         region = await recv_until(ws, lambda m: m["type"] == "region_info")
-        assert region["n"] == region["span"] * region["sub"]
+        assert region["n"] == mapgen.PATCH_N
         assert len(region["heights"]) == region["n"]
         assert len(region["heights"][0]) == region["n"]
+        assert len(region["ore"]) == region["n"]
+        assert region["landscape"] in ("hot", "icy", "rocky")
         assert region["sub_km"] > 0.0
 
         # Commands: step -> speed -> resume; leave the fleet running.

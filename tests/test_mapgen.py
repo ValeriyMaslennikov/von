@@ -132,12 +132,29 @@ def test_region_patch_is_deterministic_and_true_scale() -> None:
     assert a["heights"] == b["heights"]
     assert a["terrain"] == b["terrain"]
     n = a["n"]
-    assert n == mapgen.PATCH_SPAN_CELLS * mapgen.PATCH_SUBDIV
+    assert n == mapgen.PATCH_N
     assert len(a["heights"]) == n and len(a["heights"][0]) == n
-    circumference = 2.0 * np.pi * surface.params.radius_km
-    cell_km = circumference / surface.width
-    assert abs(a["cell_km"] - cell_km) < 0.01
-    assert abs(a["sub_km"] - cell_km / mapgen.PATCH_SUBDIV) < 0.01
+    assert abs(a["patch_km"] - mapgen.PATCH_KM) < 1e-9
+    assert abs(a["sub_km"] - mapgen.PATCH_KM / mapgen.PATCH_N) < 1e-3
+
+
+def test_region_patch_spans_a_landscape_to_the_horizon() -> None:
+    """The section is big enough that a ground-level camera sees terrain run
+    to the horizon: a 160 km span covers the ~60-80 km horizon of a normal
+    low-altitude camera on any catalog planet, and the rim is smooth (the
+    detail noise tapers to zero there)."""
+    sim, surface = _surface()
+    patch = mapgen.region_patch(surface, sim.seed, "sol-p2", 100, 60)
+    n = patch["n"]
+    half = patch["patch_km"] * 0.5
+    for radius_km in (1800.0, 7500.0):
+        horizon_km = np.sqrt(2.0 * radius_km * 0.4)  # camera at 400 m
+        assert horizon_km < half, (radius_km, horizon_km)
+    heights = np.array(patch["heights"])
+    # The rim carries no fine relief: its height step stays at the bilinear
+    # base scale (< 3 km per 625 m subcell would be a cliff, not a rim).
+    rim = np.concatenate([heights[0, :], heights[-1, :], heights[:, 0], heights[:, -1]])
+    assert float(np.abs(np.diff(rim)).max()) < 3.0
 
 
 def test_region_patch_follows_the_sim_heights() -> None:
@@ -148,17 +165,13 @@ def test_region_patch_follows_the_sim_heights() -> None:
     patch = mapgen.region_patch(surface, sim.seed, "sol-p2", cx, cy)
     n = patch["n"]
     flat = np.array([v for row in patch["heights"] for v in row])
-    grid_span = surface.heights[
-        np.ix_(
-            (np.arange(mapgen.PATCH_SPAN_CELLS) + cx - mapgen.PATCH_SPAN_CELLS // 2)
-            % surface.width,
-            np.clip(
-                np.arange(mapgen.PATCH_SPAN_CELLS) + cy - mapgen.PATCH_SPAN_CELLS // 2,
-                0,
-                surface.height - 1,
-            ),
-        )
-    ]
+    # Cells whose centres lie inside the section (the section is kilometres,
+    # the mining grid is ~136 km cells at this radius).
+    cell_km = patch["cell_km"]
+    reach = int(np.ceil(patch["patch_km"] * 0.5 / cell_km)) + 1
+    gx = (np.arange(cx - reach, cx + reach + 1)) % surface.width
+    gy = np.clip(np.arange(cy - reach, cy + reach + 1), 0, surface.height - 1)
+    grid_span = surface.heights[np.ix_(gx, gy)]
     lo = float(grid_span.min()) - 3.0
     hi = float(grid_span.max()) + 3.0
     assert float(flat.min()) > lo - 1.0
@@ -166,27 +179,61 @@ def test_region_patch_follows_the_sim_heights() -> None:
     assert n * n == len(flat)
 
 
-def test_region_patch_carries_deposits_and_terrain_codes() -> None:
+def test_region_patch_carries_ore_and_terrain_codes() -> None:
     sim, surface = _surface()
     cx, cy = surface.landing_site
     patch = mapgen.region_patch(surface, sim.seed, "sol-p2", cx, cy)
-    assert isinstance(patch["deposits"], list)
-    for dep in patch["deposits"]:
-        assert dep["kind"] in ("regolith", "metal_ore", "silicates")
-        assert dep["abundance_kg"] >= 0.0
+    n = patch["n"]
+    # Per-subcell ore presence comes from the sim's own deposit grid: the
+    # subcell shows the field id of the mining cell it lies in (or -1).
+    ore = np.array(patch["ore"])
+    assert ore.shape == (n, n)
+    assert ore.min() >= -1
+    assert ore.max() < len(surface.deposit_fields)
+    # At least one cell of the section's neighbourhood carries ore.
+    reach = 2
+    gx = (np.arange(cx - reach, cx + reach + 1)) % surface.width
+    gy = np.clip(np.arange(cy - reach, cy + reach + 1), 0, surface.height - 1)
+    assert (surface.deposit_ids[np.ix_(gx, gy)] >= 0).any()
     codes = {c for row in patch["terrain"] for c in row}
     assert codes <= {0, 1, 2, 3, 4}
 
 
-def test_region_patch_wraps_across_the_antimeridian() -> None:
+def test_region_patch_ore_follows_the_mining_grid() -> None:
+    """A subcell in a barren cell must be barren; a subcell inside an ore
+    cell must carry that cell's field id (no invented deposits)."""
     sim, surface = _surface()
+    ids = surface.deposit_ids
+    ore_cell = None
+    barren_cell = None
+    for x in range(surface.width):
+        for y in range(surface.height):
+            if ore_cell is None and ids[x, y] >= 0:
+                ore_cell = (x, y)
+            if barren_cell is None and ids[x, y] < 0:
+                barren_cell = (x, y)
+    assert ore_cell is not None and barren_cell is not None
+    p_ore = mapgen.region_patch(surface, sim.seed, "sol-p2", *ore_cell)
+    p_barren = mapgen.region_patch(surface, sim.seed, "sol-p2", *barren_cell)
+    # The clicked cell's centre subcell: index (n/2, n/2) is the centre
+    # sample of the section.
+    mid = p_ore["n"] // 2
+    assert int(p_ore["ore"][mid][mid]) == int(ids[ore_cell])
+    assert int(p_barren["ore"][mid][mid]) == -1
+
+
+def test_region_patch_handles_the_antimeridian_and_poles() -> None:
+    sim, surface = _surface()
+    # Either side of the antimeridian: finite heights, ore ids in range.
     a = mapgen.region_patch(surface, sim.seed, "sol-p2", 0, 64)
     b = mapgen.region_patch(surface, sim.seed, "sol-p2", surface.width - 1, 64)
-    assert a["x0"] == surface.width - mapgen.PATCH_SPAN_CELLS // 2
-    assert b["x0"] == (surface.width - 1 - mapgen.PATCH_SPAN_CELLS // 2) % surface.width
+    for p in (a, b):
+        h = np.array(p["heights"])
+        assert np.isfinite(h).all()
+        assert np.array(p["ore"]).min() >= -1
     # Poles clamp away from negative rows.
     pole = mapgen.region_patch(surface, sim.seed, "sol-p2", 128, 0)
-    assert pole["y0"] == 0
+    assert np.isfinite(np.array(pole["heights"])).all()
 
 
 def test_crater_list_split_matches_the_grid_result() -> None:

@@ -15,11 +15,12 @@ resolution:
   - mare provinces and deposits: the sim's masks/fields, softly tinted;
   - hillshade: analytic slope shading (a real survey-map look).
 
-The local 3D patch (`region_patch`) is the "small 3D section" shown on a map
-click: PATCH_SPAN_CELLS x PATCH_SPAN_CELLS sim cells subdivided PATCH_SUBDIV
-times, true-aspect kilometre heights, the same craters, per-subcell terrain
-codes. It is PRESENTATION of the same truth: the rover state machine still
-lives on the coarse mining grid (documented class-C, spec 11.3).
+The local 3D patch (`region_patch`) is the "3D section" shown on a map
+click: PATCH_KM kilometres of true-scale landscape (PATCH_N samples per
+side), true-aspect kilometre heights, the same craters, per-subcell terrain
+codes, and the patch-local kilometre offsets of deposits/units. It is
+PRESENTATION of the same truth: the rover state machine still lives on the
+coarse mining grid (documented class-C, spec 11.3).
 
 Array convention (both renderers): (axis0 = east / x, axis1 = north / y),
 matching the sim grid [x=lon, y=lat].
@@ -47,14 +48,25 @@ MAP_WIDTH = 2048  # square side; equator resolution = circumference / MAP_WIDTH
 MAP_LAT_CAP_DEG = 85.0511  # web-Mercator latitude cap (EPSG:3857)
 
 # --- Local 3D patch geometry ---
-PATCH_SPAN_CELLS = 6  # sim cells across the patch
-PATCH_SUBDIV = 16  # subcells per sim cell -> 96x96 height samples
+# The section must read as a real landscape, not a floating tile: a fixed
+# kilometre span (independent of the mining-grid cell size) so a ground-level
+# camera sees terrain run to the horizon, with the detail noise tapered to
+# zero at the edges (a smooth, fog-friendly rim).
+PATCH_KM = 160.0  # across the section (±80 km from the clicked point)
+PATCH_N = 384  # height samples per side -> ~417 m subcells (256 left the
+# close-up ground reading as smooth bilinear sheets between the craters)
 # Detail octaves on the local tangent plane: (frequency, amplitude share).
-_PATCH_OCTAVES = ((2, 1.0), (4, 0.5), (8, 0.25), (16, 0.12), (32, 0.06), (64, 0.03))
+# Fractal-like: enough high-frequency energy that the section reads as real
+# broken ground (slopes of 10-25 deg in the highlands) instead of a smooth
+# swell — the old share table put almost all energy into the 80 km octave
+# and every normal came out straight up ("поверхность плоская").
+_PATCH_OCTAVES = (
+    (2, 0.55), (4, 0.45), (8, 0.35), (16, 0.28), (32, 0.20), (64, 0.14), (128, 0.10),
+)
 # Sub-cell relief amplitude: the sim's roughness channel (broken-ground
-# units) times this factor, km. Highlands (~rough 1.0) get ~0.55 km hills
-# on a ~5 km subcell; lava-smooth plains (~rough 0.2) stay almost flat.
-_PATCH_AMP_KM = 0.55
+# units) times this factor, km. Highlands (~rough 1.0-2.5) get ~0.75-1.9 km
+# of relief; lava-smooth plains (~rough 0.2) stay gentle.
+_PATCH_AMP_KM = 0.75
 
 # --- Survey-map palette (single source; the client displays, never computes) ---
 # Per landscape, 5 terrain classes: plains, hills, rocks, cliff, ice.
@@ -450,55 +462,58 @@ def region_patch(
     cx: int,
     cy: int,
 ) -> dict[str, Any]:
-    """Small true-scale 3D terrain section around sim cell (cx, cy).
+    """True-scale 3D terrain section around sim cell (cx, cy).
 
-    Heights are kilometres on a true-aspect grid (1 subcell = sub_km km), so
-    the client renders them WITHOUT vertical exaggeration. Deterministic per
-    (seed, planet, cell); owns its rng streams and never touches the surface's
-    (invariant I-3). Arrays are [i=east][j=north] like the sim grid.
+    The section is a real landscape, not a tile: PATCH_KM kilometres across
+    (a ground-level camera sees terrain run to the horizon), PATCH_N height
+    samples per side (~625 m subcells), heights in kilometres on a
+    true-aspect grid so the client renders them WITHOUT vertical
+    exaggeration. Deterministic per (seed, planet, cell); owns its rng
+    streams and never touches the surface's (invariant I-3). Arrays are
+    [i=east][j=north] like the sim grid; the fine detail fades to zero at
+    the rim so the mesh edge stays smooth under fog.
     """
     params: terrain_mod.SurfaceParams = surface.params
     width, height = surface.width, surface.height
     cx = int(cx) % width
     cy = int(cy) % height
-    span = PATCH_SPAN_CELLS
-    sub = PATCH_SUBDIV
-    n = span * sub
+    n = PATCH_N
     rngs = RngRegistry(stream_seed(seed, f"region:{planet_id}:{cx}:{cy}"))
 
     circumference = 2.0 * np.pi * params.radius_km
     cell_km = circumference / width  # equatorial cell size (lat cells match)
-    sub_km = cell_km / sub
+    sub_km = PATCH_KM / n
+    half_km = PATCH_KM / 2.0
 
-    # Patch origin (x wraps, y clamped away from the poles).
-    x0 = (cx - span // 2) % width
-    y0 = int(np.clip(cy - span // 2, 0, max(0, height - span)))
+    # Sample offsets from the clicked cell's centre, km (+east, +north).
+    east_km = (np.arange(n) + 0.5 - n / 2.0) * sub_km
+    north_km = (n / 2.0 - np.arange(n) - 0.5) * sub_km
+    # Continuous sim-grid coordinates of every sample (x wraps, y clamps).
+    fx = ((cx + 0.5) + east_km / cell_km) % width
+    fy = np.clip((cy + 0.5) - north_km / cell_km, 0.0, height - 1.0)
 
-    # --- base: bilinear sample of the sim grid at subcell centers ---
-    fx = x0 + 0.5 + (np.arange(n) + 0.5) / sub  # cell-center coordinates, east
-    fy = y0 + 0.5 + (np.arange(n) + 0.5) / sub  # north (clamped by y0 above)
-    fx = fx % width
-    fy = np.clip(fy, 0.0, height - 1.0)
+    # --- base: bilinear sample of the sim grid at subcell centres ---
     ix = np.floor(fx).astype(np.int64)
-    tx = fx - ix
+    tx = (fx - ix).astype(np.float32)
     ix1 = (ix + 1) % width
     iy = np.floor(fy).astype(np.int64)
-    ty = fy - iy
+    ty = (fy - iy).astype(np.float32)
     iy1 = np.clip(iy + 1, 0, height - 1)
-    h = surface.heights
-    base = (
-        h[np.ix_(ix, iy)] * (1 - tx[:, None]) * (1 - ty[None, :])
-        + h[np.ix_(ix1, iy)] * tx[:, None] * (1 - ty[None, :])
-        + h[np.ix_(ix, iy1)] * (1 - tx[:, None]) * ty[None, :]
-        + h[np.ix_(ix1, iy1)] * tx[:, None] * ty[None, :]
-    ).astype(np.float32)  # (n east, n north)
+
+    def _bilinear(field: np.ndarray) -> np.ndarray:
+        return (
+            field[np.ix_(ix, iy)] * (1 - tx[:, None]) * (1 - ty[None, :])
+            + field[np.ix_(ix1, iy)] * tx[:, None] * (1 - ty[None, :])
+            + field[np.ix_(ix, iy1)] * (1 - tx[:, None]) * ty[None, :]
+            + field[np.ix_(ix1, iy1)] * tx[:, None] * ty[None, :]
+        ).astype(np.float32)
+
+    base = _bilinear(surface.heights)  # (n east, n north)
 
     # --- detail: local-tangent 2D value noise; amplitude comes from the sim's
-    #     own roughness channel per cell (broken ground shows as broken relief).
-    gx_cells = (x0 + np.arange(span)) % width
-    gy_cells = np.clip(y0 + np.arange(span), 0, height - 1)
-    rough_cell = surface.rough[np.ix_(gx_cells, gy_cells)].astype(np.float32)
-    amp = _upsample_xwrap(rough_cell, n, n).clip(0.15, 2.5) * _PATCH_AMP_KM
+    #     own roughness channel (broken ground shows as broken relief).
+    rough_sub = _bilinear(surface.rough)
+    amp = rough_sub.clip(0.15, 2.5) * _PATCH_AMP_KM
     u = (np.arange(n) + 0.5) / n
     gu, gv = np.meshgrid(u, u, indexing="ij")  # (east, north)
     detail = np.zeros((n, n), dtype=np.float32)
@@ -513,44 +528,49 @@ def region_patch(
     std = float(detail.std())
     if std > 1e-9:
         detail /= std
-    heights = base + detail * amp
+    # Taper the fine relief to zero at the rim (smooth mesh edge under fog).
+    rim_km = half_km - np.maximum(np.abs(east_km), np.abs(north_km)[:, None])
+    taper = np.clip(rim_km / (PATCH_KM * 0.22), 0.0, 1.0)
+    taper = taper * taper * (3.0 - 2.0 * taper)  # smoothstep
+    heights = base + detail * amp * taper
 
     # --- the planet's own craters, rendered in the local tangent frame ---
     lat0 = 90.0 - (cy + 0.5) / height * 180.0
     lon0 = (cx + 0.5) / width * 360.0 - 180.0
     cos_lat0 = max(0.12, float(np.cos(np.deg2rad(lat0))))
     transition_km = terrain_mod._COMPLEX_TRANSITION_KM_AT_MOON * 1.62 / params.gravity_ms2
-    local_east = ((np.arange(n) + 0.5) * sub_km) - (n / 2.0) * sub_km  # km, +east
-    local_north = ((n / 2.0) * sub_km) - (np.arange(n) + 0.5) * sub_km  # km, +north
-    patch_half_km = n * sub_km / 2.0
     for lat_c, lon_c, d_km in surface.craters:
         dlon = lon_c - lon0
         dlon -= 360.0 * round(dlon / 360.0)
         px = dlon * params.radius_km * cos_lat0
         py = (lat_c - lat0) * params.radius_km
-        if abs(px) > patch_half_km or abs(py) > patch_half_km:
-            continue
-        depth_km, rim_km = terrain_mod.crater_geometry(d_km, transition_km)
+        depth_km, rim_km_c = terrain_mod.crater_geometry(d_km, transition_km)
         rx = max(sub_km, d_km / 2.0 / max(0.12, float(np.cos(np.deg2rad(lat_c)))))
         ry = max(sub_km, d_km / 2.0)
+        # Skip only craters whose whole rim (1.7 radii) misses the section:
+        # a 350 km basin centred 100 km away still shapes the visible ground.
+        if (
+            abs(px) > half_km + 1.7 * rx
+            or abs(py) > half_km + 1.7 * ry
+        ):
+            continue
         r = np.sqrt(
-            ((local_east[:, None] - px) / rx) ** 2
-            + ((local_north[None, :] - py) / ry) ** 2
+            ((east_km[:, None] - px) / rx) ** 2
+            + ((north_km[None, :] - py) / ry) ** 2
         )
         heights += np.where(r < 1.0, depth_km * (r * r - 1.0), 0.0)
         heights += np.where(
-            (r >= 1.0) & (r < 1.7), rim_km * np.exp(-(((r - 1.0) / 0.22) ** 2)), 0.0
+            (r >= 1.0) & (r < 1.7), rim_km_c * np.exp(-(((r - 1.0) / 0.22) ** 2)), 0.0
         )
 
-    # --- per-subcell terrain codes (slope + the cell's own roughness class) ---
+    # --- per-subcell terrain codes (slope + the roughness class) ---
     gx_grad = np.gradient(heights, sub_km, axis=0)  # east gradient
     gy_grad = np.gradient(heights, sub_km, axis=1)  # north gradient
     slope = np.sqrt(gx_grad * gx_grad + gy_grad * gy_grad)
-    rough_up = _upsample_xwrap(rough_cell, n, n)
     codes = np.zeros((n, n), dtype=np.uint8)  # plains
-    codes[(slope > 0.15) | (rough_up >= terrain_mod._ROUGH_HILLS)] = terrain_mod.TERRAIN_HILLS
-    codes[(slope > 0.35) | (rough_up >= terrain_mod._ROUGH_ROCKS)] = terrain_mod.TERRAIN_ROCKS
-    codes[(slope > terrain_mod._SLOPE_CLIFF) | (rough_up >= terrain_mod._ROUGH_CLIFF)] = (
+    codes[(slope > 0.15) | (rough_sub >= terrain_mod._ROUGH_HILLS)] = terrain_mod.TERRAIN_HILLS
+    codes[(slope > 0.35) | (rough_sub >= terrain_mod._ROUGH_ROCKS)] = terrain_mod.TERRAIN_ROCKS
+    codes[(slope > terrain_mod._SLOPE_CLIFF) | (rough_sub >= terrain_mod._ROUGH_CLIFF)] = (
         terrain_mod.TERRAIN_CLIFF
     )
     if params.landscape == "icy":
@@ -558,35 +578,17 @@ def region_patch(
         cold = np.abs(lat_rows)[None, :] > 55.0
         codes[cold & (codes != terrain_mod.TERRAIN_CLIFF)] = terrain_mod.TERRAIN_ICE
 
-    # --- deposits inside the patch (live abundance, may be depleted) ---
-    deposits: list[dict[str, Any]] = []
-    for sx in range(span):
-        gx_cell = (x0 + sx) % width
-        for sy in range(span):
-            gy_cell = y0 + sy
-            dep_id = int(surface.deposit_ids[gx_cell, gy_cell])
-            if dep_id < 0:
-                continue
-            field = surface.deposit_fields[dep_id]
-            deposits.append(
-                {
-                    "x": int(gx_cell),
-                    "y": int(gy_cell),
-                    "id": dep_id,
-                    "kind": field.kind,
-                    "abundance_kg": round(float(surface.deposit_abundance[gx_cell, gy_cell]), 1),
-                }
-            )
+    # --- per-subcell ore presence (the sim's own deposit grid, nearest cell):
+    #     the ground shows the ore province where it really is, not a marker
+    #     at a cell centre. -1 = barren, else the deposit field id.
+    ore = surface.deposit_ids[np.ix_(ix, iy)].astype(np.int16)
 
     return {
         "planet_id": planet_id,
         "cx": int(cx),
         "cy": int(cy),
-        "x0": int(x0),
-        "y0": int(y0),
-        "span": span,
-        "sub": sub,
         "n": n,
+        "patch_km": PATCH_KM,
         "cell_km": round(cell_km, 3),
         "sub_km": round(sub_km, 4),
         "radius_km": params.radius_km,
@@ -594,6 +596,6 @@ def region_patch(
         "landscape": params.landscape,
         "heights": [[round(float(v), 3) for v in row] for row in heights],
         "terrain": codes.tolist(),
-        "deposits": deposits,
+        "ore": ore.tolist(),
         "landing_site": [int(surface.landing_site[0]), int(surface.landing_site[1])],
     }

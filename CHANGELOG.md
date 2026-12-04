@@ -77,6 +77,80 @@ Owner directives: «карта должна быть как настоящая..
   navigation flow, click-transparent panel) — all pass headless against a
   live gateway under Godot 4.7.2.
 
+## [Unreleased] — owner session 2026-12-04c: exit the chart, no grey button,
+## the section is a landscape, rovers are machines
+
+Owner directives: «не могу выйти обратно в просмотр звёздной системы», «кнопка
+открыть участок серая», «такое ощущение, что вся поверхность плоская — проверь
+это», «при выборе участка должна открываться не маленькая площадка, а большая
+площадь, горизонт и небо соответствующего атмосфере цвета», «роверы должны быть
+реалистичными».
+
+### Fixed — client regressions
+
+- **ESC left the chart was dead code**: the `planet_map` branch of
+  `_unhandled_input` returned for EVERY event, so the ESC chain below never
+  ran. ESC on the chart now sends `view_planet: null` (back to the system
+  view); a visible «← В систему» button does the same (discoverable exit).
+- **«Открыть участок» stayed grey after the first section**: the button was
+  disabled by «Загрузка участка...» and re-enabled only in `_switch_mode`.
+  Re-enabled in `_select_region_at` and in `_on_world_info` (a world_info can
+  arrive with the mode already `planet_map` on client join — no switch runs
+  after it, so the pre-selected landing-site button was unreachable).
+- **The section camera snapped back into the sky**: `_set_camera(..., false)`
+  did not cancel a pending animated move, so the system-view fit animation
+  kept lerping and overwrote the section framing next frame — the eye ended
+  up inside a hill seeing the sky's ground half. The direct set now kills the
+  pending animation; per-mode clip planes (space 5 km, section 500 km far)
+  replace the single 2e6 m far plane.
+- **Rovers/площадка stood at the nearest-vertex height**: on slopes the true
+  bilinear surface differs from the vertex sample by metres to tens of metres
+  — machines sank into crater-rim hills. Units, wrecks and the base pad now
+  take `_patch_height_bilinear_at()` at their exact spot; the camera's
+  ground-clearance clamp uses the same sampler.
+- **Night read as a broken black screen**: at 60x one sol lasts ~1.2 real
+  seconds, so the owner crosses nights constantly; the starlight fill was
+  raised (sun 1.1, ambient 0.85) to keep the relief readable.
+- **Grain texture silently missing**: `triplanar` is a Godot 3 property name
+  (4.x: `uv1_triplanar`); and NoiseTexture2D is async-generated (a blank
+  white sheet in headless runs) — replaced with a synchronous CPU-baked
+  ImageTexture.
+
+### Added — the section is a landscape, rovers are machines
+
+- **Sky + horizon per landscape** (`_apply_env`): procedural sky (top/horizon
+  colors per hot/icy/rocky), horizon haze (fog tuned for 160 km), ambient
+  tied to the day phase; the space view keeps its dark void.
+- **Aerial framing**: the section opens 12 km above the clicked cell (wheel
+  zoom 4 m .. 400 km), the whole landscape reads below with the horizon and
+  the atmosphere sky above — no black background anywhere.
+- **Realistic ~2 m rover**: six wheels on rocker bars, warm-white chassis,
+  solar panel, camera mast with lens pair, high-gain dish, state beacon —
+  only the beacon carries the state color. Far distance: a screen-constant
+  diamond marker + label (scaled with the zoom, hidden on close-up).
+- **`PATCH_N` 256 -> 384** (~417 m subcells): the close-up ground stops
+  reading as smooth bilinear sheets; `tests/test_gateway.py` and
+  `scripts/e2e_gateway_check.py` pin PATCH_N/PATCH_KM via the module
+  constants, not literals.
+- **Evidence harness**: `shot.gd` (xvfb screenshots: space / live chart /
+  section / rover close-up) waits for the chart texture, retries the planet
+  double-click when clustered planets swallow it, pins noon for night-side
+  planets, parks its demo machine on the true surface east of the pad;
+  `verify.gd` leaves the shared gateway resumed at 60x for the next harness.
+
+### Tests — 190 green, 22 client checks, all reproducible
+
+- `pytest tests/` — **190 passed** (mapgen/patch/warp-mining/gateway/e2e).
+- `verify.tscn` headless vs the live gateway — **22 checks, 0 failed**,
+  7 consecutive clean runs (chart decode, map flow incl. the exit-button and
+  ESC regressions, sky/fog/ArrayMesh/rover-model look, ESC chain).
+- `scripts/e2e_gateway_check.py` — «E2E OK» against the live gateway
+  (resume-first, freeze-first ship pick — the bot pilots race the old flow).
+- Demo determinism: same seed -> same `events_sha256`
+  (`834fc423...` unchanged — client/mapgen presentation does not perturb sim
+  truth).
+- Warp mining still green: 1M ticks, 386 MINING_COMPLETED, 0 deaths.
+
 ## [Unreleased] — whole-sphere planets, honest tonnage economy (2026-12-04)
 
 Owner directives: «не нужно масштабировать месторождения, нужно масштабировать

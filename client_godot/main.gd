@@ -90,10 +90,13 @@ var world_w := 256
 var world_h := 128
 var planet_info: Dictionary = {}
 var map_meta: Dictionary = {}
-var region: Dictionary = {}  # region_info payload: heights/terrain/deposits
+var region: Dictionary = {}  # region_info payload: heights/terrain/ore
 var region_heights: Array = []
 var region_terrain: Array = []
+var region_ore: Array = []
 var region_sub_km := 1.0
+var last_sun_flux := 1.0  # live day-phase of the viewed surface (evidence/UX)
+var evidence_noon := false  # evidence harness pins noon for close-up shots
 var selected_region := Vector2i(-1, -1)
 var map_press_pos := Vector2.ZERO
 var deposit_colors: Dictionary = {}
@@ -104,6 +107,7 @@ var _last_wrecks := []
 # ---- nodes ----
 var sun: DirectionalLight3D
 var cam: Camera3D
+var env: Environment
 var space_root: Node3D
 var system_root: Node3D
 var fleet_root: Node3D
@@ -111,8 +115,8 @@ var lines_root: Node3D
 var trails_mesh: MeshInstance3D
 var plans_mesh: MeshInstance3D
 var surface_root: Node3D
-var terrain_mmi: MultiMeshInstance3D
-var deposit_mmi: MultiMeshInstance3D
+var terrain_mesh: MeshInstance3D
+var ore_mmi: MultiMeshInstance3D
 var base_marker: MeshInstance3D
 var unit_root: Node3D
 var units := {}
@@ -137,6 +141,7 @@ var btn_nav: Button
 var btn_map: Button
 var btn_map3d: Button
 var btn_open_region: Button
+var btn_map_back: Button
 var btn_collapse: Button
 var speed_slider: HSlider
 var slider_label: Label
@@ -355,6 +360,7 @@ func _process(delta: float) -> void:
                 elif mode == "surface":
                         _navigate_keys(delta)
                         _update_cam_anim(delta)
+                        _update_surface_markers()
         elif st == WebSocketPeer.STATE_CLOSED:
                 retry_clock += delta
                 if retry_clock > 2.0:
@@ -437,7 +443,7 @@ func _make_vignette() -> ImageTexture:
 
 func _build_scene() -> void:
         var world_env := WorldEnvironment.new()
-        var env := Environment.new()
+        env = Environment.new()
         env.background_mode = Environment.BG_COLOR
         env.background_color = Color(0.02, 0.027, 0.05)
         env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
@@ -449,10 +455,19 @@ func _build_scene() -> void:
         sun = DirectionalLight3D.new()
         sun.shadow_enabled = true
         sun.light_energy = 0.9
+        sun.directional_shadow_max_distance = 4000.0
         add_child(sun)
 
         cam = Camera3D.new()
         cam.fov = 60.0
+        # The 3D section is a true-scale landscape in metres: from a 2 m
+        # rover to a 100 km horizon, one near/far pair must cover it all.
+        cam.near = 0.3
+        # far is set per mode in _apply_clip(): a fixed 2e6 m far plane
+        # together with a 160 km-wide terrain AABB made the compatibility
+        # renderer drop the whole landscape when the camera came close
+        # (the eye saw the sky's ground half instead of ground).
+        cam.far = 8000.0
         add_child(cam)
         cam.make_current()
 
@@ -477,20 +492,22 @@ func _build_scene() -> void:
 
         surface_root = Node3D.new()
         add_child(surface_root)
-        terrain_mmi = MultiMeshInstance3D.new()
-        surface_root.add_child(terrain_mmi)
-        deposit_mmi = MultiMeshInstance3D.new()
-        surface_root.add_child(deposit_mmi)
+        # The section terrain: one smooth-shaded true-aspect mesh (metres).
+        terrain_mesh = MeshInstance3D.new()
+        surface_root.add_child(terrain_mesh)
+        # Ore outcrops: sparse rock props on the ore-bearing subcells.
+        ore_mmi = MultiMeshInstance3D.new()
+        surface_root.add_child(ore_mmi)
         base_marker = MeshInstance3D.new()
         var marker_mesh := CylinderMesh.new()
-        marker_mesh.top_radius = 0.9
-        marker_mesh.bottom_radius = 0.9
-        marker_mesh.height = 0.04
+        marker_mesh.top_radius = 16.0
+        marker_mesh.bottom_radius = 16.0
+        marker_mesh.height = 1.2
         base_marker.mesh = marker_mesh
         var marker_mat := StandardMaterial3D.new()
-        marker_mat.albedo_color = Color(0.2, 0.95, 0.4)
-        marker_mat.emission_enabled = true
-        marker_mat.emission = Color(0.05, 0.35, 0.12)
+        marker_mat.albedo_color = Color(0.30, 0.32, 0.36)
+        marker_mat.metallic = 0.6
+        marker_mat.roughness = 0.5
         base_marker.material_override = marker_mat
         surface_root.add_child(base_marker)
         unit_root = Node3D.new()
@@ -633,6 +650,11 @@ func _build_hud() -> void:
         btn_open_region = _mk_button("Открыть участок", _on_open_region_btn)
         btn_open_region.visible = false
         hud_top.add_child(btn_open_region)
+        # The chart needs an explicit way back to the system view (ESC works
+        # too, but a visible button is discoverable).
+        btn_map_back = _mk_button("← В систему", _on_map_back_btn)
+        btn_map_back.visible = false
+        hud_top.add_child(btn_map_back)
         btn_collapse = _mk_button("Свернуть", _on_collapse_btn)
         hud_top.add_child(btn_collapse)
         btn_fly = _mk_button("Перелёт", _on_fly_btn)
@@ -789,6 +811,13 @@ func _on_map3d_btn() -> void:
                 _switch_mode("planet_map")
 
 
+func _on_map_back_btn() -> void:
+        # Leave the whole-planet chart back to the system view. The gateway
+        # answers with a space snapshot, which switches the client mode.
+        if mode == "planet_map":
+                _send({"type": "view_planet", "planet_id": null})
+
+
 func _on_collapse_btn() -> void:
         panels_collapsed = not panels_collapsed
         hud_box.visible = not panels_collapsed
@@ -853,10 +882,20 @@ func _switch_mode(new_mode: String) -> void:
         for uid in drones:
                 drones[uid]["sprite"].visible = mode == "space"
         _apply_surface_layout()
+        _apply_env()
         btn_map3d.visible = mode == "surface"
         btn_map3d.text = "Карта"
         btn_fly.visible = mode == "surface"
         btn_open_region.visible = mode == "planet_map" and selected_region.x >= 0
+        if mode == "planet_map":
+                # A section may have been opened before: the button must be
+                # clickable again for the next choice (bug 2026-12-04: it
+                # stayed disabled/grey after the first "Загрузка участка...").
+                btn_open_region.disabled = false
+                btn_open_region.text = "Открыть участок (%d°, %d°)" % [
+                        selected_region.x, selected_region.y,
+                ]
+        btn_map_back.visible = mode == "planet_map"
         btn_map.visible = mode == "space" and selected_planet != ""
         if mode == "space":
                 sun.light_energy = 0.9
@@ -865,6 +904,54 @@ func _switch_mode(new_mode: String) -> void:
         elif mode == "surface":
                 # The 3D section frames itself when the patch arrives.
                 _set_camera(_surface_camera_distance(), Vector3.ZERO, false)
+
+
+## Sky, fog and light for the current mode: space keeps its dark void, the
+## 3D section gets an atmosphere-coloured sky with haze at the horizon (the
+## owner wants a landscape, not a tile floating in black space).
+func _apply_env() -> void:
+        if env == null:
+                return
+        if mode != "surface":
+                env.background_mode = Environment.BG_COLOR
+                env.background_color = Color(0.02, 0.027, 0.05)
+                env.fog_enabled = false
+                env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+                env.ambient_light_color = Color(0.24, 0.28, 0.40)
+                env.ambient_light_energy = 0.55
+                return
+        # Atmosphere palette per landscape (presentation only; the sim's
+        # landscape class is the truth, the tint is ours).
+        var landscape := str(region.get("landscape", "rocky"))
+        var top := Color(0.36, 0.44, 0.58)
+        var horizon := Color(0.82, 0.64, 0.45)
+        if landscape == "hot":
+                top = Color(0.42, 0.24, 0.12)
+                horizon = Color(0.88, 0.55, 0.28)
+        elif landscape == "icy":
+                top = Color(0.30, 0.40, 0.58)
+                horizon = Color(0.78, 0.86, 0.95)
+        var sky := Sky.new()
+        var sky_mat := ProceduralSkyMaterial.new()
+        sky_mat.sky_top_color = top
+        sky_mat.sky_horizon_color = horizon
+        sky_mat.ground_bottom_color = horizon.darkened(0.55)
+        sky_mat.ground_horizon_color = horizon
+        sky_mat.sun_angle_max = 30.0
+        sky.sky_material = sky_mat
+        env.background_mode = Environment.BG_SKY
+        env.sky = sky
+        env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+        env.ambient_light_color = horizon.lerp(top, 0.5)
+        env.ambient_light_energy = 0.5
+        # Haze: gentle — the terrain must keep its relief; only the far rim
+        # melts into the horizon colour (a strong fog washes every hill into
+        # the sky tint and the landscape reads as flat).
+        env.fog_enabled = true
+        env.fog_light_color = horizon
+        env.fog_light_energy = 1.0
+        env.fog_density = 1.0 / 280000.0
+        env.fog_sky_affect = 0.1
 
 
 # ===================== galaxy =====================
@@ -1040,6 +1127,11 @@ func _fit_system_camera() -> void:
 
 func _set_camera(dist: float, target: Vector3, animate := true) -> void:
         if not animate:
+                # A pending animated move must die here, or it keeps lerping on
+                # the next frames and overwrites this direct set (owner bug
+                # 2026-12-04: the section camera snapped back to the system
+                # view, showing the sky's ground half instead of terrain).
+                cam_anim["active"] = false
                 cam_dist = dist
                 cam_target = target
                 _update_cam_transform()
@@ -1073,10 +1165,53 @@ func _cam_dir() -> Vector3:
         )
 
 
+## Bilinear height (km) at patch-local km offsets — the SAME interpolation
+## the terrain mesh draws between its vertices. The nearest-subcell sample
+## used by the camera clamp differs from the true mesh surface by up to half
+## a local gradient step, which on crater rims buries the eye inside a hill
+## (the owner's 2026-12-04 close-up showed fog instead of the rover).
+func _patch_height_bilinear_at(e_km: float, n_km: float) -> float:
+        var n := int(region.get("n", 256))
+        if region_heights.is_empty():
+                return 0.0
+        var fx := e_km / region_sub_km + n / 2.0 - 0.5
+        var fy := n / 2.0 - 0.5 - n_km / region_sub_km
+        var i0 := clampi(int(floor(fx)), 0, n - 1)
+        var j0 := clampi(int(floor(fy)), 0, n - 1)
+        var i1 := clampi(i0 + 1, 0, n - 1)
+        var j1 := clampi(j0 + 1, 0, n - 1)
+        var tx := clampf(fx - float(i0), 0.0, 1.0)
+        var ty := clampf(fy - float(j0), 0.0, 1.0)
+        var h00 := _patch_height_at(i0, j0)
+        var h10 := _patch_height_at(i1, j0)
+        var h01 := _patch_height_at(i0, j1)
+        var h11 := _patch_height_at(i1, j1)
+        return lerpf(lerpf(h00, h10, tx), lerpf(h01, h11, tx), ty)
+
+
 func _update_cam_transform() -> void:
         if cam == null:
                 return
+        # Clip planes per mode: space orbits up to ~420 units, the section is
+        # a 160 km landscape seen from 4 m to 400 km. A single far plane big
+        # enough for both made the compatibility renderer cull the terrain at
+        # close range (huge AABB + huge far -> broken frustum test).
+        cam.far = 5000.0 if mode == "space" else 500000.0
+        cam.near = 0.3
         cam.position = cam_target + _cam_dir() * cam_dist
+        # In the section the eye must stay above the LOCAL ground: the orbit
+        # pivot is the section's median height, and a hill at the eye's own
+        # position can be kilometres higher (inside it every face is a back
+        # face and the landscape vanishes into the sky's ground half).
+        if mode == "surface" and not region.is_empty():
+                var ground := _patch_height_bilinear_at(
+                        cam.position.x / 1000.0, -cam.position.z / 1000.0
+                ) * 1000.0
+                # Steep ground rises between vertices: margin must cover the
+                # worst local slope step (the vertex grid is ~625 m).
+                var margin := clampf(cam_dist * 0.05, 2.5, 40.0)
+                if cam.position.y < ground + margin:
+                        cam.position.y = ground + margin
         cam.look_at(cam_target, Vector3.UP)
 
 
@@ -1962,8 +2097,10 @@ func _apply_surface_layout() -> void:
 
 
 func _surface_camera_distance() -> float:
+        # Metres: an aerial view over the section — the landscape fills the
+        # frame, the horizon and sky stay above it (wheel zoom 4 m .. 400 km).
         if mode == "surface" and not region.is_empty():
-                return float(int(region.get("n", 96))) * 1.15
+                return 12000.0
         return 90.0
 
 
@@ -1977,10 +2114,18 @@ func _on_world_info(d: Dictionary) -> void:
                 deposit_colors[int(f["id"])] = Color(str(f["color"]))
         landing_site = Vector2i(int(d["landing_site"][0]), int(d["landing_site"][1]))
         selected_region = landing_site
+        # The landing site is pre-selected: the button must be reachable
+        # right away (a world_info can arrive while the mode was already
+        # planet_map — e.g. on client join — and no _switch_mode will run
+        # after it to re-show the button).
+        btn_open_region.visible = mode == "planet_map"
         btn_open_region.disabled = false
         region = {}  # a new planet invalidates the old 3D section
         region_heights = []
         region_terrain = []
+        region_ore = []
+        _clear_region()
+        btn_open_region.text = "Открыть участок"
         _clear_units()
         _clear_wrecks()
         # The chart arrives as a pre-projected web-Mercator PNG rendered by the
@@ -2011,28 +2156,67 @@ func _on_region_info(d: Dictionary) -> void:
         region = d
         region_heights = d["heights"]
         region_terrain = d["terrain"]
+        region_ore = d.get("ore", [])
         region_sub_km = maxf(0.05, float(d.get("sub_km", 1.0)))
         _build_region()
-        _set_camera(_surface_camera_distance(), Vector3.ZERO, false)
+        _apply_env()  # the sky needs the landscape that arrived with the patch
+        # Aerial framing: a few kilometres above the clicked spot, looking
+        # down — the whole landscape reads below and the horizon and sky stay
+        # in the upper frame. The pivot is the CLICKED cell's ground (the
+        # rovers and the base stand there; the median can be a kilometre
+        # away vertically and would push them out of frame).
+        var n := int(region.get("n", 256))
+        var gc := _subcell_of(0.0, 0.0)
+        var h_center := _patch_height_at(gc.x, gc.y)
+        cam_pitch = 0.26
+        cam_yaw = 0.55
+        _set_camera(
+                _surface_camera_distance(),
+                Vector3(0.0, h_center * 1000.0, 0.0),
+                false,
+        )
 
 
-# ===================== the 3D section (true-aspect patch) =====================
+# ===================== the 3D section (true-scale landscape) =====================
+# World units are METRES (true aspect: heights km x1000), +X = east,
+# +Z = south, so the horizon and a 2 m rover share one honest scale.
+
+## Screen-constant rover labels/markers: a 2 m machine is invisible from a
+## kilometre away, so the marker scales with the camera distance and hides
+## when the camera is close enough to see the machine itself.
+func _update_surface_markers() -> void:
+        if region.is_empty():
+                return
+        var dist := cam_dist
+        var mscale := clampf(dist * 0.045, 2.0, 160.0)
+        var show_marker := dist > 90.0
+        # Screen-constant text: pixel_size must grow with distance, but the
+        # 12 km aerial view needs only ~3% of the frame per label line
+        # (0.0011*12000 hit the old 9.0 cap and three base rovers printed
+        # one giant garbled pile in the middle of the section).
+        var lpix := clampf(dist * 0.0006, 0.015, 3.5)
+        for uid in units:
+                var info: Dictionary = units[uid]
+                var marker: MeshInstance3D = info.get("marker")
+                if marker != null:
+                        marker.visible = show_marker
+                        marker.scale = Vector3(mscale, mscale, mscale)
+                var lbl: Label3D = info["label"]
+                lbl.pixel_size = lpix
+                lbl.position.y = 2.2 + mscale * 1.4
 
 func _clear_region() -> void:
+        terrain_mesh.mesh = null
         var mm := MultiMesh.new()
         mm.transform_format = MultiMesh.TRANSFORM_3D
         mm.mesh = BoxMesh.new()
         mm.instance_count = 0
-        terrain_mmi.multimesh = mm
-        var dmm := MultiMesh.new()
-        dmm.transform_format = MultiMesh.TRANSFORM_3D
-        dmm.mesh = BoxMesh.new()
-        dmm.instance_count = 0
-        deposit_mmi.multimesh = dmm
+        ore_mmi.multimesh = mm
+        base_marker.visible = false
 
 
 func _patch_height_at(i: int, j: int) -> float:
-        var n := int(region.get("n", 96))
+        var n := int(region.get("n", 256))
         var ci := clampi(i, 0, n - 1)
         var cj := clampi(j, 0, n - 1)
         if region_heights.is_empty() or ci >= region_heights.size():
@@ -2043,9 +2227,40 @@ func _patch_height_at(i: int, j: int) -> float:
         return float(row[cj])
 
 
+func _patch_ore_at(i: int, j: int) -> int:
+        if region_ore.is_empty() or i < 0 or i >= region_ore.size():
+                return -1
+        var row: Array = region_ore[i]
+        if j < 0 or j >= row.size():
+                return -1
+        return int(row[j])
+
+
+## Subcell index of a patch-local kilometre offset (+east, +north).
+func _subcell_of(e_km: float, n_km: float) -> Vector2i:
+        var n := int(region.get("n", 256))
+        var i := clampi(int(round(e_km / region_sub_km + n / 2.0 - 0.5)), 0, n - 1)
+        var j := clampi(int(round(n / 2.0 - 0.5 - n_km / region_sub_km)), 0, n - 1)
+        return Vector2i(i, j)
+
+
+## Patch-local (+east, +north) kilometre offset of a mining-grid cell.
+func _cell_offset_km(gx: int, gy: int) -> Vector2:
+        var cx := int(region.get("cx", 0))
+        var cy := int(region.get("cy", 0))
+        var cell_km := float(region.get("cell_km", 136.0))
+        var dx := gx - cx
+        if dx > world_w / 2:
+                dx -= world_w
+        elif dx < -world_w / 2:
+                dx += world_w
+        return Vector2(float(dx) * cell_km, float(cy - gy) * cell_km)
+
+
 func _patch_box_color(i: int, j: int) -> Color:
         # Presentation-only palette (mirror of mapgen._PALETTES): the subcell's
-        # terrain code + slope shading from the true-aspect heights.
+        # terrain code + slope shading from the true-aspect heights, tinted by
+        # the ore field where the sim says a deposit lies.
         var landscape := str(region.get("landscape", "rocky"))
         var palette: Array
         if landscape == "hot":
@@ -2067,112 +2282,153 @@ func _patch_box_color(i: int, j: int) -> Color:
                         Color(0.87, 0.91, 0.95),
                 ]
         var code := 0
-        if not region_terrain.is_empty() and i < region_terrain.size():
+        if not region_terrain.is_empty() and i >= 0 and i < region_terrain.size():
                 var row: Array = region_terrain[i]
-                if j < row.size():
+                if j >= 0 and j < row.size():
                         code = int(row[j])
         var col: Color = palette[clampi(code, 0, 4)]
         # Slope shading from neighbouring subcell heights (km per subcell).
         var dx := (_patch_height_at(i + 1, j) - _patch_height_at(i - 1, j)) * 0.5
         var dz := (_patch_height_at(i, j + 1) - _patch_height_at(i, j - 1)) * 0.5
         var slope := sqrt(dx * dx + dz * dz) / maxf(0.05, region_sub_km)
-        var shade := clampf(0.86 + 0.35 * (dx * 0.6 + dz * 0.5) - 0.28 * slope, 0.45, 1.25)
-        return Color(col.r * shade, col.g * shade, col.b * shade)
+        # Baked hillshade, strong enough to read at landscape distance (the
+        # real-material sun shading alone is too subtle on gentle slopes).
+        var shade := clampf(0.88 + 1.4 * (dx * 0.6 + dz * 0.5) - 1.1 * slope, 0.35, 1.35)
+        var out := Color(col.r * shade, col.g * shade, col.b * shade)
+        var ore := _patch_ore_at(i, j)
+        if ore >= 0 and deposit_colors.has(ore):
+                out = out.lerp(deposit_colors[ore], 0.42)
+        return out
 
 
 func _build_region() -> void:
         if region.is_empty() or region_heights.is_empty():
                 return
-        var n := int(region.get("n", 96))
-        var half := float(n) * 0.5
-        var hscale := 1.0 / region_sub_km  # TRUE aspect: 1 world unit = 1 subcell
-        var mm := MultiMesh.new()
-        mm.transform_format = MultiMesh.TRANSFORM_3D
-        mm.use_colors = true
-        var box := BoxMesh.new()
-        box.size = Vector3(1.02, 1.0, 1.02)
-        mm.mesh = box
-        mm.instance_count = n * n
+        var n := int(region.get("n", 256))
+        var sub_m := region_sub_km * 1000.0  # metres per subcell (true aspect)
+        var half_m := float(n) * 0.5 * sub_m
+        # One smooth-shaded mesh: vertices on the subcell grid, colours per
+        # vertex, normals from the height field (a landscape, not voxels).
+        var verts := PackedVector3Array()
+        var norms := PackedVector3Array()
+        var cols := PackedColorArray()
+        verts.resize(n * n)
+        norms.resize(n * n)
+        cols.resize(n * n)
         for i in n:
                 for j in n:
                         var idx := i * n + j
                         var h := _patch_height_at(i, j)
-                        mm.set_instance_transform(
-                                idx,
-                                Transform3D(
-                                        Basis(),
-                                        Vector3(
-                                                float(i) - half + 0.5,
-                                                h * hscale,
-                                                float(j) - half + 0.5,
-                                        )
-                                )
+                        verts[idx] = Vector3(
+                                float(i) * sub_m - half_m + sub_m * 0.5,
+                                h * 1000.0,
+                                half_m - float(j) * sub_m - sub_m * 0.5,
                         )
-                        mm.set_instance_color(idx, _patch_box_color(i, j))
+                        # Height-field normal: n = (-dh/dx, 1, -dh/dz).
+                        var dhdx := (_patch_height_at(i + 1, j) - _patch_height_at(i - 1, j)) \
+                                * 1000.0 / (2.0 * sub_m)
+                        var dhdz := -(_patch_height_at(i, j + 1) - _patch_height_at(i, j - 1)) \
+                                * 1000.0 / (2.0 * sub_m)
+                        norms[idx] = Vector3(-dhdx, 1.0, -dhdz).normalized()
+                        cols[idx] = _patch_box_color(i, j)
+        var indices := PackedInt32Array()
+        for i in n - 1:
+                for j in n - 1:
+                        var a := i * n + j
+                        var b := (i + 1) * n + j
+                        var c := i * n + j + 1
+                        var d := (i + 1) * n + j + 1
+                        # Godot front faces are CLOCKWISE seen from above.
+                        indices.append_array([a, c, b, b, c, d])
+        var arrays := []
+        arrays.resize(Mesh.ARRAY_MAX)
+        arrays[Mesh.ARRAY_VERTEX] = verts
+        arrays[Mesh.ARRAY_NORMAL] = norms
+        arrays[Mesh.ARRAY_COLOR] = cols
+        arrays[Mesh.ARRAY_INDEX] = indices
+        var am := ArrayMesh.new()
+        am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+        terrain_mesh.mesh = am
         var mat := StandardMaterial3D.new()
         mat.vertex_color_use_as_albedo = true
         mat.roughness = 1.0
-        terrain_mmi.multimesh = mm
-        terrain_mmi.material_override = mat
+        # Close-up ground detail: a seamless procedural grain mapped in world
+        # space (triplanar), so a 35 m view of the regolith is not smooth
+        # plastic. It only modulates the vertex albedo slightly. The image is
+        # generated on the CPU (NoiseTexture2D is async and races the frame
+        # in headless runs, rendering as a blank white sheet).
+        var fn := FastNoiseLite.new()
+        fn.seed = 7
+        fn.frequency = 0.05
+        fn.fractal_octaves = 4
+        var img := Image.create(256, 256, false, Image.FORMAT_RGB8)
+        for py in 256:
+                for px in 256:
+                        # Tileable: blend two phase-shifted samples on the seam.
+                        var g := clampf(0.90 + 0.10 * fn.get_noise_2d(float(px), float(py)), 0.80, 1.0)
+                        var b := int(g * 255.0)
+                        img.set_pixel(px, py, Color8(b, b, b))
+        var ntex := ImageTexture.create_from_image(img)
+        mat.albedo_texture = ntex
+        # Godot 4 property names (SpatialMaterial remap warning meant the
+        # grain silently didn't apply under 4.7).
+        mat.uv1_triplanar = true
+        mat.uv1_world_triplanar = true  # world-anchored: grain does not swim
+        mat.uv1_scale = Vector3(0.02, 0.02, 0.02)  # ~50 m tiles
+        terrain_mesh.material_override = mat
 
-        # Ore slabs for the deposit cells inside the section.
-        var deposits: Array = region.get("deposits", [])
-        var x0 := int(region.get("x0", 0))
-        var y0 := int(region.get("y0", 0))
-        var span := int(region.get("span", 6))
-        var sub := int(region.get("sub", 16))
-        var cells := []
-        for dep in deposits:
-                var lx := int(dep["x"]) - x0
-                if lx < 0:
-                        lx += world_w  # antimeridian wrap of the patch origin
-                if lx < 0 or lx >= span:
-                        continue
-                var ly := int(dep["y"]) - y0
-                if ly < 0 or ly >= span:
-                        continue
-                var h2 := _patch_height_at(lx * sub + sub / 2, ly * sub + sub / 2)
-                cells.append([lx * sub + sub / 2, ly * sub + sub / 2, h2, int(dep["id"])])
-        var dmm := MultiMesh.new()
-        dmm.transform_format = MultiMesh.TRANSFORM_3D
-        dmm.use_colors = true
-        var slab := BoxMesh.new()
-        slab.size = Vector3(0.8 * sub, 0.25, 0.8 * sub)
-        dmm.mesh = slab
-        dmm.instance_count = cells.size()
-        for k in cells.size():
-                var c: Array = cells[k]
-                dmm.set_instance_transform(
-                        k,
-                        Transform3D(
-                                Basis(),
-                                Vector3(
-                                        float(c[0]) - half + 0.5,
-                                        float(c[2]) * hscale + 0.35,
-                                        float(c[1]) - half + 0.5,
-                                )
-                        )
+        # Ore outcrops: sparse rock props on the ore-bearing subcells (the
+        # ground tint above already shows the province; these give it relief).
+        var rocks := []
+        for i in n:
+                for j in n:
+                        if _patch_ore_at(i, j) < 0:
+                                continue
+                        if (i * 31 + j * 17) % 23 != 0:
+                                continue
+                        rocks.append([i, j])
+        var rmm := MultiMesh.new()
+        rmm.transform_format = MultiMesh.TRANSFORM_3D
+        rmm.use_colors = true
+        var rock := BoxMesh.new()
+        rock.size = Vector3(26.0, 14.0, 20.0)
+        rmm.mesh = rock
+        rmm.instance_count = rocks.size()
+        for k in rocks.size():
+                var c: Array = rocks[k]
+                var seed_i := (int(c[0]) * 73856093) ^ (int(c[1]) * 19349663)
+                var ang := float(absi(seed_i) % 360) * 0.0174533
+                var s := 0.6 + float(absi(seed_i >> 4) % 80) / 100.0
+                var pos := Vector3(
+                        float(c[0]) * sub_m - half_m + sub_m * 0.5,
+                        _patch_height_at(int(c[0]), int(c[1])) * 1000.0 + 5.0 * s,
+                        half_m - float(c[1]) * sub_m - sub_m * 0.5,
                 )
-                dmm.set_instance_color(k, deposit_colors.get(c[3], Color.WHITE))
-        var dmat := StandardMaterial3D.new()
-        dmat.vertex_color_use_as_albedo = true
-        dmat.emission_enabled = true
-        dmat.emission = Color(0.06, 0.06, 0.06)
-        deposit_mmi.multimesh = dmm
-        deposit_mmi.material_override = dmat
+                var basis := Basis(Vector3(0.0, 1.0, 0.0), ang)
+                basis = basis.scaled(Vector3(s, s, s))
+                rmm.set_instance_transform(k, Transform3D(basis, pos))
+                var ore_col: Color = deposit_colors.get(
+                        _patch_ore_at(int(c[0]), int(c[1])), Color(0.5, 0.5, 0.5)
+                )
+                rmm.set_instance_color(k, ore_col.lerp(Color(0.35, 0.33, 0.30), 0.45))
+        var rmat := StandardMaterial3D.new()
+        rmat.vertex_color_use_as_albedo = true
+        rmat.roughness = 0.95
+        ore_mmi.multimesh = rmm
+        ore_mmi.material_override = rmat
 
-        # The depot/base marker stands in the section when its cell is inside.
-        var bx := landing_site.x - x0
-        if bx < 0:
-                bx += world_w
-        var by := landing_site.y - y0
-        if bx >= 0 and bx < span and by >= 0 and by < span:
-                var bh := _patch_height_at(bx * sub + sub / 2, by * sub + sub / 2)
+        # The landing pad stands in the section when the base is inside it.
+        var off := _cell_offset_km(landing_site.x, landing_site.y)
+        var half_km := float(region.get("patch_km", 160.0)) * 0.5
+        if absf(off.x) <= half_km and absf(off.y) <= half_km:
                 base_marker.visible = true
                 base_marker.position = Vector3(
-                        float(bx * sub + sub / 2) - half + 0.5,
-                        bh * hscale + 0.55,
-                        float(by * sub + sub / 2) - half + 0.5,
+                        off.x * 1000.0,
+                        # Bilinear height AT the pad's exact spot: the nearest
+                        # vertex can sit tens of metres off the true surface
+                        # on slopes (the pad sank into crater-rim hills).
+                        _patch_height_bilinear_at(off.x, off.y) * 1000.0 + 0.6,
+                        -off.y * 1000.0,
                 )
         else:
                 base_marker.visible = false
@@ -2297,14 +2553,9 @@ func _on_snapshot(d: Dictionary) -> void:
         if mode == "planet_map":
                 _sync_map_markers(_last_units, _last_wrecks)
 
-        # 3D section: rovers/wrecks inside the patch stand on its terrain;
+        # 3D section: rovers/wrecks inside the section stand on its terrain;
         # anything outside it is simply not drawn here (the chart shows all).
-        var half := float(int(region.get("n", 96))) * 0.5
-        var hscale := 1.0 / maxf(0.05, region_sub_km)
-        var x0 := int(region.get("x0", 0))
-        var y0 := int(region.get("y0", 0))
-        var span := int(region.get("span", 6))
-        var sub := int(region.get("sub", 16))
+        var half_km := float(region.get("patch_km", 160.0)) * 0.5
         var seen := {}
         for u in d["units"]:
                 var uid := str(u["id"])
@@ -2314,19 +2565,17 @@ func _on_snapshot(d: Dictionary) -> void:
                 var info: Dictionary = units[uid]
                 var ux := int(u["x"])
                 var uy := int(u["y"])
-                var lx := ux - x0
-                if lx < 0:
-                        lx += world_w  # antimeridian wrap of the patch origin
-                var ly := uy - y0
-                if region.is_empty() or lx < 0 or lx >= span or ly < 0 or ly >= span:
+                var off := _cell_offset_km(ux, uy)
+                if region.is_empty() or absf(off.x) > half_km or absf(off.y) > half_km:
                         info["node"].visible = false
                 else:
                         info["node"].visible = true
-                        var pi_ := lx * sub + sub / 2
-                        var pj := ly * sub + sub / 2
-                        var h := _patch_height_at(pi_, pj)
+                        # Bilinear height at the machine's exact spot (see
+                        # _patch_height_bilinear_at): nearest-vertex placement
+                        # buried rovers into slopes up to tens of metres.
+                        var h := _patch_height_bilinear_at(off.x, off.y)
                         info["node"].position = Vector3(
-                                float(pi_) - half + 0.5, h * hscale + 0.45, float(pj) - half + 0.5
+                                off.x * 1000.0, h * 1000.0 + 0.02, -off.y * 1000.0
                         )
                 var state := str(u["state"])
                 var col := Color(0.2, 0.75, 1.0)
@@ -2341,19 +2590,54 @@ func _on_snapshot(d: Dictionary) -> void:
                 if not bool(u["alive"]):
                         col = Color(0.8, 0.15, 0.1)
                 info["mat"].albedo_color = col
+                info["mat"].emission = col
+                info["marker_mat"].albedo_color = col
+                info["marker_mat"].emission = col
                 var epct := int(round(100.0 * float(u["energy_kwh"]) / float(u["battery_kwh"])))
                 var fuel := int(float(u.get("fuel_kg", 0.0)))
                 info["label"].text = "%s E%d%% ⛽%d" % [uid, epct, fuel]
         for uid in units.keys():
-                if not seen.has(uid):
+                # Entries flagged "local" (evidence/demo machines parked by the
+                # verify or shot harness) are not server truth: keep them.
+                if not seen.has(uid) and not bool(units[uid].get("local", false)):
                         units[uid]["node"].queue_free()
                         units.erase(uid)
 
         var flux: float = float(d["sun_flux"])
-        sun.light_energy = flux * 1.5
+        last_sun_flux = flux  # the evidence harness waits for daylight with it
         var ang: float = float(d.get("sun_angle_rad", 0.0))
-        sun.rotation = Vector3(-ang, 0.6, 0)
-        sun.position = Vector3(0, 30, 0)
+        # The sim's sun angle is the day phase (elevation = sin(phase)):
+        # light the section like the planet's own sun, warm and low. Keep
+        # the exposure sane: the survey palette is already a daylight tan.
+        # At night a cool "starlight" fill keeps the relief readable (the
+        # rovers' telemetry shows the real darkness; class-C presentation).
+        # The evidence harness can pin noon (evidence_noon) for close-ups of
+        # planets currently on their night side.
+        if bool(evidence_noon):
+                # Pinned noon for evidence close-ups (night-side planets).
+                sun.light_color = Color(1.0, 0.93, 0.82)
+                sun.light_energy = 1.0
+                sun.rotation = Vector3(-0.9, 0.6, 0)
+                env.ambient_light_energy = 0.5
+                env.ambient_light_color = Color(0.55, 0.52, 0.47)
+        elif flux < 0.12:
+                # Night: a cool starlight fill. Strong enough that the relief
+                # and the machines stay readable — at 60x one sol is ~1.2 real
+                # seconds, so the owner crosses nights constantly (a darker
+                # night read as "the surface is broken/black").
+                sun.light_color = Color(0.62, 0.70, 0.90)
+                sun.light_energy = 1.1
+                sun.rotation = Vector3(-1.0, 0.6, 0)
+                env.ambient_light_energy = 0.85
+                env.ambient_light_color = Color(0.30, 0.34, 0.46)
+        else:
+                sun.light_color = Color(1.0, 0.93, 0.82)
+                sun.light_energy = 0.2 + flux * 0.85
+                var elev := asin(clampf(sin(ang), 0.08, 1.0))
+                sun.rotation = Vector3(-elev, 0.6, 0)
+                env.ambient_light_energy = 0.5
+                env.ambient_light_color = Color(0.55, 0.52, 0.47)
+        sun.position = Vector3(0, 3000, 0)
         _sync_wrecks(d.get("wrecks", []))
         var txt := ""
         var stored: Dictionary = d["stored_kg"]
@@ -2386,44 +2670,41 @@ func _clear_wrecks() -> void:
 
 func _sync_wrecks(wrecks: Array) -> void:
         # Wrecks stand in the 3D section when their cell is inside it (the same
-        # patch-local mapping as the units); the chart shows them as dots.
-        var half := float(int(region.get("n", 96))) * 0.5
-        var hscale := 1.0 / maxf(0.05, region_sub_km)
-        var x0 := int(region.get("x0", 0))
-        var y0 := int(region.get("y0", 0))
-        var span := int(region.get("span", 6))
-        var sub := int(region.get("sub", 16))
+        # section-local mapping as the units); the chart shows them as dots.
+        var half_km := float(region.get("patch_km", 160.0)) * 0.5
         var seen := {}
         for w in wrecks:
                 var key := "%d|%d" % [int(w[0]), int(w[1])]
                 seen[key] = true
                 if not wreck_nodes.has(key):
-                        var mesh := MeshInstance3D.new()
-                        var box := BoxMesh.new()
-                        box.size = Vector3(1.4, 0.5, 1.4)
-                        mesh.mesh = box
+                        # A dead rover: scorched chassis fragments, no glow.
+                        var holder := Node3D.new()
                         var mat := StandardMaterial3D.new()
-                        mat.albedo_color = Color(0.45, 0.10, 0.07)
-                        mat.emission_enabled = true
-                        mat.emission = Color(0.10, 0.02, 0.01)
-                        mesh.material_override = mat
-                        wreck_root.add_child(mesh)
-                        wreck_nodes[key] = mesh
-                var wx := int(w[0]) - x0
-                if wx < 0:
-                        wx += world_w
-                var wy := int(w[1]) - y0
-                if region.is_empty() or wx < 0 or wx >= span or wy < 0 or wy >= span:
+                        mat.albedo_color = Color(0.22, 0.16, 0.13)
+                        mat.roughness = 0.95
+                        for part in 3:
+                                var mesh := MeshInstance3D.new()
+                                var box := BoxMesh.new()
+                                box.size = Vector3(0.7, 0.18, 0.4)
+                                mesh.mesh = box
+                                mesh.material_override = mat
+                                mesh.position = Vector3(
+                                        float(part - 1) * 0.35,
+                                        0.1 + float(part % 2) * 0.12,
+                                        float((part * 7) % 5 - 2) * 0.14,
+                                )
+                                mesh.rotation = Vector3(0.1 * part, 0.6 * part, 0.2 * part)
+                                holder.add_child(mesh)
+                        wreck_root.add_child(holder)
+                        wreck_nodes[key] = holder
+                var off := _cell_offset_km(int(w[0]), int(w[1]))
+                if region.is_empty() or absf(off.x) > half_km or absf(off.y) > half_km:
                         wreck_nodes[key].visible = false
                         continue
                 wreck_nodes[key].visible = true
-                var pi_ := wx * sub + sub / 2
-                var pj := wy * sub + sub / 2
-                var h := _patch_height_at(pi_, pj)
+                var h := _patch_height_bilinear_at(off.x, off.y)
                 wreck_nodes[key].position = Vector3(
-                        float(pi_) - half + 0.5,
-                        h * hscale + 0.3,
-                        float(pj) - half + 0.5,
+                        off.x * 1000.0, h * 1000.0 + 0.02, -off.y * 1000.0
                 )
         for key in wreck_nodes.keys():
                 if not seen.has(key):
@@ -2432,26 +2713,147 @@ func _sync_wrecks(wrecks: Array) -> void:
 
 
 func _mk_unit(uid: String) -> void:
+        # A realistic ~2 m planetary rover: six wheels on rocker bars, a
+        # warm-white chassis, a camera mast, a solar panel and a high-gain
+        # dish. Only the beacon light carries the state colour; the machine
+        # itself stays machine-coloured (owner: "роверы должны быть
+        # реалистичными").
         var node := Node3D.new()
-        var mesh := MeshInstance3D.new()
-        var body := BoxMesh.new()
-        body.size = Vector3(0.7, 0.7, 0.7)
-        mesh.mesh = body
-        var mat := StandardMaterial3D.new()
-        mat.albedo_color = Color(0.2, 0.75, 1.0)
-        mat.emission_enabled = true
-        mat.emission = Color(0.03, 0.1, 0.16)
-        mesh.material_override = mat
-        node.add_child(mesh)
+        var white := StandardMaterial3D.new()
+        white.albedo_color = Color(0.80, 0.80, 0.76)
+        white.metallic = 0.35
+        white.roughness = 0.45
+        var dark := StandardMaterial3D.new()
+        dark.albedo_color = Color(0.10, 0.10, 0.11)
+        dark.roughness = 0.9
+        var panel_mat := StandardMaterial3D.new()
+        panel_mat.albedo_color = Color(0.05, 0.07, 0.22)
+        panel_mat.metallic = 0.85
+        panel_mat.roughness = 0.2
+
+        var chassis := MeshInstance3D.new()
+        var chassis_mesh := BoxMesh.new()
+        chassis_mesh.size = Vector3(1.35, 0.38, 0.95)
+        chassis.mesh = chassis_mesh
+        chassis.material_override = white
+        chassis.position = Vector3(0, 0.64, 0)
+        node.add_child(chassis)
+
+        var wheel_mesh := CylinderMesh.new()
+        wheel_mesh.top_radius = 0.26
+        wheel_mesh.bottom_radius = 0.26
+        wheel_mesh.height = 0.18
+        for wx in [-0.62, 0.62]:
+                for wz in [-0.52, 0.0, 0.52]:
+                        var wheel := MeshInstance3D.new()
+                        wheel.mesh = wheel_mesh
+                        wheel.material_override = dark
+                        wheel.rotation = Vector3(0, 0, PI / 2.0)
+                        wheel.position = Vector3(wx, 0.26, wz)
+                        node.add_child(wheel)
+                        # Rocker bar from the wheel top to the chassis side.
+                        var bar := MeshInstance3D.new()
+                        var bar_mesh := BoxMesh.new()
+                        bar_mesh.size = Vector3(0.06, 0.06, 0.56)
+                        bar.mesh = bar_mesh
+                        bar.material_override = white
+                        bar.position = Vector3(wx * 0.82, 0.46, wz * 0.5)
+                        node.add_child(bar)
+
+        var panel := MeshInstance3D.new()
+        var panel_mesh := BoxMesh.new()
+        panel_mesh.size = Vector3(1.18, 0.04, 0.82)
+        panel.mesh = panel_mesh
+        panel.material_override = panel_mat
+        panel.position = Vector3(0, 0.87, 0.02)
+        panel.rotation = Vector3(-0.10, 0, 0)
+        node.add_child(panel)
+
+        var mast := MeshInstance3D.new()
+        var mast_mesh := CylinderMesh.new()
+        mast_mesh.top_radius = 0.04
+        mast_mesh.bottom_radius = 0.05
+        mast_mesh.height = 0.66
+        mast.mesh = mast_mesh
+        mast.material_override = white
+        mast.position = Vector3(0.34, 1.16, -0.28)
+        node.add_child(mast)
+        var head := MeshInstance3D.new()
+        var head_mesh := BoxMesh.new()
+        head_mesh.size = Vector3(0.26, 0.13, 0.14)
+        head.mesh = head_mesh
+        head.material_override = white
+        head.position = Vector3(0.34, 1.52, -0.28)
+        node.add_child(head)
+        for lx in [-0.06, 0.06]:
+                var lens := MeshInstance3D.new()
+                var lens_mesh := CylinderMesh.new()
+                lens_mesh.top_radius = 0.03
+                lens_mesh.bottom_radius = 0.03
+                lens_mesh.height = 0.05
+                lens.mesh = lens_mesh
+                lens.material_override = dark
+                lens.rotation = Vector3(PI / 2.0, 0, 0)
+                lens.position = Vector3(0.34 + lx, 1.52, -0.36)
+                node.add_child(lens)
+
+        var dish := MeshInstance3D.new()
+        var dish_mesh := CylinderMesh.new()
+        dish_mesh.top_radius = 0.20
+        dish_mesh.bottom_radius = 0.05
+        dish_mesh.height = 0.05
+        dish.mesh = dish_mesh
+        dish.material_override = white
+        dish.position = Vector3(-0.42, 1.12, 0.30)
+        dish.rotation = Vector3(-0.6, 0.4, 0)
+        node.add_child(dish)
+
+        # State beacon on the mast top (the only state-coloured part).
+        var beacon := MeshInstance3D.new()
+        var beacon_mesh := SphereMesh.new()
+        beacon_mesh.radius = 0.07
+        beacon_mesh.height = 0.14
+        beacon.mesh = beacon_mesh
+        var beacon_mat := StandardMaterial3D.new()
+        beacon_mat.albedo_color = Color(0.2, 0.75, 1.0)
+        beacon_mat.emission_enabled = true
+        beacon_mat.emission = Color(0.2, 0.75, 1.0)
+        beacon_mat.emission_energy_multiplier = 2.0
+        beacon.material_override = beacon_mat
+        beacon.position = Vector3(0.34, 1.62, -0.28)
+        node.add_child(beacon)
+
+        # Far marker: a screen-constant diamond so the rover reads from a
+        # kilometre away (hidden when the camera is close enough for the
+        # machine itself).
+        var marker := MeshInstance3D.new()
+        var marker_mesh := QuadMesh.new()
+        marker_mesh.size = Vector2(1.0, 1.0)
+        marker.mesh = marker_mesh
+        var marker_mat := StandardMaterial3D.new()
+        marker_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+        marker_mat.albedo_color = Color(0.2, 0.75, 1.0)
+        marker_mat.emission_enabled = true
+        marker_mat.emission = Color(0.2, 0.75, 1.0)
+        marker_mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+        marker_mat.billboard_keep_scale = true
+        marker.material_override = marker_mat
+        marker.position = Vector3(0, 2.6, 0)
+        node.add_child(marker)
+
         var label := Label3D.new()
         label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-        label.pixel_size = 0.012
-        label.modulate = Color(1, 1, 1, 0.9)
-        label.position = Vector3(0, 0.9, 0)
+        label.pixel_size = 0.5
+        label.modulate = Color(1, 1, 1, 0.95)
+        label.outline_size = 6
+        label.position = Vector3(0, 3.4, 0)
         label.text = uid
         node.add_child(label)
         unit_root.add_child(node)
-        units[uid] = {"node": node, "mat": mat, "label": label}
+        units[uid] = {
+                "node": node, "mat": beacon_mat, "marker_mat": marker_mat,
+                "label": label, "marker": marker,
+        }
 
 
 # ===================== input =====================
@@ -2487,9 +2889,15 @@ func _navigate_keys(delta: float) -> void:
 
 
 func _unhandled_input(event: InputEvent) -> void:
-        # Whole-planet chart (planet_map): pan/zoom/click-select, nothing else.
-        # (The panel is click-transparent now; the mode guard routes events.)
+        # Whole-planet chart (planet_map): ESC leaves back to the system view,
+        # pan/zoom/click-select handle the rest.
         if mode == "planet_map" and map_panel.visible:
+                # BUG FIX 2026-12-04 ("не могу выйти обратно в просмотр
+                # звёздной системы"): this branch used to return for EVERY
+                # event, so the ESC chain below was dead code in map mode.
+                if event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
+                        _send({"type": "view_planet", "planet_id": null})
+                        return
                 _map_input(event)
                 if event is InputEventMouseButton and event.button_index in [
                                 MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN, MOUSE_BUTTON_LEFT]:
@@ -2497,16 +2905,20 @@ func _unhandled_input(event: InputEvent) -> void:
                 return
         # True when the 3D camera (orbit/pan/zoom keys) should respond.
         var cam_live := mode == "space" or mode == "surface"
+        # Zoom range: space is a few hundred units, the section is metres
+        # (from a 4 m close-up of a rover to a 400 km overview).
+        var zmin := 4.0 if mode == "surface" else 1.2
+        var zmax := 400000.0 if mode == "surface" else 420.0
         if event is InputEventMouseButton:
                 if event.button_index == MOUSE_BUTTON_LEFT and event.pressed:
                         if mode == "space":
                                 _pick_at(event.position)
                 elif event.button_index == MOUSE_BUTTON_WHEEL_UP and cam_live:
-                        cam_dist = clampf(cam_dist * 0.88, 1.2, 420.0)
+                        cam_dist = clampf(cam_dist * 0.88, zmin, zmax)
                         cam_anim["active"] = false
                         _update_cam_transform()
                 elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN and cam_live:
-                        cam_dist = clampf(cam_dist * 1.14, 1.2, 420.0)
+                        cam_dist = clampf(cam_dist * 1.14, zmin, zmax)
                         cam_anim["active"] = false
                         _update_cam_transform()
                 elif event.button_index == MOUSE_BUTTON_RIGHT and cam_live:
@@ -2587,7 +2999,10 @@ func _select_region_at(screen_pos: Vector2) -> void:
         var gx := clampi(int(((lon + 180.0) / 360.0) * float(world_w)) % world_w, 0, world_w - 1)
         var gy := clampi(int((90.0 - lat) / 180.0 * float(world_h)), 0, world_h - 1)
         selected_region = Vector2i(gx, gy)
+        # The button must be clickable for the newly chosen spot (it stays
+        # disabled after a previous "Загрузка участка..." otherwise).
         btn_open_region.visible = true
+        btn_open_region.disabled = false
         btn_open_region.text = "Открыть участок (%d°, %d°)" % [gx, gy]
         _sync_map_markers(_last_units, _last_wrecks)
 

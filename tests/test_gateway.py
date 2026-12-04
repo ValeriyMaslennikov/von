@@ -6,6 +6,7 @@ import asyncio
 import json
 
 from vnp_sim.gateway.server import create_app
+from vnp_sim.world import mapgen
 
 
 def _run(app, coro_factory, timeout: float = 120.0):
@@ -125,13 +126,18 @@ async def _test_autonomous_fleet_and_views(app) -> None:
     )
     assert surf["planet_id"] == some_planet
 
-    # 4b) view_region: the small true-scale 3D section.
+    # 4b) view_region: the true-scale 3D section (PATCH_KM across, PATCH_N
+    #     samples, per-subcell terrain codes + the sim's own ore field).
     landing = world["landing_site"]
     sock.send_frame({"type": "view_region", "cx": landing[0], "cy": landing[1]})
     region = await sock.wait_for(lambda m: m["type"] == "region_info")
-    assert region["n"] == region["span"] * region["sub"] == 96
-    assert len(region["heights"]) == 96 and len(region["heights"][0]) == 96
-    assert region["sub_km"] > 0.0
+    assert region["n"] == mapgen.PATCH_N and region["patch_km"] == mapgen.PATCH_KM
+    assert len(region["heights"]) == region["n"]
+    assert len(region["heights"][0]) == region["n"]
+    assert len(region["terrain"]) == region["n"]
+    assert len(region["ore"]) == region["n"]
+    assert region["landscape"] in ("hot", "icy", "rocky")
+    assert region["sub_km"] > 0.0 and region["cell_km"] > 0.0
 
     # 5) programmatic control still exists for research/tests (not user UI).
     sock.send_frame({"type": "view_planet", "planet_id": None})
