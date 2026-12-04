@@ -79,7 +79,10 @@ _WORLD_VERSION = 4  # 4: shared crater list kept on the world (map/patch rendere
 # --- Wear model (spec 4.3 D(t+dt)=D(t)+k*dt; class-C constants, P2-T01/T05) ---
 THERMAL_WEAR_PER_TICK = 5e-5  # power stress while the bus is colder than THERMAL_COLD_C
 THERMAL_COLD_C = -65.0
-MOVE_WEAR_BY_TERRAIN = {0: 1e-5, 1: 5e-5, 2: 2e-4}  # chassis per tile entered
+# Chassis wear per tile entered (PHYS: ice fields of cold worlds are smooth —
+# found by the seed-2026 sweep when a rover crossed TERRAIN_ICE; before that
+# the dict only held the codes warm worlds produce).
+MOVE_WEAR_BY_TERRAIN = {0: 1e-5, 1: 5e-5, 2: 2e-4, 4: 3e-6}  # chassis per tile entered
 MINE_DRILL_WEAR = 3e-3  # drill per completed mining op
 MINE_MANIP_WEAR = 1e-3  # manipulator per mining op
 SALVAGE_MANIP_WEAR = 1e-3  # manipulator per salvage op

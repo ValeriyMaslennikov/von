@@ -45,6 +45,7 @@ func _run() -> void:
         await _t_smooth_at_warp(main)
         await _t_map_flow(main)
         await _t_section_look(main)
+        await _t_horizon_and_gates(main)
         await _t_esc_and_section(main)
         await _t_fleet_row_select(main)
         _t_vertical_keys()
@@ -462,3 +463,102 @@ func _t_vertical_keys() -> void:
                 ok("keys: Space/Shift wired to vertical camera motion")
         else:
                 bad("keys: vertical movement not found in _navigate_keys")
+
+
+## Owner directive 2026-12-05: animation gates (x100 / x100k), the sim-fed
+## horizon ring, the honest sky of airless bodies, the lander model and the
+## machine auto-jump (markers + the goto buttons).
+func _t_horizon_and_gates(main: Node3D) -> void:
+        if main.get("mode") != "surface":
+                bad("gates: not in the section (mode=%s)" % str(main.get("mode")))
+                return
+        # 1) Animation gate predicates.
+        var m0: float = main.get("multiplier")
+        main.set("multiplier", 101.0)
+        var surf_off: bool = not main.call("_surface_anim_on")
+        main.set("multiplier", 100001.0)
+        var orb_off: bool = not main.call("_orbit_anim_on")
+        main.set("multiplier", m0)
+        if surf_off and orb_off:
+                ok("gates: >×100 останавливает сутки, >×100 тыс. — следы/орбиты")
+        else:
+                bad("gates: предикаты порогов не сработали (surf=%s orb=%s)" % [surf_off, orb_off])
+        # 2) Far ring: payload + mesh + curvature drop at the outer edge.
+        var region: Dictionary = main.get("region")
+        var fr: Dictionary = region.get("far_ring", {})
+        if fr.is_empty():
+                bad("horizon: в payload нет far_ring")
+        else:
+                var fm: MeshInstance3D = main.get("far_mesh")
+                if fm != null and fm.mesh is ArrayMesh and fm.mesh.get_surface_count() > 0:
+                        var arrs: Array = fm.mesh.surface_get_arrays(0)
+                        var vs: PackedVector3Array = arrs[Mesh.ARRAY_VERTEX]
+                        var r_out: float = float(fr["radii_km"][fr["radii_km"].size() - 1])
+                        var dmax := 0.0
+                        var drop_ok := false
+                        for v in vs:
+                                var dd := Vector2(v.x, v.z).length()
+                                dmax = maxf(dmax, dd)
+                                if dd > 300000.0 and v.y < -1000.0:
+                                        drop_ok = true
+                        if dmax <= r_out * 1000.0 + 1.0 and drop_ok:
+                                ok("horizon: кольцо построено (%d вершин, R %.0f км, край уходит за горизонт)" % [vs.size(), dmax / 1000.0])
+                        else:
+                                bad("horizon: кольцо кривое (dmax=%.0f км drop=%s)" % [dmax / 1000.0, drop_ok])
+                else:
+                        bad("horizon: far_mesh без меша")
+        # 3) Honest atmosphere model from physics (presentation payload).
+        var atm := str(region.get("atmosphere", "?"))
+        if atm in ["thick", "thin", ""]:
+                ok("atmos: модель атмосферы пришла (%s)" % (atm if atm != "" else "airless"))
+        else:
+                bad("atmos: неизвестное значение '%s'" % atm)
+        # 4) Deterministic star panorama + lander model.
+        var pan = main.call("_make_star_panorama")
+        if pan != null and pan is ImageTexture:
+                ok("airless: панорама звёзд готова (%dx%d)" % [pan.get_width(), pan.get_height()])
+        else:
+                bad("airless: панорама не построилась")
+        var dm: Node3D = main.get("drone_model")
+        var parts := 0
+        if dm != null:
+                for ch in dm.get_children():
+                        if ch is MeshInstance3D:
+                                parts += 1
+        if parts >= 8:
+                ok("lander: модель приземлившегося дрона (%d частей)" % parts)
+        else:
+                bad("lander: модель дрона пуста (%d частей)" % parts)
+        # 5) Goto buttons visible in the section (the rover button hides when
+        # the fleet has no rovers on this planet — honest sim state).
+        var bd: Button = main.get("btn_goto_drone")
+        var br: Button = main.get("btn_goto_rover")
+        var lu: Array = main.get("_last_units")
+        var d_ok := bd != null and bd.visible
+        var r_ok := br != null and (br.visible or lu.is_empty())
+        if d_ok and r_ok:
+                ok("goto: кнопки перехода на месте (rover visible=%s, units=%d)" % [
+                        str(br != null and br.visible), lu.size()])
+        else:
+                bad("goto: кнопки не на месте (drone=%s rover=%s)" % [d_ok, r_ok])
+        # 6) Marker click: a pad hit -> the section with the auto-approach.
+        var mtex = main.get("map_tex")
+        if mtex != null:
+                var lsi: Vector2i = main.get("landing_site")
+                var zoom: float = main.get("map_zoom")
+                var off2: Vector2 = main.get("map_offset")
+                var rows: Array = main.get("merc_row_y")
+                var lon_l := (float(lsi.x) + 0.5) / 256.0 * 360.0 - 180.0
+                var chart_pt := Vector2(140, 60) + off2 + Vector2(
+                        (lon_l + 180.0) / 360.0 * float(mtex.get_width()) * zoom,
+                        float(rows[lsi.y]) * zoom,
+                )
+                main.set("focus_machine", false)
+                main.call("_select_region_at", chart_pt)
+                if bool(main.get("focus_machine")) and main.get("selected_region") == lsi:
+                        ok("marker: клик по точке дрона -> участок с автоподлётом")
+                else:
+                        bad("marker: клик по площадке не дал фокус (fm=%s reg=%s)" % [
+                                str(main.get("focus_machine")), str(main.get("selected_region"))])
+        else:
+                ok("marker: карта недоступна в этом прогоне, пропуск")

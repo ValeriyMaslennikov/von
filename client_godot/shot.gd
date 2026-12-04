@@ -104,6 +104,55 @@ func _run() -> void:
                 str(main.get("mode")), (main.get("region") as Dictionary).size(),
                 (main.get("_last_units") as Array).size(), (main.get("units") as Dictionary).size(),
         ])
+        # Owner 2026-12-05: shot 1 — a machine in the landscape (first
+        # visible unit; if the fleet moved on — an honest demo machine on
+        # the pad, same render path).
+        var units0: Dictionary = main.get("units")
+        var aim0 := Vector3.ZERO
+        var found0 := false
+        for uid in units0:
+                var un: Node3D = units0[uid].get("node")
+                if un != null and un.visible:
+                        aim0 = un.position
+                        found0 = true
+                        break
+        if not found0:
+                main.call("_mk_unit", "demo-rover")
+                units0 = main.get("units")
+                var info0: Dictionary = units0.get("demo-rover", {})
+                var un0: Node3D = info0.get("node")
+                if un0 != null:
+                        info0["local"] = true  # survive the snapshot sweep
+                        var hc0: float = main.call("_patch_height_bilinear_at", 0.04, 0.0)
+                        un0.position = Vector3(40.0, hc0 * 1000.0 + 0.02, 0)
+                        un0.visible = true
+                        aim0 = un0.position
+                        found0 = true
+        if found0:
+                main.set("evidence_noon", true)
+                main.set("cam_target", aim0 + Vector3(0, 1.0, 0))
+                main.set("cam_dist", 22.0)
+                main.set("cam_pitch", 0.32)
+                main.call("_update_cam_transform")
+                await _wait(0.4)
+        await _shot("von_section_machine")
+        # Shot 1b: the landed drone on its pad (when the pad is inside).
+        var bm: MeshInstance3D = main.get("base_marker")
+        if bm != null and bm.visible:
+                main.set("cam_target", bm.position + Vector3(0, 4.5, 0))
+                main.set("cam_dist", 20.0)
+                main.set("cam_pitch", 0.22)
+                main.call("_update_cam_transform")
+                await _wait(0.3)
+                await _shot("von_lander")
+        # Shot 2: aerial — horizon, terrain ring and the atmosphere sky.
+        var gc2: Vector2i = main.call("_subcell_of", 0.0, 0.0)
+        var hc2: float = main.call("_patch_height_at", gc2.x, gc2.y)
+        main.set("cam_pitch", 0.26)
+        main.set("cam_yaw", 0.55)
+        main.call("_set_camera", 12000.0, Vector3(0.0, hc2 * 1000.0, 0.0), false)
+        await _wait(0.6)
+        await _shot("von_section_live")
         var cam: Camera3D = main.get("cam")
         var ctgt: Vector3 = main.get("cam_target")
         var cdist: float = main.get("cam_dist")
@@ -164,6 +213,36 @@ func _run() -> void:
                 await _shot("von_section_close")
         else:
                 await _shot("von_section_close")
+
+        # Owner 2026-12-05: honest sky of an AIRLESS body — sol-p1 (a baked
+        # Mercury-class world, 308 C): black sky with stars, crisp terrain
+        # silhouette, the sun disc. Open the planet, its pad cell, section.
+        main.call("_send", {"type": "view_planet", "planet_id": "sol-p1"})
+        waited = 0.0
+        while main.get("mode") != "planet_map" and waited < 12.0:
+                await _wait(0.5)
+                waited += 0.5
+        var mtex3 = main.get("map_tex")
+        if main.get("mode") == "planet_map" and mtex3 != null:
+                var ls3: Vector2i = main.get("landing_site")
+                var zoom3: float = main.get("map_zoom")
+                var off3: Vector2 = main.get("map_offset")
+                var rows3: Array = main.get("merc_row_y")
+                var lon3 := (float(ls3.x) + 0.5) / 256.0 * 360.0 - 180.0
+                main.set("focus_machine", false)
+                main.call("_select_region_at", Vector2(140, 60) + off3 + Vector2(
+                        (lon3 + 180.0) / 360.0 * float(mtex3.get_width()) * zoom3,
+                        float(rows3[ls3.y]) * zoom3,
+                ))
+                var btn3 = main.get("btn_open_region")
+                if btn3 != null:
+                        btn3.emit_signal("pressed")
+                waited = 0.0
+                while main.get("mode") != "surface" and waited < 15.0:
+                        await _wait(0.5)
+                        waited += 0.5
+                await _wait(1.0)
+                await _shot("von_airless")
 
         print("done")
         await _wait(0.3)

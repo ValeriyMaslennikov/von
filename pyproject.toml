@@ -21,6 +21,7 @@ dependencies = [
 [dependency-groups]
 dev = [
     "hypothesis>=6.170,<7",
+    "matplotlib>=3.11.2",
     "pytest>=9.2,<10",
     "ruff>=0.17,<1",
 ]

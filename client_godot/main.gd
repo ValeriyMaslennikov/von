@@ -19,6 +19,16 @@ const TICKS_PER_YEAR := 525600.0
 const PICK_RADIUS_PX := 26.0
 const TRAIL_LEN := 300
 
+# ---- Owner directive 2026-12-05: animation gates (presentation only — the
+# sim NEVER stops; the client stops animating what reads as noise) ----
+# x100 = 1.4 days/s: the surface day/night strobe freezes (light pins to a
+# stable daytime fill, the HUD shows a note).
+# x100k = 3.8 years/s: accumulated ship tails (the owner's tangle shot)
+# switch to the static honest scheme (analytic planet orbits + live ship
+# positions); interstellar flights keep animating at EVERY speed.
+const SURFACE_ANIM_CAP := 100.0
+const ORBIT_ANIM_CAP := 100000.0
+
 const COL_TEXT := Color(0.91, 0.93, 0.99)
 const COL_SEC := Color(0.62, 0.69, 0.82)
 const COL_ORBIT := Color(0.35, 0.42, 0.56, 0.30)
@@ -122,6 +132,16 @@ var unit_root: Node3D
 var units := {}
 var wreck_root: Node3D
 var wreck_nodes := {}
+# Owner 2026-12-05: horizon ring (coarse sim truth beyond the section), the
+# harsh sun disc + star panorama of airless bodies, and the landed probe
+# model standing on its pad.
+var far_mesh: MeshInstance3D
+var sun_disc: Sprite3D
+var star_panorama: ImageTexture
+var drone_model: Node3D
+var focus_machine := false  # the next region opens centred on a machine
+var btn_goto_drone: Button
+var btn_goto_rover: Button
 
 # ---- overlays / hud ----
 var overlay: Overlay
@@ -361,6 +381,7 @@ func _process(delta: float) -> void:
                         _navigate_keys(delta)
                         _update_cam_anim(delta)
                         _update_surface_markers()
+                        _update_sun_disc()
         elif st == WebSocketPeer.STATE_CLOSED:
                 retry_clock += delta
                 if retry_clock > 2.0:
@@ -394,6 +415,28 @@ func _fmt_mult(m: float) -> String:
 func _rate_per_sec() -> float:
         # Sim years per one wall second at the current pace (the owner must see it).
         return tps * multiplier / TICKS_PER_YEAR
+
+
+## Surface day/night animation gate (owner 2026-12-05: >x100 = 1.4 days/s).
+func _surface_anim_on() -> bool:
+        return multiplier <= SURFACE_ANIM_CAP
+
+
+## Orbit/trail animation gate (owner 2026-12-05: >x100k = 3.8 years/s).
+func _orbit_anim_on() -> bool:
+        return multiplier <= ORBIT_ANIM_CAP
+
+
+## Sphere-cap drop (m) for a point d metres from the section centre: the
+## landscape is bent onto the planet of radius_km, so distant terrain falls
+## away below the tangent plane — the horizon becomes a LINE, not a mesh
+## edge (owner 2026-12-05: no more a plate floating in the void).
+func _curv_drop_m(d_m: float) -> float:
+        var r_m := float(region.get("radius_km", 5544.0)) * 1000.0
+        var inner := r_m * r_m - d_m * d_m
+        if inner < 1.0:
+                return r_m - 1.0
+        return r_m - sqrt(inner)
 
 
 # ===================== procedural textures =====================
@@ -495,6 +538,11 @@ func _build_scene() -> void:
         # The section terrain: one smooth-shaded true-aspect mesh (metres).
         terrain_mesh = MeshInstance3D.new()
         surface_root.add_child(terrain_mesh)
+        # Horizon ring: coarse sim truth (mapgen.region_far_ring) continuing
+        # the landscape to ~400 km, bent on the planet's curvature — the
+        # owner 2026-12-05 remedy for the plate-in-the-void look.
+        far_mesh = MeshInstance3D.new()
+        surface_root.add_child(far_mesh)
         # Ore outcrops: sparse rock props on the ore-bearing subcells.
         ore_mmi = MultiMeshInstance3D.new()
         surface_root.add_child(ore_mmi)
@@ -510,6 +558,19 @@ func _build_scene() -> void:
         marker_mat.roughness = 0.5
         base_marker.material_override = marker_mat
         surface_root.add_child(base_marker)
+        # The landed von Neumann probe itself (hull + legs + mast + dish): the
+        # owner wants to SEE the drone when the section contains the pad.
+        drone_model = _mk_lander()
+        surface_root.add_child(drone_model)
+        # Harsh sun disc of airless bodies (ProceduralSky draws no disc over
+        # the star panorama; a bright Sprite3D at the light direction does).
+        sun_disc = Sprite3D.new()
+        sun_disc.texture = tex_glow
+        sun_disc.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+        sun_disc.shaded = false
+        sun_disc.no_depth_test = false
+        sun_disc.visible = false
+        surface_root.add_child(sun_disc)
         unit_root = Node3D.new()
         surface_root.add_child(unit_root)
         wreck_root = Node3D.new()
@@ -650,6 +711,14 @@ func _build_hud() -> void:
         btn_open_region = _mk_button("Открыть участок", _on_open_region_btn)
         btn_open_region.visible = false
         hud_top.add_child(btn_open_region)
+        # Owner 2026-12-05: "reach the drone/rover section automatically" — quick
+        # jump buttons + clickable machine markers on the chart.
+        btn_goto_drone = _mk_button("К дрону", _on_goto_drone)
+        btn_goto_drone.visible = false
+        hud_top.add_child(btn_goto_drone)
+        btn_goto_rover = _mk_button("К роверу", _on_goto_rover)
+        btn_goto_rover.visible = false
+        hud_top.add_child(btn_goto_rover)
         # The chart needs an explicit way back to the system view (ESC works
         # too, but a visible button is discoverable).
         btn_map_back = _mk_button("← В систему", _on_map_back_btn)
@@ -896,6 +965,8 @@ func _switch_mode(new_mode: String) -> void:
                         selected_region.x, selected_region.y,
                 ]
         btn_map_back.visible = mode == "planet_map"
+        btn_goto_drone.visible = mode == "planet_map" or mode == "surface"
+        btn_goto_rover.visible = (mode == "planet_map" or mode == "surface") and _last_units.size() > 0
         btn_map.visible = mode == "space" and selected_planet != ""
         if mode == "space":
                 sun.light_energy = 0.9
@@ -907,8 +978,11 @@ func _switch_mode(new_mode: String) -> void:
 
 
 ## Sky, fog and light for the current mode: space keeps its dark void, the
-## 3D section gets an atmosphere-coloured sky with haze at the horizon (the
-## owner wants a landscape, not a tile floating in black space).
+## 3D section gets an honest sky: bodies with a retained atmosphere
+## (mapgen atmosphere_for: v_esc vs v_rms(N2), documented class-C) paint a
+## coloured sky with horizon haze; airless bodies get black sky with stars
+## and a crisp terrain silhouette (owner 2026-12-05). EVERY body gets a
+## horizon: the far terrain ring + planet curvature.
 func _apply_env() -> void:
         if env == null:
                 return
@@ -919,18 +993,38 @@ func _apply_env() -> void:
                 env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
                 env.ambient_light_color = Color(0.24, 0.28, 0.40)
                 env.ambient_light_energy = 0.55
+                if sun_disc != null:
+                        sun_disc.visible = false
                 return
-        # Atmosphere palette per landscape (presentation only; the sim's
-        # landscape class is the truth, the tint is ours).
+        var atmosphere := str(region.get("atmosphere", ""))
         var landscape := str(region.get("landscape", "rocky"))
-        var top := Color(0.36, 0.44, 0.58)
-        var horizon := Color(0.82, 0.64, 0.45)
-        if landscape == "hot":
-                top = Color(0.42, 0.24, 0.12)
-                horizon = Color(0.88, 0.55, 0.28)
-        elif landscape == "icy":
-                top = Color(0.30, 0.40, 0.58)
-                horizon = Color(0.78, 0.86, 0.95)
+        var palette := _landscape_palette(landscape)
+        var top: Color = palette[0]
+        var horizon: Color = palette[1]
+        if atmosphere == "":
+                # Airless body: honest black sky with stars, sharp terrain
+                # silhouette, no haze. The horizon itself comes from the far
+                # ring + curvature, not from fog.
+                var sky := Sky.new()
+                var pan := PanoramaSkyMaterial.new()
+                pan.panorama = _make_star_panorama()
+                sky.sky_material = pan
+                env.background_mode = Environment.BG_SKY
+                env.sky = sky
+                env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+                env.ambient_light_color = Color(0.10, 0.11, 0.15)
+                env.ambient_light_energy = 0.55
+                env.fog_enabled = false
+                if sun_disc != null:
+                        sun_disc.visible = true
+                return
+        if sun_disc != null:
+                sun_disc.visible = false
+        # Thin atmosphere mutes the palette toward the space-dark zenith;
+        # thick keeps the full scattering look.
+        if atmosphere == "thin":
+                top = top.lerp(Color(0.02, 0.03, 0.06), 0.55)
+                horizon = horizon.lerp(Color(0.16, 0.18, 0.22), 0.40)
         var sky := Sky.new()
         var sky_mat := ProceduralSkyMaterial.new()
         sky_mat.sky_top_color = top
@@ -944,14 +1038,147 @@ func _apply_env() -> void:
         env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
         env.ambient_light_color = horizon.lerp(top, 0.5)
         env.ambient_light_energy = 0.5
-        # Haze: gentle — the terrain must keep its relief; only the far rim
-        # melts into the horizon colour (a strong fog washes every hill into
-        # the sky tint and the landscape reads as flat).
+        # Haze: gentle — the terrain must keep its relief; only the far ring
+        # melts into the horizon colour. Density scales with the atmosphere:
+        # thick veils the ~400 km ring almost fully, thin keeps it readable.
         env.fog_enabled = true
         env.fog_light_color = horizon
         env.fog_light_energy = 1.0
-        env.fog_density = 1.0 / 280000.0
+        env.fog_density = 1.0 / 190000.0 if atmosphere == "thick" else 1.0 / 420000.0
         env.fog_sky_affect = 0.1
+
+
+## The sun disc position/scale of airless bodies: a bright billboard at the
+## light direction (ProceduralSky can't draw a sun over the star panorama).
+func _update_sun_disc() -> void:
+        if sun_disc == null or not sun_disc.visible or mode != "surface":
+                return
+        # DirectionalLight3D shines along its -Z; the sun sits along +Z.
+        var to_sun: Vector3 = sun.global_transform.basis.z.normalized()
+        var dist := 360000.0
+        sun_disc.position = cam_target + to_sun * dist
+        # ~1.5 deg across: world size = dist * tan(0.75 deg), glow tex is 128 px.
+        sun_disc.pixel_size = (dist * 0.0131) / 128.0
+        sun_disc.modulate = Color(1.0, 0.95, 0.86, 1.0)
+
+
+## Deterministic star panorama of airless bodies (black + stars; cached).
+func _make_star_panorama() -> ImageTexture:
+        if star_panorama != null:
+                return star_panorama
+        var w := 1024
+        var h := 512
+        var img := Image.create(w, h, false, Image.FORMAT_RGB8)
+        img.fill(Color(0.003, 0.004, 0.008))
+        # Below-horizon half: barely-visible dark ground tone (the terrain
+        # covers it; only the limb gap can expose it).
+        for py in range(h / 2, h):
+                for px in range(w):
+                        img.set_pixel(px, py, Color(0.020, 0.017, 0.014))
+        var rng := RandomNumberGenerator.new()
+        rng.seed = 20261205
+        for i in 460:
+                var px := rng.randi_range(0, w - 1)
+                var py := rng.randi_range(0, h / 2 - 4)
+                var shade := rng.randf_range(0.35, 1.0)
+                var tint := Color(1, 1, 1)
+                var pick := rng.randf()
+                if pick < 0.14:
+                        tint = Color(0.72, 0.82, 1.0)
+                elif pick < 0.24:
+                        tint = Color(1.0, 0.85, 0.68)
+                var c := Color(tint.r * shade, tint.g * shade, tint.b * shade)
+                img.set_pixel(px, py, c)
+                if shade > 0.85:
+                        # Bright stars get a 2px cross (glare).
+                        for nb in [Vector2i(1, 0), Vector2i(-1, 0), Vector2i(0, 1), Vector2i(0, -1)]:
+                                var np := Vector2i(clampi(px + nb.x, 0, w - 1), clampi(py + nb.y, 0, h - 1))
+                                img.set_pixel(np.x, np.y, Color(c.r * 0.55, c.g * 0.55, c.b * 0.55))
+        star_panorama = ImageTexture.create_from_image(img)
+        return star_panorama
+
+
+## The landed von Neumann probe standing on its pad: hull, four legs with
+## foot pads, engineering mast with the comms dish and a solar panel.
+## ~10 m tall — the honest silhouette of a >=100 t machine.
+func _mk_lander() -> Node3D:
+        var root := Node3D.new()
+        var metal := StandardMaterial3D.new()
+        metal.albedo_color = Color(0.70, 0.70, 0.74)
+        metal.metallic = 0.35
+        metal.roughness = 0.55
+        var dark := StandardMaterial3D.new()
+        dark.albedo_color = Color(0.30, 0.31, 0.34)
+        dark.roughness = 0.8
+        # Hull: a squat truncated cone, ~10 m across, 5 m tall.
+        var hull := MeshInstance3D.new()
+        var body := CylinderMesh.new()
+        body.top_radius = 3.0
+        body.bottom_radius = 3.9
+        body.height = 5.0
+        hull.mesh = body
+        hull.material_override = metal
+        hull.position = Vector3(0, 4.0, 0)
+        root.add_child(hull)
+        # Four landing legs with foot pads.
+        for k in 4:
+                var a := TAU * float(k) / 4.0 + 0.39
+                var dir := Vector3(cos(a), 0, sin(a))
+                var leg := MeshInstance3D.new()
+                var lm := CylinderMesh.new()
+                lm.top_radius = 0.18
+                lm.bottom_radius = 0.26
+                lm.height = 3.2
+                leg.mesh = lm
+                leg.material_override = dark
+                leg.position = dir * 3.6 + Vector3(0, 1.6, 0)
+                # Lean the leg outward: rotate around the tangential axis.
+                var tng := Vector3(dir.z, 0.0, -dir.x)
+                leg.transform.basis = Basis(tng, 0.22)
+                root.add_child(leg)
+                var foot := MeshInstance3D.new()
+                var fm := SphereMesh.new()
+                fm.radius = 0.5
+                fm.height = 1.0
+                foot.mesh = fm
+                foot.material_override = dark
+                foot.position = dir * 4.55 + Vector3(0, 0.3, 0)
+                root.add_child(foot)
+        # Engineering mast + comms dish on top.
+        var mast := MeshInstance3D.new()
+        var mm := CylinderMesh.new()
+        mm.top_radius = 0.14
+        mm.bottom_radius = 0.2
+        mm.height = 2.6
+        mast.mesh = mm
+        mast.material_override = dark
+        mast.position = Vector3(0, 7.8, 0)
+        root.add_child(mast)
+        var dish := MeshInstance3D.new()
+        var dm := CylinderMesh.new()
+        dm.top_radius = 1.1
+        dm.bottom_radius = 0.2
+        dm.height = 0.3
+        dish.mesh = dm
+        dish.material_override = metal
+        dish.position = Vector3(0, 9.2, 0)
+        dish.rotation = Vector3(0.9, 0.0, 0.0)
+        root.add_child(dish)
+        # Deck solar panel.
+        var panel := MeshInstance3D.new()
+        var pm := BoxMesh.new()
+        pm.size = Vector3(3.6, 0.08, 1.8)
+        panel.mesh = pm
+        var pant := StandardMaterial3D.new()
+        pant.albedo_color = Color(0.16, 0.22, 0.38)
+        pant.metallic = 0.5
+        pant.roughness = 0.35
+        pant.emission_enabled = true
+        pant.emission = Color(0.05, 0.08, 0.16)
+        panel.material_override = pant
+        panel.position = Vector3(0, 6.6, 0)
+        root.add_child(panel)
+        return root
 
 
 # ===================== galaxy =====================
@@ -1204,9 +1431,10 @@ func _update_cam_transform() -> void:
         # position can be kilometres higher (inside it every face is a back
         # face and the landscape vanishes into the sky's ground half).
         if mode == "surface" and not region.is_empty():
+                var d_m := sqrt(cam.position.x * cam.position.x + cam.position.z * cam.position.z)
                 var ground := _patch_height_bilinear_at(
                         cam.position.x / 1000.0, -cam.position.z / 1000.0
-                ) * 1000.0
+                ) * 1000.0 - _curv_drop_m(d_m)
                 # Steep ground rises between vertices: margin must cover the
                 # worst local slope step (the vertex grid is ~625 m).
                 var margin := clampf(cam_dist * 0.05, 2.5, 40.0)
@@ -1588,9 +1816,21 @@ func _on_space_snapshot(d: Dictionary) -> void:
         multiplier = float(d.get("multiplier", 60.0))
         warping = bool(d.get("warp", multiplier > 600.0))
         _sync_slider_from_server(multiplier)
+        if not _orbit_anim_on():
+                # Static scheme: drop every accumulated tail the moment the
+                # research warp gate engages (the screenshot tangle).
+                for sid in ships:
+                        ships[sid]["trail"] = PackedVector3Array()
+        if warping:
+                hud_warp.text = "⏩ варп · поверхности на паузе" + (
+                        " · орбиты статичны" if not _orbit_anim_on() else ""
+                )
+        elif not _surface_anim_on():
+                hud_warp.text = "⏩ варп · сутки остановлены (презентация)"
+        else:
+                hud_warp.text = ""
         btn_pause.text = "Продолжить" if paused else "Пауза"
         hud_time.text = "Год %s" % fmt_years(sim_years)
-        hud_warp.text = "⏩ варп · поверхности на паузе" if warping else ""
         _sync_fleet(d["ships"])
         _sync_transit_drones(d.get("drones_in_transit", []))
         _upd_space_hud(d)
@@ -1678,7 +1918,7 @@ func _render_space() -> void:
                 entry["stripe"].emission = col * 0.55
                 entry["scr"] = _screen_pos_of(target)
 
-                if view_level == "system" and state != "":
+                if view_level == "system" and state != "" and _orbit_anim_on():
                         var trail: PackedVector3Array = entry["trail"]
                         # Record the smoothed point; decimate by distance so high-speed
                         # snapshots don't flood the trail with collinear segments.
@@ -1799,6 +2039,27 @@ func _draw_trails() -> void:
         var im: ImmediateMesh = trails_mesh.mesh
         im.clear_surfaces()
         if view_level != "system":
+                return
+        if not _orbit_anim_on():
+                # Static honest scheme at research warp (owner 2026-12-05):
+                # analytic orbit circles + live ship positions; no accumulated
+                # tails for warp to tangle (owner's screenshot). Flight plans
+                # (the yellow lines) stay — they animate at every speed.
+                for pid in planets:
+                        var info: Dictionary = planets[pid]
+                        var sd: Dictionary = info.get("data", {})
+                        if not stars.has(str(sd.get("star_id", ""))):
+                                continue
+                        var sp: Vector3 = stars[str(sd["star_id"])] ["node"].position
+                        var rr: float = float(info.get("orbit_r", 0.0))
+                        if rr <= 0.0:
+                                continue
+                        im.surface_begin(Mesh.PRIMITIVE_LINE_STRIP)
+                        im.surface_set_color(Color(0.55, 0.62, 0.74, 0.30))
+                        for k in 73:
+                                var a := TAU * float(k) / 72.0
+                                im.surface_add_vertex(sp + Vector3(cos(a) * rr, 0.0, sin(a) * rr))
+                        im.surface_end()
                 return
         for sid in ships:
                 var entry: Dictionary = ships[sid]
@@ -2085,7 +2346,7 @@ func _build_map_layer() -> void:
         hint.add_theme_font_size_override("font_size", 12)
         hint.add_theme_color_override("font_color", COL_SEC)
         hint.position = Vector2(140, 762)
-        hint.text = "клик: выбрать участок · колесо: зум · ЛКМ-драг: пан · точки: роверы · кнопка: открыть 3D-участок"
+        hint.text = "клик: участок · клик по точке машины: участок с машиной · К дрону/К роверу: автопереход · колесо: зум · ЛКМ-драг: пан"
         map_panel.add_child(hint)
 
 
@@ -2168,13 +2429,21 @@ func _on_region_info(d: Dictionary) -> void:
         var n := int(region.get("n", 256))
         var gc := _subcell_of(0.0, 0.0)
         var h_center := _patch_height_at(gc.x, gc.y)
-        cam_pitch = 0.26
         cam_yaw = 0.55
-        _set_camera(
-                _surface_camera_distance(),
-                Vector3(0.0, h_center * 1000.0, 0.0),
-                false,
-        )
+        if focus_machine:
+                # Auto-approach (owner 2026-12-05): the section was opened on
+                # a machine marker/goto button — the camera lands at 80 m
+                # over the machine, so the machine itself fills the frame.
+                focus_machine = false
+                cam_pitch = 0.20
+                _set_camera(80.0, Vector3(0.0, h_center * 1000.0, 0.0), false)
+        else:
+                cam_pitch = 0.26
+                _set_camera(
+                        _surface_camera_distance(),
+                        Vector3(0.0, h_center * 1000.0, 0.0),
+                        false,
+                )
 
 
 # ===================== the 3D section (true-scale landscape) =====================
@@ -2207,12 +2476,14 @@ func _update_surface_markers() -> void:
 
 func _clear_region() -> void:
         terrain_mesh.mesh = null
+        far_mesh.mesh = null
         var mm := MultiMesh.new()
         mm.transform_format = MultiMesh.TRANSFORM_3D
         mm.mesh = BoxMesh.new()
         mm.instance_count = 0
         ore_mmi.multimesh = mm
         base_marker.visible = false
+        drone_model.visible = false
 
 
 func _patch_height_at(i: int, j: int) -> float:
@@ -2262,31 +2533,13 @@ func _patch_box_color(i: int, j: int) -> Color:
         # terrain code + slope shading from the true-aspect heights, tinted by
         # the ore field where the sim says a deposit lies.
         var landscape := str(region.get("landscape", "rocky"))
-        var palette: Array
-        if landscape == "hot":
-                palette = [
-                        Color(0.76, 0.60, 0.42), Color(0.63, 0.45, 0.29),
-                        Color(0.49, 0.35, 0.27), Color(0.20, 0.14, 0.12),
-                        Color(0.85, 0.88, 0.92),
-                ]
-        elif landscape == "icy":
-                palette = [
-                        Color(0.73, 0.76, 0.80), Color(0.58, 0.63, 0.69),
-                        Color(0.43, 0.48, 0.55), Color(0.14, 0.15, 0.18),
-                        Color(0.93, 0.96, 1.0),
-                ]
-        else:
-                palette = [
-                        Color(0.72, 0.66, 0.53), Color(0.56, 0.48, 0.33),
-                        Color(0.43, 0.41, 0.38), Color(0.18, 0.17, 0.19),
-                        Color(0.87, 0.91, 0.95),
-                ]
+        var palette := _landscape_palette(landscape)
         var code := 0
         if not region_terrain.is_empty() and i >= 0 and i < region_terrain.size():
                 var row: Array = region_terrain[i]
                 if j >= 0 and j < row.size():
                         code = int(row[j])
-        var col: Color = palette[clampi(code, 0, 4)]
+        var col: Color = palette[2 + clampi(code, 0, 4)]
         # Slope shading from neighbouring subcell heights (km per subcell).
         var dx := (_patch_height_at(i + 1, j) - _patch_height_at(i - 1, j)) * 0.5
         var dz := (_patch_height_at(i, j + 1) - _patch_height_at(i, j - 1)) * 0.5
@@ -2299,6 +2552,128 @@ func _patch_box_color(i: int, j: int) -> Color:
         if ore >= 0 and deposit_colors.has(ore):
                 out = out.lerp(deposit_colors[ore], 0.42)
         return out
+
+
+## Shared per-landscape palettes: [0]=sky zenith, [1]=sky horizon,
+## [2..6]=terrain classes (plains, hills, rocks, cliff, ice). One source for
+## the sky, the section mesh and the far ring (client mirror of mapgen).
+func _landscape_palette(landscape: String) -> Array:
+        var terrain: Array
+        if landscape == "hot":
+                terrain = [
+                        Color(0.76, 0.60, 0.42), Color(0.63, 0.45, 0.29),
+                        Color(0.49, 0.35, 0.27), Color(0.20, 0.14, 0.12),
+                        Color(0.85, 0.88, 0.92),
+                ]
+        elif landscape == "icy":
+                terrain = [
+                        Color(0.73, 0.76, 0.80), Color(0.58, 0.63, 0.69),
+                        Color(0.43, 0.48, 0.55), Color(0.14, 0.15, 0.18),
+                        Color(0.93, 0.96, 1.0),
+                ]
+        else:
+                terrain = [
+                        Color(0.72, 0.66, 0.53), Color(0.56, 0.48, 0.33),
+                        Color(0.43, 0.41, 0.38), Color(0.18, 0.17, 0.19),
+                        Color(0.87, 0.91, 0.95),
+                ]
+        var sky_top := Color(0.36, 0.44, 0.58)
+        var sky_hor := Color(0.82, 0.64, 0.45)
+        if landscape == "hot":
+                sky_top = Color(0.42, 0.24, 0.12)
+                sky_hor = Color(0.88, 0.55, 0.28)
+        elif landscape == "icy":
+                sky_top = Color(0.30, 0.40, 0.58)
+                sky_hor = Color(0.78, 0.86, 0.95)
+        return [sky_top, sky_hor] + terrain
+
+
+## Shared section/ring material: vertex albedo + world-anchored triplanar
+## grain (seamless CPU noise; NoiseTexture2D races frames in headless runs).
+func _make_terrain_material() -> StandardMaterial3D:
+        var mat := StandardMaterial3D.new()
+        mat.vertex_color_use_as_albedo = true
+        mat.roughness = 1.0
+        var fn := FastNoiseLite.new()
+        fn.seed = 7
+        fn.frequency = 0.05
+        fn.fractal_octaves = 4
+        var img := Image.create(256, 256, false, Image.FORMAT_RGB8)
+        for py in 256:
+                for px in 256:
+                        # Tileable: blend two phase-shifted samples on the seam.
+                        var g := clampf(0.90 + 0.10 * fn.get_noise_2d(float(px), float(py)), 0.80, 1.0)
+                        var b := int(g * 255.0)
+                        img.set_pixel(px, py, Color8(b, b, b))
+        mat.albedo_texture = ImageTexture.create_from_image(img)
+        # Godot 4 property names (SpatialMaterial remap warning meant the
+        # grain silently didn't apply under 4.7).
+        mat.uv1_triplanar = true
+        mat.uv1_world_triplanar = true  # world-anchored: grain does not swim
+        mat.uv1_scale = Vector3(0.02, 0.02, 0.02)  # ~50 m tiles
+        return mat
+
+
+## Horizon ring from the sim's coarse far_ring payload (mapgen.region_far_ring):
+## a polar grid of the SAME truth continuing the landscape to ~400 km, every
+## vertex dropped by the sphere-cap curvature so distant terrain falls below
+## the tangent plane — against the sky this reads as a horizon line, not a
+## plate edge (owner 2026-12-05).
+func _build_far_ring() -> void:
+        if far_mesh == null:
+                return
+        var fr: Dictionary = region.get("far_ring", {})
+        if fr.is_empty():
+                far_mesh.mesh = null
+                return
+        var radii: Array = fr["radii_km"]
+        var heights: Array = fr["heights"]
+        var codes: Array = fr["codes"]
+        var s := int(fr.get("sectors", 96))
+        var nr := radii.size()
+        var landscape := str(region.get("landscape", "rocky"))
+        var pal := _landscape_palette(landscape)
+        var half_km := float(region.get("patch_km", 160.0)) * 0.5
+        var r_out := float(radii[nr - 1])
+        var verts := PackedVector3Array()
+        var norms := PackedVector3Array()
+        var cols := PackedColorArray()
+        for ri in nr:
+                var rk: float = float(radii[ri])
+                var dd := rk * 1000.0
+                # Inner ring is sunk 2 m under the section corners (they share
+                # the base field, so the seam stays closed without z-fighting).
+                var drop := _curv_drop_m(dd) + (2.0 if rk <= half_km * 1.1 else 0.0)
+                for sj in s:
+                        var a := TAU * float(sj) / float(s)
+                        var x := cos(a) * dd
+                        var z := sin(a) * dd
+                        var h := float(heights[ri][sj])
+                        verts.append(Vector3(x, h * 1000.0 - drop, z))
+                        norms.append(Vector3(0.0, 1.0, 0.0))
+                        var code := int(codes[ri][sj])
+                        var col: Color = pal[2 + clampi(code, 0, 4)]
+                        var fade := clampf((rk - half_km) / maxf(1.0, r_out - half_km), 0.0, 1.0)
+                        cols.append(col.lerp(Color(0.5, 0.5, 0.52), 0.18 * fade))
+        var idx := PackedInt32Array()
+        for ri in nr - 1:
+                for sj in s:
+                        var sj1 := (sj + 1) % s
+                        var a0 := ri * s + sj
+                        var b0 := ri * s + sj1
+                        var a1 := (ri + 1) * s + sj
+                        var b1 := (ri + 1) * s + sj1
+                        idx.append_array([a0, b0, a1, a1, b0, b1])
+        var arrays := []
+        arrays.resize(Mesh.ARRAY_MAX)
+        arrays[Mesh.ARRAY_VERTEX] = verts
+        arrays[Mesh.ARRAY_NORMAL] = norms
+        arrays[Mesh.ARRAY_COLOR] = cols
+        arrays[Mesh.ARRAY_INDEX] = idx
+        var am := ArrayMesh.new()
+        am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+        far_mesh.mesh = am
+        far_mesh.material_override = _make_terrain_material()
 
 
 func _build_region() -> void:
@@ -2319,10 +2694,14 @@ func _build_region() -> void:
                 for j in n:
                         var idx := i * n + j
                         var h := _patch_height_at(i, j)
+                        var vx := float(i) * sub_m - half_m + sub_m * 0.5
+                        var vz := half_m - float(j) * sub_m - sub_m * 0.5
                         verts[idx] = Vector3(
-                                float(i) * sub_m - half_m + sub_m * 0.5,
-                                h * 1000.0,
-                                half_m - float(j) * sub_m - sub_m * 0.5,
+                                vx,
+                                # Planet curvature: the far rim of the section
+                                # sinks below the horizon (R - sqrt(R^2-d^2)).
+                                h * 1000.0 - _curv_drop_m(sqrt(vx * vx + vz * vz)),
+                                vz,
                         )
                         # Height-field normal: n = (-dh/dx, 1, -dh/dz).
                         var dhdx := (_patch_height_at(i + 1, j) - _patch_height_at(i - 1, j)) \
@@ -2349,33 +2728,8 @@ func _build_region() -> void:
         var am := ArrayMesh.new()
         am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
         terrain_mesh.mesh = am
-        var mat := StandardMaterial3D.new()
-        mat.vertex_color_use_as_albedo = true
-        mat.roughness = 1.0
-        # Close-up ground detail: a seamless procedural grain mapped in world
-        # space (triplanar), so a 35 m view of the regolith is not smooth
-        # plastic. It only modulates the vertex albedo slightly. The image is
-        # generated on the CPU (NoiseTexture2D is async and races the frame
-        # in headless runs, rendering as a blank white sheet).
-        var fn := FastNoiseLite.new()
-        fn.seed = 7
-        fn.frequency = 0.05
-        fn.fractal_octaves = 4
-        var img := Image.create(256, 256, false, Image.FORMAT_RGB8)
-        for py in 256:
-                for px in 256:
-                        # Tileable: blend two phase-shifted samples on the seam.
-                        var g := clampf(0.90 + 0.10 * fn.get_noise_2d(float(px), float(py)), 0.80, 1.0)
-                        var b := int(g * 255.0)
-                        img.set_pixel(px, py, Color8(b, b, b))
-        var ntex := ImageTexture.create_from_image(img)
-        mat.albedo_texture = ntex
-        # Godot 4 property names (SpatialMaterial remap warning meant the
-        # grain silently didn't apply under 4.7).
-        mat.uv1_triplanar = true
-        mat.uv1_world_triplanar = true  # world-anchored: grain does not swim
-        mat.uv1_scale = Vector3(0.02, 0.02, 0.02)  # ~50 m tiles
-        terrain_mesh.material_override = mat
+        terrain_mesh.material_override = _make_terrain_material()
+        _build_far_ring()
 
         # Ore outcrops: sparse rock props on the ore-bearing subcells (the
         # ground tint above already shows the province; these give it relief).
@@ -2400,9 +2754,10 @@ func _build_region() -> void:
                 var ang := float(absi(seed_i) % 360) * 0.0174533
                 var s := 0.6 + float(absi(seed_i >> 4) % 80) / 100.0
                 var pos := Vector3(
-                        float(c[0]) * sub_m - half_m + sub_m * 0.5,
-                        _patch_height_at(int(c[0]), int(c[1])) * 1000.0 + 5.0 * s,
-                        half_m - float(c[1]) * sub_m - sub_m * 0.5,
+                                float(c[0]) * sub_m - half_m + sub_m * 0.5,
+                                _patch_height_at(int(c[0]), int(c[1])) * 1000.0
+                                                - _curv_drop_m(sqrt(pow(float(c[0]) * sub_m - half_m + sub_m * 0.5, 2.0) + pow(half_m - float(c[1]) * sub_m - sub_m * 0.5, 2.0))) + 5.0 * s,
+                                half_m - float(c[1]) * sub_m - sub_m * 0.5,
                 )
                 var basis := Basis(Vector3(0.0, 1.0, 0.0), ang)
                 basis = basis.scaled(Vector3(s, s, s))
@@ -2417,21 +2772,27 @@ func _build_region() -> void:
         ore_mmi.multimesh = rmm
         ore_mmi.material_override = rmat
 
-        # The landing pad stands in the section when the base is inside it.
+        # The landing pad (and the landed probe standing on it) stands in the
+        # section when the base is inside it.
         var off := _cell_offset_km(landing_site.x, landing_site.y)
         var half_km := float(region.get("patch_km", 160.0)) * 0.5
         if absf(off.x) <= half_km and absf(off.y) <= half_km:
+                var drop := _curv_drop_m(sqrt(pow(off.x * 1000.0, 2.0) + pow(off.y * 1000.0, 2.0)))
+                var ground_m := _patch_height_bilinear_at(off.x, off.y) * 1000.0 - drop
                 base_marker.visible = true
                 base_marker.position = Vector3(
                         off.x * 1000.0,
                         # Bilinear height AT the pad's exact spot: the nearest
                         # vertex can sit tens of metres off the true surface
                         # on slopes (the pad sank into crater-rim hills).
-                        _patch_height_bilinear_at(off.x, off.y) * 1000.0 + 0.6,
+                        ground_m + 0.6,
                         -off.y * 1000.0,
                 )
+                drone_model.visible = true
+                drone_model.position = Vector3(off.x * 1000.0, ground_m + 1.22, -off.y * 1000.0)
         else:
                 base_marker.visible = false
+                drone_model.visible = false
 
 
 func _merc_y(lat_deg: float) -> float:
@@ -2546,6 +2907,12 @@ func _on_snapshot(d: Dictionary) -> void:
                 str(d.get("star_name", "")), str(d.get("planet_name", "")),
                 "ПАУЗА" if paused else "идёт",
         ]
+        if not _surface_anim_on():
+                hud_warp.text = "⏩ варп · сутки остановлены (презентация)"
+        elif not _orbit_anim_on():
+                hud_warp.text = "⏩ варп · орбиты статичны"
+        else:
+                hud_warp.text = ""
         map_title.text = "%s — карта поверхности" % str(d.get("planet_name", ""))
         _last_units = d["units"]
         _last_wrecks = d.get("wrecks", [])
@@ -2574,8 +2941,11 @@ func _on_snapshot(d: Dictionary) -> void:
                         # _patch_height_bilinear_at): nearest-vertex placement
                         # buried rovers into slopes up to tens of metres.
                         var h := _patch_height_bilinear_at(off.x, off.y)
+                        var d_m := sqrt(pow(off.x * 1000.0, 2.0) + pow(off.y * 1000.0, 2.0))
                         info["node"].position = Vector3(
-                                off.x * 1000.0, h * 1000.0 + 0.02, -off.y * 1000.0
+                                off.x * 1000.0,
+                                h * 1000.0 - _curv_drop_m(d_m) + 0.02,
+                                -off.y * 1000.0
                         )
                 var state := str(u["state"])
                 var col := Color(0.2, 0.75, 1.0)
@@ -2620,6 +2990,17 @@ func _on_snapshot(d: Dictionary) -> void:
                 sun.rotation = Vector3(-0.9, 0.6, 0)
                 env.ambient_light_energy = 0.5
                 env.ambient_light_color = Color(0.55, 0.52, 0.47)
+        elif not _surface_anim_on():
+                # Presentation illumination above x100 (=1.4 days/s): the
+                # day/night strobe crosses a sol in under a second, so light
+                # pins to a stable daytime fill (owner 2026-12-05). The
+                # rovers' state stays honest.
+                sun.light_color = Color(1.0, 0.93, 0.82)
+                sun.light_energy = 1.0
+                sun.rotation = Vector3(-0.9, 0.6, 0)
+                env.ambient_light_energy = 0.5
+                env.ambient_light_color = Color(0.55, 0.52, 0.47)
+                hud_warp.text = "⏩ варп · сутки остановлены (презентация)"
         elif flux < 0.12:
                 # Night: a cool starlight fill. Strong enough that the relief
                 # and the machines stay readable — at 60x one sol is ~1.2 real
@@ -2703,8 +3084,11 @@ func _sync_wrecks(wrecks: Array) -> void:
                         continue
                 wreck_nodes[key].visible = true
                 var h := _patch_height_bilinear_at(off.x, off.y)
+                var d_m := sqrt(pow(off.x * 1000.0, 2.0) + pow(off.y * 1000.0, 2.0))
                 wreck_nodes[key].position = Vector3(
-                        off.x * 1000.0, h * 1000.0 + 0.02, -off.y * 1000.0
+                        off.x * 1000.0,
+                        h * 1000.0 - _curv_drop_m(d_m) + 0.02,
+                        -off.y * 1000.0
                 )
         for key in wreck_nodes.keys():
                 if not seen.has(key):
@@ -2716,8 +3100,7 @@ func _mk_unit(uid: String) -> void:
         # A realistic ~2 m planetary rover: six wheels on rocker bars, a
         # warm-white chassis, a camera mast, a solar panel and a high-gain
         # dish. Only the beacon light carries the state colour; the machine
-        # itself stays machine-coloured (owner: "роверы должны быть
-        # реалистичными").
+        # itself stays machine-coloured (owner: rovers must be realistic).
         var node := Node3D.new()
         var white := StandardMaterial3D.new()
         white.albedo_color = Color(0.80, 0.80, 0.76)
@@ -2906,9 +3289,10 @@ func _unhandled_input(event: InputEvent) -> void:
         # True when the 3D camera (orbit/pan/zoom keys) should respond.
         var cam_live := mode == "space" or mode == "surface"
         # Zoom range: space is a few hundred units, the section is metres
-        # (from a 4 m close-up of a rover to a 400 km overview).
+        # (from a 4 m close-up of a rover to a 150 km overview — capped at
+        # the horizon ring: beyond it the ring edge would read as a plate).
         var zmin := 4.0 if mode == "surface" else 1.2
-        var zmax := 400000.0 if mode == "surface" else 420.0
+        var zmax := 150000.0 if mode == "surface" else 420.0
         if event is InputEventMouseButton:
                 if event.button_index == MOUSE_BUTTON_LEFT and event.pressed:
                         if mode == "space":
@@ -2978,6 +3362,34 @@ func _map_input(event: InputEvent) -> void:
                 _layout_map()
 
 
+## Chart coordinates of a mining-grid cell (the inverse of the marker sync).
+func _map_pos_of_cell(gx: int, gy: int) -> Vector2:
+        if map_tex == null or gy >= merc_row_y.size():
+                return Vector2(-9999, -9999)
+        var lon := (float(gx) + 0.5) / float(world_w) * 360.0 - 180.0
+        return Vector2(
+                (lon + 180.0) / 360.0 * float(map_tex.get_width()) * map_zoom,
+                merc_row_y[gy] * map_zoom,
+        )
+
+
+## Screen hit-test for machine markers: rovers + the landing pad (the landed
+## drone). Clicking a marker opens the section centred on that machine.
+func _machine_at_screen(spos: Vector2) -> Vector2i:
+        var anchor := Vector2(140, 60) + map_offset
+        var best_d := 16.0
+        var best := Vector2i(-1, -1)
+        for u in _last_units:
+                var d: float = (anchor + _map_pos_of_cell(int(u["x"]), int(u["y"]))).distance_to(spos)
+                if d < best_d:
+                        best_d = d
+                        best = Vector2i(int(u["x"]), int(u["y"]))
+        var bd: float = (anchor + _map_pos_of_cell(landing_site.x, landing_site.y)).distance_to(spos)
+        if bd < best_d:
+                best = Vector2i(landing_site.x, landing_site.y)
+        return best
+
+
 func _select_region_at(screen_pos: Vector2) -> void:
         """A click on the whole-planet chart picks the section to open.
 
@@ -2992,6 +3404,18 @@ func _select_region_at(screen_pos: Vector2) -> void:
         var map_h := float(map_tex.get_height())
         if local.x < 0.0 or local.x >= map_w or local.y < 0.0 or local.y >= map_h:
                 return
+        # Machine markers win over the bare chart (owner 2026-12-05): a
+        # click on a rover/pad dot opens the section on that machine with
+        # the 80 m auto-approach.
+        var mhit := _machine_at_screen(screen_pos)
+        if mhit.x >= 0:
+                selected_region = mhit
+                focus_machine = true
+                btn_open_region.visible = true
+                btn_open_region.disabled = false
+                btn_open_region.text = "Открыть участок — машина"
+                _sync_map_markers(_last_units, _last_wrecks)
+                return
         var lon := local.x / map_w * 360.0 - 180.0
         var y_top := _merc_y(85.0511)
         var my := y_top * (1.0 - 2.0 * local.y / map_h)
@@ -2999,12 +3423,68 @@ func _select_region_at(screen_pos: Vector2) -> void:
         var gx := clampi(int(((lon + 180.0) / 360.0) * float(world_w)) % world_w, 0, world_w - 1)
         var gy := clampi(int((90.0 - lat) / 180.0 * float(world_h)), 0, world_h - 1)
         selected_region = Vector2i(gx, gy)
+        focus_machine = false
         # The button must be clickable for the newly chosen spot (it stays
         # disabled after a previous "Загрузка участка..." otherwise).
         btn_open_region.visible = true
         btn_open_region.disabled = false
         btn_open_region.text = "Открыть участок (%d°, %d°)" % [gx, gy]
         _sync_map_markers(_last_units, _last_wrecks)
+
+
+## "К дрону": the landed probe's section (the landing pad). From the
+## chart — request the section centred on it; from the section — fly the
+## camera to the pad.
+func _on_goto_drone() -> void:
+        if mode == "surface" and not region.is_empty():
+                var off := _cell_offset_km(landing_site.x, landing_site.y)
+                var half_km := float(region.get("patch_km", 160.0)) * 0.5
+                if absf(off.x) <= half_km and absf(off.y) <= half_km:
+                        var drop := _curv_drop_m(sqrt(pow(off.x * 1000.0, 2.0) + pow(off.y * 1000.0, 2.0)))
+                        cam_pitch = 0.18
+                        _set_camera(80.0, Vector3(
+                                off.x * 1000.0,
+                                _patch_height_bilinear_at(off.x, off.y) * 1000.0 - drop,
+                                -off.y * 1000.0,
+                        ))
+                        return
+        if mode == "planet_map":
+                selected_region = Vector2i(landing_site.x, landing_site.y)
+                focus_machine = true
+                btn_open_region.visible = true
+                btn_open_region.disabled = false
+                btn_open_region.text = "Открыть участок — дрон"
+                _on_open_region_btn()
+
+
+## "К роверу": the first alive rover of the last snapshot; same logic.
+func _on_goto_rover() -> void:
+        var target := Vector2i(-1, -1)
+        for u in _last_units:
+                if bool(u.get("alive", true)):
+                        target = Vector2i(int(u["x"]), int(u["y"]))
+                        break
+        if target.x < 0:
+                return
+        if mode == "surface" and not region.is_empty():
+                var off := _cell_offset_km(target.x, target.y)
+                var half_km := float(region.get("patch_km", 160.0)) * 0.5
+                if absf(off.x) <= half_km and absf(off.y) <= half_km:
+                        var drop := _curv_drop_m(sqrt(pow(off.x * 1000.0, 2.0) + pow(off.y * 1000.0, 2.0)))
+                        cam_pitch = 0.18
+                        _set_camera(80.0, Vector3(
+                                off.x * 1000.0,
+                                _patch_height_bilinear_at(off.x, off.y) * 1000.0 - drop,
+                                -off.y * 1000.0,
+                        ))
+                        return
+        if mode == "planet_map":
+                selected_region = target
+                focus_machine = true
+                btn_open_region.visible = true
+                btn_open_region.disabled = false
+                btn_open_region.text = "Открыть участок — ровер"
+                _on_open_region_btn()
 
 
 func _on_open_region_btn() -> void:

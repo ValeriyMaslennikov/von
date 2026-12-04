@@ -55,6 +55,53 @@ MAP_LAT_CAP_DEG = 85.0511  # web-Mercator latitude cap (EPSG:3857)
 PATCH_KM = 160.0  # across the section (±80 km from the clicked point)
 PATCH_N = 384  # height samples per side -> ~417 m subcells (256 left the
 # close-up ground reading as smooth bilinear sheets between the craters)
+# --- Far ring: coarse terrain continuing the section out to the horizon ---
+# Owner directive 2026-12-05: the section must not read as a plate floating
+# in the void — the games hide the plate edge with an LOD ring that runs to
+# the horizon and haze. The ring is the SAME truth as the section (bilinear
+# sim grid + the planet's own craters + coarse detail), just sampled on a
+# polar grid; the curvature drop (R - sqrt(R^2 - d^2)) is applied by the
+# client, which knows the planet radius.
+FAR_SECTORS = 96
+FAR_RING_MULTS = (1.05, 1.8, 2.6, 3.6, 5.0)  # of PATCH_KM/2 -> ~400 km outer
+
+# --- Atmosphere model (presentation truth, documented class-C) ---
+# Presence of a retained atmosphere is NOT derivable from mass/temperature
+# alone (Mars kept a veil, Titan kept a thick one, the Moon lost everything),
+# but RETENTION is a physics inequality: a body holds N2 if its escape
+# velocity dominates the thermal speed of the gas at its equilibrium
+# temperature. The model:
+#   temp > +120 C            -> baked/scorched, no volatiles;
+#   v_esc < 7 v_rms(N2)      -> airless;
+#   v_esc < 14 v_rms(N2)     -> thin, else thick,  v_esc = sqrt(2 g R).
+# Calibration against Solar-System bodies: Moon ratio 5.0 -> airless (real:
+# airless), Mars 11.6 -> thin (real: thin), Earth 22 -> thick (real: thick),
+# Titan 9.1 -> thin (real: thick — a documented model error: Titan's veil is
+# photochemistry, not retention).
+_BOLTZ = 1.380649e-23
+_AMU = 1.66053906660e-27
+_M_N2 = 28.0 * _AMU
+
+
+def atmosphere_for(radius_km: float, gravity_ms2: float, temp_c: float) -> str:
+    """Physical retention model (documented class-C, see the block above).
+
+    Returns "" (airless), "thin" or "thick" — the client paints the sky
+    from it (black + stars when airless); the rover economy never reads it.
+    """
+    if temp_c > 120.0:
+        return ""  # scorched: volatiles baked off
+    t_k = temp_c + 273.15
+    v_esc = float(np.sqrt(2.0 * float(gravity_ms2) * float(radius_km) * 1000.0))
+    v_rms = float(np.sqrt(3.0 * _BOLTZ * t_k / _M_N2))
+    ratio = v_esc / max(v_rms, 1e-6)
+    if ratio < 7.0:
+        return ""
+    if ratio < 14.0:
+        return "thin"
+    return "thick"
+
+
 # Detail octaves on the local tangent plane: (frequency, amplitude share).
 # Fractal-like: enough high-frequency energy that the section reads as real
 # broken ground (slopes of 10-25 deg in the highlands) instead of a smooth
@@ -455,6 +502,141 @@ def generate_map(
 
 
 # ---------------- the local 3D patch ----------------
+def region_far_ring(
+    surface,
+    seed: int,
+    planet_id: str,
+    cx: int,
+    cy: int,
+) -> dict[str, Any]:
+    """Coarse terrain continuing the section to the horizon (owner 2026-12-05).
+
+    A polar grid around the clicked cell: FAR_RING_MULTS * (PATCH_KM/2)
+    radii x FAR_SECTORS sectors. Same truth as the section — bilinear sim
+    grid + the planet's own craters — plus coarse detail noise that ramps
+    in from the seam (the section's own detail tapers to zero at its rim,
+    so the two meshes meet continuously). The client drops every vertex by
+    the sphere-cap curvature (R - sqrt(R^2 - d^2)); heights here are the
+    tangent-plane km values, like the section's.
+
+    Own rng stream "region-far:<planet>:<cx>:<cy>" (invariant I-3).
+    """
+    params: terrain_mod.SurfaceParams = surface.params
+    width, height = surface.width, surface.height
+    cx = int(cx) % width
+    cy = int(cy) % height
+    half_km = PATCH_KM / 2.0
+    radii_km = [half_km * m for m in FAR_RING_MULTS]
+    rngs = RngRegistry(stream_seed(seed, f"region-far:{planet_id}:{cx}:{cy}"))
+
+    circumference = 2.0 * np.pi * params.radius_km
+    cell_km = circumference / width
+
+    # Vertex local-tangent offsets (+east, +north), km — (rings, sectors).
+    ang = (np.arange(FAR_SECTORS) + 0.5) / FAR_SECTORS * 2.0 * np.pi
+    r = np.array(radii_km)[:, None]
+    east = (np.cos(ang)[None, :] * r)
+    north = (np.sin(ang)[None, :] * r)
+
+    # Continuous sim-grid coordinates (x wraps, y clamps) — same as the patch.
+    fx = ((cx + 0.5) + east / cell_km) % width
+    fy = np.clip((cy + 0.5) - north / cell_km, 0.0, height - 1.0)
+    ix = np.floor(fx).astype(np.int64)
+    tx = (fx - ix).astype(np.float32)
+    ix1 = (ix + 1) % width
+    iy = np.floor(fy).astype(np.int64)
+    ty = (fy - iy).astype(np.float32)
+    iy1 = np.clip(iy + 1, 0, height - 1)
+
+    def _bilinear(field: np.ndarray) -> np.ndarray:
+        # Pairwise fancy indexing: every (ring, sector) vertex is one sample.
+        txr, tyr = tx.ravel(), ty.ravel()
+        h00 = field[ix.ravel(), iy.ravel()]
+        h10 = field[ix1.ravel(), iy.ravel()]
+        h01 = field[ix.ravel(), iy1.ravel()]
+        h11 = field[ix1.ravel(), iy1.ravel()]
+        flat = (
+            h00 * (1 - txr) * (1 - tyr)
+            + h10 * txr * (1 - tyr)
+            + h01 * (1 - txr) * tyr
+            + h11 * txr * tyr
+        )
+        return flat.reshape(east.shape).astype(np.float32)
+
+    heights = _bilinear(surface.heights)
+    rough = _bilinear(surface.rough)
+
+    # Coarse detail: two value-noise octaves anchored to the ring uv (~100 km
+    # and ~25 km wavelengths), ramping in over 40 km from the seam where the
+    # section's own detail fades out. Std-normalised like the patch's detail.
+    far_km = radii_km[-1]
+    amp = rough.clip(0.15, 2.5) * _PATCH_AMP_KM * 0.5
+    ramp = np.clip((r - half_km) / 40.0, 0.0, 1.0)
+    detail = np.zeros_like(heights)
+    u = ((east / far_km + 1.0) * 0.5).astype(np.float32)
+    v = ((north / far_km + 1.0) * 0.5).astype(np.float32)
+    for oi, (sc, share) in enumerate(((3, 0.6), (12, 0.4))):
+        q = np.stack(
+            [(u * sc + sc + 1.0).ravel(), (v * sc + sc + 1.0).ravel()],
+            axis=-1,
+        )
+        n2 = _value_noise2(q, sc, rngs.get(f"far:oct{oi}")).reshape(heights.shape)
+        detail += share * n2
+    std = float(detail.std())
+    if std > 1e-9:
+        detail = detail / std
+    heights = heights + detail * amp * ramp
+
+    # The planet's own craters (same model as the section, full strength —
+    # craters are large-scale and never tapered).
+    lat0 = 90.0 - (cy + 0.5) / height * 180.0
+    lon0 = (cx + 0.5) / width * 360.0 - 180.0
+    cos_lat0 = max(0.12, float(np.cos(np.deg2rad(lat0))))
+    transition_km = terrain_mod._COMPLEX_TRANSITION_KM_AT_MOON * 1.62 / params.gravity_ms2
+    for lat_c, lon_c, d_km in surface.craters:
+        dlon = lon_c - lon0
+        dlon -= 360.0 * round(dlon / 360.0)
+        px = dlon * params.radius_km * cos_lat0
+        py = (lat_c - lat0) * params.radius_km
+        depth_km, rim_km_c = terrain_mod.crater_geometry(d_km, transition_km)
+        rx = max(1.0, d_km / 2.0 / max(0.12, float(np.cos(np.deg2rad(lat_c)))))
+        ry = max(1.0, d_km / 2.0)
+        if abs(px) > far_km + 1.7 * rx or abs(py) > far_km + 1.7 * ry:
+            continue
+        rr = np.sqrt(((east - px) / rx) ** 2 + ((north - py) / ry) ** 2)
+        heights += np.where(rr < 1.0, depth_km * (rr * rr - 1.0), 0.0)
+        heights += np.where(
+            (rr >= 1.0) & (rr < 1.7), rim_km_c * np.exp(-(((rr - 1.0) / 0.22) ** 2)), 0.0
+        )
+
+    # Terrain codes: slope from the polar grid (radial + tangential steps) +
+    # the roughness class, mirroring the section's thresholds.
+    dr = np.diff(np.array([0.0, *radii_km]))[:, None]  # radial step per ring
+    dt = 2.0 * np.pi * r / FAR_SECTORS  # tangential step per ring
+    slope = np.zeros_like(heights)
+    slope[:-1, :] = np.maximum(
+        slope[:-1, :], np.abs(np.diff(heights, axis=0)) / np.maximum(dr[1:], 0.5)
+    )
+    slope[:, :-1] = np.maximum(
+        slope[:, :-1], np.abs(np.diff(heights, axis=1)) / np.maximum(dt, 0.5)
+    )
+    codes = np.zeros(heights.shape, dtype=np.uint8)
+    codes[(slope > 0.15) | (rough >= terrain_mod._ROUGH_HILLS)] = terrain_mod.TERRAIN_HILLS
+    codes[(slope > 0.35) | (rough >= terrain_mod._ROUGH_ROCKS)] = terrain_mod.TERRAIN_ROCKS
+    codes[slope > terrain_mod._SLOPE_CLIFF] = terrain_mod.TERRAIN_CLIFF
+    if params.landscape == "icy":
+        lat_rows = 90.0 - (fy / height) * 180.0
+        cold = np.abs(lat_rows) > 55.0
+        codes[cold & (codes != terrain_mod.TERRAIN_CLIFF)] = terrain_mod.TERRAIN_ICE
+
+    return {
+        "sectors": FAR_SECTORS,
+        "radii_km": [round(float(v), 2) for v in radii_km],
+        "heights": [[round(float(v), 3) for v in row] for row in heights],
+        "codes": codes.tolist(),
+    }
+
+
 def region_patch(
     surface,
     seed: int,
@@ -594,6 +776,10 @@ def region_patch(
         "radius_km": params.radius_km,
         "gravity_ms2": params.gravity_ms2,
         "landscape": params.landscape,
+        "atmosphere": atmosphere_for(
+            params.radius_km, params.gravity_ms2, float(params.temp_c)
+        ),
+        "far_ring": region_far_ring(surface, seed, planet_id, cx, cy),
         "heights": [[round(float(v), 3) for v in row] for row in heights],
         "terrain": codes.tolist(),
         "ore": ore.tolist(),

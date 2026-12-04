@@ -249,3 +249,52 @@ def test_crater_list_split_matches_the_grid_result() -> None:
     assert np.array_equal(mare, mare2)
     assert np.array_equal(rough, rough2)
     assert craters == craters2
+
+
+# ---------------- atmosphere model (owner 2026-12-05) ----------------
+def test_atmosphere_model_matches_solar_system_calibration() -> None:
+    """Retention physics, documented class-C: Moon -> airless, Mars -> thin,
+    Earth -> thick, a scorched body -> airless (baked off)."""
+    assert mapgen.atmosphere_for(1737.4, 1.62, -23.0) == ""       # Moon
+    assert mapgen.atmosphere_for(3390.0, 3.71, -63.0) == "thin"   # Mars
+    assert mapgen.atmosphere_for(6371.0, 9.81, 15.0) == "thick"   # Earth
+    assert mapgen.atmosphere_for(1800.0, 2.35, 150.0) == ""       # scorched
+    # The class is presentation payload for the sky, never economy.
+    assert mapgen.atmosphere_for(5544.0, 5.0, -42.0) in ("thin", "thick")
+
+
+# ---------------- far ring (owner 2026-12-05) ----------------
+def test_far_ring_is_deterministic_and_well_formed() -> None:
+    sim, surface = _surface()
+    a = mapgen.region_far_ring(surface, sim.seed, "sol-p2", 100, 60)
+    b = mapgen.region_far_ring(surface, sim.seed, "sol-p2", 100, 60)
+    assert a == b  # own rng stream, byte-identical (I-3)
+    assert a["sectors"] == mapgen.FAR_SECTORS
+    radii = np.array(a["radii_km"])
+    assert radii[0] > mapgen.PATCH_KM / 2.0  # starts beyond the section rim
+    assert radii[-1] >= 380.0                # reaches ~400 km, the horizon
+    h = np.array(a["heights"])
+    assert h.shape == (radii.size, a["sectors"])
+    assert np.isfinite(h).all()
+    codes = np.array(a["codes"])
+    assert codes.shape == h.shape
+    assert codes.min() >= 0 and codes.max() <= terrain.TERRAIN_ICE
+
+
+def test_region_patch_carries_far_ring_and_atmosphere() -> None:
+    sim, surface = _surface()
+    p = mapgen.region_patch(surface, sim.seed, "sol-p2", 100, 60)
+    assert p["far_ring"]["sectors"] == mapgen.FAR_SECTORS
+    assert p["atmosphere"] in ("", "thin", "thick")
+    # Seam: the base field is continuous — the inner ring heights sit in
+    # the same range as the section rim (details fade to zero at both).
+    inner = np.array(p["far_ring"]["heights"][0])
+    assert np.isfinite(inner).all()
+
+
+def test_far_ring_generation_does_not_touch_the_surface_truth() -> None:
+    """I-3: patch+ring generation must not consume the surface rng."""
+    sim, surface = _surface()
+    before = surface.heights.copy()
+    mapgen.region_patch(surface, sim.seed, "sol-p2", 5, 5)
+    assert np.array_equal(before, surface.heights)
