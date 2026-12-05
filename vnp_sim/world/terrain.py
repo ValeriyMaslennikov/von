@@ -431,18 +431,45 @@ def largest_component(terrain: np.ndarray) -> set[tuple[int, int]]:
     return best
 
 
-def pick_landing_site(terrain: np.ndarray, heights_km: np.ndarray) -> tuple[int, int]:
-    """A plains tile in the largest connected region, preferring low latitudes.
+def pick_landing_site(
+    terrain: np.ndarray,
+    heights_km: np.ndarray,
+    abundance: np.ndarray | None = None,
+) -> tuple[int, int]:
+    """A plains tile in the largest connected region, preferring low latitudes
+    and PROXIMITY TO ORE (orbital survey, 2026-12-06).
 
     Lower latitudes get more sun (power) and, on cold worlds, are warmer --
     an honest proxy for the ALHAT-style safe-site selection (spec 12.3).
-    Falls back to the lowest-latitude passable tile of the region if the
-    region has no plains.
+    With an abundance map (the ship maps deposits from orbit before
+    committing -- spec 6.1 remote sensing) the score rewards cells near
+    usable ore: a battery rover's walkable radius is finite, and a base
+    130 cells from the nearest deposit cannot mine at all (the frozen-fleet
+    diagnosis 2026-12-06: rovers starved on the road). The resource bonus
+    is CAPPED below the plains penalty: safety dominates, ore only breaks
+    ties among equally safe tiles. Falls back to the lowest-latitude
+    passable tile of the region if the region has no plains.
     """
     width, height = terrain.shape
     region = largest_component(terrain)
     if not region:
         return width // 2, height // 2  # degenerate all-cliff world
+    # Ore proximity proxy: a box-blurred (integral-image) sum of usable
+    # abundance within a walkable radius, capped so it can never override
+    # the terrain-safety terms. Threshold mirrors units.MIN_USABLE_ABUNDANCE
+    # (kept local: the world layer must not import the unit layer).
+    bonus = np.zeros((width, height), dtype=float)
+    if abundance is not None:
+        rich = np.where(abundance >= 50.0, np.minimum(abundance, 300.0), 0.0)
+        # Separable box mean over a (2R+1)^2 window, R = 24 cells (~a rover
+        # sol of walking), with edge clamping.
+        radius = 24
+        padded = np.pad(rich, ((radius, radius), (radius, radius)), mode="edge")
+        csum = padded.cumsum(axis=0).cumsum(axis=1)
+        csum = np.pad(csum, ((1, 0), (1, 0)), mode="constant")
+        k = 2 * radius + 1
+        s1 = csum[k:, k:] - csum[:-k, k:] - csum[k:, :-k] + csum[:-k, :-k]
+        bonus = np.minimum(60.0, s1 * (0.01 / (k * k)))
     best: tuple[int, int] | None = None
     best_score = 1e18
     for x, y in sorted(region):
@@ -451,6 +478,7 @@ def pick_landing_site(terrain: np.ndarray, heights_km: np.ndarray) -> tuple[int,
         score = lat + 0.25 * lon
         if terrain[x, y] != TERRAIN_PLAINS:
             score += 90.0  # prefer plains strongly
+        score -= bonus[x, y]
         if score < best_score:
             best_score = score
             best = (x, y)

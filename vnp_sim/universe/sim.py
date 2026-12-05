@@ -67,7 +67,9 @@ from vnp_sim.universe.genome import (
 )
 from vnp_sim.universe.propulsion import (
     BUILD_LOSS_FACTOR,
+    BUS_WEAR_PER_DV_KMS,
     CRUISE_CAP_MS,
+    ENGINE_FAIL_FRACTION,
     Engine,
     FUEL_CAP_KG,
     HOLD_CAP_KG,
@@ -163,6 +165,13 @@ START_FUEL_KG = 340_000.0  # first generation launches ~3/4 fueled
 # never get a probe). 24 slots give the colonization wave redundant coverage
 # of the 10-star neighborhood (see reports/GALAXY_CONQUEST.md).
 MAX_SHIPS = 24
+# Ship ISRU pacing (2026-12-06): the probe carries its own refinery (the
+# p-smelter component of engineering/probe.py). Solar farm ~305 kW at 1 AU,
+# ~20 kWh/kg for oxide reduction + electrolysis + liquefaction -> ~15 kg/h
+# = 0.25 kg per sim minute. The conversion runs CONTINUOUSLY between pilot
+# decisions; a refine action harvests what accumulated since the last one
+# (warp-honest: a kyr stride refines the whole batch, real-time refines kg).
+SHIP_ISRU_KG_PER_TICK = 0.25
 INTRA_CRUISE_MS = 8_000.0  # hops within a star system: months
 INTER_CRUISE_MS = 30_000.0  # star-to-star: tens of thousands of years
 # PHYS-V2: per-drive interstellar cruise caps (you must be able to brake with
@@ -407,6 +416,13 @@ class Ship:
     stages: int = 1
     hops: int = 0
     engine_s: float = 0.0  # PHYS stage 3: cumulative seconds of thrust (§6)
+    # PHYS stage 7 (spec §10.3): irreparable burn-heat fatigue of the bus
+    # systems (D(t)+kΔt, spec §4). Grows with every km/s of burn dv; at 1.0
+    # the probe is lost (level 4, terminal). Never resets -- the drive can be
+    # overhauled, the hull/power/computers age.
+    bus_wear: float = 0.0
+    # Last tick the onboard ISRU harvested accumulated output (refine).
+    refine_tick: int = -1
     visited_stars: tuple[str, ...] = ()
     bot: Any = None
     bot_class: Any = None
@@ -441,11 +457,27 @@ class Ship:
         """Impulsive-burn duration at ignition mass; ALSO banks the engine hours.
 
         t = dv * m0 / F with m0 = dry + hold + propellant (class-C constant
-        start mass). The ship's engine accumulates the returned seconds.
+        start mass). The ship's engine accumulates the returned seconds, and
+        the bus banks its heat-cycling fatigue (PHYS stage 7, spec §10.3):
+        D += BUS_WEAR_PER_DV_KMS * dv -- same wear family as the drones'
+        per-hop rate, sized for the tonnage stack.
         """
         t = burn_time_s(dv_ms, self.thrust_n, self.dry_kg + self.hold_kg + fuel_burned_kg)
         self.engine_s += t
+        self.bus_wear += BUS_WEAR_PER_DV_KMS * (dv_ms / 1000.0)
         return t
+
+    @property
+    def engine_worn_out(self) -> bool:
+        """PHYS stage 7: the drive resource is spent -- hard failure (spec §6).
+
+        Past ENGINE_FAIL_FRACTION of the rated operating time the chamber
+        erosion / pulse-plate fatigue that degraded the ue finally breaks the
+        drive: no more burns until an overhaul (refit). A grounded craft can
+        still assemble children in orbit and mine through its rovers on the
+        surface -- only its own burns are gone.
+        """
+        return self.engine_s >= ENGINE_FAIL_FRACTION * self.engine.rated_burn_s
 
     @property
     def thrust_n(self) -> float:
@@ -494,6 +526,8 @@ class Ship:
             "ue_effective_kms": round(self.ue_ms / 1000.0, 2),
             "engine_hours": round(self.engine_hours, 2),
             "engine_rated_hours": round(self.engine.rated_burn_s / 3600.0, 1),
+            "engine_worn": self.engine_worn_out,
+            "bus_wear": round(self.bus_wear, 4),
             "thrust_kn": round(self.engine.thrust_n / 1000.0, 1),
             "dv_budget_kms": round(self.dv_budget_kms(), 1),
             "speed_kms": round(speed_kms, 2),
@@ -830,6 +864,10 @@ class SimState:
         ship = self.ships[ship_id]
         if ship.state != "ORBITING":
             return self._fail(ship, "not_in_orbit")
+        if ship.engine_worn_out:
+            # PHYS stage 7: a spent drive refuses ignition BEFORE any fuel
+            # is booked (spec §10.3 level 3: loss of the main equipment).
+            return self._fail(ship, "engine_worn_out")
         try:
             target = self.planet(planet_id)
         except KeyError:
@@ -1236,6 +1274,8 @@ class SimState:
         ship = self.ships[ship_id]
         if ship.state != "ORBITING":
             return self._fail(ship, "not_in_orbit")
+        if ship.engine_worn_out:
+            return self._fail(ship, "engine_worn_out")
         if not ship.rover_available:
             return self._fail(ship, "no_rover_aboard")
         surface = self.get_surface(ship.planet_id)
@@ -1372,16 +1412,37 @@ class SimState:
         pilot sat there -- the owner's "drones mine nothing". Now the bus
         fabricates a replacement on the spot, through the same ledger path
         as deploy(): no mass out of nothing, refusal when the hold is short.
+
+        PHYS stage 7 follow-up (2026-12-06, frozen-fleet diagnosis): two
+        more holes starved the fleet to a 16-kyr standstill --
+        (1) a LANDED bus with an EMPTY rover pointer (fabrication failed at
+        landing, or the pointer was cleared elsewhere) was skipped forever;
+        (2) a stale pointer to a rover that DIED on its away planet was
+        never resolved, so the bus waited for a reunion that would never
+        happen and could not rebuild the local mining economy. The bay now
+        resolves the rover's fate honestly (ROVER_LOST for the dead one)
+        and fabricates a replacement on the surface it stands on.
         """
         for ship in self.ships.values():
-            if ship.state != "LANDED" or ship.rover_planet_id != ship.planet_id:
+            if ship.state != "LANDED":
                 continue
             rid = rover_unit_id(ship.id)
             if rid in self.drone_flights:
                 continue
+            if ship.rover_planet_id not in ("", ship.planet_id):
+                # The bus believes its rover works on another planet. Verify:
+                # a dead or missing rover must not block the local economy.
+                away = self.get_surface(ship.rover_planet_id).units.get(rid)
+                if away is not None and away.alive:
+                    continue  # really working there -- the bus stays alone
+                self._emit(
+                    "ROVER_LOST", ship_id=ship.id, planet_id=ship.rover_planet_id
+                )
+                ship.rover_planet_id = ""
             surface = self.get_surface(ship.planet_id)
             rover = surface.units.get(rid)
             if rover is not None and rover.alive:
+                ship.rover_planet_id = ship.planet_id  # repair a stale pointer
                 continue
             if rover is not None and not rover.alive:
                 del surface.units[rid]
@@ -1406,6 +1467,11 @@ class SimState:
         ship = self.ships[ship_id]
         if ship.state != "LANDED":
             return self._fail(ship, "not_landed")
+        if ship.engine_worn_out:
+            # PHYS stage 7: no ascent with a spent drive. The ore stays on
+            # the depot (nothing was loaded yet) -- the craft mines on and
+            # pays for its overhaul (refit) instead.
+            return self._fail(ship, "engine_worn_out")
         surface = self.get_surface(ship.planet_id)
         rid = rover_unit_id(ship_id)
         rover = surface.units.get(rid)
@@ -1454,12 +1520,17 @@ class SimState:
                     rover_planet_id=ship.rover_planet_id,
                 )
         else:
-            # The rover died on this planet (or was never aboard): the loss is
-            # reported once, and the NEXT LANDING FABRICATES A REPLACEMENT
-            # (the probe is a self-replicating factory). rover_available stays
-            # True -- a rover accident must not permanently ground the ship.
+            # The rover died on this planet (or was never aboard): the loss
+            # is reported ONCE (when the corpse is actually here) -- the
+            # NEXT LANDING FABRICATES A REPLACEMENT (the probe is a self-
+            # replicating factory). rover_available stays True -- a rover
+            # accident must not permanently ground the ship. The event used
+            # to fire on every recall attempt (48x in 11 sim years in the
+            # frozen-fleet diagnosis): now only a real corpse reports.
             ship.rover_planet_id = ""
-            self._emit("ROVER_LOST", ship_id=ship_id, planet_id=ship.planet_id)
+            corpse = surface.units.get(rid)
+            if corpse is not None and not corpse.alive:
+                self._emit("ROVER_LOST", ship_id=ship_id, planet_id=ship.planet_id)
         # 1) Cargo: depot ore -> hold (the pilot's planned load, capped by the bay).
         hold_space = max(0.0, ship.hold_cap_kg - ship.hold_kg)
         want_hold = hold_space if hold_kg is None else max(0.0, min(float(hold_kg), hold_space))
@@ -1536,6 +1607,123 @@ class SimState:
         self._emit(
             "CARGO_JETTISONED", ship_id=ship_id, kg=round(want, 3),
             state=ship.state,
+        )
+        return True
+
+    # ---------------- PHYS stage 7: overhaul of a spent drive (§10.4) ----
+
+    def _refit_cost_kg(self, ship: Ship) -> float:
+        """Hold-mass price of a new engine module for THIS design.
+
+        Priced from the probe's own assembly (the p-engine component of the
+        genome design point) times the §9.2 production loss -- the same
+        ledger a child's build pays. The old module is scrapped.
+        """
+        from vnp_sim.engineering.probe import build_vn_probe
+
+        build = build_vn_probe(
+            ship.genome.dry_kg,
+            ship.engine_name,
+            ship.genome.rover_count,
+            ship.genome.fuel_cap_kg,
+            ship.genome.stages,
+        )
+        engine_mass = next(
+            c.mass_kg for c in build.components if c.cid == "p-engine"
+        )
+        return engine_mass * BUILD_LOSS_FACTOR
+
+    def refit_drive(self, ship_id: str) -> bool:
+        """Overhaul a spent drive: hold stock -> a new engine module (§10.4).
+
+        The replicator bay machine-shops a replacement drive from cargo
+        stock; the worn module is scrapped into the production waste (no
+        mass is conjured). Engine hours reset -- the ue degradation goes
+        with them. The BUS wear does NOT reset: hull/power/computers age
+        permanently, that is the mortality clock behind every overhaul.
+        Refusals: drive_serviceable (no preventive churn), not_enough_mass.
+        Works in orbit and on the surface (assembly needs no drive).
+        """
+        ship = self.ships[ship_id]
+        if ship.state not in ("ORBITING", "LANDED"):
+            return self._fail(ship, "not_in_orbit")
+        if not ship.engine_worn_out:
+            return self._fail(ship, "drive_serviceable")
+        cost = self._refit_cost_kg(ship)
+        if ship.hold_kg < cost:
+            return self._fail(ship, "not_enough_mass")
+        ship.hold_kg -= cost
+        self.production_waste_kg += cost - cost / BUILD_LOSS_FACTOR
+        old_hours = ship.engine_hours
+        ship.engine_s = 0.0
+        self._emit(
+            "ENGINE_REFIT",
+            ship_id=ship_id,
+            engine=ship.engine_name,
+            cost_kg=round(cost, 1),
+            hours_reset=round(old_hours, 2),
+            bus_wear=round(ship.bus_wear, 4),
+        )
+        return True
+
+    def _check_fleet_mortality(self) -> None:
+        """PHYS stage 7 (spec §10.3 level 4, PLAN 4.8): bus death is terminal.
+
+        The burn-heat fatigue of the bus is irreparable; at D >= 1.0 the
+        probe is lost -- hard, irreversible, its fleet slot frees for the
+        next generation (this is the turnover that keeps the evolution
+        running under MAX_SHIPS). A derelict in deep space is unrecoverable
+        (class-C); rovers already on a surface keep working under their own
+        wear system and die their own deaths.
+        """
+        for ship in list(self.ships.values()):
+            if ship.bus_wear >= 1.0:
+                self._emit(
+                    "SHIP_LOST",
+                    ship_id=ship.id,
+                    cause="bus_wear_exhausted",
+                    state=ship.state,
+                    gen=ship.gen,
+                    hops=ship.hops,
+                    stars=len(ship.visited_stars),
+                    children=ship.children,
+                    engine_hours=round(ship.engine_hours, 2),
+                )
+                del self.ships[ship.id]
+
+    def refine_propellant(self, ship_id: str) -> bool:
+        """Onboard ISRU: hold ore -> propellant, 1:1 (the p-smelter at work).
+
+        The frozen-fleet diagnosis (2026-12-06) showed probes starving for
+        fuel WITH ore in the hold: the refinery lived only on the surface
+        (depot plant), so an orbiting bus could not convert its own cargo
+        and could not afford the landing that starts the mining loop. The
+        probe's own furnace (engineering/probe.py p-smelter) closes that
+        loop honestly: the same 1:1 conversion the depot plant performs,
+        paced by the solar power budget (SHIP_ISRU_KG_PER_TICK, continuous
+        between decisions). Mass is conserved: hold -= X, fuel += X -- both
+        fleet-level books, no planet ledger involved.
+        Refusals: tank_full, nothing_to_refine.
+        """
+        ship = self.ships[ship_id]
+        if ship.state not in ("ORBITING", "LANDED"):
+            return self._fail(ship, "not_in_orbit")
+        space = ship.fuel_cap_kg - ship.fuel_kg
+        if space <= 1e-9:
+            return self._fail(ship, "tank_full")
+        if ship.hold_kg <= 1e-9:
+            return self._fail(ship, "nothing_to_refine")
+        if ship.refine_tick < 0:
+            ship.refine_tick = self.tick
+        elapsed = max(0, self.tick - ship.refine_tick)
+        conv = min(space, ship.hold_kg, SHIP_ISRU_KG_PER_TICK * elapsed)
+        if conv <= 1e-9:
+            return self._fail(ship, "nothing_to_refine")  # nothing accumulated yet
+        ship.hold_kg -= conv
+        ship.fuel_kg += conv
+        ship.refine_tick = self.tick
+        self._emit(
+            "SHIP_ISRU", ship_id=ship_id, kg=round(conv, 1), state=ship.state
         )
         return True
 
@@ -1806,6 +1994,9 @@ class SimState:
                 "engine": ship.engine_name,
                 "engine_hours": round(ship.engine_hours, 2),
                 "engine_rated_hours": round(ship.engine.rated_burn_s / 3600.0, 1),
+                "engine_worn": ship.engine_worn_out,
+                "bus_wear": round(ship.bus_wear, 4),
+                "refit_cost_kg": round(self._refit_cost_kg(ship), 1),
                 "ue_effective_kms": round(ship.ue_ms / 1000.0, 2),
                 "hops": ship.hops,
                 "visited_stars": list(ship.visited_stars),
@@ -1890,6 +2081,12 @@ class SimState:
                 # Owner bug 2026-12-03: vent cargo that strands the probe.
                 # The sim clamps the amount and keeps the ledger honest.
                 self.jettison(ship.id, action.get("kg"))
+            elif atype == "refit":
+                # PHYS stage 7 (§10.4): overhaul a spent drive from hold stock.
+                self.refit_drive(ship.id)
+            elif atype == "refine":
+                # Onboard ISRU: hold ore -> propellant (p-smelter, 2026-12-06).
+                self.refine_propellant(ship.id)
             else:
                 self._emit("BOT_ERROR", ship_id=ship.id, error=f"unknown action type: {atype}")
 
@@ -1957,6 +2154,7 @@ class SimState:
             if self.tick % DECIDE_EVERY_TICKS == 0:
                 self._run_bot_decisions()
                 self.maintain_rovers()
+                self._check_fleet_mortality()
             active = {s.planet_id for s in self.ships.values() if s.state == "LANDED"}
             if extra_active_planet:
                 active.add(extra_active_planet)
@@ -2033,6 +2231,7 @@ class SimState:
             if self.tick >= next_decide:
                 self._run_bot_decisions()
                 self.maintain_rovers()
+                self._check_fleet_mortality()
                 next_decide = ((self.tick // decide_every) + 1) * decide_every
             if self.tick >= next_surface:
                 active = {

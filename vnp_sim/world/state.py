@@ -129,11 +129,17 @@ class WorldState:
             terrain_mod.generate_surface(rngs, self.width, self.height, self.params)
         )
         self.terrain = terrain_mod.classify_terrain(self.heights, self.rough, self.params)
-        self.landing_site = terrain_mod.pick_landing_site(self.terrain, self.heights)
+        # Deposits BEFORE the site pick (2026-12-06): the landing site is
+        # chosen by ORBITAL SURVEY -- safety first, then proximity to usable
+        # ore (a base 130 cells from the nearest deposit cannot mine; the
+        # frozen-fleet diagnosis). The site stays fixed afterwards.
         self.deposit_fields, self.deposit_ids, self.deposit_abundance = (
             deposits_mod.generate_deposits(
                 rngs, self.terrain, mare=self.mare, resource_rich=self.params.resource_rich
             )
+        )
+        self.landing_site = terrain_mod.pick_landing_site(
+            self.terrain, self.heights, self.deposit_abundance
         )
         self._graph: nx.Graph = pathfinding.build_graph(self.terrain)
 

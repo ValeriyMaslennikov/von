@@ -61,6 +61,7 @@ STALL_POLLS = 24 * 30                  # 30 суток без роста скл�
 # выработанной планете).
 ROVER_IDLE_POLLS = 3
 EPS_KG = 1_000.0               # абсолютный запас сверх расчётной стоимости перелёта
+ROVER_BUILD_KG = 7_500.0       # цена печати ровера из трюма (6 т x 1.25 — тонаж 2026-12-04)
 
 _K_SYS = math.exp(2.0 * CRUISE_SYS_KMS / UE_KMS) - 1.0     # ≈ 0.4918
 _K_STAR = math.exp(2.0 * CRUISE_STAR_KMS / UE_KMS) - 1.0   # ≈ 3.4817
@@ -122,7 +123,8 @@ def _worse_engine(engine_name):
 
 FAILURES = ("not_in_orbit", "not_landed", "already_there", "invalid_target",
             "not_enough_fuel", "not_enough_mass", "fleet_limit", "no_rover_aboard",
-            "drone_refused", "rover_not_deployed", "nothing_to_jettison")
+            "drone_refused", "rover_not_deployed", "nothing_to_jettison",
+            "engine_worn_out", "drive_serviceable")
 
 RULE_UNKNOWN, RULE_FUEL_FIRST, RULE_HOLD_FIRST, RULE_INDEPENDENT = 0, 1, 2, 3
 
@@ -369,6 +371,10 @@ class Bot:
             "ascent_fuel": _num(s.get("ascent_fuel_kg"), -1.0),
             "can_land": s.get("can_land"),
             "can_ascend": s.get("can_ascend"),
+            # PHYS stage 7: состояние привода и цена его переборки.
+            "engine_worn": bool(s.get("engine_worn", False)),
+            "bus_wear": max(0.0, _num(s.get("bus_wear"))),
+            "refit_cost": max(0.0, _num(s.get("refit_cost_kg"), -1.0)),
         }
         # EVO-V1: чертёж приходит в каждом опросе — обновляем физику, чтобы
         # стоимость перелёта считалась по фактическому двигателю и ступеням,
@@ -502,6 +508,20 @@ class Bot:
         self._register_failure(self._failure(o), o)
         if self.role == "pioneer" and ship["star"] == self.target_star:
             self.role = "colonizer"          # добрались — осваиваем систему
+        # PHYS stage 7: ресурс двигателя выработан (engine_worn_out). Первым
+        # делом — переборка (§10.4: «ремонтировать, модернизировать или
+        # отказаться»); пока денег нет, перелёты не предлагаем — среда их
+        # отклонит (engine_worn_out), а опросы пусть идут на добычу/стройку.
+        if ship.get("engine_worn"):
+            cost = ship.get("refit_cost")
+            if cost is not None and ship["hold"] >= cost:
+                return {"type": "refit"}
+        # PHYS stage 7b (2026-12-06): нехватка топлива при руде в трюме —
+        # сначала переработка (p-smelter на борту, ISRU 1:1), и только потом
+        # поход за рудой: руда уже поднята, топливо из неё близко. Сброс
+        # флага — по факту успеха (fuel вырос), не по честному слову.
+        if self.fuel_blocked and ship["hold"] > 0.0:
+            return {"type": "refine"}
         if ship["state"] == "LANDED":
             action = self._when_landed(o, prev)
         elif ship["state"] == "ORBITING":
@@ -569,6 +589,8 @@ class Bot:
         if (ps["planet"], ps["star"]) != (s["planet"], s["star"]):
             return                                   # между опросами был перелёт — дельты ни о чём не говорят
         dh, df = s["hold"] - ps["hold"], s["fuel"] - ps["fuel"]
+        if df > EPS_KG and self.fuel_blocked:
+            self.fuel_blocked = False               # переработка дала топливо — пробуем снова
         if ps["state"] == "LANDED" and s["state"] == "ORBITING":
             self.fuel_blocked = False                 # склад забрали: топливо для новой попытки есть
             self.race_cut = 0.0                       # до следующей высадки цель полная
@@ -613,7 +635,7 @@ class Bot:
             return 0.0
         if o["ships_total"] >= FLEET_LIMIT:
             return 0.0
-        build_cost = _num(o.get("genome", {}).get("build_cost_kg"), BUILD_COST_KG)
+        build_cost = self._child_build_cost(o)   # цена чертежа, не генома (фикс 2026-12-06)
         return max(0.0, build_cost - hold)
 
     def _when_landed(self, o, prev):
@@ -629,6 +651,14 @@ class Bot:
             else:
                 self.race_cut = 0.0
         depot = ship["depot"]
+        # PHYS stage 7b (2026-12-06): стоим LANDED, топлива на взлёт нет, а в
+        # трюме руда — перерабатываем трюм (p-smelter на борту, ISRU 1:1).
+        # Без этого стоянка вечна: депо пусто, recall отклоняется
+        # (not_enough_fuel), а руда лежит мёртвым грузом (заморозка флота).
+        hold, fuel = ship["hold"], ship["fuel"]
+        ascent = ship.get("ascent_fuel")
+        if hold > 0.0 and ascent is not None and ascent > 0.0 and fuel < ascent:
+            return {"type": "refine"}
         # Ровер telegrafирует «в памяти не осталось месторождений» —
         # честный сигнал выработанной планеты: ждать склада бессмысленно.
         info = ship.get("rover_info") or {}
@@ -770,6 +800,23 @@ class Bot:
         # is a wasted fleet slot.
         return endowment >= need and (fuel - max(0.0, need - endowment)) >= 1.5 * parent_keep
 
+    def _child_build_cost(self, o):
+        """Руда на СЛЕДУЮЩЕГО потомка — цена ТОГО чертежа, который бот реально
+        предложит, а не своего генома (диагностика 2026-12-06): у колониста
+        геном может быть ЖИРНЕЕ его собственного трюма (hold_cap 125 т против
+        build_cost 129 т) — тогда сравнение с геномом навсегда блокирует
+        стройку, хотя минимальный чертёж (dry_lo 100 т -> 125 т) собирается.
+        Цена чертежа = его dry_kg x 1.25 (BUILD_LOSS_FACTOR, §9.2)."""
+        genome_cost = _num((self.genome0 or {}).get("build_cost_kg"), BUILD_COST_KG)
+        try:
+            design = self._child_design(o)
+            design_cost = _num(design.get("dry_kg"), 0.0) * 1.25
+        except Exception:
+            return genome_cost
+        if design_cost <= 0.0:
+            return genome_cost
+        return min(genome_cost, design_cost)
+
     def _when_orbiting(self, o):
         self.land_poll, self.stall_ref = None, None
         ship = o["ship"]
@@ -777,7 +824,9 @@ class Bot:
         rover = ship["rover"] and not self.no_rover
         # 2026-12-04: цена копии — сумма компонент потомка x 1.25; точное
         # значение приходит в наблюдении (genome.build_cost_kg).
-        build_cost = _num(o.get("genome", {}).get("build_cost_kg"), BUILD_COST_KG)
+        # 2026-12-06: сравниваем с ЧЕРТЕЖОМ, который реально предложим
+        # (см. _child_build_cost) — иначе жирный геном стерилизует колониста.
+        build_cost = self._child_build_cost(o)
         can_build = o["ships_total"] < FLEET_LIMIT and hold >= build_cost
         # Bug fix (2026-12-03): a downgraded pioneer may go back to its star
         # target when the tank geometry allows the flight again (a bigger
@@ -823,7 +872,15 @@ class Bot:
                 return {"type": "deploy"}
             self.fuel_blocked = False                 # копать нечем: остаёмся с тем, что есть
         # DRONE-F: ровер улетел работать на другую планету — догоняем его:
-        # без него здесь не добыть и не заправиться. Не по карману — ждём.
+        # без него здесь не добыть и не заправиться. Не по карману — ждём...
+        # ФИКС заморозки (2026-12-06): «ждём» оказалось вечным — флоты по
+        # 16 тыс. лет стояли без единого действия, пока ровер погибал там,
+        # где его никто не ждал (диагностика evo_headless y=17922). Теперь
+        # при неподъёмном воссоединении корабль садится ЗДЕСЬ и поднимает
+        # добычу на месте: запасной ровер сходит с борта или печатается из
+        # трюма (deploy честно откажет, если не по средствам); если старый
+        # ровер там погиб, среда разрешит это при посадке (ROVER_LOST) —
+        # а воссоединение остаётся целью, когда топливо накопится.
         away = ship.get("rover_planet")
         if away and away != ship["planet"]:
             t = self.targets.get(away)
@@ -832,6 +889,9 @@ class Bot:
             )
             if affordable:
                 return {"type": "travel_to_planet", "planet_id": away}
+            if (ship.get("can_land") is not False
+                    and (rover or hold >= ROVER_BUILD_KG)):
+                return {"type": "deploy"}
             return None                              # копить негде: ровер не здесь
         # 3) первопроходец: старт, когда есть цель, на которую хватает топлива
         #    (с учётом торможения/посадки — вердикт среды в меню целей).
@@ -853,6 +913,11 @@ class Bot:
             return {"type": "travel_to_planet", "planet_id": hop["id"]}
         if rover and ship["planet"] != self.bored and self._depot_target(o) > 0.0:
             return {"type": "deploy"}
+        # PHYS stage 7b: трюм с рудой и голодный бак — мобилизуем трюм в
+        # топливо (p-smelter на борту, ISRU 1:1). Стройка выше уже проверена;
+        # если она не светит, топливо ценнее мёртвого груза.
+        if hold > 0.0 and fuel < MIN_FUEL_KG:
+            return {"type": "refine"}
         return None
 
     # --- EVO-V1: предложение чертёжа потомка ---
@@ -913,8 +978,11 @@ class Bot:
             # 120 т сухой массы (бак ~20% сухой массы). Просить fuel_frac 1.6
             # на лёгком корпусе — конструктивно несходящийся бюджет (симулятор
             # честно откажет: корпус не закрывает массу). Ограничиваем бак
-            # отношением 3.75:1 к сухой массе потомка.
-            tank_frac_cap = min(fuel_hi, 3.75 * dry / FUEL_CAP_KG)
+            # отношением 3.4:1 к сухой массе потомка — 3.75 минус запас ~10%
+            # на мутацию (HARDWARE_MUTATION_SIGMA: трюк может вырасти ещё на
+            # десяток процентов после нашего клампа, и бюджет должен сходиться
+            # И у мутированной сборки, см. design_invalid:nonpositive_mass).
+            tank_frac_cap = min(fuel_hi, 3.4 * dry / FUEL_CAP_KG)
             fuel = round(max(fuel_lo, tank_frac_cap), 2)
             hold = round(hold_lo + 0.2 * (hold_hi - hold_lo), 2)
         traits = dict(g.get("traits", {}))
@@ -1042,7 +1110,7 @@ class Bot:
                 h_launch = max(0.0, hold_cap - build_cost) if filled else hold
                 f_target = self._star_cost(h_launch) * self.margin + EPS_KG
         else:
-            build_cost = _num(o.get("genome", {}).get("build_cost_kg"), BUILD_COST_KG)
+            build_cost = self._child_build_cost(o)   # цена чертежа, не генома
             ore_want = 0.0 if fleet_full else max(0.0, build_cost - hold)
             will_build = (not fleet_full) and (ore_want > 0.0 or hold >= build_cost)
             h_after = max(0.0, hold + ore_want - build_cost) if will_build else hold + ore_want
@@ -1107,6 +1175,19 @@ class Bot:
         ship = o["ship"]
         state = ship["state"]
         rover = ship["rover"] and not self.no_rover
+        # PHYS stage 7: с выработанным двигателем среда отклонит любой
+        # прожиг (travel/deploy/recall) с engine_worn_out — не долбим:
+        # пропускаем только бездвигательные действия (refit/build/jettison).
+        if ship.get("engine_worn") and kind in (
+            "travel_to_planet", "deploy", "recall", "drone_send"
+        ):
+            return None
+        if kind == "refit":
+            # Переборка имеет смысл только при выработанном приводе.
+            return {"type": "refit"} if ship.get("engine_worn") else None
+        if kind == "refine":
+            # Переработка трюма в топливо: пустому трюму нечего перерабатывать.
+            return {"type": "refine"} if ship["hold"] > 0.0 else None
         if kind == "travel_to_planet" and state == "ORBITING":
             pid = action.get("planet_id")
             if not (isinstance(pid, str) and pid in self.planet_ids and pid != ship["planet"]):

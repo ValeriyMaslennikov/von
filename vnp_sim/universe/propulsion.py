@@ -110,6 +110,27 @@ ENGINES: dict[str, Engine] = {
 # time; fresh engines are exact (all pre-existing numbers hold at engine_s=0).
 UE_LOSS_MAX = 0.08  # ue at -8% once the resource is 150% spent
 
+# PHYS stage 7 (spec §6 resource, §10.3 failure levels, §10.4 repair):
+# past ENGINE_FAIL_FRACTION of the rated resource the drive FAILS HARD
+# (chamber erosion / pulse-plate fatigue finish what the ue degradation
+# started): the craft is grounded until an overhaul. The failure point
+# matches where ue degradation saturates (150%) -- the same physics.
+ENGINE_FAIL_FRACTION = 1.5
+
+# The bus fatigues from burn heat cycling (spec §10.3 D(t+dt)=D(t)+k*dt,
+# same physics family as the drones' per-hop wear 2e-4/km*s): every km/s
+# of burn dv adds SHIP_BUS_WEAR_PER_DV_KMS of irreparable damage to the
+# bus systems (power/thermal/structure/computation). At 1.0 the probe is
+# LOST (level 4, terminal -- PLAN 4.8). Calibration: a 120 t bus cycled
+# through full mining visits (transit+landing+ascent ~ 80 km/s) wears out
+# in ~12 visits -- the ACTIVE fleet turns over on a century scale, which
+# is the selection pressure the evolution loop needs. 5x the drone rate:
+# the big stack cycles its structure harder than a 300 kg rover does.
+# Class-C: wear accrues from OPERATING stress only -- a coasting probe
+# (interstellar transit ~30-40 kyr) ages negligibly, no calendar death
+# can kill a flight. Refit (§10.4) restores the DRIVE, never the bus.
+BUS_WEAR_PER_DV_KMS = 1.0e-3
+
 
 def ue_degradation_factor(
     burn_s: float, rated_burn_s: float, max_loss: float = UE_LOSS_MAX
@@ -257,11 +278,13 @@ def hop_dv_ms(v_ms: float) -> float:
 
 
 __all__ = [
+    "BUS_WEAR_PER_DV_KMS",
     "CHILD_FUEL_SHARE",
     "CRUISE_CAP_MS",
     "CRUISE_INTRA_MS",
     "DEFAULT_ENGINE",
     "ENGINES",
+    "ENGINE_FAIL_FRACTION",
     "FUEL_CAP_KG",
     "HOLD_CAP_KG",
     "SHIP_BUILD_COST_KG",
