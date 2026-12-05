@@ -89,7 +89,7 @@ func _run() -> void:
         var off: Vector2 = main.get("map_offset")
         var rows: Array = main.get("merc_row_y")
         var lon_b := (float(ls.x) + 0.5) / 256.0 * 360.0 - 180.0
-        var map_x := 140.0 + off.x + (lon_b + 180.0) / 360.0 * float(mtex.get_width()) * zoom
+        var map_x := 352.0 + off.x + (lon_b + 180.0) / 360.0 * float(mtex.get_width()) * zoom
         var map_y := 60.0 + off.y + float(rows[ls.y]) * zoom
         main.call("_select_region_at", Vector2(map_x, map_y))
         var btn = main.get("btn_open_region")
@@ -230,7 +230,7 @@ func _run() -> void:
                 var rows3: Array = main.get("merc_row_y")
                 var lon3 := (float(ls3.x) + 0.5) / 256.0 * 360.0 - 180.0
                 main.set("focus_machine", false)
-                main.call("_select_region_at", Vector2(140, 60) + off3 + Vector2(
+                main.call("_select_region_at", Vector2(352, 60) + off3 + Vector2(
                         (lon3 + 180.0) / 360.0 * float(mtex3.get_width()) * zoom3,
                         float(rows3[ls3.y]) * zoom3,
                 ))

@@ -19,15 +19,11 @@ const TICKS_PER_YEAR := 525600.0
 const PICK_RADIUS_PX := 26.0
 const TRAIL_LEN := 300
 
-# ---- Owner directive 2026-12-05: animation gates (presentation only — the
-# sim NEVER stops; the client stops animating what reads as noise) ----
-# x100 = 1.4 days/s: the surface day/night strobe freezes (light pins to a
-# stable daytime fill, the HUD shows a note).
-# x100k = 3.8 years/s: accumulated ship tails (the owner's tangle shot)
-# switch to the static honest scheme (analytic planet orbits + live ship
-# positions); interstellar flights keep animating at EVERY speed.
-const SURFACE_ANIM_CAP := 100.0
-const ORBIT_ANIM_CAP := 100000.0
+# ---- Animation gates (owner rule 2026-12-05, rate-based — see
+# _surface_anim_on / _orbit_anim_on): above 1.4 days/s the surface day/night
+# strobe freezes (light pins to a stable daytime fill, the HUD shows a note);
+# above 3.8 years/s EVERY animation freezes — planets, trails, intra-system
+# ships — EXCEPT interstellar flights, which keep riding their path.
 
 const COL_TEXT := Color(0.91, 0.93, 0.99)
 const COL_SEC := Color(0.62, 0.69, 0.82)
@@ -70,6 +66,10 @@ var warping := false
 var render_tick := 0.0
 var _tick_from := 0.0
 var _tick_to := 0.0
+# Frozen animation clock (owner rule): above 3.8 years/s planets, trails and
+# intra-system flights freeze at THIS tick; interstellar flights keep using
+# render_tick, so the fleet still visibly crosses the galaxy.
+var _space_anim_tick := 0.0
 var _snap_wall := 0.0
 var _snap_interval := 0.05
 var _ticks_per_snap := 1.0
@@ -190,11 +190,32 @@ var _slider_synced := false
 # ---- mercator map ----
 var map_layer: CanvasLayer
 var map_panel: Control
+var map_view: Control    # clipped chart viewport between the HUD panels
+var map_hint: Label
 var map_texture: TextureRect
 var map_title: Label
 var map_markers: Node2D
+
+# The chart viewport: it must NOT run under the left info panel (330 px) or
+# the right fleet panel (332 px) — the owner's "layers mixing" report.
+const MAP_ORIGIN := Vector2(352.0, 60.0)
+const MAP_RIGHT_MARGIN := 344.0
+const MAP_BOTTOM_MARGIN := 56.0
+
+
+## Screen rect available to the chart (between the HUD panels).
+func _map_area() -> Rect2:
+        var vp := get_viewport().get_visible_rect().size
+        return Rect2(
+                MAP_ORIGIN,
+                Vector2(
+                        maxf(160.0, vp.x - MAP_ORIGIN.x - MAP_RIGHT_MARGIN),
+                        maxf(160.0, vp.y - MAP_ORIGIN.y - MAP_BOTTOM_MARGIN),
+                )
+        )
 var map_tex: ImageTexture
 var map_zoom := 1.0
+var _map_fit_zoom := 0.25  # the zoom at which the whole planet fits the viewport
 var map_offset := Vector2.ZERO
 var map_dragging := false
 var merc_row_y := []  # map-pixel ordinate of every mining-grid lat row
@@ -393,6 +414,11 @@ func _process(delta: float) -> void:
                                 var now_s := Time.get_ticks_msec() / 1000.0
                                 alpha = clampf((now_s - _snap_wall) / _snap_interval, 0.0, 1.0)
                         render_tick = _tick_from + (_tick_to - _tick_from) * alpha
+                        # Above the 3.8 years/s gate the frozen clock stops:
+                        # planets/trails/intra-system ships hold their frame,
+                        # interstellar flights keep gliding on render_tick.
+                        if _orbit_anim_on():
+                                _space_anim_tick = render_tick
                         _navigate_keys(delta)
                         _update_cam_anim(delta)
                         _render_space()
@@ -456,14 +482,21 @@ func _rate_per_sec() -> float:
         return tps * multiplier / TICKS_PER_YEAR
 
 
-## Surface day/night animation gate (owner 2026-12-05: >x100 = 1.4 days/s).
+func _days_per_sec() -> float:
+        return tps * multiplier / 1440.0
+
+
+## Surface day/night animation gate (owner rule: OFF above 1.4 days/s —
+## the strobe crosses a sol in under a second). The caps are RATE-based, so
+## they stay honest at any gateway tps, not only at the default 20.
 func _surface_anim_on() -> bool:
-        return multiplier <= SURFACE_ANIM_CAP
+        return _days_per_sec() <= 1.4
 
 
-## Orbit/trail animation gate (owner 2026-12-05: >x100k = 3.8 years/s).
+## Orbit/trail/planet-motion gate (owner rule: OFF above 3.8 years/s for
+## everything EXCEPT interstellar flights, which keep riding their path).
 func _orbit_anim_on() -> bool:
-        return multiplier <= ORBIT_ANIM_CAP
+        return _rate_per_sec() <= 3.8
 
 
 ## Sphere-cap drop (m) for a point d metres from the section centre: the
@@ -690,7 +723,9 @@ func _line_material() -> StandardMaterial3D:
 
 func _panel_style() -> StyleBoxFlat:
         var s := StyleBoxFlat.new()
-        s.bg_color = Color(0.045, 0.06, 0.105, 0.82)
+        # 0.94: the chart must not read through the HUD panels (owner's
+        # "layers mixing" screenshot), but a hint of translucency stays.
+        s.bg_color = Color(0.045, 0.06, 0.105, 0.94)
         s.set_corner_radius_all(8)
         s.set_content_margin_all(10)
         s.border_color = Color(0.30, 0.40, 0.60, 0.35)
@@ -869,15 +904,12 @@ func _mk_label(parent: Control, text: String, size_px: int, col: Color) -> Label
 
 ## Keeps the HUD anchored to the real window size (fullscreen / resize).
 func _on_viewport_size_changed() -> void:
-        var vp := get_viewport().get_visible_rect().size
         # The info/fleet panels use anchors and follow the window automatically;
         # the map title and hint are absolutely positioned, so move them here.
         if map_title != null:
-                map_title.position = Vector2(140, 34)
-        if map_panel != null:
-                for ch in map_panel.get_children():
-                        if ch is Label and ch != map_title:
-                                ch.position = Vector2(140, vp.y - 44.0)
+                map_title.position = Vector2(MAP_ORIGIN.x, 34)
+        if map_hint != null:
+                map_hint.position = Vector2(MAP_ORIGIN.x, 0.0)  # _layout_map places it
         _layout_map()
 
 
@@ -1281,6 +1313,17 @@ func _mk_lander() -> Node3D:
 
 # ===================== galaxy =====================
 
+## Emissive unshaded material of the star ball (the sprite stays the corona).
+func _star_ball_material(col: Color) -> StandardMaterial3D:
+        var m := StandardMaterial3D.new()
+        m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+        m.albedo_color = col
+        m.emission_enabled = true
+        m.emission = col
+        m.emission_energy_multiplier = 1.6
+        return m
+
+
 func _on_universe_info(d: Dictionary) -> void:
         for key in stars.keys():
                 stars[key]["node"].queue_free()
@@ -1299,9 +1342,21 @@ func _on_universe_info(d: Dictionary) -> void:
                 sp.no_depth_test = true
                 sp.pixel_size = float(spec["px"]) / 128.0
                 node.add_child(sp)
+                # Owner 2026-12-05: "звёзды — плоские спрайты, где объёмность?"
+                # A real emissive BALL inside the glow: the sprite stays the
+                # corona, the sphere gives the star a body with a limb.
+                var ball := MeshInstance3D.new()
+                var bm := SphereMesh.new()
+                bm.radius = 0.5
+                bm.height = 1.0
+                bm.radial_segments = 24
+                bm.rings = 12
+                ball.mesh = bm
+                ball.material_override = _star_ball_material(spec["color"])
+                node.add_child(ball)
                 space_root.add_child(node)
                 stars[id] = {
-                        "node": node, "sprite": sp, "data": s,
+                        "node": node, "sprite": sp, "ball": ball, "data": s,
                         "color": spec["color"], "px": float(spec["px"]),
                 }
                 star_order.append(id)
@@ -1350,6 +1405,19 @@ func _select_star(star_id: String, animate := true) -> void:
         star_sprite.position = star_pos
         system_root.add_child(star_sprite)
         stars[star_id]["sys_sprite"] = star_sprite
+        # The same volumetric body for the system view (the sprite is the
+        # corona; the ball is the star itself).
+        var star_ball := MeshInstance3D.new()
+        var sbm := SphereMesh.new()
+        sbm.radius = 0.5
+        sbm.height = 1.0
+        sbm.radial_segments = 32
+        sbm.rings = 16
+        star_ball.mesh = sbm
+        star_ball.material_override = _star_ball_material(star_spec["color"])
+        star_ball.position = star_pos
+        system_root.add_child(star_ball)
+        stars[star_id]["sys_ball"] = star_ball
         for pid in all_planets:
                 var p: Dictionary = all_planets[pid]
                 if str(p["star_id"]) != star_id:
@@ -1698,14 +1766,17 @@ func _drone_display_pos(dd: Dictionary) -> Vector3:
                 return Vector3.ZERO
         var star := str(dep_p["star_id"])
         if bool(dd.get("in_window_wait", false)):
-                return _planet_display_pos(star, dep_p, render_tick)
+                return _planet_display_pos(star, dep_p, _space_anim_tick)
         var from_pos: Vector3 = _planet_display_pos(star, dep_p, float(dd.get("depart_tick", 0)))
         var to_pos: Vector3 = _planet_display_pos(star, tgt_p, float(dd.get("arrival_tick", 0)))
         var dt := float(dd.get("depart_tick", 0))
         var at := float(dd.get("arrival_tick", 0))
         var k := 0.0
         if at > dt:
-                k = clampf((render_tick - dt) / (at - dt), 0.0, 1.0)
+                # Intra-system hop: it freezes above the 3.8 years/s gate
+                # together with the planets it flies between.
+                var tick := render_tick if _orbit_anim_on() else _space_anim_tick
+                k = clampf((tick - dt) / (at - dt), 0.0, 1.0)
         else:
                 k = clampf(float(dd.get("progress", 0.0)), 0.0, 1.0)
         var star_pos: Vector3 = stars[star]["node"].position
@@ -1888,7 +1959,7 @@ func _ship_display_pos(sdata: Dictionary) -> Vector3:
                         if from_star != to_star and stars.has(from_star) and stars.has(to_star):
                                 var a: Vector3 = stars[from_star]["node"].position
                                 var b: Vector3 = stars[to_star]["node"].position
-                                return a.lerp(b, _ship_progress(sdata))
+                                return a.lerp(b, _ship_progress(sdata, true))
                 if stars.has(star_id):
                         return stars[star_id]["node"].position
                 return Vector3.ZERO
@@ -1896,14 +1967,14 @@ func _ship_display_pos(sdata: Dictionary) -> Vector3:
                 var p: Dictionary = all_planets.get(str(sdata["planet_id"]), {})
                 if p.is_empty():
                         return Vector3.ZERO
-                return _planet_display_pos(str(p["star_id"]), p, render_tick)
+                return _planet_display_pos(str(p["star_id"]), p, _space_anim_tick)
         if state == "TRANSIT" and bool(sdata.get("in_window_wait", false)):
                 # Hohmann window wait: parked around the departure planet — the ship
                 # visibly rides that planet until the departure burn.
                 var wp: Dictionary = all_planets.get(str(sdata["depart_planet_id"]), {})
                 if wp.is_empty():
                         return Vector3.ZERO
-                return _planet_display_pos(str(wp["star_id"]), wp, render_tick)
+                return _planet_display_pos(str(wp["star_id"]), wp, _space_anim_tick)
         if state == "TRANSIT":
                 var dep_p: Dictionary = all_planets.get(str(sdata["depart_planet_id"]), {})
                 var tgt_p: Dictionary = all_planets.get(str(sdata["target_planet_id"]), {})
@@ -1915,23 +1986,26 @@ func _ship_display_pos(sdata: Dictionary) -> Vector3:
                         if stars.has(dep_star) and stars.has(tgt_star):
                                 var a: Vector3 = stars[dep_star]["node"].position
                                 var b: Vector3 = stars[tgt_star]["node"].position
-                                return a + (b - a).normalized() * (1.0 + 8.0 * _ship_progress(sdata))
+                                return a + (b - a).normalized() * (1.0 + 8.0 * _ship_progress(sdata, true))
                         return Vector3.ZERO
                 var from_pos := _planet_display_pos(dep_star, dep_p, float(sdata["depart_tick"]))
                 var to_pos := _planet_display_pos(tgt_star, tgt_p, float(sdata["arrival_tick"]))
                 var star_pos: Vector3 = stars[dep_star]["node"].position
-                return _transfer_arc_pos(from_pos, to_pos, star_pos, _ship_progress(sdata))
+                return _transfer_arc_pos(from_pos, to_pos, star_pos, _ship_progress(sdata, false))
         return Vector3.ZERO
 
 
 ## Flight progress derived from the interpolated render clock rather than the
 ## discrete snapshot field: at a high time multiplier the server value jumps in
 ## big steps, which is what makes the drawn path look polygonal.
-func _ship_progress(sdata: Dictionary) -> float:
+## `inter` = interstellar flight: it keeps animating above the 3.8 years/s
+## gate (owner rule), everything else rides the frozen `_space_anim_tick`.
+func _ship_progress(sdata: Dictionary, inter := false) -> float:
         var dt := float(sdata.get("depart_tick", 0.0))
         var at := float(sdata.get("arrival_tick", 0.0))
+        var tick := render_tick if (inter or _orbit_anim_on()) else _space_anim_tick
         if at > dt:
-                return clampf((render_tick - dt) / (at - dt), 0.0, 1.0)
+                return clampf((tick - dt) / (at - dt), 0.0, 1.0)
         return clampf(float(sdata.get("progress", 0.0)), 0.0, 1.0)
 
 
@@ -1999,6 +2073,11 @@ func _render_space() -> void:
                 var sdist := cam_pos.distance_to(spos)
                 var swd := _world_for_px(float(st["px"]), sdist) * 2.0
                 st["sprite"].pixel_size = swd / 128.0
+                # The ball is ~45% of the glow width: a solid body with a limb
+                # inside the corona (owner: объёмность звёзд).
+                var ball: MeshInstance3D = st.get("ball", null)
+                if ball != null:
+                        ball.scale = Vector3.ONE * maxf(swd * 0.45, 0.001)
                 if sid == selected_star:
                         var sys_sp: Sprite3D = st.get("sys_sprite", null)
                         if sys_sp != null:
@@ -2008,7 +2087,7 @@ func _render_space() -> void:
         for pid in planets:
                 var info: Dictionary = planets[pid]
                 var p: Dictionary = info["data"]
-                var pos := _planet_display_pos(selected_star, p, render_tick)
+                var pos := _planet_display_pos(selected_star, p, _space_anim_tick)
                 info["node"].position = pos
                 var dist := cam_pos.distance_to(pos)
                 var kp: float = clampf(
@@ -2019,7 +2098,8 @@ func _render_space() -> void:
                 var world_r := _world_for_px(px, dist)
                 info["sphere"].radius = world_r
                 info["sphere"].height = world_r * 2.0
-        # The star: 3-5x the largest planet.
+        # The star: 3-5x the largest planet; the ball is the body, the sprite
+        # the corona (2x wider).
         if selected_star != "" and stars.has(selected_star):
                 var spos2: Vector3 = stars[selected_star]["node"].position
                 var sdist2 := cam_pos.distance_to(spos2)
@@ -2029,6 +2109,10 @@ func _render_space() -> void:
                 if star_sprite != null:
                         star_sprite.position = spos2
                         star_sprite.pixel_size = sworld * 2.0 / 128.0
+                var star_ball: MeshInstance3D = stars[selected_star].get("sys_ball", null)
+                if star_ball != null:
+                        star_ball.position = spos2
+                        star_ball.scale = Vector3.ONE * maxf(sworld, 0.001)
         # Ships: 3D model, constant screen size, oriented along motion.
         for sid in ships:
                 var entry: Dictionary = ships[sid]
@@ -2508,8 +2592,11 @@ func _build_map_layer() -> void:
         # routed by mode guards instead.
         map_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
         map_layer.add_child(map_panel)
+        # Owner 2026-12-05 ("при открытии карты — анархия: слои смешиваются"):
+        # the old 0.94-alpha background let the 3D scene and the space view
+        # bleed through the chart. The chart backing is now OPAQUE.
         var bg := ColorRect.new()
-        bg.color = Color(0.02, 0.03, 0.06, 0.94)
+        bg.color = Color(0.02, 0.03, 0.06, 1.0)
         bg.anchor_right = 1.0
         bg.anchor_bottom = 1.0
         bg.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -2517,21 +2604,28 @@ func _build_map_layer() -> void:
         map_title = Label.new()
         map_title.add_theme_font_size_override("font_size", 14)
         map_title.add_theme_color_override("font_color", COL_TEXT)
-        map_title.position = Vector2(140, 34)
+        map_title.position = Vector2(MAP_ORIGIN.x, 34)
         map_panel.add_child(map_title)
+        # The chart itself lives in its own clipped viewport between the two
+        # HUD panels: the texture may not run under the info/fleet panels any
+        # more, and the pan clamp cannot leave "провалов" (holes) — the view
+        # rect is always covered.
+        map_view = Control.new()
+        map_view.clip_contents = true
+        map_view.mouse_filter = Control.MOUSE_FILTER_IGNORE
+        map_panel.add_child(map_view)
         map_texture = TextureRect.new()
         map_texture.stretch_mode = TextureRect.STRETCH_KEEP
         map_texture.mouse_filter = Control.MOUSE_FILTER_IGNORE
         map_texture.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
-        map_panel.add_child(map_texture)
+        map_view.add_child(map_texture)
         map_markers = Node2D.new()
-        map_panel.add_child(map_markers)
-        var hint := Label.new()
-        hint.add_theme_font_size_override("font_size", 12)
-        hint.add_theme_color_override("font_color", COL_SEC)
-        hint.position = Vector2(140, 762)
-        hint.text = "клик: участок · клик по точке машины: участок с машиной · К дрону/К роверу: автопереход · колесо: зум · ЛКМ-драг: пан"
-        map_panel.add_child(hint)
+        map_view.add_child(map_markers)
+        map_hint = Label.new()
+        map_hint.add_theme_font_size_override("font_size", 12)
+        map_hint.add_theme_color_override("font_color", COL_SEC)
+        map_hint.text = "клик: участок · клик по точке машины: участок с машиной · К дрону/К роверу: автопереход · колесо: зум · ЛКМ-драг: пан"
+        map_panel.add_child(map_hint)
 
 
 func _apply_surface_layout() -> void:
@@ -2622,8 +2716,15 @@ func _on_world_info(d: Dictionary) -> void:
         for r in world_h:
                 var lat := 90.0 - (float(r) + 0.5) / float(world_h) * 180.0
                 merc_row_y[r] = (1.0 - _merc_y(lat) / y_top) * 0.5 * map_h
-        var vp := get_viewport().get_visible_rect().size
-        map_zoom = clampf((vp.x - 160.0) / float(map_tex.get_width()), 0.25, 8.0)
+        # Owner 2026-12-05 ("открытие карты — анархия"): the chart opens FITTED
+        # to the viewport between the HUD panels — the whole planet visible at
+        # once, no over-zoomed crop and no texture running under the panels.
+        var area := _map_area()
+        _map_fit_zoom = clampf(
+                minf(area.size.x, area.size.y) / float(map_tex.get_width()),
+                0.05, 8.0,
+        )
+        map_zoom = _map_fit_zoom
         map_offset = Vector2.ZERO
         _layout_map()
         _sync_map_markers(_last_units, _last_wrecks)
@@ -3575,16 +3676,19 @@ func _merc_y(lat_deg: float) -> float:
 func _layout_map() -> void:
         if map_tex == null:
                 return
-        var vp := get_viewport().get_visible_rect().size
-        var origin := Vector2(140, 60)
-        var avail := vp - origin - Vector2(20, 20)
+        var area := _map_area()
+        map_view.position = area.position
+        map_view.size = area.size
+        map_hint.position = Vector2(area.position.x, area.position.y + area.size.y + 10.0)
         map_texture.scale = Vector2(map_zoom, map_zoom)
         var tex_size := map_tex.get_size() * map_zoom
-        # Clamp panning so the map always covers the visible area.
-        map_offset.x = clampf(map_offset.x, maxf(avail.x - tex_size.x, 0.0) * -1.0, 0.0)
-        map_offset.y = clampf(map_offset.y, maxf(avail.y - tex_size.y, 0.0) * -1.0, 0.0)
-        map_texture.position = origin + map_offset
-        map_markers.position = origin + map_offset
+        # Clamp panning so the CHART VIEWPORT is always fully covered: the
+        # texture may stick out only where it is clipped, never leave a hole
+        # ("провалы под карту").
+        map_offset.x = clampf(map_offset.x, minf(0.0, area.size.x - tex_size.x), 0.0)
+        map_offset.y = clampf(map_offset.y, minf(0.0, area.size.y - tex_size.y), 0.0)
+        map_texture.position = map_offset
+        map_markers.position = map_offset
 
 
 func _sync_map_markers(units_arr: Array, wrecks: Array) -> void:
@@ -3778,15 +3882,17 @@ func _on_snapshot(d: Dictionary) -> void:
                 env.ambient_light_color = Color(0.55, 0.52, 0.47)
                 hud_warp.text = "⏩ варп · сутки остановлены (презентация)"
         elif flux < 0.12:
-                # Night: a cool starlight fill. Strong enough that the relief
-                # and the machines stay readable — at 60x one sol is ~1.2 real
-                # seconds, so the owner crosses nights constantly (a darker
-                # night read as "the surface is broken/black").
+                # Night: a cool starlight fill from ABOVE (the old -1.0 rad
+                # pitched the light from UNDER the terrain: top faces got
+                # nothing, the scene went pitch black and the shadow map drew
+                # blocky squares — owner screenshot 2026-12-05). A low sun
+                # elevation keeps the relief readable at 60x, where one sol
+                # is ~1.2 real seconds and the owner crosses nights constantly.
                 sun.light_color = Color(0.62, 0.70, 0.90)
                 sun.light_energy = 0.90
-                sun.rotation = Vector3(-1.0, 0.6, 0)
-                env.ambient_light_energy = 0.55
-                env.ambient_light_color = Color(0.22, 0.27, 0.40)
+                sun.rotation = Vector3(-0.35, 0.6, 0)
+                env.ambient_light_energy = 0.60
+                env.ambient_light_color = Color(0.26, 0.31, 0.46)
         else:
                 sun.light_color = Color(1.0, 0.93, 0.82)
                 sun.light_energy = 0.2 + flux * 0.85
@@ -3795,7 +3901,14 @@ func _on_snapshot(d: Dictionary) -> void:
                 env.ambient_light_energy = 0.5
                 env.ambient_light_color = Color(0.55, 0.52, 0.47)
         sun.position = Vector3(0, 3000, 0)
-        _update_sky_flux(flux, ang)
+        # The sky must follow the SAME light the branches above chose: when
+        # the day/night animation is gated off (or pinned for evidence), feed
+        # the sky a full-day flux instead of the real strobing one — otherwise
+        # _update_sky_flux silently overrode the presentation pin.
+        var sky_flux := flux
+        if bool(evidence_noon) or not _surface_anim_on():
+                sky_flux = 1.0
+        _update_sky_flux(sky_flux, ang)
         _sync_wrecks(d.get("wrecks", []))
         var txt := ""
         var stored: Dictionary = d["stored_kg"]
@@ -4148,11 +4261,11 @@ func _unhandled_input(event: InputEvent) -> void:
 func _map_input(event: InputEvent) -> void:
         if event is InputEventMouseButton:
                 if event.button_index == MOUSE_BUTTON_WHEEL_UP:
-                        map_zoom = clampf(map_zoom * 1.3, 0.25, 8.0)
+                        map_zoom = clampf(map_zoom * 1.3, _map_fit_zoom, 8.0)
                         _layout_map()
                         _sync_map_markers(_last_units, _last_wrecks)
                 elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN:
-                        map_zoom = clampf(map_zoom / 1.3, 0.25, 8.0)
+                        map_zoom = clampf(map_zoom / 1.3, _map_fit_zoom, 8.0)
                         _layout_map()
                         _sync_map_markers(_last_units, _last_wrecks)
                 elif event.button_index == MOUSE_BUTTON_LEFT:
@@ -4180,7 +4293,7 @@ func _map_pos_of_cell(gx: int, gy: int) -> Vector2:
 ## Screen hit-test for machine markers: rovers + the landing pad (the landed
 ## drone). Clicking a marker opens the section centred on that machine.
 func _machine_at_screen(spos: Vector2) -> Vector2i:
-        var anchor := Vector2(140, 60) + map_offset
+        var anchor := MAP_ORIGIN + map_offset
         var best_d := 16.0
         var best := Vector2i(-1, -1)
         for u in _last_units:
@@ -4202,8 +4315,11 @@ func _select_region_at(screen_pos: Vector2) -> void:
         """
         if map_tex == null:
                 return
-        var origin := Vector2(140, 60)
-        var local := (screen_pos - origin - map_offset) / map_zoom
+        # A click outside the chart viewport (on the HUD panels) is not a
+        # chart click — the old code selected a section from a panel click.
+        if not _map_area().has_point(screen_pos):
+                return
+        var local := (screen_pos - MAP_ORIGIN - map_offset) / map_zoom
         var map_w := float(map_tex.get_width())
         var map_h := float(map_tex.get_height())
         if local.x < 0.0 or local.x >= map_w or local.y < 0.0 or local.y >= map_h:

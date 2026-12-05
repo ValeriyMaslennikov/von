@@ -297,7 +297,7 @@ func _t_map_flow(main: Node3D) -> void:
         var rows2: Array = main.get("merc_row_y")
         var lsi: Vector2i = main.get("landing_site")
         var lon_l := (float(lsi.x) + 0.5) / 256.0 * 360.0 - 180.0
-        var chart_pt := Vector2(140, 60) + off2 + Vector2(
+        var chart_pt := Vector2(352, 60) + off2 + Vector2(
                 (lon_l + 180.0) / 360.0 * float(mtex2.get_width()) * zoom2,
                 float(rows2[lsi.y]) * zoom2,
         )
@@ -465,22 +465,23 @@ func _t_vertical_keys() -> void:
                 bad("keys: vertical movement not found in _navigate_keys")
 
 
-## Owner directive 2026-12-05: animation gates (x100 / x100k), the sim-fed
-## horizon ring, the honest sky of airless bodies, the lander model and the
-## machine auto-jump (markers + the goto buttons).
+## Owner rule 2026-12-05 (rate-based): >1.4 days/s freezes the day/night
+## strobe; >3.8 years/s freezes planets/trails/intra-system ships, while
+## interstellar flights keep animating. The sim-fed horizon ring, the honest
+## sky of airless bodies, the lander model and the machine auto-jump.
 func _t_horizon_and_gates(main: Node3D) -> void:
         if main.get("mode") != "surface":
                 bad("gates: not in the section (mode=%s)" % str(main.get("mode")))
                 return
-        # 1) Animation gate predicates.
+        # 1) Animation gate predicates (rate-based, so any gateway tps).
         var m0: float = main.get("multiplier")
-        main.set("multiplier", 101.0)
+        main.set("multiplier", 150.0)
         var surf_off: bool = not main.call("_surface_anim_on")
-        main.set("multiplier", 100001.0)
+        main.set("multiplier", 150000.0)
         var orb_off: bool = not main.call("_orbit_anim_on")
         main.set("multiplier", m0)
         if surf_off and orb_off:
-                ok("gates: >×100 останавливает сутки, >×100 тыс. — следы/орбиты")
+                ok("gates: >1.4 сут/с останавливает сутки, >3.8 лет/с — орбиты")
         else:
                 bad("gates: предикаты порогов не сработали (surf=%s orb=%s)" % [surf_off, orb_off])
         # 2) Far ring: payload + mesh + curvature drop at the outer edge.
@@ -549,7 +550,7 @@ func _t_horizon_and_gates(main: Node3D) -> void:
                 var off2: Vector2 = main.get("map_offset")
                 var rows: Array = main.get("merc_row_y")
                 var lon_l := (float(lsi.x) + 0.5) / 256.0 * 360.0 - 180.0
-                var chart_pt := Vector2(140, 60) + off2 + Vector2(
+                var chart_pt := Vector2(352, 60) + off2 + Vector2(
                         (lon_l + 180.0) / 360.0 * float(mtex.get_width()) * zoom,
                         float(rows[lsi.y]) * zoom,
                 )

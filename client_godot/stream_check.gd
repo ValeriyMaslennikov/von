@@ -61,6 +61,18 @@ func _run() -> void:
         print("sunset flux=", flux, " after ", waited, "s")
         await _shot("von_sunset")
 
+        # 1b) night: wait for the flux to drop below the night gate
+        waited = 0.0
+        flux = 1.0
+        while waited < 45.0:
+                await _wait(0.2)
+                waited += 0.2
+                flux = float(main.get("last_sun_flux"))
+                if flux < 0.10:
+                        break
+        print("night flux=", flux, " after ", waited, "s")
+        await _shot("von_night")
+
         # 2) walk the camera 1.6 cells east: the stream centre must follow
         var region: Dictionary = main.get("region")
         var cx0 := int(region.get("cx", -1))

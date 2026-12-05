@@ -3,6 +3,29 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — ASTRO-7b: rate-based animation gates, volumetric stars, clean chart (2026-12-05 evening)
+
+Owner report: «анимация для всего, кроме межзвёздных перелётов — off выше
+3.8 лет/с, сутки — выше 1.4 дней/с; звёзды плоские; при открытии карты
+анархия: слои смешиваются, квадратные тени, провалы под карту».
+
+- Animation gates are RATE-based now (1.4 days/s / 3.8 years/s at any
+  gateway tps, not hardcoded x100/x100k). Above 3.8 years/s a frozen
+  animation clock holds planets, trails, intra-system ships and drones;
+  interstellar flights keep riding their path on the live clock.
+- Night starlight fill pointed FROM BELOW the terrain (rotation.x = -1.0):
+  top faces got nothing (pitch-black owner screenshot) and the shadow map
+  projected blocky squares. Night light now comes from above (-0.35 rad),
+  ambient 0.60; `_update_sky_flux` no longer overrides the presentation
+  pin with the strobing real flux.
+- Stars are volumetric: an emissive unshaded sphere inside the glow sprite,
+  in the galaxy view AND the system view (planets were already spheres).
+- The chart is a clipped viewport between the HUD panels (opaque backing,
+  fit-to-view initial zoom, clamped pan, clicks outside the viewport
+  ignored): no layers mixing, no texture under panels, no holes.
+
+Tests: `verify.tscn` 33/0.
+
 ## [Unreleased] — ASTRO-7: streaming re-centre, honest rover speed, Hohmann arc (2026-12-05)
 
 Owner report: «новые участки так и не подгружаются; с заходом солнца всё
