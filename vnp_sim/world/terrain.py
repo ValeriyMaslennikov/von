@@ -37,15 +37,48 @@ TERRAIN_ICE = 4  # passable, slow (frost/ice fields of cold worlds)
 
 TERRAIN_NAMES = ("plains", "hills", "rocks", "cliff", "ice")
 
-# Movement cost in ticks per tile (PLAN.md P2-T03; terrain -> movement cost).
+# Movement cost in relative ticks per tile (PLAN.md P2-T03; terrain ->
+# movement cost). These are PATHFINDING WEIGHTS, not calendar time: the
+# calendar delay is derived from the tile's physical size and the rover's
+# real speed (see ROVER_SPEED_KMH / move_delay_ticks). The order is what
+# matters for the path search; the old fixed 3-8 min per 40-180 km tile
+# implied 300-3600 km/h and was the dimension error the owner caught
+# (2026-12-05: "роверы проезжают полпланеты за несколько дней").
 MOVE_DELAY_TICKS = {
     TERRAIN_PLAINS: 3,
     TERRAIN_HILLS: 5,
-    TERRAIN_ROCKS: 8,
-    TERRAIN_ICE: 6,
+    TERRAIN_ROCKS: 10,
+    TERRAIN_ICE: 4,
 }
 
 MIN_MOVE_DELAY = min(MOVE_DELAY_TICKS.values())
+
+# Real rover speeds on the terrain classes (km/h). Apollo LRV averaged ~6
+# km/h on flat mare; a 6 t mining rover is slower on hills and much slower
+# in rock fields. These turn the strategic grid (40-184 km cells) into
+# honest travel times: a 136 km plains cell takes ~27 h, not 3 minutes.
+ROVER_SPEED_KMH = {
+    TERRAIN_PLAINS: 5.0,
+    TERRAIN_HILLS: 3.0,
+    TERRAIN_ROCKS: 1.5,
+    TERRAIN_ICE: 4.0,
+}
+# Cliff is impassable; a finite value keeps the dict total for lookups.
+ROVER_SPEED_KMH[TERRAIN_CLIFF] = 0.0
+
+
+def move_delay_ticks(distance_km: float, terrain_code: int) -> int:
+    """Calendar ticks (1 tick = 1 sim-minute) to cross ``distance_km``.
+
+    The old fixed ``MOVE_DELAY_TICKS`` were 3-8 ticks for ANY tile, i.e.
+    3-8 minutes for a 40-184 km cell (300-3600 km/h). The delay is now
+    distance / speed; the terrain weights above stay the pathfinding
+    costs. At least one tick so a zero-length step still advances.
+    """
+    speed = ROVER_SPEED_KMH.get(terrain_code, 0.0)
+    if speed <= 0.0:
+        return 10**9  # impassable: the graph never routes through it
+    return max(1, int(round(distance_km / speed * 60.0)))
 
 # Rover traversability: slopes steeper than ~31 degrees are obstacles for a
 # wheeled craft (class-C approximation of real planetary rover slope limits,

@@ -382,11 +382,12 @@ def test_demo_bot_full_cycle_lands_mines_flies() -> None:
             break
     assert bot_ship.state == "LANDED"
 
-    # Tonnage economy: the rover hauls ~12 t/trip on the whole-sphere map and
-    # the depot must cover hold + full tank + landing (~375 t) -- the cycle
-    # needs a six-figure tick budget (the sphere upgrade 2026-12-04 made the
-    # hauls longer but the map honest).
-    for _ in range(350_000):
+    # Tonnage economy: the rover hauls at a REAL 5 km/h (2026-12-05 dimension
+    # fix), so a 40-180 km cell is a 9-27 h trip and the depot must cover
+    # hold + full tank + landing (~375 t). The cycle now needs a seven-figure
+    # tick budget (the sphere upgrade made the hauls longer but the map
+    # honest; the old 3-8 min tile crossing was the dimension error).
+    for _ in range(2_500_000):
         sim.step()
         if bot_ship.state == "ORBITING":
             break

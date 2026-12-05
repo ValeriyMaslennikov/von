@@ -134,19 +134,21 @@ def test_region_patch_is_deterministic_and_true_scale() -> None:
     n = a["n"]
     assert n == mapgen.PATCH_N
     assert len(a["heights"]) == n and len(a["heights"][0]) == n
-    assert abs(a["patch_km"] - mapgen.PATCH_KM) < 1e-9
-    assert abs(a["sub_km"] - mapgen.PATCH_KM / mapgen.PATCH_N) < 1e-3
+    # One section per mining cell: the streamed ring tiles exactly (the old
+    # fixed 160 km section did not match the 40-184 km cells).
+    assert abs(a["patch_km"] - a["cell_km"]) < 1e-9
+    assert abs(a["sub_km"] - a["patch_km"] / mapgen.PATCH_N) < 1e-3
 
 
 def test_region_patch_spans_a_landscape_to_the_horizon() -> None:
-    """The section is big enough that a ground-level camera sees terrain run
-    to the horizon: a 160 km span covers the ~60-80 km horizon of a normal
-    low-altitude camera on any catalog planet, and the rim is smooth (the
-    detail noise tapers to zero there)."""
+    """The streamed 3x3 ring is big enough that a ground-level camera sees
+    terrain run to the horizon: the centre section is one mining cell and the
+    ring adds one cell on every side (1.5 cells from the centre), which covers
+    the ~60-80 km horizon of a normal low-altitude camera on any catalog
+    planet; the rim is smooth (the detail noise tapers to zero there)."""
     sim, surface = _surface()
     patch = mapgen.region_patch(surface, sim.seed, "sol-p2", 100, 60)
-    n = patch["n"]
-    half = patch["patch_km"] * 0.5
+    half = patch["patch_km"] * 1.5  # centre + one neighbour on each side
     for radius_km in (1800.0, 7500.0):
         horizon_km = np.sqrt(2.0 * radius_km * 0.4)  # camera at 400 m
         assert horizon_km < half, (radius_km, horizon_km)
@@ -271,8 +273,9 @@ def test_far_ring_is_deterministic_and_well_formed() -> None:
     assert a == b  # own rng stream, byte-identical (I-3)
     assert a["sectors"] == mapgen.FAR_SECTORS
     radii = np.array(a["radii_km"])
-    assert radii[0] > mapgen.PATCH_KM / 2.0  # starts beyond the section rim
-    assert radii[-1] >= 380.0                # reaches ~400 km, the horizon
+    cell_km = 2.0 * np.pi * surface.params.radius_km / surface.width
+    assert radii[0] > cell_km * 0.45  # starts just inside the section rim
+    assert radii[-1] >= 2.4 * cell_km  # reaches past the streamed ring
     h = np.array(a["heights"])
     assert h.shape == (radii.size, a["sectors"])
     assert np.isfinite(h).all()

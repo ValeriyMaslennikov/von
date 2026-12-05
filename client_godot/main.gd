@@ -125,6 +125,9 @@ var _fps_avg := 60.0
 var _fps_clock := 0.0
 var _lod_clock := 0.0
 var _lod_budget := 0         # сколько lod-запросов можно отправить за секунду
+var _recenter_in_flight := false  # автоматический переход центра стрима
+var _pending_recenter := Vector2i(-1, -1)  # cell of the in-flight recenter
+var _recenter_sent_ms := 0     # watchdog: a lost answer must not block streaming
 var _boulder_mesh: ArrayMesh = null
 const CAM_CEIL_M := 700.0    # мягкий потолок камеры над грунтом (владелец)
 const SKIRT_M := 40.0        # юбка кромки патча: прячет шов LOD-соседей
@@ -133,6 +136,7 @@ const SKIRT_M := 40.0        # юбка кромки патча: прячет ш
 var sun: DirectionalLight3D
 var cam: Camera3D
 var env: Environment
+var sky_mat: ProceduralSkyMaterial  # live day/night sky (owner 2026-12-05)
 var space_root: Node3D
 var system_root: Node3D
 var fleet_root: Node3D
@@ -396,6 +400,7 @@ func _process(delta: float) -> void:
                         _navigate_keys(delta)
                         _update_cam_anim(delta)
                         _apply_camera_ceiling(delta)
+                        _maybe_recenter()
                         _update_surface_markers()
                         _update_sun_disc()
                         # Стриминг: FPS-адаптивное кольцо 3×3 ↔ 5×5 и бюджет
@@ -1060,13 +1065,17 @@ func _apply_env() -> void:
                 top = top.lerp(Color(0.02, 0.03, 0.06), 0.55)
                 horizon = horizon.lerp(Color(0.16, 0.18, 0.22), 0.40)
         var sky := Sky.new()
-        var sky_mat := ProceduralSkyMaterial.new()
-        sky_mat.sky_top_color = top
-        sky_mat.sky_horizon_color = horizon
-        sky_mat.ground_bottom_color = horizon.darkened(0.55)
-        sky_mat.ground_horizon_color = horizon
-        sky_mat.sun_angle_max = 30.0
-        sky.sky_material = sky_mat
+        var sm := ProceduralSkyMaterial.new()
+        sm.sky_top_color = top
+        sm.sky_horizon_color = horizon
+        sm.ground_bottom_color = horizon.darkened(0.85)
+        sm.ground_horizon_color = horizon.darkened(0.65)
+        # A real sun is ~0.5 deg across; the old 30 deg glow filled the whole
+        # sky at sunset and washed the terrain white (owner 2026-12-05).
+        sm.sun_angle_max = 1.5
+        sm.sun_curve = 0.12
+        sky.sky_material = sm
+        sky_mat = sm
         env.background_mode = Environment.BG_SKY
         env.sky = sky
         env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
@@ -1080,6 +1089,61 @@ func _apply_env() -> void:
         env.fog_light_energy = 1.0
         env.fog_density = 1.0 / 190000.0 if atmosphere == "thick" else 1.0 / 420000.0
         env.fog_sky_affect = 0.1
+        _update_sky_flux(last_sun_flux, 0.0)
+
+
+## Live day/night sky (owner 2026-12-05: "с заходом солнца всё белеет").
+## The old sky was a fixed sunset palette: at night the horizon stayed bright
+## orange and the ambient light kept the terrain washed out. Now the sky,
+## ambient and fog follow the sim's sun flux: dark blue night, orange dusk,
+## the landscape's own day colours at noon.
+func _update_sky_flux(flux: float, _ang: float) -> void:
+        if env == null or mode != "surface":
+                return
+        var atmosphere := str(region.get("atmosphere", ""))
+        var landscape := str(region.get("landscape", "rocky"))
+        var palette := _landscape_palette(landscape)
+        if atmosphere == "":
+                # Airless: no scattering sky; the panorama is already black.
+                # Keep a cool starlight fill and hide the sun disc below the
+                # horizon (the disc is a billboard, not the sky's sun).
+                if sun_disc != null:
+                        sun_disc.visible = flux >= 0.05
+                env.ambient_light_color = Color(0.10, 0.11, 0.15)
+                env.ambient_light_energy = lerpf(0.55, 0.60, clampf(flux / 0.5, 0.0, 1.0))
+                return
+        if sky_mat == null:
+                return
+        var top: Color = palette[0]
+        var horizon: Color = palette[1]
+        if atmosphere == "thin":
+                top = top.lerp(Color(0.02, 0.03, 0.06), 0.55)
+                horizon = horizon.lerp(Color(0.16, 0.18, 0.22), 0.40)
+        var day := clampf(flux / 0.65, 0.0, 1.0)
+        var night_top := Color(0.006, 0.008, 0.016)
+        var night_hor := Color(0.020, 0.028, 0.050)
+        top = night_top.lerp(top, day)
+        horizon = night_hor.lerp(horizon, day)
+        # Dusk glow peaks near flux 0.18 (sun at the horizon).
+        var dusk := clampf(1.0 - absf(flux - 0.18) / 0.22, 0.0, 1.0)
+        var dusk_col := Color(0.95, 0.42, 0.14)
+        if landscape == "icy":
+                dusk_col = Color(0.65, 0.55, 0.48)
+        elif landscape == "hot":
+                dusk_col = Color(1.0, 0.35, 0.10)
+        horizon = horizon.lerp(dusk_col, 0.55 * dusk)
+        top = top.lerp(Color(0.10, 0.10, 0.16), 0.35 * dusk)
+        sky_mat.sky_top_color = top
+        sky_mat.sky_horizon_color = horizon
+        # The sky's ground half must be DARK: it is what shows beyond the
+        # terrain edge, and the old bright horizon colour there read as a
+        # white band at sunset (owner 2026-12-05).
+        sky_mat.ground_bottom_color = horizon.darkened(0.85)
+        sky_mat.ground_horizon_color = horizon.darkened(0.65)
+        env.ambient_light_color = horizon.lerp(top, 0.5)
+        env.ambient_light_energy = lerpf(0.50, 0.55, day)
+        env.fog_light_color = horizon
+        env.fog_light_energy = lerpf(0.55, 1.0, day)
 
 
 ## The sun disc position/scale of airless bodies: a bright billboard at the
@@ -1644,7 +1708,8 @@ func _drone_display_pos(dd: Dictionary) -> Vector3:
                 k = clampf((render_tick - dt) / (at - dt), 0.0, 1.0)
         else:
                 k = clampf(float(dd.get("progress", 0.0)), 0.0, 1.0)
-        return from_pos.lerp(to_pos, k)
+        var star_pos: Vector3 = stars[star]["node"].position
+        return _transfer_arc_pos(from_pos, to_pos, star_pos, k)
 
 
 ## A probe rendered as a small 3D model (capsule hull + engine bell + fins +
@@ -1766,6 +1831,51 @@ func _planet_star(planet_id: String, fallback: String) -> String:
         return str(p["star_id"])
 
 
+## Optimal intra-system path: the Hohmann transfer ellipse, not a straight
+## chord (owner 2026-12-05: "почему корабли летают по прямой, а не по
+## оптимальной траектории?"). The sim already prices the Hohmann burn and
+## picks the launch window; the viewer used to draw a straight line between
+## the two planets. The transfer orbit has its perihelion at the departure
+## (outward) or arrival (inward) radius, the star at one focus, and the ship
+## rides it from apsis to apsis. The residual correction pins the endpoints
+## to the planets' displayed positions (interpolated ephemerides).
+func _transfer_arc_pos(from_pos: Vector3, to_pos: Vector3, star_pos: Vector3, k: float) -> Vector3:
+        var r1 := from_pos - star_pos
+        var r2 := to_pos - star_pos
+        var d1 := r1.length()
+        var d2 := r2.length()
+        if d1 < 1.0 or d2 < 1.0:
+                return from_pos.lerp(to_pos, k)
+        var u1 := r1 / d1
+        var u2 := r2 / d2
+        var normal := u1.cross(u2)
+        if normal.length() < 1e-5:
+                # Coplanar orbits: the transfer plane is the orbital plane
+                # (XZ), whose normal is +Y. The old fallback used UP x u1,
+                # which lies IN the plane and made the arc bulge vertically
+                # out of the ecliptic.
+                normal = Vector3.UP
+                if absf(u1.dot(Vector3.UP)) > 0.99:
+                        normal = Vector3.RIGHT
+        normal = normal.normalized()
+        var outward := d2 >= d1
+        var rp := minf(d1, d2)
+        var ra := maxf(d1, d2)
+        var e := (ra - rp) / (ra + rp)
+        var p := 2.0 * rp * ra / (rp + ra)
+        var u_peri := u1 if outward else u2
+        var u_perp := normal.cross(u_peri).normalized()
+        var theta := PI * k if outward else PI * (1.0 - k)
+        var rr := p / (1.0 + e * cos(theta))
+        var pos := star_pos + rr * (cos(theta) * u_peri + sin(theta) * u_perp)
+        # Pin the endpoints: the ellipse ends at the apsis, the planet may be
+        # a hair off it in the interpolated display. The correction is zero
+        # at departure and exactly the residual at arrival.
+        var end_pos := star_pos - ra * u_peri if outward else star_pos + rp * u_peri
+        var w := smoothstep(0.0, 1.0, k)
+        return pos + (to_pos - end_pos) * w
+
+
 func _ship_display_pos(sdata: Dictionary) -> Vector3:
         if sdata.is_empty():
                 return Vector3.ZERO
@@ -1809,7 +1919,8 @@ func _ship_display_pos(sdata: Dictionary) -> Vector3:
                         return Vector3.ZERO
                 var from_pos := _planet_display_pos(dep_star, dep_p, float(sdata["depart_tick"]))
                 var to_pos := _planet_display_pos(tgt_star, tgt_p, float(sdata["arrival_tick"]))
-                return from_pos.lerp(to_pos, _ship_progress(sdata))
+                var star_pos: Vector3 = stars[dep_star]["node"].position
+                return _transfer_arc_pos(from_pos, to_pos, star_pos, _ship_progress(sdata))
         return Vector3.ZERO
 
 
@@ -2518,6 +2629,45 @@ func _on_world_info(d: Dictionary) -> void:
         _sync_map_markers(_last_units, _last_wrecks)
 
 
+## Automatic re-centre (owner 2026-12-05: "новые участки так и не
+## подгружаются"). The old code only ever prefetched a ring around the
+## FIRST clicked cell; walking the camera past it showed the ring's edge
+## and then empty sky. Now the camera's own cell is the stream centre:
+## crossing half a cell re-requests a full section there, the old centre
+## becomes a neighbour (no void while the camera crosses), and the camera
+## keeps its world position (the local frame shifts by the cell delta).
+func _maybe_recenter() -> void:
+        if region.is_empty() or mode != "surface":
+                return
+        if _recenter_in_flight:
+                # Lost answer watchdog: never let a dropped region_info freeze
+                # the stream centre (the next frame retries).
+                if Time.get_ticks_msec() - _recenter_sent_ms > 5000:
+                        _recenter_in_flight = false
+                        _pending_recenter = Vector2i(-1, -1)
+                return
+        var cell_km := float(region.get("cell_km", region.get("patch_km", 136.0)))
+        if cell_km <= 0.0:
+                return
+        # Camera target in patch-local km (+east, +north).
+        var e_km := cam_target.x / 1000.0
+        var n_km := -cam_target.z / 1000.0
+        var dx := int(round(e_km / cell_km))
+        var dy := int(round(n_km / cell_km))
+        if dx == 0 and dy == 0:
+                return
+        var cx := int(region.get("cx", 0))
+        var cy := int(region.get("cy", 0))
+        var nx := (cx + dx + world_w) % world_w
+        var ny := clampi(cy + dy, 0, world_h - 1)
+        if nx == cx and ny == cy:
+                return
+        _recenter_in_flight = true
+        _pending_recenter = Vector2i(nx, ny)
+        _recenter_sent_ms = Time.get_ticks_msec()
+        _send({"type": "view_region", "cx": nx, "cy": ny})
+
+
 func _on_region_info(d: Dictionary) -> void:
         # 2026-12-05: стриминг — lod-пейлоады идут в кэш соседей, полный —
         # в центр секции (и старый центр остаётся соседним патчем).
@@ -2525,6 +2675,13 @@ func _on_region_info(d: Dictionary) -> void:
                 _on_neighbor_info(d)
                 return
         var old := region
+        var recenter := (
+                _recenter_in_flight
+                and int(d.get("cx", -1)) == _pending_recenter.x
+                and int(d.get("cy", -1)) == _pending_recenter.y
+        )
+        _recenter_in_flight = false
+        _pending_recenter = Vector2i(-1, -1)
         region = d
         region_heights = d["heights"]
         region_terrain = d["terrain"]
@@ -2533,6 +2690,20 @@ func _on_region_info(d: Dictionary) -> void:
         _reanchor_stream(old)
         _build_region()
         _apply_env()  # the sky needs the landscape that arrived with the patch
+        if recenter and not old.is_empty():
+                # Keep the camera's world position: the local frame's origin
+                # moved to the new cell, so the pivot shifts by the cell delta.
+                var cell_km := float(d.get("cell_km", d.get("patch_km", 136.0)))
+                var ddx := _wrap_dcell(int(d.get("cx", 0)) - int(old.get("cx", 0)))
+                var ddy := int(d.get("cy", 0)) - int(old.get("cy", 0))
+                var delta := Vector3(ddx * cell_km * 1000.0, 0.0, -ddy * cell_km * 1000.0)
+                cam_target -= delta
+                if cam_anim.get("active", false):
+                        cam_anim["ft"] = cam_anim["ft"] - delta
+                        cam_anim["tt"] = cam_anim["tt"] - delta
+                _update_cam_transform()
+                _request_stream_ring()
+                return
         # Aerial framing: a few hundred metres above the clicked spot (the
         # soft 700 m ceiling, owner 2026-12-05), looking down — the landscape
         # fills the frame and the rovers/deposits read below.
@@ -2666,7 +2837,12 @@ func _reanchor_stream(old: Dictionary) -> void:
                 node["root"].queue_free()
                 _neighbor_nodes.erase(key)
         for key in _neighbor_data.keys():
-                if _in_stream(key):
+                # ring+1: a 2-cell re-centre (a fast camera) leaves the old
+                # centre one cell outside the live ring; it must still be
+                # drawn while the camera crosses, or the view shows a void.
+                if _in_stream(key) or _ring_dist(
+                        key, int(region.get("cx", 0)), int(region.get("cy", 0))
+                ) <= _stream_ring + 1:
                         _build_neighbor_node(key)
 
 
@@ -2721,12 +2897,17 @@ func _build_patch_mesh(p: Dictionary, root_pos: Vector3) -> ArrayMesh:
         var verts := PackedVector3Array()
         var norms := PackedVector3Array()
         var cols := PackedColorArray()
-        for i in n:
-                for j in n:
-                        var row: Array = hs[i] if i < hs.size() else []
-                        var h := float(row[j]) if j < row.size() else 0.0
-                        var vx := float(i) * sub_m - half_m + sub_m * 0.5
-                        var vz := half_m - float(j) * sub_m - sub_m * 0.5
+        # (n+1) vertices per side: the outer ring is ON the patch boundary,
+        # so the centre mesh and a LOD neighbour meet instead of leaving a
+        # half-subcell gap that showed the dark sky (owner 2026-12-05).
+        var vn := n + 1
+        for i in vn:
+                for j in vn:
+                        var ci := clampi(i, 0, n - 1)
+                        var cj := clampi(j, 0, n - 1)
+                        var h := _height_at_payload(hs, n, ci, cj)
+                        var vx := float(i) * sub_m - half_m
+                        var vz := half_m - float(j) * sub_m
                         var gx := root_pos.x + vx
                         var gz := root_pos.z + vz
                         verts.append(Vector3(
@@ -2734,49 +2915,64 @@ func _build_patch_mesh(p: Dictionary, root_pos: Vector3) -> ArrayMesh:
                                 h * 1000.0 - _curv_drop_m(sqrt(gx * gx + gz * gz)),
                                 vz,
                         ))
-                        var dhdx := (_height_at_payload(hs, n, i + 1, j) - _height_at_payload(hs, n, i - 1, j)) * 1000.0 / (2.0 * sub_m)
-                        var dhdz := -(_height_at_payload(hs, n, i, j + 1) - _height_at_payload(hs, n, i, j - 1)) * 1000.0 / (2.0 * sub_m)
+                        var dhdx := (_height_at_payload(hs, n, ci + 1, cj)
+                                - _height_at_payload(hs, n, ci - 1, cj)) * 1000.0 / (2.0 * sub_m)
+                        var dhdz := -(_height_at_payload(hs, n, ci, cj + 1)
+                                - _height_at_payload(hs, n, ci, cj - 1)) * 1000.0 / (2.0 * sub_m)
                         norms.append(Vector3(-dhdx, 1.0, -dhdz).normalized())
                         var code := 0
-                        if i < terr.size():
-                                var trow: Array = terr[i]
-                                if j < trow.size():
-                                        code = int(trow[j])
+                        if ci < terr.size():
+                                var trow: Array = terr[ci]
+                                if cj < trow.size():
+                                        code = int(trow[cj])
                         var col: Color = palette[2 + clampi(code, 0, 4)]
                         var oid := -1
-                        if i < ore.size():
-                                var orow: Array = ore[i]
-                                if j < orow.size():
-                                        oid = int(orow[j])
+                        if ci < ore.size():
+                                var orow: Array = ore[ci]
+                                if cj < orow.size():
+                                        oid = int(orow[cj])
                         if oid >= 0 and deposit_colors.has(oid):
                                 col = col.lerp(deposit_colors[oid], 0.58)
+                        # Same baked hillshade as the centre patch: without it
+                        # the LOD neighbours are flat-bright and read as a
+                        # pale band at the horizon (owner 2026-12-05).
+                        var sh_dhdx := (_height_at_payload(hs, n, ci + 1, cj)
+                                - _height_at_payload(hs, n, ci - 1, cj)) * 0.5
+                        var sh_dhdz := (_height_at_payload(hs, n, ci, cj + 1)
+                                - _height_at_payload(hs, n, ci, cj - 1)) * 0.5
+                        var slope := sqrt(sh_dhdx * sh_dhdx + sh_dhdz * sh_dhdz) / maxf(
+                                0.05, float(p.get("sub_km", 4.167)))
+                        var shade := clampf(
+                                0.88 + 1.4 * (sh_dhdx * 0.6 + sh_dhdz * 0.5) - 1.1 * slope,
+                                0.35, 1.35)
+                        col = Color(col.r * shade, col.g * shade, col.b * shade)
                         cols.append(col)
         var indices := PackedInt32Array()
-        for i in n - 1:
-                for j in n - 1:
-                        var a := i * n + j
-                        var b := (i + 1) * n + j
-                        var c := i * n + j + 1
-                        var d := (i + 1) * n + j + 1
+        for i in n:
+                for j in n:
+                        var a := i * vn + j
+                        var b := (i + 1) * vn + j
+                        var c := i * vn + j + 1
+                        var d := (i + 1) * vn + j + 1
                         indices.append_array([a, c, b, b, c, d])
         # Skirt: duplicate the four borders N metres down and sew them shut —
         # the quarter-resolution neighbour meets the full patch within the
         # interpolation tolerance, and the skirt hides what tolerance cannot.
         var base := verts.size()
-        var edge := []  # [i, j] pairs along the border, clockwise
-        for i in n:
+        var edge := []  # [i, j] pairs along the boundary, clockwise
+        for i in vn:
                 edge.append([i, 0])
-        for j in range(1, n):
-                edge.append([n - 1, j])
-        for i in range(n - 2, -1, -1):
-                edge.append([i, n - 1])
-        for j in range(n - 2, 0, -1):
+        for j in range(1, vn):
+                edge.append([n, j])
+        for i in range(n - 1, -1, -1):
+                edge.append([i, n])
+        for j in range(n - 1, 0, -1):
                 edge.append([0, j])
         for e in edge.size():
                 var nxt: Array = edge[(e + 1) % edge.size()]
                 var cur: Array = edge[e]
-                var ci := int(cur[0]) * n + int(cur[1])
-                var ni := int(nxt[0]) * n + int(nxt[1])
+                var ci := int(cur[0]) * vn + int(cur[1])
+                var ni := int(nxt[0]) * vn + int(nxt[1])
                 verts.append(verts[ci] + Vector3(0.0, -SKIRT_M, 0.0))
                 verts.append(verts[ni] + Vector3(0.0, -SKIRT_M, 0.0))
                 norms.append(Vector3(0.0, 1.0, 0.0))
@@ -3154,27 +3350,33 @@ func _build_far_ring() -> void:
         if fr.is_empty():
                 far_mesh.mesh = null
                 return
+        # With a streamed ring the neighbours ARE the horizon: their outer
+        # edge (204 km at 3x3, 340 km at 5x5) is far beyond the ~90 km
+        # horizon of a 700 m eye, so the coarse far ring would only z-fight
+        # with them. Drawing it only when no neighbour is loaded also removes
+        # the old "skip rings under coverage" index arithmetic that fed
+        # zero/misaligned arrays to add_surface_from_arrays (owner error
+        # 2026-12-05).
+        if not _neighbor_nodes.is_empty():
+                far_mesh.mesh = null
+                return
         var radii: Array = fr["radii_km"]
         var heights: Array = fr["heights"]
         var codes: Array = fr["codes"]
         var s := int(fr.get("sectors", 96))
         var nr := radii.size()
+        if nr == 0 or s <= 0:
+            far_mesh.mesh = null
+            return
         var landscape := str(region.get("landscape", "rocky"))
         var pal := _landscape_palette(landscape)
         var half_km := float(region.get("patch_km", 160.0)) * 0.5
         var r_out := float(radii[nr - 1])
-        # Стриминг (2026-12-05): кольца под перекрытой соседями зоной не
-        # рисуем — реальный рельеф патчей их честно замещает (кольцо под
-        # рельефом протыкало бы холмы). 1.55× гасит кольца у диагонали
-        # покрытия кольца соседей; при пустом кольце соседей рисуем всё.
-        var cover_km := half_km * (1.0 + 2.0 * float(_stream_ring)) * 1.55
         var verts := PackedVector3Array()
         var norms := PackedVector3Array()
         var cols := PackedColorArray()
         for ri in nr:
                 var rk: float = float(radii[ri])
-                if rk < cover_km and not _neighbor_nodes.is_empty():
-                        continue
                 var dd := rk * 1000.0
                 # Inner ring is sunk 2 m under the section corners (they share
                 # the base field, so the seam stays closed without z-fighting).
@@ -3188,8 +3390,23 @@ func _build_far_ring() -> void:
                         norms.append(Vector3(0.0, 1.0, 0.0))
                         var code := int(codes[ri][sj])
                         var col: Color = pal[2 + clampi(code, 0, 4)]
+                        # Match the section's baked hillshade: the far ring is
+                        # flat-lit otherwise and stands out as a pale band at
+                        # the horizon (owner 2026-12-05).
+                        var h0 := float(heights[ri][sj])
+                        var h1 := float(heights[ri][(sj + 1) % s])
+                        var h2 := float(heights[mini(ri + 1, nr - 1)][sj])
+                        var shade := clampf(0.86 + 3.0 * ((h1 - h0) + (h2 - h0)), 0.45, 1.10)
+                        col = Color(col.r * shade, col.g * shade, col.b * shade)
                         var fade := clampf((rk - half_km) / maxf(1.0, r_out - half_km), 0.0, 1.0)
-                        cols.append(col.lerp(Color(0.5, 0.5, 0.52), 0.18 * fade))
+                        cols.append(col.lerp(Color(0.5, 0.5, 0.52), 0.10 * fade))
+        # Every ring can fall under the streamed neighbours (5x5 ring covers
+        # the whole far ring): an empty surface is not a mesh — return instead
+        # of feeding zero arrays to add_surface_from_arrays (the owner's
+        # Godot error "array_len == 0", 2026-12-05).
+        if verts.is_empty():
+                far_mesh.mesh = null
+                return
         var idx := PackedInt32Array()
         for ri in nr - 1:
                 for sj in s:
@@ -3217,20 +3434,26 @@ func _build_region() -> void:
         var n := int(region.get("n", 256))
         var sub_m := region_sub_km * 1000.0  # metres per subcell (true aspect)
         var half_m := float(n) * 0.5 * sub_m
-        # One smooth-shaded mesh: vertices on the subcell grid, colours per
-        # vertex, normals from the height field (a landscape, not voxels).
+        # One smooth-shaded mesh: (n+1) vertices per side, the outer ring ON
+        # the patch boundary. The old mesh stopped at the first/last cell
+        # centre, half a subcell inside the boundary; a LOD neighbour's edge
+        # was then ~0.9 km away and the gap showed the dark sky as a band
+        # between streamed patches (owner 2026-12-05).
+        var vn := n + 1
         var verts := PackedVector3Array()
         var norms := PackedVector3Array()
         var cols := PackedColorArray()
-        verts.resize(n * n)
-        norms.resize(n * n)
-        cols.resize(n * n)
-        for i in n:
-                for j in n:
-                        var idx := i * n + j
-                        var h := _patch_height_at(i, j)
-                        var vx := float(i) * sub_m - half_m + sub_m * 0.5
-                        var vz := half_m - float(j) * sub_m - sub_m * 0.5
+        verts.resize(vn * vn)
+        norms.resize(vn * vn)
+        cols.resize(vn * vn)
+        for i in vn:
+                for j in vn:
+                        var idx := i * vn + j
+                        var ci := clampi(i, 0, n - 1)
+                        var cj := clampi(j, 0, n - 1)
+                        var h := _patch_height_at(ci, cj)
+                        var vx := float(i) * sub_m - half_m
+                        var vz := half_m - float(j) * sub_m
                         verts[idx] = Vector3(
                                 vx,
                                 # Planet curvature: the far rim of the section
@@ -3239,19 +3462,19 @@ func _build_region() -> void:
                                 vz,
                         )
                         # Height-field normal: n = (-dh/dx, 1, -dh/dz).
-                        var dhdx := (_patch_height_at(i + 1, j) - _patch_height_at(i - 1, j)) \
+                        var dhdx := (_patch_height_at(ci + 1, cj) - _patch_height_at(ci - 1, cj)) \
                                 * 1000.0 / (2.0 * sub_m)
-                        var dhdz := -(_patch_height_at(i, j + 1) - _patch_height_at(i, j - 1)) \
+                        var dhdz := -(_patch_height_at(ci, cj + 1) - _patch_height_at(ci, cj - 1)) \
                                 * 1000.0 / (2.0 * sub_m)
                         norms[idx] = Vector3(-dhdx, 1.0, -dhdz).normalized()
-                        cols[idx] = _patch_box_color(i, j)
+                        cols[idx] = _patch_box_color(ci, cj)
         var indices := PackedInt32Array()
-        for i in n - 1:
-                for j in n - 1:
-                        var a := i * n + j
-                        var b := (i + 1) * n + j
-                        var c := i * n + j + 1
-                        var d := (i + 1) * n + j + 1
+        for i in n:
+                for j in n:
+                        var a := i * vn + j
+                        var b := (i + 1) * vn + j
+                        var c := i * vn + j + 1
+                        var d := (i + 1) * vn + j + 1
                         # Godot front faces are CLOCKWISE seen from above.
                         indices.append_array([a, c, b, b, c, d])
         var arrays := []
@@ -3560,10 +3783,10 @@ func _on_snapshot(d: Dictionary) -> void:
                 # seconds, so the owner crosses nights constantly (a darker
                 # night read as "the surface is broken/black").
                 sun.light_color = Color(0.62, 0.70, 0.90)
-                sun.light_energy = 1.1
+                sun.light_energy = 0.90
                 sun.rotation = Vector3(-1.0, 0.6, 0)
-                env.ambient_light_energy = 0.85
-                env.ambient_light_color = Color(0.30, 0.34, 0.46)
+                env.ambient_light_energy = 0.55
+                env.ambient_light_color = Color(0.22, 0.27, 0.40)
         else:
                 sun.light_color = Color(1.0, 0.93, 0.82)
                 sun.light_energy = 0.2 + flux * 0.85
@@ -3572,6 +3795,7 @@ func _on_snapshot(d: Dictionary) -> void:
                 env.ambient_light_energy = 0.5
                 env.ambient_light_color = Color(0.55, 0.52, 0.47)
         sun.position = Vector3(0, 3000, 0)
+        _update_sky_flux(flux, ang)
         _sync_wrecks(d.get("wrecks", []))
         var txt := ""
         var stored: Dictionary = d["stored_kg"]
@@ -3586,6 +3810,12 @@ func _on_snapshot(d: Dictionary) -> void:
                 txt += "%s · %-9s · E %d%% · ⛽ %d%% · груз %.0f/%.0f кг · добыто %.0f кг\n" % [
                         str(u["id"]), str(u["state"]), epct, fpct, float(u["cargo_kg"]),
                         float(u["cargo_cap_kg"]), float(u["mined_total_kg"]),
+                ]
+        # The owner's dimension question (2026-12-05): show the real speed.
+        var cell_km := float(region.get("cell_km", 0.0))
+        if cell_km > 0.0:
+                txt += "Ровер: 5 км/ч по равнине · клетка %.0f км ≈ %.0f ч пути\n" % [
+                        cell_km, cell_km / 5.0,
                 ]
         hud_info.text = txt
 

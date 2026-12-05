@@ -3,6 +3,36 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — ASTRO-7: streaming re-centre, honest rover speed, Hohmann arc (2026-12-05)
+
+Owner report: «новые участки так и не подгружаются; с заходом солнца всё
+белеет; роверы проезжают полпланеты за несколько дней — проверь размерности;
+`_build_far_ring` errors; почему корабли летают по прямой?».
+
+- **Streaming** (`client_godot/main.gd`, `vnp_sim/world/mapgen.py`): one
+  section per mining cell (`patch_km = cell_km`), automatic re-centre when
+  the camera target crosses half a cell, old centre kept as a neighbour,
+  camera keeps its world position; meshes now have an outer vertex ring ON
+  the patch boundary (the old half-subcell gap showed dark sky bands);
+  neighbour LOD meshes get the same baked hillshade; the far ring is drawn
+  only without neighbours (fixes the `array_len == 0` mesh error); lost
+  `region_info` watchdog.
+- **Day/night sky**: `_update_sky_flux()` follows the sim's sun flux (dark
+  blue night, orange dusk, day palette), dark sky ground half, sun glow
+  30° -> 1.5°, no white wash at sunset.
+- **Rover dimensions**: `MOVE_DELAY_TICKS` are pathfinding weights only;
+  `move_delay_ticks(distance_km, terrain)` uses real speeds 5/3/1.5/4 km/h.
+  A 136 km plains cell is 27 h, not 3 min (the old 300-3600 km/h was the
+  dimension error). Deposits raised to 1.5-3 t/cell to keep the economy
+  alive; HUD shows the real speed. Bot `refine`/`load_depot` now pass
+  `_validate` (the missing branch made the old "stuck with a full hold"
+  fix dead code).
+- **Trajectory**: intra-system ships and drones ride the Hohmann ellipse
+  (`_transfer_arc_pos`), not a straight chord; interstellar brachistochrone
+  stays a straight line.
+- Tests: 203 passed; `verify.tscn` 33/0; e2e OK. Base capture: 24 ships,
+  18 interstellar transits launched by y≈1826.
+
 ## [Unreleased] — true-scale planetary chart + local 3D sections (2026-12-04b)
 
 Owner directives: «карта должна быть как настоящая... несколько тысяч километров

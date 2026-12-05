@@ -867,16 +867,24 @@ class Bot:
         # по карману», и пионера понижали за простое отсутствие топлива: он
         # никогда не копил на старт, и флот навсегда оставался в своей системе.
         pioneer_stuck = False
-        if pioneer and not self._star_flight_possible(o):
-            # Фикс замка груза (2026-12-03): если перелёт не влезает в бак
-            # только из-за руды в трюме — сбрасываем балласт. Демотация —
-            # только когда даже пустому кораблю не хватает бака.
-            if ship["hold"] > 0.0 and (
+        if pioneer:
+            ticket_now = self._star_ticket(o)
+            ticket_empty = self._star_ticket(o, empty=True)
+            # The flight is stuck when the ticket does not fit the TANK, or
+            # when it fits the tank but not the CURRENT fuel (the target menu
+            # prices the current hold; a full hold makes the ticket heavier).
+            if not self._star_flight_possible(o) or ship["fuel"] + EPS_KG < ticket_now * self.margin:
+                if ship["hold"] > 0.0 and (
+                        ship["fuel"] + ship["hold"]
+                        >= ticket_empty * self.margin + EPS_KG):
+                    pioneer_stuck = True  # ISRU can turn the hold into the ticket
+                elif (
                     self._star_ticket(o, empty=True) * self.margin + EPS_KG
-                    <= ship["fuel_cap"]):
-                pioneer_stuck = True     # сброс — ниже, если стройка не разберёт груз
-            else:
-                self.role, pioneer = "local", False   # до другой звезды так не долететь
+                    <= ship["fuel_cap"]
+                ):
+                    pioneer_stuck = True  # jettison is the only way
+                else:
+                    self.role, pioneer = "local", False  # до другой звезды так не долететь
         # 1) стройка: копия — самый быстрый рост флота. Первопроходец перед стартом не
         #    строит (копит топливо), кроме случая, когда руда в трюме мешает старту.
         #    EVO-V1: при каждой стройке предлагается новый чертёж, чтобы
@@ -885,9 +893,17 @@ class Bot:
         if (can_build and (not pioneer or hold > self._max_cargo(self.margin))
                 and self._endowment_ok(o)):
             return {"type": "build", "design": self._child_design(o)}
-        # 1б) замок груза: строить было нельзя (флот полон) или нечем —
-        #     сбрасываем балласт честно (jettison: масса уходит из учёта).
+        # 1б) замок груза: строить было нельзя (флот полон) или нечем.
+        #     Сначала — ISRU: руда в трюме это топливо, а не балласт. Если
+        #     после перегонки бака хватает на межзвёздный билет, груз
+        #     становится топливом (масса сохраняется), и пионер летит.
+        #     Jettison — только когда и это не помогает (2026-12-05: из-за
+        #     реальной скорости роверов пионеры стояли с полными трюмами
+        #     и пустыми баками, хотя биллет стоил 111-134 т при 5 ступенях).
         if pioneer_stuck and ship["hold"] > 0.0:
+            need = self._star_ticket(o, empty=True) * self.margin + EPS_KG - ship["fuel"]
+            if need > 0.0 and ship["fuel"] + ship["hold"] >= need:
+                return {"type": "refine", "kg": min(ship["hold"], need)}
             return {"type": "jettison"}
         # 2) после not_enough_fuel — копать: руда со склада через recall попадает в бак.
         #    Высадка стоит топлива: если его нет даже на посадку, копать нечего —
@@ -1307,6 +1323,21 @@ class Bot:
                 if isinstance(d, dict):
                     out["design"] = d
                 return out
+        if kind == "refine":
+            # ISRU: hold ore -> tank propellant. The simulator clamps kg to
+            # the hold and the tank space; the bot only needs a non-empty
+            # hold and a valid state. (This branch was MISSING: every refine
+            # proposal fell through to `return None`, so the 2026-12-05
+            # "stuck with a full hold and a dry tank" fix never actually ran
+            # through the bot path.)
+            if state in ("ORBITING", "LANDED") and ship["hold"] > 0.0:
+                return {"type": "refine", "kg": action.get("kg")}
+            return None
+        if kind == "load_depot":
+            # LANDED housekeeping: depot -> hold (no rocket attached).
+            if state == "LANDED" and ship["hold"] + 1e-9 < ship.get("hold_cap", 0.0):
+                return {"type": "load_depot", "kg": action.get("kg")}
+            return None
         if kind == "jettison":
             # Сброс балласта симулятор ограничивает сам (kg -> фактический
             # трюм, масса уходит из учёта честно). Предлагаем только с грузом.

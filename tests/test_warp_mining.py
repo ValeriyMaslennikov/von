@@ -43,7 +43,7 @@ def test_rovers_mine_at_warp_and_survive() -> None:
     sim.spawn_bot_ship(Bot)
     counts: collections.Counter = collections.Counter()
     depot_peak = 0.0
-    for _ in range(8):
+    for _ in range(20):
         sim.step(ticks=100_000)  # far above WARP_FAST_THRESHOLD
         counts += _counts(sim)
         for surface in sim.surfaces.values():

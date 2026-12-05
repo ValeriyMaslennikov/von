@@ -185,6 +185,19 @@ class ScriptedBrain:
         if at_home and obs.unit.cargo_kg > 1e-6:
             return (Unload(),)
 
+        # 2.2 A meaningful partial load is worth delivering even when more
+        #     ore is known: with real rover speeds (5 km/h, a 40-180 km cell
+        #     is hours) waiting for the full 12 t bay can take months, and the
+        #     base starves while the rover wanders. Haul at >=15% and come
+        #     back for the rest (owner 2026-12-05: rovers must be seen
+        #     working, and the depot must keep growing).
+        if obs.unit.cargo_kg >= 0.15 * obs.unit.cargo_cap_kg:
+            if at_home:
+                return (Unload(),)
+            if not self.home_blocked:
+                self.proposal = "home"
+                return (ReturnHome(),)
+
         # 2.5 DRONE-F: standing idle at the base with tank room -> run the ISRU
         #     plant. The world decides how much ore actually converts (it may
         #     answer no_ore — then we go mining instead of spinning wheels).

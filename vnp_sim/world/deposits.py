@@ -38,7 +38,12 @@ _MARE_METAL_BIAS = 0.72  # share of metal fields that prefer mare provinces
 # Blob shape: abundance falls off with Chebyshev distance from the center.
 _BLOB_RADIUS = 6
 _BLOB_FLOOR = 5.0  # kg per cell below which a cell is "depleted" for agents
-_BASE_ABUNDANCE = {"regolith": 150.0, "metal_ore": 300.0, "silicates": 220.0}
+# 2026-12-05: the old 150-300 kg per cell was tuned for the old 3-8 MINUTE
+# tile crossing (300-3600 km/h). With the real 5 km/h speed a 40-180 km tile
+# is a 9-27 h trip, so the ground holds a real load: a 12 t bay fills in a
+# handful of cells (a day or two of driving), not 150 cells. This keeps the
+# mine -> refinery -> starship chain alive without teleporting rovers.
+_BASE_ABUNDANCE = {"regolith": 1500.0, "metal_ore": 3000.0, "silicates": 2200.0}
 
 
 class DepositField(NamedTuple):

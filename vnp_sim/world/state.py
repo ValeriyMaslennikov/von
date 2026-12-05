@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from typing import Any
 
 import networkx as nx
@@ -119,6 +120,13 @@ class WorldState:
         self.width = int(width)
         self.height = int(height)
         self.tick = 0
+        # Physical size of one grid cell (km). The equirectangular grid is
+        # 2:1 (width = 2*height), so x and y cells match at the equator.
+        # Rover travel time is distance / speed, not a fixed number of
+        # ticks per tile: a 136 km cell at 5 km/h is ~27 h, not 3 min
+        # (owner 2026-12-05: check the dimensions).
+        self.cell_km_x = 2.0 * math.pi * self.params.radius_km / self.width
+        self.cell_km_y = math.pi * self.params.radius_km / self.height
 
         # Planet (P1-T01/T02): the WHOLE sphere as an equirectangular grid
         # [x=lon, y=lat]; physical relief scales with gravity (spec 2.3).
@@ -499,6 +507,21 @@ class WorldState:
         events.append({"event": "ACTION_FAILED", "unit_id": unit.id, "reason": reason})
         unit.last_result = reason
 
+    def _move_delay_for(self, unit: Unit, nxt: tuple[int, int] | list[int]) -> int:
+        """Calendar ticks to enter ``nxt`` from the unit's current cell.
+
+        Distance is measured between cell centres on the sphere (the
+        antimeridian wraps); speed is the terrain's real rover speed.
+        """
+        dx = int(nxt[0]) - unit.x
+        dy = int(nxt[1]) - unit.y
+        if dx > self.width // 2:
+            dx -= self.width
+        elif dx < -(self.width // 2):
+            dx += self.width
+        dist_km = math.hypot(dx * self.cell_km_x, dy * self.cell_km_y)
+        return terrain_mod.move_delay_ticks(dist_km, int(self.terrain[nxt]))
+
     def _start_move(
         self, unit: Unit, tx: int, ty: int, label: str, events: list
     ) -> bool:
@@ -515,7 +538,7 @@ class WorldState:
             return False
         unit.path = [tuple(p) for p in path]
         unit.path_pos = 1
-        unit.move_delay_left = terrain_mod.MOVE_DELAY_TICKS[int(self.terrain[path[1]])]
+        unit.move_delay_left = self._move_delay_for(unit, path[1])
         unit.state_label = label
         unit.action_ticks_left = len(path) - 1
         return True
@@ -786,7 +809,7 @@ class WorldState:
                         {"event": "ARRIVED", "unit_id": unit.id, "x": unit.x, "y": unit.y}
                     )
                     return
-                unit.move_delay_left += terrain_mod.MOVE_DELAY_TICKS[int(self.terrain[nxt])]
+                unit.move_delay_left += self._move_delay_for(unit, nxt)
         elif isinstance(action, (Mine, Salvage)):
             if unit.action_ticks_left <= 0:
                 self._complete_action(unit, events)

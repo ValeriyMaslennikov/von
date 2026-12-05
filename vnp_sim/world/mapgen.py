@@ -63,7 +63,7 @@ PATCH_N = 384  # height samples per side -> ~417 m subcells (256 left the
 # polar grid; the curvature drop (R - sqrt(R^2 - d^2)) is applied by the
 # client, which knows the planet radius.
 FAR_SECTORS = 96
-FAR_RING_MULTS = (1.05, 1.8, 2.6, 3.6, 5.0)  # of PATCH_KM/2 -> ~400 km outer
+FAR_RING_MULTS = (0.98, 1.8, 2.6, 3.6, 5.0)  # of PATCH_KM/2 -> ~400 km outer
 
 # --- Atmosphere model (presentation truth, documented class-C) ---
 # Presence of a retained atmosphere is NOT derivable from mass/temperature
@@ -525,11 +525,17 @@ def region_far_ring(
     width, height = surface.width, surface.height
     cx = int(cx) % width
     cy = int(cy) % height
-    half_km = PATCH_KM / 2.0
+    # One section per mining cell (owner 2026-12-05: streaming must tile).
+    # The old fixed 160 km section did not match the 40-184 km mining cells:
+    # a neighbour at cell+1 was drawn 160 km away instead of cell_km, so the
+    # ring overlapped/gapped and never lined up with the camera's cell.
+    circumference = 2.0 * np.pi * params.radius_km
+    cell_km = circumference / width
+    patch_km = round(cell_km, 3)
+    half_km = patch_km / 2.0
     radii_km = [half_km * m for m in FAR_RING_MULTS]
     rngs = RngRegistry(stream_seed(seed, f"region-far:{planet_id}:{cx}:{cy}"))
 
-    circumference = 2.0 * np.pi * params.radius_km
     cell_km = circumference / width
 
     # Vertex local-tangent offsets (+east, +north), km — (rings, sectors).
@@ -670,8 +676,12 @@ def region_patch(
 
     circumference = 2.0 * np.pi * params.radius_km
     cell_km = circumference / width  # equatorial cell size (lat cells match)
-    sub_km = PATCH_KM / n
-    half_km = PATCH_KM / 2.0
+    # One section per mining cell: the streamed ring tiles exactly. The old
+    # fixed 160 km section was 24 km wider than this planet's 136 km cell,
+    # so neighbour patches were placed 160 km apart and left a gap/overlap.
+    patch_km = round(cell_km, 3)
+    sub_km = patch_km / n
+    half_km = patch_km / 2.0
 
     # Sample offsets from the clicked cell's centre, km (+east, +north).
     east_km = (np.arange(n) + 0.5 - n / 2.0) * sub_km
@@ -718,7 +728,7 @@ def region_patch(
         detail /= std
     # Taper the fine relief to zero at the rim (smooth mesh edge under fog).
     rim_km = half_km - np.maximum(np.abs(east_km), np.abs(north_km)[:, None])
-    taper = np.clip(rim_km / (PATCH_KM * 0.22), 0.0, 1.0)
+    taper = np.clip(rim_km / (patch_km * 0.22), 0.0, 1.0)
     taper = taper * taper * (3.0 - 2.0 * taper)  # smoothstep
     heights = base + detail * amp * taper
 
@@ -776,7 +786,7 @@ def region_patch(
         "cx": int(cx),
         "cy": int(cy),
         "n": n,
-        "patch_km": PATCH_KM,
+        "patch_km": patch_km,
         "cell_km": round(cell_km, 3),
         "sub_km": round(sub_km, 4),
         "radius_km": params.radius_km,

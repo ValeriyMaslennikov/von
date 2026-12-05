@@ -86,6 +86,22 @@ def test_icy_worlds_have_polar_ice() -> None:
     assert terrain.MOVE_DELAY_TICKS[terrain.TERRAIN_ICE] > terrain.MIN_MOVE_DELAY
 
 
+def test_rover_travel_time_is_distance_over_speed() -> None:
+    """The owner's dimension check (2026-12-05): no more half a planet in days.
+
+    A 136 km cell at 5 km/h must take ~27 h, not the old 3 minutes; the
+    delay scales with the cell size, and rock fields are slower than plains.
+    """
+    plains_136 = terrain.move_delay_ticks(136.0, terrain.TERRAIN_PLAINS)
+    assert plains_136 == round(136.0 / 5.0 * 60.0)  # 1632 ticks = 27.2 h
+    assert terrain.move_delay_ticks(42.6, terrain.TERRAIN_PLAINS) < plains_136
+    rocks = terrain.move_delay_ticks(136.0, terrain.TERRAIN_ROCKS)
+    assert rocks > plains_136
+    # Half a Moon-like planet (128 cells of 42.6 km) is months, not days.
+    half_planet_h = 128 * 42.6 / 5.0
+    assert half_planet_h > 24 * 30
+
+
 def test_hot_worlds_have_no_ice() -> None:
     hot = SurfaceParams(temp_c=300, landscape="hot")
     h, _, rough = _surface(3, hot)

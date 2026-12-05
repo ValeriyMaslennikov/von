@@ -126,12 +126,13 @@ async def _test_autonomous_fleet_and_views(app) -> None:
     )
     assert surf["planet_id"] == some_planet
 
-    # 4b) view_region: the true-scale 3D section (PATCH_KM across, PATCH_N
-    #     samples, per-subcell terrain codes + the sim's own ore field).
+    # 4b) view_region: the true-scale 3D section (one mining cell across,
+    #     PATCH_N samples, per-subcell terrain codes + the sim's own ore field).
     landing = world["landing_site"]
     sock.send_frame({"type": "view_region", "cx": landing[0], "cy": landing[1]})
     region = await sock.wait_for(lambda m: m["type"] == "region_info")
-    assert region["n"] == mapgen.PATCH_N and region["patch_km"] == mapgen.PATCH_KM
+    assert region["n"] == mapgen.PATCH_N
+    assert abs(region["patch_km"] - region["cell_km"]) < 1e-6
     assert len(region["heights"]) == region["n"]
     assert len(region["heights"][0]) == region["n"]
     assert len(region["terrain"]) == region["n"]
