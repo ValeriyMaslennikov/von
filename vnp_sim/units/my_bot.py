@@ -1316,10 +1316,25 @@ class Bot:
                 return None
             return {"type": "drone_send", "planet_id": pid}
         if kind == "build":
-            if (state == "ORBITING" and ship["hold"] + 1e-9 >= BUILD_COST_KG
+            # Цена стройки — цена ЧЕРТЁЖА, который бот реально предложит
+            # (см. _child_build_cost), а не константа BUILD_COST_KG.
+            # Диагностика evo_headless y=50304 (2026-12-06): 3 матки висели
+            # в орбите с 137-146 т руды против барьера 150 т — константа
+            # ветоировала каждую стройку 50 тыс. лет: ни одного потомка,
+            # ни одного транзита, эволюция стояла на поколении 1. Симулятор
+            # всё равно пересчитывает цену по факту (мутированный потомок,
+            # отказ not_enough_mass возвращается feedback'ом): валидатор
+            # лишь не должен ветоировать то, что среда приняла бы.
+            d = action.get("design")
+            price = _num(d.get("dry_kg"), 0.0) * 1.25 if isinstance(d, dict) else 0.0
+            if price <= 0.0:
+                try:
+                    price = self._child_build_cost(o)
+                except Exception:
+                    price = BUILD_COST_KG
+            if (state == "ORBITING" and ship["hold"] + 1e-9 >= price
                     and o["ships_total"] < FLEET_LIMIT):
                 out = {"type": "build"}
-                d = action.get("design")
                 if isinstance(d, dict):
                     out["design"] = d
                 return out

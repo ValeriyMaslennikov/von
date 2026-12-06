@@ -247,6 +247,16 @@ class ScriptedBrain:
             candidates.sort()
             _, tx, ty = candidates[0]
             if (tx, ty) == (ux, uy):
+                # 2026-12-06 (evo y=65890, barnard-p3): прямой майн из памяти
+                # обязан ставить target, как это делает ветка 3. Без target
+                # отказ "cell_depleted" не срабатывал в ветке обратной связи
+                # (`and self.target is not None`) — и ровер, чью собственную
+                # колонку прячет 256-срез сенсора (SENSOR_RADIUS=12 -> 625
+                # клеток, срез 256), бил мёртвую клетку под ногами КАЖДЫЙ
+                # тик: 320 тыс. отказов за один чанк. Вердикт мира должен
+                # доходить до blacklist'а в любом случае.
+                self.target = (tx, ty)
+                self.proposal = None
                 return (Mine(x=ux, y=uy),)
             self.target = (tx, ty)
             self.proposal = "move"

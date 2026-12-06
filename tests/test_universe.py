@@ -330,6 +330,34 @@ def test_fleet_limit_enforced() -> None:
     assert ship.last_result == "fleet_limit"
 
 
+def test_bot_build_veto_uses_blueprint_price_not_constant() -> None:
+    """Validator regression (evo_headless y=50304, 2026-12-06).
+
+    Three mothers stood 50 kyr in orbit with 137-146 t of ore and never
+    printed one child: _validate compared the hold against the flat
+    BUILD_COST_KG = 150 t constant, while the policy's lean blueprint cost
+    ~137 t and the sim honestly re-prices the mutated child. The veto must
+    price the blueprint the pilot actually proposes.
+    """
+    from vnp_sim.units.my_bot import Bot as MyBot
+
+    sim = _sim(bots=0)
+    sim.spawn_bot_ship(MyBot)
+    ship = next(iter(sim.ships.values()))
+    assert ship.state == "ORBITING"
+    ship.hold_kg = 140_000.0
+    ship.fuel_kg = 500_000.0
+    bot = ship.bot
+    obs = sim._bot_observation(ship)
+    o = bot._norm(obs)
+    design = bot._child_design(o)
+    price = design["dry_kg"] * 1.25
+    assert price < 150_000.0            # lean blueprint under the constant
+    assert ship.hold_kg >= price        # the hold can honestly pay for it
+    action = bot.decide(obs)
+    assert isinstance(action, dict) and action.get("type") == "build"
+
+
 def test_fuel_never_created_from_nothing() -> None:
     sim = _sim(bots=2)
     total_fuel = sum(s.fuel_kg for s in sim.ships.values())

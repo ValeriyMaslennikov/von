@@ -64,3 +64,54 @@ def test_actions_cannot_create_mass() -> None:
     for _ in range(1500):
         world.advance(world.tick + 1)
         assert abs(world.mass_balance_error) < 1e-6
+
+
+def test_depleted_own_cell_is_blacklisted_after_first_refusal() -> None:
+    """Regression (evo_headless y=65890, barnard-p3, 2026-12-06).
+
+    The 256-cell sensor cut (SENSOR_RADIUS=12 -> a 625-cell window) can hide
+    the rover's OWN column in a dense field. A rover standing on a dead cell
+    that survived in memory as "known" then mined it EVERY tick: the direct
+    mine from memory proposed without setting brain.target, so the refusal
+    feedback branch (`and self.target is not None`) never blacklisted it --
+    320k cell_depleted refusals in one chunk. The world's verdict must reach
+    the blacklist through ANY mine proposal.
+    """
+    from vnp_sim.units.unit import MIN_USABLE_ABUNDANCE, SENSOR_RADIUS
+
+    world = WorldState(RngRegistry(11))
+    unit = world.spawn_unit()
+    ux, uy = unit.x, unit.y
+    assert world.deposit_fields, "generated world must have deposit fields"
+
+    # A dense dead field around the rover: every in-window cell is reported
+    # (dep_id >= 0) with honest abundance below the usable floor, so the
+    # sensor list exceeds the 256 cut and drops the rover's own column --
+    # exactly the traced barnard-p3 geometry.
+    r = SENSOR_RADIUS
+    dep_id = 0
+    for x in range(ux - r, ux + r + 1):
+        xw = x % world.width
+        for y in range(max(0, uy - r), min(world.height, uy + r + 1)):
+            world.deposit_ids[xw, y] = dep_id
+            world.deposit_abundance[xw, y] = 0.0
+
+    # Stale memory: the rover still "knows" its own (now dead) cell.
+    unit.brain.known_deposits = {(ux, uy)}
+    unit.brain.failed_targets = set()
+    unit.brain.target = None
+    unit.brain.proposal = None
+    unit.brain.cool_polls = 0
+
+    refusals = 0
+    for _ in range(60):
+        for ev in world.advance(world.tick + 1):
+            if ev.get("reason") == "cell_depleted" and ev.get("unit_id") == unit.id:
+                refusals += 1
+    # The first proposal is refused once; the verdict must blacklist the cell
+    # (old code re-proposed it every tick: ~60 refusals in this window).
+    assert 1 <= refusals <= 2
+    assert (ux, uy) in unit.brain.failed_targets
+    assert (ux, uy) not in unit.brain.known_deposits
+    assert MIN_USABLE_ABUNDANCE > 0.0  # sanity: the floor is the honest cut
+
