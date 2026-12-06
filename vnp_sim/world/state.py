@@ -69,7 +69,11 @@ from vnp_sim.units.unit import (
     SOLAR_M2,
     UNLOAD_COST,
     Unit,
+    panel_health_of_dose,
 )
+
+# PHYS stage 8 (§14): the panel dose is priced in sim years (catalog clock).
+from vnp_sim.universe.catalog import TICKS_PER_YEAR
 from vnp_sim.world import deposits as deposits_mod
 from vnp_sim.world import environment
 from vnp_sim.world import terrain as terrain_mod
@@ -237,6 +241,7 @@ class WorldState:
             fuel_kg=round(unit.fuel_kg, 3),
             fuel_cap_kg=round(unit.fuel_cap_kg, 3),
             temp_c=round(unit.temp_c, 2),
+            panel_health=round(unit.panel_health, 4),
             wear=round(unit.wear, 6),
             state=unit.state_label,
             mined_total_kg=round(unit.mined_total_kg, 6),
@@ -315,11 +320,20 @@ class WorldState:
         self._advance_environment(tick)
 
         # Energy: solar charge + idle drain + thermal wear (spec 5.1/5.2, 11.2).
-        charge_kwh = self.sun_flux * SOLAR_M2 * SOLAR_ETA / 60.0
+        # PHYS stage 8 (§14): the same flux that charges the pack also ages
+        # the photovoltaic surface -- dose accrues per tick under the CURRENT
+        # flux (an average over a sol integrates to the honest dose), and the
+        # panel's degraded output feeds the charge from this tick on.
+        charge_kwh_base = self.sun_flux * SOLAR_M2 * SOLAR_ETA / 60.0
+        # Dose in "1-AU years": the sun_flux normalization is shared with the
+        # solar charge, so 1.0 flux over TICKS_PER_YEAR ticks = 1 dose unit.
+        dose_per_tick = self.sun_flux / TICKS_PER_YEAR
         for unit in self.units.values():
             if not unit.alive:
                 continue
-            unit.charge(charge_kwh)
+            unit.panel_dose += dose_per_tick
+            unit.panel_health = panel_health_of_dose(unit.panel_dose)
+            unit.charge(charge_kwh_base * unit.panel_health)
             before = unit.energy_kwh
             unit.energy_kwh = max(0.0, unit.energy_kwh - IDLE_DRAIN_PER_TICK)
             unit.energy_out_kwh += before - unit.energy_kwh

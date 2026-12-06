@@ -47,8 +47,8 @@ from vnp_sim.units.unit import (
     DRONE_HOT_CLAMP_C,
     DRONE_HOT_WEAR_PARTS,
     DRONE_HOT_WEAR_PER_TICK,
+    panel_health_of_dose,
 )
-from vnp_sim.world import terrain as terrain_mod
 from vnp_sim.universe.catalog import (
     AU_PER_LY,
     TICKS_PER_YEAR,
@@ -70,10 +70,10 @@ from vnp_sim.universe.propulsion import (
     BUS_WEAR_PER_DV_KMS,
     CRUISE_CAP_MS,
     ENGINE_FAIL_FRACTION,
-    Engine,
     FUEL_CAP_KG,
     HOLD_CAP_KG,
     SHIP_DRY_KG,
+    Engine,
     burn_time_s,
     engine,
     staged_delta_v_kms,
@@ -81,6 +81,7 @@ from vnp_sim.universe.propulsion import (
     ue_degradation_factor,
 )
 from vnp_sim.universe.propulsion import ENGINES as ENGINE_ROSTER
+from vnp_sim.world import terrain as terrain_mod
 
 # --- Physical constants (SI) ---
 G_MS2 = 6.674e-11
@@ -159,6 +160,7 @@ SHIP_ID = "vnp-01"
 # SHIP_DRY_KG / HOLD_CAP_KG / FUEL_CAP_KG live in propulsion.py (single
 # source, 2026-12-04 tonnage rework: 120 t bus, 200 t hold, 450 t tank).
 from vnp_sim.universe.propulsion import CHILD_FUEL_SHARE  # noqa: E402
+
 START_FUEL_KG = 340_000.0  # first generation launches ~3/4 fueled
 # Owner directive 2026-12-03: 12 slots dead-locked reproduction (3 roots + 9
 # children -> builds stop, grandchildren never exist, half the catalog stars
@@ -172,8 +174,21 @@ MAX_SHIPS = 24
 # decisions; a refine action harvests what accumulated since the last one
 # (warp-honest: a kyr stride refines the whole batch, real-time refines kg).
 SHIP_ISRU_KG_PER_TICK = 0.25
+
+# PHYS stage 8 (spec §14): radiation ageing of the photovoltaic surface.
+# The dose is measured in "1-AU years" of full flux: dose += flux * dt,
+# where flux ~ 1/a^2 is the same inverse-square normalization the surface
+# sun_flux and the solar charge use. The saturating BOL->EOL curve
+# (health = 1 - EOL_LOSS*(1-exp(-dose/D0))) lives in units/unit.py -- single
+# source for both the surface tick and the fleet-level stride accrual.
+# Ship-side accrual is ANALYTIC per stride (warp-honest): dose = rate * ticks.
+# Transits spend centuries between stars; class-C: a cruising probe accrues
+# at the 1-AU rate (its panels keep facing the sun; the mean system radius
+# effect is folded into D0's calibration).
 INTRA_CRUISE_MS = 8_000.0  # hops within a star system: months
 INTER_CRUISE_MS = 30_000.0  # star-to-star: tens of thousands of years
+
+
 # PHYS-V2: per-drive interstellar cruise caps (you must be able to brake with
 # the propellant you kept, so cruise scales with ue).
 ENGINE_CRUISE_MS = dict(CRUISE_CAP_MS)
@@ -423,6 +438,10 @@ class Ship:
     bus_wear: float = 0.0
     # Last tick the onboard ISRU harvested accumulated output (refine).
     refine_tick: int = -1
+    # PHYS stage 8 (§14): photovoltaic ageing. panel_dose is "1-AU years"
+    # of accumulated flux; health saturates toward the EOL output.
+    panel_dose: float = 0.0
+    panel_health: float = 1.0
     visited_stars: tuple[str, ...] = ()
     bot: Any = None
     bot_class: Any = None
@@ -532,6 +551,7 @@ class Ship:
             "engine_rated_hours": round(self.engine.rated_burn_s / 3600.0, 1),
             "engine_worn": self.engine_worn_out,
             "bus_wear": round(self.bus_wear, 4),
+            "panel_health": round(self.panel_health, 4),
             "thrust_kn": round(self.engine.thrust_n / 1000.0, 1),
             "dv_budget_kms": round(self.dv_budget_kms(), 1),
             "speed_kms": round(speed_kms, 2),
@@ -638,6 +658,13 @@ class SimState:
         # in orbit like jettisoned cargo, and counted so a test can pin
         # ore_in == hardware_out + waste).
         self.production_waste_kg = 0.0
+        # Viewer genealogy (2026-12-06): every probe ever spawned or built,
+        # with its parent link, and every terminal record. `ships` holds only
+        # the living (a death deletes the entry); the family tree of the run
+        # is history and must survive the ship it describes. View-only data:
+        # nothing in the physics reads it (firewall I-1 stays intact).
+        self.births: dict[str, dict[str, Any]] = {}
+        self.deaths: dict[str, dict[str, Any]] = {}
         self._intel = self._build_intel()
 
     @classmethod
@@ -719,6 +746,7 @@ class SimState:
         gen: int = 1,
         fuel_kg: float = START_FUEL_KG,
         genome: Genome | None = None,
+        parent_id: str = "",
     ) -> Ship:
         if ship_id in self.ships:
             raise ValueError(f"duplicate ship id: {ship_id}")
@@ -763,6 +791,20 @@ class SimState:
                     rng=DeterministicRng(gen_rng),
                 )
         self.ships[ship_id] = ship
+        # Lineage registry (viewer genealogy): record the birth BEFORE the
+        # SHIP_SPAWNED event so the tree is never missing a shipped id.
+        self.births[ship_id] = {
+            "parent": parent_id,
+            "gen": gen,
+            "tick": self.tick,
+            "engine": ship.engine_name,
+            "stages": ship.stages,
+            "dry_kg": ship.dry_kg,
+            "fuel_cap_kg": ship.fuel_cap_kg,
+            "star_id": star_id,
+            "planet_id": planet_id,
+            "is_bot": is_bot,
+        }
         self._emit(
             "SHIP_SPAWNED", ship_id=ship_id, star_id=star_id, planet_id=planet_id, gen=gen
         )
@@ -780,6 +822,101 @@ class SimState:
         return self.spawn_ship(
             sid, anchor_star, anchor_planet, is_bot=True, bot_class=bot_class
         )
+
+    def lineage_view(self) -> list[dict[str, Any]]:
+        """The full family tree of the run (viewer-only data, I-8-safe).
+
+        Every probe ever spawned/built: parent link ("" = first generation),
+        birth tick, terminal record for the dead, and LIVE telemetry for the
+        living (state, route, ETA) so the viewer's summary can answer "who
+        flies where" without a second protocol message.
+        """
+        children_of: dict[str, list[str]] = {}
+        for sid, b in self.births.items():
+            children_of.setdefault(b["parent"], []).append(sid)
+        out: list[dict[str, Any]] = []
+        for sid, b in self.births.items():
+            ship = self.ships.get(sid)
+            death = self.deaths.get(sid)
+            kids = sorted(children_of.get(sid, []))
+            if ship is not None:
+                live = {
+                    "alive": True,
+                    "state": ship.state,
+                    "star_id": ship.star_id,
+                    "planet_id": ship.planet_id,
+                    "target_planet_id": ship.target_planet_id,
+                    "depart_tick": ship.depart_tick if ship.state == "TRANSIT" else 0,
+                    "arrival_tick": ship.arrival_tick if ship.state == "TRANSIT" else 0,
+                    "fuel_kg": round(ship.fuel_kg, 1),
+                    "hold_kg": round(ship.hold_kg, 1),
+                    "visited_stars_n": len(ship.visited_stars),
+                    "engine_worn": ship.engine_worn_out,
+                    "bus_wear": round(ship.bus_wear, 4),
+                    "panel_health": round(ship.panel_health, 4),
+                    "engine_hours": round(ship.engine_hours, 2),
+                }
+            else:
+                live = {
+                    "alive": False,
+                    "state": death["state"] if death else "",
+                    "star_id": death["star_id"] if death else b["star_id"],
+                    "planet_id": death["planet_id"] if death else b["planet_id"],
+                    "target_planet_id": "",
+                    "depart_tick": 0,
+                    "arrival_tick": 0,
+                    "fuel_kg": 0.0,
+                    "hold_kg": 0.0,
+                    "visited_stars_n": None,
+                    "engine_worn": False,
+                    "bus_wear": 1.0,
+                    "panel_health": None,
+                    "engine_hours": None,
+                }
+            out.append(
+                {
+                    "id": sid,
+                    "parent": b["parent"],
+                    "gen": b["gen"],
+                    "born_tick": b["tick"],
+                    "engine": b["engine"],
+                    "stages": b["stages"],
+                    "dry_kg": b["dry_kg"],
+                    "fuel_cap_kg": b["fuel_cap_kg"],
+                    "birth_star_id": b["star_id"],
+                    "is_bot": b["is_bot"],
+                    "children": kids,
+                    "death_tick": death["tick"] if death else None,
+                    "death_cause": death["cause"] if death else None,
+                    **live,
+                }
+            )
+        return out
+
+    # ---------------- PHYS stage 8: panel ageing (§14) ----------------
+    def _age_ship_panels(self, ship: Ship, n_ticks: int) -> None:
+        """Accrue n sim-minutes of radiation dose on the ship's panels.
+
+        Flux factor by mission phase (class-C, documented): LANDED/ORBITING
+        pay by their planet's orbital radius (1/a^2, the same inverse-square
+        law the surface's sun_flux obeys); TRANSIT pays the 1-AU rate -- the
+        cruise decades dominate fleet age, and the calibration of D0 already
+        assumes full-flux exposure.
+        """
+        if n_ticks <= 0 or ship.panel_health is None:
+            return
+        if ship.state == "TRANSIT" or not ship.planet_id:
+            flux_factor = 1.0
+        else:
+            try:
+                a_au = self.planet(ship.planet_id).a_au
+            except KeyError:
+                flux_factor = 1.0
+            else:
+                flux_factor = 1.0 / max(0.05, a_au * a_au)
+        dose = flux_factor * (n_ticks / TICKS_PER_YEAR)
+        ship.panel_dose += dose
+        ship.panel_health = panel_health_of_dose(ship.panel_dose)
 
     # ---------------- surfaces (lazy, frozen when inactive) ----------------
     def get_surface(self, planet_id: str):
@@ -1799,6 +1936,16 @@ class SimState:
                     children=ship.children,
                     engine_hours=round(ship.engine_hours, 2),
                 )
+                # The family tree remembers the dead (PLAN 4.8: death is
+                # terminal -- and visible in the viewer's genealogy).
+                self.deaths[ship.id] = {
+                    "tick": self.tick,
+                    "cause": "bus_wear_exhausted",
+                    "state": ship.state,
+                    "star_id": ship.star_id,
+                    "planet_id": ship.planet_id,
+                    "gen": ship.gen,
+                }
                 del self.ships[ship.id]
 
     def refine_propellant(self, ship_id: str) -> bool:
@@ -1826,7 +1973,13 @@ class SimState:
         if ship.refine_tick < 0:
             ship.refine_tick = self.tick
         elapsed = max(0, self.tick - ship.refine_tick)
-        conv = min(space, ship.hold_kg, SHIP_ISRU_KG_PER_TICK * elapsed)
+        # PHYS stage 8 (§14): the p-smelter runs on the AGED panels -- an old
+        # probe refines slower (the honest consequence of photovoltaic EOL).
+        conv = min(
+            space,
+            ship.hold_kg,
+            SHIP_ISRU_KG_PER_TICK * ship.panel_health * elapsed,
+        )
         if conv <= 1e-9:
             return self._fail(ship, "nothing_to_refine")  # nothing accumulated yet
         ship.hold_kg -= conv
@@ -1938,6 +2091,7 @@ class SimState:
             gen=ship.gen + 1,
             fuel_kg=child_fuel,
             genome=child_genome,
+            parent_id=ship.id,
         )
         self._emit(
             "SHIP_BUILT",
@@ -2328,6 +2482,7 @@ class SimState:
         for _ in range(ticks):
             self.tick += 1
             for ship in self.ships.values():
+                self._age_ship_panels(ship, 1)
                 if ship.state == "TRANSIT" and self.tick >= ship.arrival_tick:
                     self._arrive(ship)
             for flight in list(self.drone_flights.values()):
@@ -2423,7 +2578,15 @@ class SimState:
                 if f.arrival_tick > self.tick
             ]
             jump = min(target, next_decide, next_surface, *(arrivals or [target]))
+            prev_tick = self.tick
             self.tick = jump
+            # PHYS stage 8 (§14): panel ageing accrues ANALYTICALLY for the
+            # whole jumped span (one exp() per ship per jump) -- warp-honest,
+            # the dose is paid by sim time, not by the number of jump steps.
+            span = jump - prev_tick
+            if span > 0:
+                for ship in self.ships.values():
+                    self._age_ship_panels(ship, span)
             for ship in self.ships.values():
                 if ship.state == "TRANSIT" and self.tick >= ship.arrival_tick:
                     self._arrive(ship)

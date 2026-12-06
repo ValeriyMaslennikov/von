@@ -128,7 +128,14 @@ var _lod_budget := 0         # сколько lod-запросов можно о
 var _recenter_in_flight := false  # автоматический переход центра стрима
 var _pending_recenter := Vector2i(-1, -1)  # cell of the in-flight recenter
 var _recenter_sent_ms := 0     # watchdog: a lost answer must not block streaming
+# Прогрессивная сборка соседних патчей (владелец 2026-12-06: "лаги"): рецентр
+# или пачка lod-ответов собирает меши не за один кадр, а по одному за кадр.
+var _neighbor_build_queue: Array = []
 var _boulder_mesh: ArrayMesh = null
+# Гибрид (владелец 2026-12-06): трисмеш-коллайдер центрального патча --
+# ближний LOD имеет настоящую физическую поверхность; соседние LOD-патчи
+# остаются визуальными (их высоты всё равно аналитические).
+var _terrain_body: StaticBody3D = null
 const CAM_CEIL_M := 700.0    # мягкий потолок камеры над грунтом (владелец)
 const SKIRT_M := 40.0        # юбка кромки патча: прячет шов LOD-соседей
 
@@ -161,6 +168,27 @@ var drone_model: Node3D
 var focus_machine := false  # the next region opens centred on a machine
 var btn_goto_drone: Button
 var btn_goto_rover: Button
+
+# ---- Меню-сводка (владелец 2026-12-06: «возможность открыть меню вместо
+# три де визуализации: кто куда летит, что происходит, генеалогическое древо
+# дронов»; при открытии рендер останавливается, сим тикает в фоне — меню
+# показывает живые данные, при закрытии вид продолжается по таймлайну) ----
+var summary_layer: CanvasLayer
+var summary_panel: Control
+var summary_year: Label
+var summary_flights: RichTextLabel
+var summary_tree: Tree
+var summary_card: RichTextLabel
+var summary_events: RichTextLabel
+var btn_summary: Button
+var summary_open := false
+var _summary_refresh_clock := 0.0
+var _lineage: Array = []                # lineage_info.ships (все юниты эпохи)
+var _lineage_tick := 0                  # тик среза lineage_info
+var _lineage_by_id := {}
+var _selected_lineage_id := ""
+var _event_log: Array = []              # последние sim_event (лента + биографии)
+const _EVENT_LOG_CAP := 300
 
 # ---- overlays / hud ----
 var overlay: Overlay
@@ -388,6 +416,7 @@ func _ready() -> void:
         overlay_layer.layer = 3
         overlay_layer.add_child(overlay)
         add_child(overlay_layer)
+        _build_summary_menu()
         _connect_ws()
 
 
@@ -405,7 +434,7 @@ func _process(delta: float) -> void:
                 while peer.get_available_packet_count() > 0:
                         _on_message(JSON.parse_string(peer.get_packet().get_string_from_utf8()))
                 retry_clock = 0.0
-                if mode == "space":
+                if mode == "space" and not summary_open:
                         # Glide the render clock smoothly toward the latest tick using
                         # wall-clock time; never snap forward — that is what made orbits
                         # and flight paths look jagged at high warp.
@@ -422,13 +451,22 @@ func _process(delta: float) -> void:
                         _navigate_keys(delta)
                         _update_cam_anim(delta)
                         _render_space()
-                elif mode == "surface":
+                elif mode == "surface" and not summary_open:
                         _navigate_keys(delta)
                         _update_cam_anim(delta)
                         _apply_camera_ceiling(delta)
                         _maybe_recenter()
                         _update_surface_markers()
                         _update_sun_disc()
+                        # Прогрессивная сборка соседей: максимум один патч-меш
+                        # за кадр (владелец 2026-12-06: рецентр и пачка lod-
+                        # ответов больше не дают фриза на сборку мешей).
+                        if not _neighbor_build_queue.is_empty():
+                                var bkey: String = _neighbor_build_queue.pop_front()
+                                if _in_stream(bkey) or _ring_dist(
+                                        bkey, int(region.get("cx", 0)), int(region.get("cy", 0))
+                                ) <= _stream_ring + 1:
+                                        _build_neighbor_node(bkey)
                         # Стриминг: FPS-адаптивное кольцо 3×3 ↔ 5×5 и бюджет
                         # lod-запросов (3 в секунду — шлюз не захлёбывается).
                         _fps_avg = lerpf(_fps_avg, 1.0 / maxf(delta, 0.001), 0.04)
@@ -447,6 +485,15 @@ func _process(delta: float) -> void:
                                         _stream_ring = 1
                                         _shrink_stream()
                                         _request_stream_ring()
+                if summary_open:
+                        # Пауза рендера (владелец 2026-12-06): 3D не рисуется и
+                        # камера не двигается; меню обновляется живыми данными
+                        # (~1 Гц) — сим в гейтвее продолжает тикать.
+                        _summary_refresh_clock += delta
+                        if _summary_refresh_clock >= 1.0:
+                                _summary_refresh_clock = 0.0
+                                _send({"type": "view_lineage"})
+                                _refresh_summary()
         elif st == WebSocketPeer.STATE_CLOSED:
                 retry_clock += delta
                 if retry_clock > 2.0:
@@ -793,6 +840,9 @@ func _build_hud() -> void:
         btn_goto_rover = _mk_button("К роверу", _on_goto_rover)
         btn_goto_rover.visible = false
         hud_top.add_child(btn_goto_rover)
+        # Меню-сводка (владелец 2026-12-06): вместо 3D — сводка полётов + древо.
+        btn_summary = _mk_button("Сводка", _on_summary_btn)
+        hud_top.add_child(btn_summary)
         # The chart needs an explicit way back to the system view (ESC works
         # too, but a visible button is discoverable).
         btn_map_back = _mk_button("← В систему", _on_map_back_btn)
@@ -991,21 +1041,29 @@ func _on_message(data: Variant) -> void:
                 "universe_info":
                         _on_universe_info(data)
                 "space_snapshot":
-                        _switch_mode("space")
+                        # Меню-сводка: смены режима рендера отложены до закрытия.
+                        if not summary_open:
+                                _switch_mode("space")
                         _on_space_snapshot(data)
                 "world_info":
                         # Owner flow (2026-12-04): a planet click opens its FULL true-scale
                         # map first; the 3D section is chosen from that map by a click.
-                        _switch_mode("planet_map")
+                        if not summary_open:
+                                _switch_mode("planet_map")
                         _on_world_info(data)
                 "region_info":
-                        _switch_mode("surface")
+                        if not summary_open:
+                                _switch_mode("surface")
                         _on_region_info(data)
                 "snapshot":
                         # Snapshots feed BOTH planet-map markers and the 3D section.
-                        if mode == "space":
+                        if mode == "space" and not summary_open:
                                 _switch_mode("surface")
                         _on_snapshot(data)
+                "lineage_info":
+                        _on_lineage_info(data)
+                "sim_event":
+                        _on_sim_event(data)
                 "drone_cmd_result":
                         _drone_notice("Перелёт дрона: %s" % ("принято" if bool(data.get("ok")) else "отказано — проверьте бак и окно"))
                 "error":
@@ -1582,6 +1640,40 @@ func _patch_height_bilinear_at(e_km: float, n_km: float) -> float:
         return lerpf(lerpf(h00, h10, tx), lerpf(h01, h11, tx), ty)
 
 
+## Ground height (m, WITH the planet-curvature drop) under a WORLD point,
+## across ALL streamed patches (owner bug 2026-12-06: the camera clamp only
+## knew the CENTRE payload, so flying over a streamed neighbour let the eye
+## sink into that neighbour's hills -- the old clamp returned the centre's
+## EDGE heights out there, kilometres below the real ground). Centre data
+## wins inside the centre patch; a streamed neighbour's LOD payload covers
+## its own extent; with NO data at all the clamped centre value is still
+## better than nothing (the far ring sits below the centre median anyway).
+func _ground_height_m(world_x: float, world_z: float) -> float:
+        var e_km := world_x / 1000.0
+        var n_km := -world_z / 1000.0
+        var pk := float(region.get("patch_km", 160.0))
+        var half_km := pk * 0.5
+        var h_km: float
+        if absf(e_km) <= half_km and absf(n_km) <= half_km:
+                h_km = _patch_height_bilinear_at(e_km, n_km)
+        else:
+                var pc := _patch_coord_of_offset(Vector2(e_km, n_km))
+                var gx := (int(region.get("cx", 0)) + pc.x + world_w) % world_w
+                var gy := clampi(int(region.get("cy", 0)) + pc.y, 0, world_h - 1)
+                var key := _patch_key(gx, gy)
+                if _neighbor_data.has(key):
+                        var le := e_km - float(pc.x) * pk
+                        var ln := n_km - float(pc.y) * pk
+                        h_km = _heights_bilinear(_neighbor_data[key], le, ln)
+                else:
+                        h_km = _patch_height_bilinear_at(
+                                clampf(e_km, -half_km, half_km),
+                                clampf(n_km, -half_km, half_km),
+                        )
+        var d_m := sqrt(world_x * world_x + world_z * world_z)
+        return h_km * 1000.0 - _curv_drop_m(d_m)
+
+
 func _update_cam_transform() -> void:
         if cam == null:
                 return
@@ -1592,17 +1684,13 @@ func _update_cam_transform() -> void:
         cam.far = 5000.0 if mode == "space" else 500000.0
         cam.near = 0.3
         cam.position = cam_target + _cam_dir() * cam_dist
-        # In the section the eye must stay above the LOCAL ground: the orbit
-        # pivot is the section's median height, and a hill at the eye's own
-        # position can be kilometres higher (inside it every face is a back
-        # face and the landscape vanishes into the sky's ground half).
+        # In the section the eye must stay above the LOCAL ground over ANY
+        # streamed patch (the unified _ground_height_m; the centre-only clamp
+        # used to let the eye sink into a neighbour's hills -- owner bug
+        # 2026-12-06). The margin covers the worst local slope step between
+        # the vertex grid samples (~625 m on the centre patch).
         if mode == "surface" and not region.is_empty():
-                var d_m := sqrt(cam.position.x * cam.position.x + cam.position.z * cam.position.z)
-                var ground := _patch_height_bilinear_at(
-                        cam.position.x / 1000.0, -cam.position.z / 1000.0
-                ) * 1000.0 - _curv_drop_m(d_m)
-                # Steep ground rises between vertices: margin must cover the
-                # worst local slope step (the vertex grid is ~625 m).
+                var ground := _ground_height_m(cam.position.x, cam.position.z)
                 var margin := clampf(cam_dist * 0.05, 2.5, 40.0)
                 if cam.position.y < ground + margin:
                         cam.position.y = ground + margin
@@ -2651,27 +2739,29 @@ func _surface_camera_distance() -> float:
 func _apply_camera_ceiling(delta: float) -> void:
         if cam == null or region.is_empty() or mode != "surface":
                 return
-        var d_m := sqrt(cam.position.x * cam.position.x + cam.position.z * cam.position.z)
-        var ground := _patch_height_bilinear_at(
-                cam.position.x / 1000.0, -cam.position.z / 1000.0
-        ) * 1000.0 - _curv_drop_m(d_m)
+        var ground := _ground_height_m(cam.position.x, cam.position.z)
         var eye := cam.position.y - ground
-        if eye <= CAM_CEIL_M:
-                return
-        var over := eye - CAM_CEIL_M
-        var pitch_sin := maxf(sin(cam_pitch), 0.10)
-        var dist_max := CAM_CEIL_M / pitch_sin
-        # Exponential approach: small overshoots ease gently, big ones (a
-        # 26 km zoom-out) come back in under a second — the eye can never
-        # STAY high, but nothing snaps.
-        var rate := maxf(over * 2.2, 60.0) * delta
-        if cam_dist > dist_max:
-                cam_dist = maxf(dist_max, cam_dist - rate)
-        var tg := _patch_height_bilinear_at(
-                cam_target.x / 1000.0, -cam_target.z / 1000.0
-        ) * 1000.0
+        if eye > CAM_CEIL_M:
+                var over := eye - CAM_CEIL_M
+                var pitch_sin := maxf(sin(cam_pitch), 0.10)
+                var dist_max := CAM_CEIL_M / pitch_sin
+                # Exponential approach: small overshoots ease gently, big
+                # ones (a 26 km zoom-out) come back in under a second — the
+                # eye can never STAY high, but nothing snaps.
+                var rate := maxf(over * 2.2, 60.0) * delta
+                if cam_dist > dist_max:
+                        cam_dist = maxf(dist_max, cam_dist - rate)
+        # The pivot also follows the honest ground over ANY streamed patch:
+        # the ceiling eases it down when it hangs high, and a pivot buried
+        # under a crater rim eases UP (the old code only pulled down, so the
+        # camera aimed INTO the ground — the owner's "провал").
+        var tg := _ground_height_m(cam_target.x, cam_target.z)
         if cam_target.y > tg + 2.0:
-                cam_target.y = maxf(tg, cam_target.y - rate)
+                var trate := maxf((cam_target.y - tg) * 2.2, 60.0) * delta
+                cam_target.y = maxf(tg, cam_target.y - trate)
+        elif cam_target.y < tg:
+                var trate := maxf((tg - cam_target.y) * 2.2, 60.0) * delta
+                cam_target.y = minf(tg, cam_target.y + trate)
         _update_cam_transform()
 
 
@@ -2885,7 +2975,7 @@ func _on_neighbor_info(d: Dictionary) -> void:
         _neighbor_data[key] = d
         _prune_neighbor_data()
         if mode == "surface" and not region.is_empty() and _in_stream(key):
-                _build_neighbor_node(key)
+                _enqueue_neighbor_build(key)
 
 
 func _in_stream(key: String) -> bool:
@@ -2912,7 +3002,7 @@ func _request_stream_ring() -> void:
                         if _neighbor_nodes.has(key) or _neighbor_pending.has(key):
                                 continue
                         if _neighbor_data.has(key):
-                                _build_neighbor_node(key)
+                                _enqueue_neighbor_build(key)
                                 continue
                         if _lod_budget <= 0:
                                 continue
@@ -2921,30 +3011,65 @@ func _request_stream_ring() -> void:
                         _send({"type": "view_region", "cx": nx, "cy": ny, "lod": true})
 
 
-## Re-anchor the neighbour nodes after the centre patch moved: nodes stay
-## when still inside the ring, the OLD centre mesh is rebuilt as a neighbour
-## (no void while the camera crosses the boundary).
+## Re-anchor the neighbour nodes after the centre patch moved. Owner bug
+## 2026-12-06 ("лаги"): the old path FREED and rebuilt every neighbour mesh
+## in one frame (a visible freeze on every re-centre). Now the surviving
+## nodes are KEPT -- the mesh is patch-local, so a kept node only needs its
+## grid offset corrected; its curvature bake goes stale by tens of metres at
+## the far edge of the ring, far below the relief scale (documented
+## class-C). The old centre becomes a neighbour right under the flight
+## path: it is built immediately (no one-frame hole), the rest drains
+## through the progressive build queue.
 func _reanchor_stream(old: Dictionary) -> void:
         if old.is_empty():
                 return
         var okx := int(old.get("cx", -1))
         var oky := int(old.get("cy", -1))
-        if okx == int(region.get("cx", -1)) and oky == int(region.get("cy", -1)):
+        var ncx := int(region.get("cx", 0))
+        var ncy := int(region.get("cy", 0))
+        if okx == ncx and oky == ncy:
                 return
-        _neighbor_data[_patch_key(okx, oky)] = old
+        var old_key := _patch_key(okx, oky)
+        _neighbor_data[old_key] = old
         _prune_neighbor_data()
         for key in _neighbor_nodes.keys():
-                var node: Dictionary = _neighbor_nodes[key]
-                node["root"].queue_free()
-                _neighbor_nodes.erase(key)
+                if _ring_dist(key, ncx, ncy) > _stream_ring + 1:
+                        _neighbor_nodes[key]["root"].queue_free()
+                        _neighbor_nodes.erase(key)
+                else:
+                        _update_neighbor_root_position(key)
+        if not _neighbor_nodes.has(old_key) and _ring_dist(old_key, ncx, ncy) <= _stream_ring + 1:
+                _build_neighbor_node(old_key)
         for key in _neighbor_data.keys():
-                # ring+1: a 2-cell re-centre (a fast camera) leaves the old
-                # centre one cell outside the live ring; it must still be
-                # drawn while the camera crosses, or the view shows a void.
-                if _in_stream(key) or _ring_dist(
-                        key, int(region.get("cx", 0)), int(region.get("cy", 0))
-                ) <= _stream_ring + 1:
-                        _build_neighbor_node(key)
+                if _neighbor_nodes.has(key):
+                        continue
+                if _in_stream(key) or _ring_dist(key, ncx, ncy) <= _stream_ring + 1:
+                        _enqueue_neighbor_build(key)
+
+
+## Grid-offset correction of a kept neighbour node (mesh is patch-local,
+## only the root's position depends on the stream centre).
+func _update_neighbor_root_position(key: String) -> void:
+        var node: Dictionary = _neighbor_nodes.get(key, {})
+        if node.is_empty() or region.is_empty():
+                return
+        var parts := key.split("|")
+        var dx := _wrap_dcell(int(parts[0]) - int(region.get("cx", 0)))
+        var dy := int(parts[1]) - int(region.get("cy", 0))
+        if maxi(absi(dx), absi(dy)) > _stream_ring + 1:
+                return
+        var patch_km := float(region.get("patch_km", 160.0))
+        node["root"].position = Vector3(
+                float(dx) * patch_km * 1000.0, 0.0, -float(dy) * patch_km * 1000.0
+        )
+
+
+## Queue a neighbour (re)build: one mesh per frame at most.
+func _enqueue_neighbor_build(key: String) -> void:
+        if _neighbor_nodes.has(key):
+                _update_neighbor_root_position(key)
+        if not _neighbor_build_queue.has(key):
+                _neighbor_build_queue.append(key)
 
 
 ## Drop meshes beyond the ring+1 halo (data cache keeps a small LRU).
@@ -2983,9 +3108,11 @@ func _ring_dist(key: String, cx: int, cy: int) -> int:
 
 
 ## Terrain ArrayMesh for ANY patch payload (neighbour LOD or the previous
-## centre). Vertices sit at the patch's OWN local frame; the curvature drop
-## is computed from the GLOBAL distance to the section origin, so adjacent
-## patches share one smooth planet curve. Edge skirts hide the LOD seam.
+## centre). Vertices sit at the patch's OWN local frame at the HONEST cell
+## centres (see _build_region: the sim samples heights at cell centres and
+## the data's north decreases with j); the curvature drop is computed from
+## the GLOBAL distance to the section origin, so adjacent patches share one
+## smooth planet curve. Edge skirts hide the LOD seam.
 func _build_patch_mesh(p: Dictionary, root_pos: Vector3) -> ArrayMesh:
         var n := int(p.get("n", 96))
         var sub_m := maxf(50.0, float(p.get("sub_km", 4.167))) * 1000.0
@@ -2998,17 +3125,25 @@ func _build_patch_mesh(p: Dictionary, root_pos: Vector3) -> ArrayMesh:
         var verts := PackedVector3Array()
         var norms := PackedVector3Array()
         var cols := PackedColorArray()
-        # (n+1) vertices per side: the outer ring is ON the patch boundary,
-        # so the centre mesh and a LOD neighbour meet instead of leaving a
-        # half-subcell gap that showed the dark sky (owner 2026-12-05).
-        var vn := n + 1
-        for i in vn:
-                for j in vn:
+        # (n+2) vertices per side: the interior sits at the honest cell
+        # centres, the outer ring is ON the patch boundary (clamped edge
+        # heights) -- the centre mesh and a LOD neighbour meet without a
+        # gap, and every vertex now matches the bilinear helpers that place
+        # machines and the camera (frame fix, owner 2026-12-06).
+        var vn := n + 2
+        for vi in vn:
+                for vj in vn:
+                        var i := vi - 1
+                        var j := vj - 1
                         var ci := clampi(i, 0, n - 1)
                         var cj := clampi(j, 0, n - 1)
                         var h := _height_at_payload(hs, n, ci, cj)
-                        var vx := float(i) * sub_m - half_m
-                        var vz := half_m - float(j) * sub_m
+                        var vx := -half_m if i < 0 else (
+                                half_m if i >= n else (float(i) + 0.5) * sub_m - half_m
+                        )
+                        var vz := -half_m if j < 0 else (
+                                half_m if j >= n else (float(j) + 0.5) * sub_m - half_m
+                        )
                         var gx := root_pos.x + vx
                         var gz := root_pos.z + vz
                         verts.append(Vector3(
@@ -3018,7 +3153,9 @@ func _build_patch_mesh(p: Dictionary, root_pos: Vector3) -> ArrayMesh:
                         ))
                         var dhdx := (_height_at_payload(hs, n, ci + 1, cj)
                                 - _height_at_payload(hs, n, ci - 1, cj)) * 1000.0 / (2.0 * sub_m)
-                        var dhdz := -(_height_at_payload(hs, n, ci, cj + 1)
+                        # +z is SOUTH, the data's north DECREASES with j: the
+                        # honest-frame dh/dz keeps the old sign convention.
+                        var dhdz := (_height_at_payload(hs, n, ci, cj + 1)
                                 - _height_at_payload(hs, n, ci, cj - 1)) * 1000.0 / (2.0 * sub_m)
                         norms.append(Vector3(-dhdx, 1.0, -dhdz).normalized())
                         var code := 0
@@ -3051,11 +3188,14 @@ func _build_patch_mesh(p: Dictionary, root_pos: Vector3) -> ArrayMesh:
         var indices := PackedInt32Array()
         for i in n:
                 for j in n:
-                        var a := i * vn + j
-                        var b := (i + 1) * vn + j
-                        var c := i * vn + j + 1
-                        var d := (i + 1) * vn + j + 1
-                        indices.append_array([a, c, b, b, c, d])
+                        var a := (i + 1) * vn + (j + 1)
+                        var b := (i + 2) * vn + (j + 1)
+                        var c := (i + 1) * vn + (j + 2)
+                        var d := (i + 2) * vn + (j + 2)
+                        # Same handedness fix as _build_region: the honest
+                        # frame reverses the old row order, so [a,b,c] keeps
+                        # the faces up ([a,c,b] was the mirrored frame's form).
+                        indices.append_array([a, b, c, b, d, c])
         # Skirt: duplicate the four borders N metres down and sew them shut —
         # the quarter-resolution neighbour meets the full patch within the
         # interpolation tolerance, and the skirt hides what tolerance cannot.
@@ -3065,15 +3205,15 @@ func _build_patch_mesh(p: Dictionary, root_pos: Vector3) -> ArrayMesh:
                 edge.append([i, 0])
         for j in range(1, vn):
                 edge.append([n, j])
-        for i in range(n - 1, -1, -1):
+        for i in range(n, -2, -1):
                 edge.append([i, n])
-        for j in range(n - 1, 0, -1):
+        for j in range(n, 0, -1):
                 edge.append([0, j])
         for e in edge.size():
                 var nxt: Array = edge[(e + 1) % edge.size()]
                 var cur: Array = edge[e]
-                var ci := int(cur[0]) * vn + int(cur[1])
-                var ni := int(nxt[0]) * vn + int(nxt[1])
+                var ci := (int(cur[0]) + 1) * vn + (int(cur[1]) + 1)
+                var ni := (int(nxt[0]) + 1) * vn + (int(nxt[1]) + 1)
                 verts.append(verts[ci] + Vector3(0.0, -SKIRT_M, 0.0))
                 verts.append(verts[ni] + Vector3(0.0, -SKIRT_M, 0.0))
                 norms.append(Vector3(0.0, 1.0, 0.0))
@@ -3082,7 +3222,8 @@ func _build_patch_mesh(p: Dictionary, root_pos: Vector3) -> ArrayMesh:
                 cols.append(cols[ni].lerp(Color(0.3, 0.3, 0.32), 0.5))
                 var b0 := base + e * 2
                 var b1 := base + ((e + 1) % edge.size()) * 2
-                indices.append_array([ci, b0, ni, ni, b0, b1])
+                # Reversed winding (frame fix): the skirt keeps facing OUTWARD.
+                indices.append_array([ni, b0, ci, b1, b0, ni])
         var arrays := []
         arrays.resize(Mesh.ARRAY_MAX)
         arrays[Mesh.ARRAY_VERTEX] = verts
@@ -3166,8 +3307,10 @@ func _build_neighbor_boulders(p: Dictionary, root: Node3D) -> void:
                 var seed_i := (int(c[0]) * 73856093) ^ (int(c[1]) * 19349663)
                 var ang := float(absi(seed_i) % 360) * 0.0174533
                 var s := 2.2 + float(absi(seed_i >> 4) % 90) / 10.0
-                var gx := float(c[0]) * sub_m - half_m + sub_m * 0.5
-                var gz := half_m - float(c[1]) * sub_m - sub_m * 0.5
+                var gx := (float(c[0]) + 0.5) * sub_m - half_m
+                # Honest cell-centre placement (+z is SOUTH, north decreases
+                # with j) -- same frame fix as the terrain vertices.
+                var gz := (float(c[1]) + 0.5) * sub_m - half_m
                 var gyy := _height_at_payload(hs, n, int(c[0]), int(c[1])) * 1000.0
                 var basis := Basis(Vector3(0.0, 1.0, 0.0), ang)
                 basis = basis.rotated(Vector3(1.0, 0.0, 0.0), float(absi(seed_i >> 9) % 40 - 20) * 0.01745)
@@ -3240,6 +3383,9 @@ func _update_surface_markers() -> void:
 func _clear_region() -> void:
         terrain_mesh.mesh = null
         far_mesh.mesh = null
+        if _terrain_body != null:
+                _terrain_body.queue_free()
+                _terrain_body = null
         var mm := MultiMesh.new()
         mm.transform_format = MultiMesh.TRANSFORM_3D
         mm.mesh = BoxMesh.new()
@@ -3255,6 +3401,7 @@ func _clear_region() -> void:
         _neighbor_nodes.clear()
         _neighbor_data.clear()
         _neighbor_pending.clear()
+        _neighbor_build_queue.clear()
 
 
 func _patch_height_at(i: int, j: int) -> float:
@@ -3467,8 +3614,8 @@ func _build_far_ring() -> void:
         var s := int(fr.get("sectors", 96))
         var nr := radii.size()
         if nr == 0 or s <= 0:
-            far_mesh.mesh = null
-            return
+                far_mesh.mesh = null
+                return
         var landscape := str(region.get("landscape", "rocky"))
         var pal := _landscape_palette(landscape)
         var half_km := float(region.get("patch_km", 160.0)) * 0.5
@@ -3535,26 +3682,41 @@ func _build_region() -> void:
         var n := int(region.get("n", 256))
         var sub_m := region_sub_km * 1000.0  # metres per subcell (true aspect)
         var half_m := float(n) * 0.5 * sub_m
-        # One smooth-shaded mesh: (n+1) vertices per side, the outer ring ON
-        # the patch boundary. The old mesh stopped at the first/last cell
-        # centre, half a subcell inside the boundary; a LOD neighbour's edge
-        # was then ~0.9 km away and the gap showed the dark sky as a band
-        # between streamed patches (owner 2026-12-05).
-        var vn := n + 1
+        # VERTEX FRAME FIX (owner 2026-12-06: "камера проваливается в
+        # текстуры, ровер проваливается под землю"). The sim samples
+        # heights[i][j] at the CELL CENTRE (mapgen: east_km = (i+0.5-n/2)*sub,
+        # north_km = (n/2-j-0.5)*sub), and every honest consumer (the
+        # bilinear helpers that place machines, the pad and the camera)
+        # already used that convention. The mesh did NOT: it drew heights[i]
+        # at (i-n/2)*sub -- half a subcell WEST -- and ran the rows the
+        # WRONG WAY round the north axis. The drawn surface was therefore a
+        # mirrored, half-shifted copy of the data: on any slope the terrain
+        # you SEE was metres away from the terrain the math placed machines
+        # on -- rovers sank, the camera clamp protected the wrong heights.
+        # The vertices now sit at the honest cell centres, with a boundary
+        # ring ON the patch edge (clamped edge heights) so the streamed
+        # neighbours still meet without a gap.
+        var vn := n + 2
         var verts := PackedVector3Array()
         var norms := PackedVector3Array()
         var cols := PackedColorArray()
         verts.resize(vn * vn)
         norms.resize(vn * vn)
         cols.resize(vn * vn)
-        for i in vn:
-                for j in vn:
-                        var idx := i * vn + j
+        for vi in vn:
+                for vj in vn:
+                        var idx := vi * vn + vj
+                        var i := vi - 1  # -1..n (the ring outside the data)
+                        var j := vj - 1
                         var ci := clampi(i, 0, n - 1)
                         var cj := clampi(j, 0, n - 1)
                         var h := _patch_height_at(ci, cj)
-                        var vx := float(i) * sub_m - half_m
-                        var vz := half_m - float(j) * sub_m
+                        var vx := -half_m if i < 0 else (
+                                half_m if i >= n else (float(i) + 0.5) * sub_m - half_m
+                        )
+                        var vz := -half_m if j < 0 else (
+                                half_m if j >= n else (float(j) + 0.5) * sub_m - half_m
+                        )
                         verts[idx] = Vector3(
                                 vx,
                                 # Planet curvature: the far rim of the section
@@ -3562,22 +3724,27 @@ func _build_region() -> void:
                                 h * 1000.0 - _curv_drop_m(sqrt(vx * vx + vz * vz)),
                                 vz,
                         )
-                        # Height-field normal: n = (-dh/dx, 1, -dh/dz).
+                        # Height-field normal: n = (-dh/dx, 1, -dh/dz). +z is
+                        # SOUTH, and the data's north DECREASES with j, so
+                        # dh/dz = (h[j+1]-h[j-1]) / (2*sub) with this sign.
                         var dhdx := (_patch_height_at(ci + 1, cj) - _patch_height_at(ci - 1, cj)) \
                                 * 1000.0 / (2.0 * sub_m)
-                        var dhdz := -(_patch_height_at(ci, cj + 1) - _patch_height_at(ci, cj - 1)) \
+                        var dhdz := (_patch_height_at(ci, cj + 1) - _patch_height_at(ci, cj - 1)) \
                                 * 1000.0 / (2.0 * sub_m)
                         norms[idx] = Vector3(-dhdx, 1.0, -dhdz).normalized()
                         cols[idx] = _patch_box_color(ci, cj)
         var indices := PackedInt32Array()
         for i in n:
                 for j in n:
-                        var a := i * vn + j
-                        var b := (i + 1) * vn + j
-                        var c := i * vn + j + 1
-                        var d := (i + 1) * vn + j + 1
-                        # Godot front faces are CLOCKWISE seen from above.
-                        indices.append_array([a, c, b, b, c, d])
+                        var a := (i + 1) * vn + (j + 1)
+                        var b := (i + 2) * vn + (j + 1)
+                        var c := (i + 1) * vn + (j + 2)
+                        var d := (i + 2) * vn + (j + 2)
+                        # Godot front faces are CLOCKWISE seen from above; the
+                        # honest frame reverses the old row order, so the
+                        # triangles reverse with it ([a,b,c] keeps the same
+                        # handedness the old [a,c,b] had on the mirrored frame).
+                        indices.append_array([a, b, c, b, d, c])
         var arrays := []
         arrays.resize(Mesh.ARRAY_MAX)
         arrays[Mesh.ARRAY_VERTEX] = verts
@@ -3588,6 +3755,21 @@ func _build_region() -> void:
         am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
         terrain_mesh.mesh = am
         terrain_mesh.material_override = _make_terrain_material()
+        # Гибрид (выбор владельца 2026-12-06): честный snap машин по высоте
+        # ПЛЮС настоящий трисмеш-коллайдер ближнего LOD. Машины ставит
+        # аналитика (те же данные, что рисует меш), коллайдер -- страховка:
+        # любой физический объект (и физический рейкаст камеры) не может
+        # пройти сквозь видимый рельеф центрального патча.
+        if _terrain_body != null:
+                _terrain_body.queue_free()
+                _terrain_body = null
+        var body := StaticBody3D.new()
+        body.name = "TerrainBody"
+        var shape := CollisionShape3D.new()
+        shape.shape = am.create_trimesh_shape()
+        body.add_child(shape)
+        surface_root.add_child(body)
+        _terrain_body = body
         _build_far_ring()
 
         # Ore outcrops: faceted boulders on the ore-bearing subcells (owner
@@ -3615,8 +3797,10 @@ func _build_region() -> void:
                 var seed_i := (int(c[0]) * 73856093) ^ (int(c[1]) * 19349663)
                 var ang := float(absi(seed_i) % 360) * 0.0174533
                 var s := 2.2 + float(absi(seed_i >> 4) % 90) / 10.0  # 2.2..11 м
-                var gx := float(c[0]) * sub_m - half_m + sub_m * 0.5
-                var gz := half_m - float(c[1]) * sub_m - sub_m * 0.5
+                # Honest cell-centre placement (see the vertex frame fix
+                # above): +z is SOUTH, the data's north decreases with j.
+                var gx := (float(c[0]) + 0.5) * sub_m - half_m
+                var gz := (float(c[1]) + 0.5) * sub_m - half_m
                 var gyy := _patch_height_at(int(c[0]), int(c[1])) * 1000.0 \
                         - _curv_drop_m(sqrt(gx * gx + gz * gz))
                 var basis := Basis(Vector3(0.0, 1.0, 0.0), ang)
@@ -4154,6 +4338,440 @@ func _mk_unit(uid: String) -> void:
         }
 
 
+# ===================== меню-сводка (владелец 2026-12-06) =====================
+# Полноэкранная панель ЗАМЕЩАЕТ 3D-визуализацию: сводка «кто куда летит,
+# что происходит» + генеалогическое древо всех дронов (живые и погибшие) с
+# карточкой каждого (техпаспорт / маршрут / семья / биография). Выбор
+# владельца: пауза ТОЛЬКО РЕНДЕРА — симуляция тикает в гейтвее, меню
+# показывает живые данные; при закрытии вид продолжается по таймлайну.
+
+func _build_summary_menu() -> void:
+        summary_layer = CanvasLayer.new()
+        summary_layer.layer = 6
+        add_child(summary_layer)
+        summary_panel = Control.new()
+        summary_panel.anchor_right = 1.0
+        summary_panel.anchor_bottom = 1.0
+        summary_panel.visible = false
+        # STOP: открытое меню заменяет собой весь ввод 3D-сцены.
+        summary_panel.mouse_filter = Control.MOUSE_FILTER_STOP
+        summary_layer.add_child(summary_panel)
+        var bg := ColorRect.new()
+        bg.color = Color(0.02, 0.03, 0.06, 1.0)
+        bg.anchor_right = 1.0
+        bg.anchor_bottom = 1.0
+        bg.mouse_filter = Control.MOUSE_FILTER_STOP
+        summary_panel.add_child(bg)
+
+        var root := VBoxContainer.new()
+        root.set_anchors_preset(Control.PRESET_FULL_RECT)
+        root.offset_left = 12
+        root.offset_top = 8
+        root.offset_right = -12
+        root.offset_bottom = -8
+        root.add_theme_constant_override("separation", 6)
+        summary_panel.add_child(root)
+
+        var head := HBoxContainer.new()
+        head.add_theme_constant_override("separation", 12)
+        root.add_child(head)
+        var title := Label.new()
+        title.text = "СВОДКА МИССИИ"
+        title.add_theme_font_size_override("font_size", 22)
+        title.add_theme_color_override("font_color", COL_TEXT)
+        head.add_child(title)
+        summary_year = Label.new()
+        summary_year.add_theme_font_size_override("font_size", 13)
+        summary_year.add_theme_color_override("font_color", COL_SEC)
+        summary_year.text = ""
+        head.add_child(summary_year)
+        var spacer := Control.new()
+        spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+        head.add_child(spacer)
+        head.add_child(_mk_button("Закрыть (Esc)", _on_summary_close))
+
+        var cols := HBoxContainer.new()
+        cols.size_flags_vertical = Control.SIZE_EXPAND_FILL
+        cols.add_theme_constant_override("separation", 8)
+        root.add_child(cols)
+
+        # Колонка 1: кто куда летит (живые данные lineage_info ~1 Гц).
+        var flights_box := _summary_column(cols, "ПОЛЁТЫ И СОСТОЯНИЕ", 360.0)
+        summary_flights = RichTextLabel.new()
+        summary_flights.bbcode_enabled = true
+        summary_flights.add_theme_font_size_override("normal_font_size", 12)
+        summary_flights.size_flags_vertical = Control.SIZE_EXPAND_FILL
+        flights_box.add_child(summary_flights)
+
+        # Колонка 2: генеалогическое древо (все юниты: живые + погибшие).
+        var tree_box := _summary_column(cols, "ГЕНЕАЛОГИЧЕСКОЕ ДРЕВО", 320.0)
+        summary_tree = Tree.new()
+        summary_tree.size_flags_vertical = Control.SIZE_EXPAND_FILL
+        summary_tree.add_theme_font_size_override("font_size", 12)
+        summary_tree.item_selected.connect(_on_tree_selected)
+        tree_box.add_child(summary_tree)
+
+        # Колонка 3: карточка юнита + лента событий.
+        var card_box := _summary_column(cols, "ЮНИТ · СОБЫТИЯ", 380.0)
+        summary_card = RichTextLabel.new()
+        summary_card.bbcode_enabled = true
+        summary_card.add_theme_font_size_override("normal_font_size", 12)
+        summary_card.size_flags_vertical = Control.SIZE_EXPAND_FILL
+        summary_card.size_flags_stretch_ratio = 3.0
+        card_box.add_child(summary_card)
+        _mk_label(card_box, "СОБЫТИЯ (последние)", 12, COL_SEC)
+        summary_events = RichTextLabel.new()
+        summary_events.bbcode_enabled = true
+        summary_events.add_theme_font_size_override("normal_font_size", 12)
+        summary_events.size_flags_vertical = Control.SIZE_EXPAND_FILL
+        summary_events.size_flags_stretch_ratio = 2.0
+        card_box.add_child(summary_events)
+
+
+func _summary_column(parent: Control, title: String, min_w: float) -> VBoxContainer:
+        var panel := PanelContainer.new()
+        panel.add_theme_stylebox_override("panel", _panel_style())
+        panel.custom_minimum_size = Vector2(min_w, 0)
+        panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+        panel.size_flags_vertical = Control.SIZE_EXPAND_FILL
+        parent.add_child(panel)
+        var v := VBoxContainer.new()
+        v.add_theme_constant_override("separation", 4)
+        panel.add_child(v)
+        _mk_label(v, title, 13, COL_TEXT)
+        return v
+
+
+func _on_summary_btn() -> void:
+        _set_summary_open(true)
+
+
+func _on_summary_close() -> void:
+        _set_summary_open(false)
+
+
+func _set_summary_open(open: bool) -> void:
+        if summary_open == open:
+                return
+        summary_open = open
+        summary_panel.visible = open
+        if open:
+                # Пауза рендера (выбор владельца «только рендер»): все 3D-корни
+                # прячутся — GPU перестаёт рисовать сцену; сим тикает в гейтвее,
+                # меню питается живыми lineage_info/sim_event.
+                space_root.visible = false
+                overlay.visible = false
+                for uid in drones:
+                        drones[uid]["sprite"].visible = false
+                map_panel.visible = false
+                surface_root.visible = false
+                _summary_refresh_clock = 1.0  # refresh on the first frame
+                _send({"type": "view_lineage"})
+        else:
+                # Вид продолжается по таймлайну: сим не останавливался,
+                # поэтому снапшоты уже рисуют актуальное состояние.
+                space_root.visible = mode == "space"
+                overlay.visible = mode == "space"
+                for uid in drones:
+                        drones[uid]["sprite"].visible = mode == "space"
+                _apply_surface_layout()
+                _apply_env()
+                _update_cam_transform()
+
+
+func _on_lineage_info(d: Dictionary) -> void:
+        _lineage = d.get("ships", [])
+        _lineage_tick = int(d.get("tick", 0))
+        _lineage_by_id.clear()
+        for e in _lineage:
+                _lineage_by_id[str(e.get("id", ""))] = e
+        if summary_open:
+                _refresh_summary()
+
+
+func _on_sim_event(d: Dictionary) -> void:
+        _event_log.append(
+                {
+                        "tick": int(d.get("tick", 0)),
+                        "kind": str(d.get("kind", "")),
+                        "data": d.get("data", {}),
+                }
+        )
+        if _event_log.size() > _EVENT_LOG_CAP:
+                _event_log = _event_log.slice(_event_log.size() - _EVENT_LOG_CAP)
+        if summary_open:
+                _refresh_summary_events()
+
+
+func _lineage_state_text(e: Dictionary) -> String:
+        if not bool(e.get("alive", false)):
+                var cause := str(e.get("death_cause", ""))
+                var yr := fmt_years(float(e.get("death_tick", 0)) / TICKS_PER_YEAR)
+                return "† %s (%s)" % [cause if cause != "" else "утрачен", yr]
+        match str(e.get("state", "")):
+                "TRANSIT":
+                        return "в полёте"
+                "LANDED":
+                        return "на поверхности"
+                "ORBITING":
+                        return "на орбите"
+        return "?"
+
+
+func _lineage_route_text(e: Dictionary) -> String:
+        var star := str(e.get("star_id", ""))
+        var planet := str(e.get("planet_id", ""))
+        if str(e.get("state", "")) == "TRANSIT":
+                var tgt := str(e.get("target_planet_id", ""))
+                var eta := ""
+                var at := int(e.get("arrival_tick", 0))
+                if at > _lineage_tick:
+                        eta = " · ETA " + fmt_eta(float(at - _lineage_tick))
+                return "%s → %s%s" % [planet, tgt, eta]
+        if planet != "":
+                return "%s / %s" % [star, planet]
+        return star
+
+
+func _lineage_sort_rank(e: Dictionary) -> int:
+        if not bool(e.get("alive", false)):
+                return 3
+        match str(e.get("state", "")):
+                "TRANSIT":
+                        return 0
+                "ORBITING":
+                        return 1
+                "LANDED":
+                        return 2
+        return 4
+
+
+func _fmt_event_line(ev: Dictionary) -> String:
+        var yr := fmt_years(float(ev.get("tick", 0)) / TICKS_PER_YEAR)
+        var kind := str(ev.get("kind", ""))
+        var d: Dictionary = ev.get("data", {})
+        var who := str(d.get("ship_id", d.get("unit_id", d.get("child_id", ""))))
+        var detail := ""
+        for key in [
+                "reason", "cause", "to_planet", "from_planet", "planet_id",
+                "target_planet", "target_star_id", "star_id", "child_id",
+        ]:
+                if d.has(key) and str(d[key]) != "":
+                        detail = str(d[key])
+                        break
+        var name := ""
+        if who != "":
+                name = _human_name(who)
+        var out := "[color=#9fb0d0]%s[/color] %s" % [yr, kind]
+        if name != "":
+                out += " %s" % name
+        if detail != "":
+                out += " [color=#6b7688]%s[/color]" % detail
+        return out
+
+
+func _refresh_summary() -> void:
+        var alive_n := 0
+        var transit_n := 0
+        var dead_n := 0
+        var max_gen := 1
+        for e in _lineage:
+                if bool(e.get("alive", false)):
+                        alive_n += 1
+                        if str(e.get("state", "")) == "TRANSIT":
+                                transit_n += 1
+                else:
+                        dead_n += 1
+                max_gen = maxi(max_gen, int(e.get("gen", 1)))
+        summary_year.text = "год %s · живых %d · в полёте %d · погибло %d · поколений %d" % [
+                fmt_years(_lineage_tick / TICKS_PER_YEAR),
+                alive_n, transit_n, dead_n, max_gen,
+        ]
+        var sorted := _lineage.duplicate()
+        sorted.sort_custom(func(a, b):
+                var ar := _lineage_sort_rank(a)
+                var br := _lineage_sort_rank(b)
+                if ar != br:
+                        return ar < br
+                return str(a.get("id", "")) < str(b.get("id", "")))
+        var lines := []
+        for e in sorted:
+                var alive := bool(e.get("alive", false))
+                var col := "#e8eefc" if alive else "#6b7688"
+                var line := "[color=%s]%s · %s · %s[/color]" % [
+                        col,
+                        _human_name(str(e.get("id", ""))),
+                        _lineage_state_text(e),
+                        _lineage_route_text(e),
+                ]
+                if alive:
+                        line += "  [color=#4fc3f7]⛽%.1f т[/color] [color=#ffb74d]гр %.1f т[/color] панели %d%%" % [
+                                float(e.get("fuel_kg", 0.0)) / 1000.0,
+                                float(e.get("hold_kg", 0.0)) / 1000.0,
+                                int(round(float(e.get("panel_health", 1.0)) * 100.0)),
+                        ]
+                lines.append(line)
+        summary_flights.text = "\n".join(lines)
+        _rebuild_summary_tree()
+        _refresh_summary_events()
+        _refresh_summary_card()
+
+
+func _lineage_item_text(e: Dictionary) -> String:
+        return "%s · %s" % [_human_name(str(e.get("id", ""))), _lineage_state_text(e)]
+
+
+func _rebuild_summary_tree() -> void:
+        summary_tree.clear()
+        var roots := []
+        for e in _lineage:
+                if str(e.get("parent", "")) == "":
+                        roots.append(e)
+        roots.sort_custom(func(a, b):
+                return str(a.get("id", "")) < str(b.get("id", "")))
+        for r in roots:
+                _add_lineage_branch(null, r)
+        if _selected_lineage_id != "":
+                var found := _tree_find(summary_tree.get_root(), _selected_lineage_id)
+                if found != null:
+                        found.select(0)
+
+
+func _add_lineage_branch(parent_item: TreeItem, e: Dictionary) -> void:
+        var item := summary_tree.create_item(parent_item)
+        item.set_text(0, _lineage_item_text(e))
+        item.set_metadata(0, str(e.get("id", "")))
+        if not bool(e.get("alive", false)):
+                # Погибшие серым, с причиной смерти (выбор владельца).
+                item.set_custom_color(0, Color(0.52, 0.56, 0.64))
+        for cid in e.get("children", []):
+                var child: Dictionary = _lineage_by_id.get(cid, {})
+                if not child.is_empty():
+                        _add_lineage_branch(item, child)
+
+
+func _tree_find(item: TreeItem, sid: String) -> TreeItem:
+        if item == null:
+                return null
+        if str(item.get_metadata(0)) == sid:
+                return item
+        var ch := item.get_first_child()
+        while ch != null:
+                var found := _tree_find(ch, sid)
+                if found != null:
+                        return found
+                ch = ch.get_next()
+        return null
+
+
+func _on_tree_selected() -> void:
+        var item := summary_tree.get_selected()
+        if item == null:
+                return
+        _selected_lineage_id = str(item.get_metadata(0))
+        _refresh_summary_card()
+
+
+func _ship_event_lines(sid: String, limit: int) -> Array:
+        var out := []
+        for ev in _event_log:
+                var d: Dictionary = ev.get("data", {})
+                var hit := false
+                for key in ["ship_id", "unit_id", "child_id", "parent_id"]:
+                        if str(d.get(key, "")) == sid:
+                                hit = true
+                                break
+                if hit:
+                        out.append(_fmt_event_line(ev))
+        if out.size() > limit:
+                out = out.slice(out.size() - limit, out.size())
+        return out
+
+
+func _refresh_summary_card() -> void:
+        if summary_card == null:
+                return
+        if _selected_lineage_id == "":
+                summary_card.text = "[color=#9fb0d0]Выберите юнит в древе: техпаспорт, маршрут, семья и биография. Погибшие — серым.[/color]"
+                return
+        var e: Dictionary = _lineage_by_id.get(_selected_lineage_id, {})
+        if e.is_empty():
+                return
+        var t := ""
+        t += "[b]%s[/b]  ·  поколение %d  ·  родился %s\n" % [
+                _human_name(str(e.get("id", ""))),
+                int(e.get("gen", 1)),
+                fmt_years(float(e.get("born_tick", 0)) / TICKS_PER_YEAR),
+        ]
+        if bool(e.get("alive", false)):
+                t += "\n[b]Техпаспорт[/b]\n"
+                t += "Двигатель: %s · ступени: %d\n" % [
+                        str(e.get("engine", "")), int(e.get("stages", 1)),
+                ]
+                t += "Сухая масса: %.1f т · бак: %.1f т\n" % [
+                        float(e.get("dry_kg", 0.0)) / 1000.0,
+                        float(e.get("fuel_cap_kg", 0.0)) / 1000.0,
+                ]
+                t += "Топливо: %.1f т · груз: %.1f т · наработка: %s ч\n" % [
+                        float(e.get("fuel_kg", 0.0)) / 1000.0,
+                        float(e.get("hold_kg", 0.0)) / 1000.0,
+                        str(e.get("engine_hours", "?")),
+                ]
+                t += "Износ шины: %s · панели: %d%%\n" % [
+                        str(e.get("bus_wear", "?")),
+                        int(round(float(e.get("panel_health", 1.0)) * 100.0)),
+                ]
+                if bool(e.get("engine_worn", false)):
+                        t += "[color=#ff8888]Двигатель выработан — нужна переборка (refit).[/color]\n"
+                t += "\n[b]Маршрут[/b]\n"
+                t += "Состояние: %s\n" % _lineage_state_text(e)
+                t += "Локация/цель: %s\n" % _lineage_route_text(e)
+                t += "Посещено звёзд: %s\n" % str(e.get("visited_stars_n", 0))
+        else:
+                t += "\n[color=#ff8888]Погиб: %s[/color]\n" % str(e.get("death_cause", "?"))
+                t += "Год смерти: %s · место: %s\n" % [
+                        fmt_years(float(e.get("death_tick", 0)) / TICKS_PER_YEAR),
+                        str(e.get("planet_id", "")),
+                ]
+        t += "\n[b]Семья[/b]\n"
+        var pid := str(e.get("parent", ""))
+        if pid == "":
+                t += "Родитель: — (первое поколение)\n"
+        else:
+                t += "Родитель: %s\n" % _human_name(pid)
+        var kids: Array = e.get("children", [])
+        if kids.is_empty():
+                t += "Дети: —\n"
+        else:
+                var parts := []
+                for cid in kids:
+                        var c: Dictionary = _lineage_by_id.get(cid, {})
+                        var kid_alive := bool(c.get("alive", false)) if not c.is_empty() else true
+                        parts.append(_human_name(cid) + (" (жив)" if kid_alive else " (†)"))
+                t += "Дети: %s\n" % ", ".join(parts)
+        t += "\n[b]Биография (лента)[/b]\n"
+        var bio := _ship_event_lines(_selected_lineage_id, 12)
+        if bio.is_empty():
+                t += "[color=#9fb0d0]Событий этого юнита в ленте пока нет.[/color]"
+        else:
+                t += "\n".join(bio)
+        summary_card.text = t
+
+
+func _refresh_summary_events() -> void:
+        if summary_events == null:
+                return
+        var lines := []
+        var start := maxi(0, _event_log.size() - 30)
+        for i in range(start, _event_log.size()):
+                lines.append(_fmt_event_line(_event_log[i]))
+        if lines.is_empty():
+                summary_events.text = "[color=#9fb0d0]События появятся по мере хода симуляции.[/color]"
+        else:
+                lines.reverse()  # свежие сверху
+                summary_events.text = "\n".join(lines)
+
+
 # ===================== input =====================
 
 func _navigate_keys(delta: float) -> void:
@@ -4187,6 +4805,12 @@ func _navigate_keys(delta: float) -> void:
 
 
 func _unhandled_input(event: InputEvent) -> void:
+        # Меню-сводка открыто: Esc закрывает, остальной ввод съедает панель.
+        if summary_open:
+                if event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
+                        _set_summary_open(false)
+                        get_viewport().set_input_as_handled()
+                return
         # Whole-planet chart (planet_map): ESC leaves back to the system view,
         # pan/zoom/click-select handle the rest.
         if mode == "planet_map" and map_panel.visible:

@@ -281,6 +281,23 @@ class SimSession:
             }
         )
 
+    def lineage_msg(self) -> str:
+        """Viewer summary/genealogy (2026-12-06): the run's family tree.
+
+        Every probe ever spawned/built: parent link, birth tick, terminal
+        record for the dead, live route/ETA for the living. View-only data
+        (I-8): the sim computes it, the client draws it. Small (a few hundred
+        bytes per probe) -- the summary menu refreshes it at ~1 Hz.
+        """
+        return json.dumps(
+            {
+                "type": "lineage_info",
+                "protocol_version": PROTOCOL_VERSION,
+                "tick": self.sim.tick,
+                "ships": self.sim.lineage_view(),
+            }
+        )
+
 
 def _broadcast(app: FastAPI, message: str) -> None:
     for client in list(app.state.clients):
@@ -301,6 +318,12 @@ async def _client_sender(app: FastAPI, client: Client) -> None:
 
 
 def _publish_events(session: SimSession) -> None:
+    # Owner directive 2026-12-06 ("кто куда летит, что происходит"): the
+    # summary menu's event feed lives on the SAME events the corpus bus
+    # already drains. Each event rides to the clients as a small sim_event
+    # packet; the per-publish cap keeps a huge warp stride from flooding a
+    # slow socket (the viewer needs the tail, not every grain).
+    packets: list[str] = []
     for payload in session.sim.drain_events():
         event = dict(payload)
         tick = int(event.pop("tick", session.sim.tick))
@@ -308,6 +331,41 @@ def _publish_events(session: SimSession) -> None:
         session.bus.publish(
             SimEvent(episode_id=session.episode_id, tick=tick, kind=kind, data=event)
         )
+        packets.append(
+            json.dumps(
+                {
+                    "type": "sim_event",
+                    "protocol_version": PROTOCOL_VERSION,
+                    "tick": tick,
+                    "kind": kind,
+                    "data": event,
+                }
+            )
+        )
+    # The viewer needs the TAIL of a huge warp stride, not its head: only the
+    # last EVENT_BROADCAST_CAP packets of one publish ride to the clients.
+    for pkt in packets[-24:]:
+        _EVENT_OUT.append(pkt)
+
+
+class _EventOut:
+    """Ring buffer of sim_event packets pending broadcast (latest 24)."""
+
+    def __init__(self, cap: int = 24) -> None:
+        self._cap = cap
+        self._items: list[str] = []
+
+    def append(self, item: str) -> None:
+        self._items.append(item)
+        if len(self._items) > self._cap:
+            del self._items[: len(self._items) - self._cap]
+
+    def drain(self) -> list[str]:
+        out, self._items = self._items, []
+        return out
+
+
+_EVENT_OUT = _EventOut()
 
 
 async def _apply_command(app: FastAPI, cmd: Command) -> None:
@@ -415,7 +473,12 @@ async def _apply_command(app: FastAPI, cmd: Command) -> None:
             except Exception as exc:
                 log.error("region_error", error=str(exc))
                 _broadcast(app, json.dumps({"type": "error", "detail": "region failed"}))
+    elif cmd.type == "view_lineage":
+        # Viewer summary menu (2026-12-06): the family tree + live routes.
+        _broadcast(app, session.lineage_msg())
     _publish_events(session)
+    for pkt in _EVENT_OUT.drain():
+        _broadcast(app, pkt)
     _broadcast(app, session.snapshot_msg())
 
 
@@ -442,6 +505,8 @@ async def _run_loop(app: FastAPI) -> None:
                 # (multiplier <= threshold) everything stays live as before.
                 sim.step(stride, extra_active_planet=session.view_planet)
                 _publish_events(session)
+                for pkt in _EVENT_OUT.drain():
+                    _broadcast(app, pkt)
                 _broadcast(app, session.snapshot_msg())
         except Exception as exc:
             log.error("gateway_loop_error", error=str(exc))

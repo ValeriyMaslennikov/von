@@ -3,6 +3,79 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — SURF-3D + SUMMARY + PHYS-8: honest terrain frame, summary menu, panel ageing (2026-12-06)
+
+Owner report: «при открытии поверхности в три де все еще много багов и
+лагов: камера проваливается в текстуры, ровер проваливается под землю;
+сделай меню вместо 3D — кто куда летит, генеалогическое древо дронов;
+при открытии меню визуализация останавливается».
+
+### Fixed — the terrain vertex frame (the root cause of «провалов»)
+
+- The sim samples `heights[i][j]` at CELL CENTRES (`mapgen`: east =
+  `(i+0.5-n/2)*sub`, north = `(n/2-j-0.5)*sub`), and every honest consumer
+  (bilinear placement of machines, the pad, the camera) already used that
+  convention. The meshes did NOT: they drew `heights[i]` half a subcell WEST
+  and ran the rows the WRONG WAY round the north axis — the drawn surface
+  was a mirrored, half-shifted copy of the data, so machines stood metres
+  away from the ground you SEE. `_build_region` and `_build_patch_mesh` now
+  place interior vertices at the honest cell centres (with a boundary ring
+  ON the patch edge for the LOD seams), the normals and the triangulation
+  handedness are fixed for the corrected frame, and the boulder scatter
+  (centre + neighbour) sits on the same honest grid.
+- Camera protection now works over ANY streamed patch: a unified
+  `_ground_height_m(x, z)` answers for the centre payload, the streamed
+  neighbour LOD payloads, or the best clamped fallback. The eye clamp
+  (`_update_cam_transform`), the soft 700 m ceiling AND the pivot floor
+  (`_apply_camera_ceiling` — the pivot also eases UP out of a buried spot)
+  all use it. The old clamp only knew the centre patch, so flying over a
+  neighbour let the eye sink into that neighbour's hills.
+- Гибрид (owner choice): the centre (near-LOD) patch now carries a real
+  trimesh collider (`StaticBody3D` + `create_trimesh_shape`) — the visible
+  ground is also a physical surface; neighbour LOD patches stay visual
+  (machines snap analytically to the same data the meshes draw).
+
+### Added — the summary menu (render-only pause)
+
+- New HUD button «Сводка» opens a full-screen menu that REPLACES the 3D
+  view: flight summary (every probe: state, route, ETA, fuel, hold, panel
+  health), the genealogical tree of ALL units ever built (dead ones greyed
+  with cause+year), a per-unit card (tech passport / route / family /
+  biography from the live event log) and a scrolling event feed.
+- Owner choice «только рендер»: the sim keeps ticking in the gateway; the
+  menu hides every 3D root (GPU stops drawing the scene) and refreshes from
+  live `lineage_info` at ~1 Hz. Closing restores the view of the same mode,
+  and the picture continues along the timeline that never stopped.
+- New protocol: `view_lineage` command -> `lineage_info` (full family tree
+  + live telemetry, `SimState.lineage_view()`), and every sim event now
+  rides to clients as a small `sim_event` packet (tail-capped at 24 per
+  publish so a huge warp stride cannot flood the socket).
+
+### Added — PHYS stage 8: photovoltaic ageing (spec §14)
+
+- Panels age by TIME UNDER FLUX: dose += flux·dt in «1-AU years» (the same
+  inverse-square law the solar charge obeys); the output follows a
+  saturating BOL->EOL curve `1 - 0.45·(1-exp(-dose/60))` — an EOL panel
+  floors at 55% output, never dies of age alone.
+- Surfaces charge with the aged output (per-unit `panel_health`), the ship
+  p-smelter refines slower (`SHIP_ISRU_KG_PER_TICK × health`), ship dose
+  accrues analytically per stride (warp-honest; transit pays the 1-AU
+  rate — documented class-C), telemetry exposes `panel_health` in the unit
+  and ship views and in the lineage passport.
+
+### Fixed — the streaming freezes («лаги»)
+
+- A re-anchor used to FREE and rebuild every neighbour mesh in ONE frame.
+  Surviving nodes are kept now (the mesh is patch-local, so only the grid
+  offset is corrected; the stale curvature bake costs tens of metres at the
+  far ring edge — documented class-C), the old centre is rebuilt immediately
+  (no hole under the flight path), and everything else drains through a
+  progressive build queue: at most ONE patch mesh per frame.
+
+Tests: pytest 221 green (10 new: lineage registry ×5, panel ageing ×5);
+`verify.tscn` must be re-run on the owner machine (Godot not available in
+this sandbox): headless `--path client_godot res://verify.tscn`.
+
 ## [Unreleased] — ASTRO-7b: rate-based animation gates, volumetric stars, clean chart (2026-12-05 evening)
 
 Owner report: «анимация для всего, кроме межзвёздных перелётов — off выше

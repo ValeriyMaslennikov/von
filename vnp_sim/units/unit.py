@@ -102,6 +102,30 @@ REPAIR_WEAR_PER_TICK = 0.01  # shop speed: wear removed per tick (~100 ticks/hal
 REPAIR_ORE_KG_PER_WEAR = 40.0  # depot stock per 1.0 wear (a 6 t machine's spares)
 REPAIR_KWH_PER_WEAR = 50.0  # workshop energy per 1.0 wear (remelt + refit)
 
+# --- PHYS stage 8 (§14): radiation ageing of the photovoltaic surface ---
+# The dose is measured in "1-AU years" of full flux: dose += flux * dt (the
+# surface sun_flux is normalized so 1 AU midday ~ 1.0 -- the same scale the
+# solar charge uses). The loss SATURATES: a real panel approaches its
+# end-of-life output, it never goes to zero.
+# Calibration (class-C, documented): D0 = 60 "1-AU years" of full flux; the
+# floor is -45% output (EOL). A rover at 1 AU loses ~28% after a century.
+PANEL_EOL_LOSS = 0.45
+PANEL_DOSE_SCALE_YEARS = 60.0  # "1-AU years" of full flux for the 1-1/e point
+
+
+def panel_health_of_dose(dose_years_1au: float) -> float:
+    """Saturating BOL->EOL output of a photovoltaic array (PHYS stage 8).
+
+    health = 1 - EOL_LOSS * (1 - exp(-dose/D0)); dose in "1-AU years" of
+    full flux. Fresh array = 1.0, EOL floor = 1 - PANEL_EOL_LOSS = 0.55.
+    """
+    import math
+
+    return 1.0 - PANEL_EOL_LOSS * (
+        1.0 - math.exp(-max(0.0, dose_years_1au) / PANEL_DOSE_SCALE_YEARS)
+    )
+
+
 # --- Energy costs (kWh) ---
 MOVE_COST_PER_TILE = 0.1
 MINE_COST_PER_OP = 1.6
@@ -166,6 +190,13 @@ class Unit:
         self.repair_wear_before = 0.0
         self.repair_ore_kg = 0.0
         self.repair_kwh = 0.0
+
+        # PHYS stage 8 (§14): photovoltaic ageing of the solar array.
+        # panel_dose is "1-AU years" of accumulated flux; health saturates
+        # toward the EOL output (never below) -- an old rover charges slower,
+        # which shrinks its work budget (honest ageing, like the bus wear).
+        self.panel_dose = 0.0
+        self.panel_health = 1.0
 
         # Energy bookkeeping (firewall conservation test reads these).
         self.energy_in_kwh = 0.0

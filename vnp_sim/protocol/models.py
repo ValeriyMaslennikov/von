@@ -39,6 +39,7 @@ class Command(_Frozen):
         "spawn_bot",
         "view_planet",  # open a planet's surface map (null planet = back to space)
         "view_region",  # open a small true-scale 3D section of the viewed planet
+        "view_lineage",  # viewer summary/genealogy menu: the full family tree
         # DRONE-F: interplanetary drone hops (manual/researcher control)
         "drone_travel",
     ]
@@ -109,6 +110,7 @@ class UnitView(_Frozen):
     fuel_kg: float = 0.0  # DRONE-F: own propellant (ISRU-fed, hop budget)
     fuel_cap_kg: float = 0.0
     temp_c: float = 20.0  # PHYS stage 3: bus temperature of the thermal node
+    panel_health: float = 1.0  # PHYS stage 8 (§14): photovoltaic BOL->EOL
     wear: float
     state: str
     mined_total_kg: float
