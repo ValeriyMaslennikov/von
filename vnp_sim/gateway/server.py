@@ -386,7 +386,14 @@ async def _apply_command(app: FastAPI, cmd: Command) -> None:
         else:
             # DRONE-F: sim-level globally unique ids (a drone that must be able
             # to fly between planets cannot share a per-surface counter).
-            sim.spawn_drone(session.view_planet)
+            # PHYS stage 9 (spec §7): optional drop-tank modules for long hops
+            # (0..DROP_TANK_MAX, clamped by the sim; shells enter the dry mass).
+            dt = cmd.drop_tanks if cmd.drop_tanks is not None else 0
+            try:
+                dt = int(dt)
+            except (TypeError, ValueError):
+                dt = 0
+            sim.spawn_drone(session.view_planet, drop_tanks=dt)
     elif cmd.type == "drone_travel":
         # DRONE-F manual/researcher dispatch: the sim validates everything
         # (same star, window, Tsiolkovsky fuel) and refuses with a reason.

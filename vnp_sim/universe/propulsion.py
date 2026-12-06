@@ -189,8 +189,6 @@ def staged_delta_v_kms(dry_kg: float, fuel_kg: float, stages: int, ue_kms: float
     the bus and keeps its structure. n = 1 collapses to the textbook equation
     ue*ln((dry+fuel)/dry), exactly what the v3 tests assert.
     """
-    import math
-
     n = max(1, int(stages))
     if dry_kg <= 0.0 or fuel_kg <= 0.0:
         return 0.0
@@ -237,8 +235,6 @@ def staged_fuel_for_dv(
     already gone by then, and the ledger keeps the full dry mass, which makes
     those burns conservative (they overpay, never underpay).
     """
-    import math
-
     n = max(1, int(stages))
     if dv_ms <= 0.0 or final_mass_kg <= 0.0:
         return 0.0
@@ -264,6 +260,221 @@ def staged_fuel_for_dv(
     return 0.5 * (lo + hi)
 
 
+# --- PHYS stage 9 (spec §7/§11.2): honest surface launch + drone drop tanks ---
+
+# Gravity losses of a surface-to-orbit ascent. The burn is impulsive (class-C
+# trajectory) but its DURATION is real: t = dv*m0/F (burn_time_s convention,
+# constant-start mass), and while the craft climbs, gravity taxes it:
+#     dv = v_orb + g*t*mean_sin(pitch)  with  t = dv*m0/F  and  T = F/(m0*g)
+#   =>  dv = v_orb * T / (T - K),  K = mean_sin(pitch) of the pitch program.
+# K is calibrated on real launch families (class-B anchor): Saturn V
+# (T ~ 1.2 at liftoff) pays ~1.5 km/s of gravity losses on ~9.3 km/s ideal,
+# i.e. K = loss/dv * T ~ 0.2. Below T = 1 the hover-climb constraint forces a
+# steeper program: K blends toward the hover physics (a craft at T slightly
+# below 1 spends nearly all its thrust on holding itself up). A stack whose
+# T does not clear K(T) cannot climb at ANY pitch of this class -- the launch
+# is refused outright (the honest answer: lighten the stack or fit more thrust;
+# ASCENT_DV_MAX_MULT caps the program class: real vehicles never pay 3x).
+ASCENT_K_BASE = 0.2  # mean sin(pitch), T >= 1 launch family (class-B anchor)
+ASCENT_K_HOVER_SLOPE = 0.8  # dK per unit of (1 - T) below T = 1
+ASCENT_DV_MAX_MULT = 3.0  # refusal ceiling on dv/v_orb (program-class cap)
+
+
+def ascent_k_factor(twr: float) -> float:
+    """Mean sin(pitch) of the ascent program for a thrust-to-weight T.
+
+    T >= 1: the calibrated gravity-turn family (K ~ 0.2). T < 1: the program
+    must stay steeper to keep climbing, K blends linearly toward the hover
+    ceiling (K -> T as T drops: at the blend point all thrust fights gravity).
+    """
+    if twr >= 1.0:
+        return ASCENT_K_BASE
+    return min(twr, ASCENT_K_BASE + ASCENT_K_HOVER_SLOPE * (1.0 - twr))
+
+
+def ascent_dv_ms(
+    v_orb_ms: float, m_ignition_kg: float, thrust_n: float, g_ms2: float
+) -> float:
+    """Honest Meshchersky surface launch (PHYS stage 9, spec §8/§11.2).
+
+    The ascent must BUY the circular orbital speed on top of gravity losses
+    priced from the craft's REAL stack (mass at ignition, engine thrust, local
+    gravity) -- not from a blind constant. dv = v_orb*T/(T-K(T)) where
+    T = F/(m0*g) and t = dv*m0/F is the burn duration the gravity tax
+    integrates over (t = dv*m0/F is linear in dv, hence the closed form).
+
+    Returns math.inf when the launch is refused: K(T) >= T (no pitch program
+    of this class climbs) or the honest multiplier would exceed
+    ASCENT_DV_MAX_MULT (the program-class fiction ceiling). Drag is NOT
+    modelled (the sim has no atmosphere yet -- class-C, documented); the
+    rotation bonus of the launch site is neglected (conservative).
+    """
+    if v_orb_ms <= 0.0 or m_ignition_kg <= 0.0 or thrust_n <= 0.0 or g_ms2 <= 0.0:
+        return math.inf
+    twr = thrust_n / (m_ignition_kg * g_ms2)
+    k = ascent_k_factor(twr)
+    if twr <= k:
+        return math.inf
+    mult = twr / (twr - k)
+    if mult > ASCENT_DV_MAX_MULT:
+        return math.inf
+    return v_orb_ms * mult
+
+
+def drop_tank_walk(
+    core_kg: float,
+    cargo_kg: float,
+    n_tanks: int,
+    shell_kg: float,
+    tank_cap_kg: float,
+    pool_kg: float,
+    ue_ms: float,
+    phase_dv_ms: tuple[float, ...] = (),
+    burn_kg: float | None = None,
+) -> dict[str, float]:
+    """Burn propellant through the DROP-TANK sequence (spec §7).
+
+    The pool fills the craft AT DEPARTURE in feed order: drop tank 1 (content
+    = min(cap, pool left)), tank 2, ..., core tank. The flight burns
+    `burn_kg` of that pool (default: the whole pool) THROUGH the sequence;
+    the shell of a tank is SHED the moment the burn empties that tank -- a
+    tank the ticket does not empty stays attached with its leftover. A shed
+    leaves at the craft's own velocity: it carries no momentum, so it must
+    NOT enter the rocket equation -- it only lightens the next burn (the
+    same sequential rule as the ships' `staged_delta_v_kms`, PHYS stage 4).
+
+    Returns: 'dv_ms' (total bought by the burn), 'fuel_by_phase' (list aligned
+    with `phase_dv_ms` -- each phase's dv is bought in order; a burn spanning
+    a phase boundary shares its fuel proportionally to the dv portions, a
+    class-C split used only for the per-burn heat pricing), 'shells_shed_kg',
+    'shells_left_kg' (tanks still attached).
+    """
+    n = max(0, int(n_tanks))
+    if burn_kg is None:
+        burn_kg = pool_kg
+    # Fill order at departure (independent of how much will burn).
+    contents: list[float] = []
+    left = pool_kg
+    for _ in range(n):
+        c = min(tank_cap_kg, max(0.0, left))
+        contents.append(c)
+        left -= c
+    core_content = max(0.0, left)
+    m = core_kg + n * shell_kg + cargo_kg + pool_kg
+    to_burn = max(0.0, min(burn_kg, pool_kg))
+    dv_total = 0.0
+    sheds = 0
+    per_phase = [0.0] * len(phase_dv_ms)
+    chunks: list[tuple[float, float]] = []  # (dv, fuel) burned, in order
+    segments: list[tuple[float, bool]] = [(contents[i], True) for i in range(n)]
+    segments.append((core_content, False))
+    for fuel_seg, is_tank in segments:
+        if to_burn <= 1e-12:
+            break
+        burn = min(fuel_seg, to_burn)
+        if burn <= 1e-12:
+            continue  # an unfilled (or already dry) segment
+        if m - burn <= 0.0:
+            break
+        dv = ue_ms * math.log(m / (m - burn))
+        chunks.append((dv, burn))
+        dv_total += dv
+        m -= burn
+        to_burn -= burn
+        if is_tank and fuel_seg - burn <= 1e-9:
+            m -= shell_kg  # the emptied module drops its shell at craft velocity
+            sheds += 1
+    # Allocate the burned fuel to the requested phases, in order -- EXACTLY,
+    # not by dv proportions: each phase consumes m*(1-e^(-dv/ue)) from the
+    # current stack, crossing chunk boundaries (a tank empties mid-phase ->
+    # its shell drops and the phase continues on the lighter stack). This is
+    # the same telescoped algebra the legacy backward chain used; the split
+    # prices the per-burn heat soak and must be audit-exact.
+    if phase_dv_ms:
+        m_now = core_kg + n * shell_kg + cargo_kg + pool_kg
+        seg_idx = 0
+        for j, dv_need in enumerate(phase_dv_ms):
+            dv_left = dv_need
+            while dv_left > 1e-9 and seg_idx < len(segments):
+                fuel_seg, is_tank = segments[seg_idx]
+                if fuel_seg <= 1e-12:
+                    seg_idx += 1
+                    continue
+                want = m_now * (1.0 - math.exp(-dv_left / ue_ms))
+                use = min(want, fuel_seg)
+                if use <= 1e-12:
+                    seg_idx += 1
+                    continue
+                per_phase[j] += use
+                m_after = m_now - use
+                dv_left -= ue_ms * math.log(m_now / m_after)
+                m_now = m_after
+                if use >= fuel_seg - 1e-9:
+                    if is_tank:
+                        m_now -= shell_kg
+                    seg_idx += 1
+    return {
+        "dv_ms": dv_total,
+        "fuel_by_phase": per_phase,
+        "shells_shed_kg": sheds * shell_kg,
+        "shells_left_kg": (n - sheds) * shell_kg,
+    }
+
+
+def drop_tank_fuel_for_dv(
+    core_kg: float,
+    cargo_kg: float,
+    n_tanks: int,
+    shell_kg: float,
+    tank_cap_kg: float,
+    dv_ms: float,
+    ue_ms: float,
+) -> float:
+    """Minimal pool that BUYS dv_ms through the drop-tank sequence (inverse).
+
+    Prices the STANDARD flight: the craft loads exactly what the flight burns
+    (pool = ticket, dry arrival), so the plan is independent of the pilot's
+    current tank state -- menus stay stable and a dispatcher can demand the
+    ticket with a plain `fuel_now >= ticket` check. The forward model
+    (`drop_tank_walk`, burn = pool) is monotone in the pool, so the price is
+    a bisection. With zero tanks this reduces EXACTLY to the textbook
+    dry-tank flight `fuel_for_dv(core+cargo, dv, ue)` (verified by test).
+    math.inf = unreachable even in theory with this drive.
+    """
+    n = max(0, int(n_tanks))
+    if dv_ms <= 0.0:
+        return 0.0
+    if core_kg + cargo_kg <= 0.0 or ue_ms <= 0.0:
+        return math.inf
+    if n == 0:
+        return fuel_for_dv(core_kg + cargo_kg, dv_ms, ue_ms)
+    hi = max(1.0, n * tank_cap_kg)
+    for _ in range(200):
+        if (
+            drop_tank_walk(
+                core_kg, cargo_kg, n, shell_kg, tank_cap_kg, hi, ue_ms
+            )["dv_ms"]
+            >= dv_ms
+        ):
+            break
+        hi *= 2.0
+    else:
+        return math.inf  # no finite pool reaches dv with this drive
+    lo = 0.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if (
+            drop_tank_walk(
+                core_kg, cargo_kg, n, shell_kg, tank_cap_kg, mid, ue_ms
+            )["dv_ms"]
+            < dv_ms
+        ):
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
 def hop_duration_s(dist_m: float, v_ms: float, accel_ms2: float) -> float:
     """Boost-cruise-brake calendar time (exact for the 3-phase profile)."""
     d_boost = v_ms * v_ms / (2.0 * accel_ms2)
@@ -278,6 +489,9 @@ def hop_dv_ms(v_ms: float) -> float:
 
 
 __all__ = [
+    "ASCENT_DV_MAX_MULT",
+    "ASCENT_K_BASE",
+    "ASCENT_K_HOVER_SLOPE",
     "BUS_WEAR_PER_DV_KMS",
     "CHILD_FUEL_SHARE",
     "CRUISE_CAP_MS",
@@ -287,11 +501,14 @@ __all__ = [
     "ENGINE_FAIL_FRACTION",
     "FUEL_CAP_KG",
     "HOLD_CAP_KG",
-    "SHIP_BUILD_COST_KG",
     "SHIP_DRY_KG",
     "UE_LOSS_MAX",
     "Engine",
+    "ascent_dv_ms",
+    "ascent_k_factor",
     "burn_time_s",
+    "drop_tank_fuel_for_dv",
+    "drop_tank_walk",
     "engine",
     "fuel_for_dv",
     "hop_duration_s",

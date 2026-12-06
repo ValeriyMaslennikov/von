@@ -8,7 +8,9 @@ the parts catalog until P2-T01/P3-T01 build it properly.
 
 from __future__ import annotations
 
+from vnp_sim.engineering.components import tank_component
 from vnp_sim.engineering.drone import build_research_drone
+from vnp_sim.engineering.materials import material
 from vnp_sim.units.actions import AnyAction, action_from_dict
 from vnp_sim.units.parts import PART_NAMES, PartState
 from vnp_sim.universe.propulsion import ENGINES
@@ -113,6 +115,29 @@ PANEL_EOL_LOSS = 0.45
 PANEL_DOSE_SCALE_YEARS = 60.0  # "1-AU years" of full flux for the 1-1/e point
 
 
+# --- PHYS stage 9 (spec §7): drop tanks — jettisonable propellant modules ---
+# A rover may carry up to DROP_TANK_MAX add-on tank modules for LONG hops: each
+# holds DROP_TANK_CAP_KG of propellant, burns FIRST in the flight sequence and
+# is SHED (отстрел баков) the moment it runs empty. The shell mass is the honest
+# hoop-stress sizing of the same vessel class as the core tank (Ti-6Al-4V,
+# 2 MPa -- engineering.components.tank_component); the shells ARE part of the
+# craft's bookable dry mass (spawn/export/import all book the real mass), and
+# the shed shells leave the books mid-flight like jettisoned cargo (spec 17.1:
+# mass is relocated to debris, never destroyed for gain).
+DROP_TANK_MAX = 2
+DROP_TANK_CAP_KG = 12_000.0
+DROP_TANK_PRESSURE_MPA = 2.0  # the core tank's rating (same design language)
+DROP_TANK_SHELL_KG = round(
+    tank_component(
+        "drop-tank",
+        DROP_TANK_CAP_KG,
+        DROP_TANK_PRESSURE_MPA,
+        material("Ti-6Al-4V"),
+    ).mass_kg,
+    3,
+)
+
+
 def panel_health_of_dose(dose_years_1au: float) -> float:
     """Saturating BOL->EOL output of a photovoltaic array (PHYS stage 8).
 
@@ -142,8 +167,15 @@ MIN_USABLE_ABUNDANCE = 50.0  # below this a cell is not worth one drill op
 class Unit:
     """Mutable unit state + current action progress. Mutated only by the world."""
 
-    def __init__(self, unit_id: str, x: int, y: int, brain,
-                 body_mass_kg: float = BODY_MASS_KG) -> None:
+    def __init__(
+        self,
+        unit_id: str,
+        x: int,
+        y: int,
+        brain,
+        body_mass_kg: float = BODY_MASS_KG,
+        drop_tanks: int = 0,
+    ) -> None:
         self.id = unit_id
         # Owner directive 2026-12-04: body mass is PER-UNIT (the craft is
         # heritable hardware; a rover may be heavier or lighter than the
@@ -179,6 +211,12 @@ class Unit:
         self.fuel_cap_kg = DRONE_FUEL_CAP_KG
         self.engine_name = DRONE_ENGINE_NAME
         self.hops = 0  # completed interplanetary hops
+        # PHYS stage 9 (spec §7): attached drop-tank modules (0..DROP_TANK_MAX).
+        # Each adds DROP_TANK_CAP_KG to the tank capacity; the shells ride in
+        # body_mass_kg (the caller books them there at spawn).
+        self.drop_tanks = max(0, min(DROP_TANK_MAX, int(drop_tanks)))
+        if self.drop_tanks:
+            self.fuel_cap_kg += self.drop_tanks * DROP_TANK_CAP_KG
 
         # PHYS stage 3: bus temperature of the lumped thermal node (deg C).
         # Burn soaks raise it; radiators pull it back (world.advance per tick,

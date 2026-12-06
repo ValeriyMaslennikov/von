@@ -43,10 +43,12 @@ from vnp_sim.units.unit import (
     DRONE_COOL_K_PER_TICK,
     DRONE_ENGINE_NAME,
     DRONE_ENGINE_WEAR_PER_DV_KMS,
-    DRONE_FUEL_CAP_KG,
     DRONE_HOT_CLAMP_C,
     DRONE_HOT_WEAR_PARTS,
     DRONE_HOT_WEAR_PER_TICK,
+    DROP_TANK_CAP_KG,
+    DROP_TANK_MAX,
+    DROP_TANK_SHELL_KG,
     panel_health_of_dose,
 )
 from vnp_sim.universe.catalog import (
@@ -74,7 +76,10 @@ from vnp_sim.universe.propulsion import (
     HOLD_CAP_KG,
     SHIP_DRY_KG,
     Engine,
+    ascent_dv_ms,
     burn_time_s,
+    drop_tank_fuel_for_dv,
+    drop_tank_walk,
     engine,
     staged_delta_v_kms,
     staged_fuel_for_dv,
@@ -95,6 +100,12 @@ TICK_SECONDS = 60.0  # 1 tick = 1 sim minute (PLAN.md 4.2)
 # the owner's launch_vehicle.cpp integrator: real launches spend ~1.2-1.4x
 # the ideal orbital delta-v).
 LOSS_LANDING = 1.0
+# PHYS stage 9: DRONE ascents are priced by the honest Meshchersky model
+# (propulsion.ascent_dv_ms: gravity losses from the craft's real stack and
+# thrust). SHIP ascents keep this documented class-C constant for now: the
+# seed stack's TWR on the working worlds is 0.55-0.84 (Sol p1/p2), so an
+# honest ship ascent needs a stack/thrust redesign first -- an owner-facing
+# decision recorded in reports/STAGE-LAUNCH-PHYS9.md, not a constant tweak.
 LOSS_ASCENT = 1.3
 ORBIT_ALT_M = 500_000.0  # low parking orbit altitude for deploy/recall burns
 
@@ -121,6 +132,12 @@ def low_orbit_speed_ms(planet: Planet) -> float:
     """Circular speed of the ship's parking orbit around the planet."""
     r_m = planet.radius_km * 1000.0 + ORBIT_ALT_M
     return math.sqrt(G_MS2 * planet_mass_kg(planet) / r_m)
+
+
+def surface_gravity_ms2(planet: Planet) -> float:
+    """Surface gravity of the planet (PHYS stage 9: the ascent's gravity tax)."""
+    r_m = planet.radius_km * 1000.0
+    return G_MS2 * planet_mass_kg(planet) / (r_m * r_m)
 
 
 def hohmann(a1_au: float, a2_au: float, mu: float) -> tuple[float, float]:
@@ -334,6 +351,11 @@ class DroneHopPlan:
     wait_ticks: int = 0
     duration_ticks: int = 1
     duration_days: float = 0.0
+    # PHYS stage 9 (spec §7): drop-tank flight record. `fuel_kg` is the WHOLE
+    # pool the flight assumes (drop tanks full + core share); the shells of
+    # the emptied tanks are shed mid-flight and never reach the arrival books.
+    drop_tanks: int = 0
+    shells_shed_kg: float = 0.0
 
 
 @dataclass
@@ -362,6 +384,7 @@ class DroneFlight:
     temp_depart_c: float = 20.0
     temp_landing_kg: float = 0.0  # landing-burn propellant (arrival heat price)
     is_rover_of: str = ""  # ship id when this unit is a ship's rover
+    shells_shed_kg: float = 0.0  # PHYS stage 9: drop-tank shells left in space
 
     def to_view(self, tick: int) -> dict[str, Any]:
         span = max(1, self.arrival_tick - self.depart_tick)
@@ -1115,49 +1138,106 @@ class SimState:
         return self.travel_to_planet(ship_id, self.best_planet_of(star_id).id)
 
     # ---------------- DRONE-F: interplanetary drone hops ----------------
-    def drone_hop_plan(self, dep: Planet, tgt: Planet, unit: Any) -> DroneHopPlan | None:
-        """Physics of a drone hop: ascent + Hohmann + landing, one tank.
+    def drone_hop_plan(
+        self, dep: Planet, tgt: Planet, unit: Any, out: dict[str, str] | None = None
+    ) -> DroneHopPlan | None:
+        """Physics of a drone hop: honest ascent + Hohmann + landing.
 
-        The craft is a single stage: burns telescope, so the propellant is the
-        textbook Tsiolkovsky on the TOTAL budget,
-            fuel = m1*(e^((dv_asc+dv_hoh+dv_land)/ue) - 1),
-        with m1 = body + cargo (the residual when the tanks run dry). Summing
-        three separate e^(dv_i/ue)-1 terms would UNDERCHARGE the flight (a
-        per-burn-residual mistake); the telescoped form is the exact sequential
-        sum (verified in tests/test_engineering.py). The per-burn shares are
-        the same sequence evaluated one burn at a time.
+        PHYS stage 9 (spec §7/§8/§11.2): the ascent dv is the HONEST
+        Meshchersky launch (`ascent_dv_ms`) -- gravity losses priced from the
+        craft's REAL ignition stack (body incl. drop-tank shells + cargo + the
+        whole loaded pool -- every gram aboard lifts off) and the drive's real
+        thrust; refused (math.inf) when the stack's TWR cannot climb. The
+        landing stays the documented class-C ideal kill of the orbital
+        velocity (1.0 x v_orb).
+
+        The plan prices the STANDARD flight (spec §7): the craft loads exactly
+        what the flight burns (pool = ticket, dry arrival), so the plan is
+        INDEPENDENT of the current tank state -- menus stay stable while the
+        tank is empty, and the dispatcher demands the ticket with a plain
+        `fuel_now >= ticket` check. The ticket is a fixed point (the honest
+        ascent dv depends on the loaded pool, the pool on the ascent dv;
+        monotone, converged by iteration). A pilot who flies with MORE than
+        the ticket carries reserve -- the ascent of the actual (heavier)
+        stack is then slightly pricier than priced, the same documented
+        class-C undercharge the legacy model had.
+
         Returns None when the transfer window never opens (degenerate orbits).
+        Physics refusals (honest ascent impossible / target unreachable) come
+        back as None with `out["refusal"]` set ("too_heavy_to_lift" /
+        "unreachable") -- the dispatcher turns them into ACTION_FAILED events.
         """
         eng = ENGINES.get(getattr(unit, "engine_name", ""), ENGINES[DRONE_ENGINE_NAME])
         # PHYS stage 3: a worn drive pays MORE (effective ue, §6).
         ue = getattr(unit, "effective_ue_ms", None) or eng.exhaust_velocity_ms
-        final_mass = unit.body_mass_kg + unit.cargo_kg
-        dv_asc = LOSS_ASCENT * low_orbit_speed_ms(dep)
-        dv_land = LOSS_LANDING * low_orbit_speed_ms(tgt)
+        n_tanks = int(getattr(unit, "drop_tanks", 0) or 0)
+        shell = DROP_TANK_SHELL_KG
+        core_body = unit.body_mass_kg - n_tanks * shell  # shells ride in body
+        cargo = unit.cargo_kg
+        base = core_body + cargo  # the residual that must survive the flight
         mu = star_mu(self.stars[dep.star_id])
         dv_hoh_ms, t_h_s = hohmann(dep.a_au, tgt.a_au, mu)
         wait = self._window_wait_ticks(dep, tgt)
         if wait is None:
             return None
-        dv_total_ms = dv_asc + dv_hoh_ms + dv_land
-        try:
-            fuel = fuel_for_dv(final_mass, dv_total_ms, ue)
-            # Per-burn split: each burn's propellant is the mass AT ITS
-            # IGNITION times (e^(dv/ue)-1). The ignition masses are known from
-            # the END of the flight backward (the last burn ends exactly at
-            # m1, the one before it at m1*e^(dv_land/ue), ...), so the true
-            # shares are the telescoped backward chain:
-            #   f_land = m1*(e^xl-1), f_hoh = m1*e^xl*(e^xh-1),
-            #   f_asc  = m1*e^(xl+xh)*(e^xa-1)   (sum == fuel, exactly).
-            # Evaluating the chain forward with m1 as the first residual would
-            # understate the ascent share (it burns the heaviest stack).
-            f_land = final_mass * math.expm1(dv_land / ue)
-            m = final_mass * math.exp(dv_land / ue)
-            f_hoh = m * math.expm1(dv_hoh_ms / ue)
-            m *= math.exp(dv_hoh_ms / ue)
-            f_asc = m * math.expm1(dv_asc / ue)
-        except OverflowError:
+        v_orb_dep = low_orbit_speed_ms(dep)
+        dv_land = LOSS_LANDING * low_orbit_speed_ms(tgt)
+        g_dep = surface_gravity_ms2(dep)
+        thrust = eng.thrust_n
+
+        # Fixed point: pool -> ignition stack -> honest ascent dv -> pool.
+        # Monotone; starts from the legacy dry-stack estimate (no ascent).
+        # Converges to float precision: the plan's numbers must close on the
+        # plan's own stack exactly (audit tests re-derive them at rel 1e-9).
+        pool = fuel_for_dv(base, dv_land + dv_hoh_ms, ue)
+        for _ in range(80):
+            probe = ascent_dv_ms(
+                v_orb_dep, base + n_tanks * shell + pool, thrust, g_dep
+            )
+            if math.isinf(probe):
+                if out is not None:
+                    out["refusal"] = "too_heavy_to_lift"
+                return None  # honest refusal: this stack cannot climb here
+            dv_total = probe + dv_hoh_ms + dv_land
+            new_pool = drop_tank_fuel_for_dv(
+                core_body, cargo, n_tanks, shell, DROP_TANK_CAP_KG, dv_total, ue
+            )
+            if math.isinf(new_pool):
+                if out is not None:
+                    out["refusal"] = "unreachable"
+                return None  # unreachable even in theory with this drive
+            if abs(new_pool - pool) < 1e-6:
+                pool = new_pool
+                break
+            pool = new_pool
+        else:
+            if out is not None:
+                out["refusal"] = "unreachable"
+            return None  # the fixed point did not settle: refuse (honest)
+        # Exact closure: the plan's ascent dv is derived from the plan's OWN
+        # stack (body incl. shells + cargo + the priced pool).
+        dv_asc = ascent_dv_ms(
+            v_orb_dep, base + n_tanks * shell + pool, thrust, g_dep
+        )
+        if math.isinf(dv_asc):
+            if out is not None:
+                out["refusal"] = "too_heavy_to_lift"
             return None
+        dv_total = dv_asc + dv_hoh_ms + dv_land
+        # Per-burn split + shed accounting of the STANDARD flight (pool =
+        # ticket, dry arrival): tanks fill from the ticket in feed order and
+        # a tank the ticket empties sheds its shell.
+        walk = drop_tank_walk(
+            core_body,
+            cargo,
+            n_tanks,
+            shell,
+            DROP_TANK_CAP_KG,
+            pool,
+            ue,
+            (dv_asc, dv_hoh_ms, dv_land),
+        )
+        f_asc, f_hoh, f_land = walk["fuel_by_phase"]
         total_s = wait * TICK_SECONDS + t_h_s
         return DroneHopPlan(
             from_planet_id=dep.id,
@@ -1165,13 +1245,15 @@ class SimState:
             dv_ascent_kms=round(dv_asc / 1000.0, 2),
             dv_transfer_kms=round(dv_hoh_ms / 1000.0, 2),
             dv_landing_kms=round(dv_land / 1000.0, 2),
-            fuel_kg=fuel,
+            fuel_kg=pool,
             fuel_ascent_kg=f_asc,
             fuel_transfer_kg=f_hoh,
             fuel_landing_kg=f_land,
             wait_ticks=wait,
             duration_ticks=max(1, int(total_s / TICK_SECONDS)),
             duration_days=round(total_s / 86400.0, 2),
+            drop_tanks=n_tanks,
+            shells_shed_kg=walk["shells_shed_kg"],
         )
 
     def drone_travel_to_planet(self, planet_id: str, unit_id: str, target_planet_id: str) -> bool:
@@ -1216,10 +1298,15 @@ class SimState:
                 "ACTION_FAILED", unit_id=unit_id, reason="interstellar_unsupported"
             )
             return False
-        plan = self.drone_hop_plan(dep, tgt, unit)
+        refusal: dict[str, str] = {}
+        plan = self.drone_hop_plan(dep, tgt, unit, refusal)
         if plan is None:
-            unit.last_result = "no_transfer_window"
-            self._emit("ACTION_FAILED", unit_id=unit_id, reason="no_transfer_window")
+            # PHYS stage 9: a physics refusal (honest ascent impossible /
+            # target unreachable) reports its own reason; only a degenerate
+            # orbit pair keeps the legacy window reason.
+            reason = refusal.get("refusal", "no_transfer_window")
+            unit.last_result = reason
+            self._emit("ACTION_FAILED", unit_id=unit_id, reason=reason)
             return False
         if unit.fuel_kg + 1e-9 < plan.fuel_kg:
             unit.last_result = "not_enough_fuel"
@@ -1257,6 +1344,27 @@ class SimState:
             for part in DRONE_HOT_WEAR_PARTS:
                 surface._apply_wear(unit, part, hot_wear, surface._pending)
         surface.export_unit(unit_id)  # body + cargo leave the origin's books
+        # PHYS stage 9 (spec §7): the emptied drop tanks shed their shells
+        # mid-flight. The books follow the ACTUAL load (a pilot may carry
+        # reserve above the ticket): the shed count is the walk over the real
+        # pool with the same ticket. Menu and flight agree whenever the pilot
+        # loads exactly the ticket (the standard flight, the common case --
+        # the drones refuel to the ticket before dispatching).
+        shed_kg = plan.shells_shed_kg
+        if plan.drop_tanks and abs(unit.fuel_kg - plan.fuel_kg) > 1e-6:
+            shed_kg = drop_tank_walk(
+                unit.body_mass_kg - plan.drop_tanks * DROP_TANK_SHELL_KG,
+                unit.cargo_kg,
+                plan.drop_tanks,
+                DROP_TANK_SHELL_KG,
+                DROP_TANK_CAP_KG,
+                unit.fuel_kg,
+                1.0,  # ue is irrelevant to the shed accounting (content vs burn)
+                (),
+                plan.fuel_kg,
+            )["shells_shed_kg"]
+        if shed_kg > 0.0:
+            unit.body_mass_kg = max(1.0, unit.body_mass_kg - shed_kg)
         unit.fuel_kg = fuel_left
         unit.hops += 1
         ship_id = rover_owner_id(unit_id)
@@ -1286,6 +1394,7 @@ class SimState:
             temp_depart_c=unit.temp_c,
             temp_landing_kg=plan.fuel_landing_kg,
             is_rover_of=ship_id if is_rover else "",
+            shells_shed_kg=shed_kg,
         )
         self._emit(
             "DRONE_DEPARTED",
@@ -1303,6 +1412,8 @@ class SimState:
             cargo_kg=round(unit.cargo_kg, 1),
             peak_temp_c=round(unit.temp_c, 1),
             engine_wear=round(unit.parts["engine"].wear, 4),
+            drop_tanks=plan.drop_tanks,
+            shells_shed_kg=round(shed_kg, 1),
             is_rover_of=ship_id if is_rover else "",
         )
         return True
@@ -1346,17 +1457,31 @@ class SimState:
         out.sort(key=lambda t: (not t["affordable"], t["days"], t["planet_id"]))
         return out
 
-    def spawn_drone(self, planet_id: str) -> Any:
+    def spawn_drone(self, planet_id: str, drop_tanks: int = 0) -> Any:
         """A standalone research drone with a globally unique id (DRONE-F).
 
         Surface-level `u-NNN` ids can collide across planets; a drone that
         flies must be unique in the whole sim, hence the sim-level counter.
+        PHYS stage 9 (spec §7): `drop_tanks` (0..DROP_TANK_MAX) attaches
+        jettisonable propellant modules for long hops -- the shells enter the
+        craft's bookable dry mass right here (no mass out of nothing).
         """
         surface = self.get_surface(planet_id)
         self._drone_counter += 1
         uid = f"drone-{self._drone_counter:03d}"
-        unit = surface.spawn_unit(unit_id=uid)
-        self._emit("DRONE_SPAWNED", unit_id=uid, planet_id=planet_id)
+        n = max(0, min(DROP_TANK_MAX, int(drop_tanks)))
+        unit = surface.spawn_unit(
+            unit_id=uid,
+            body_mass_kg=BODY_MASS_KG + n * DROP_TANK_SHELL_KG,
+            drop_tanks=n,
+        )
+        self._emit(
+            "DRONE_SPAWNED",
+            unit_id=uid,
+            planet_id=planet_id,
+            drop_tanks=n,
+            body_mass_kg=round(unit.body_mass_kg, 3),
+        )
         return unit
 
     def drones_in_transit(self) -> list[dict[str, Any]]:
@@ -1392,6 +1517,8 @@ class SimState:
             fuel_left_kg=round(flight.fuel_left_kg, 1),
             cargo_kg=round(flight.unit.cargo_kg, 1),
             hops=flight.unit.hops,
+            body_mass_kg=round(flight.unit.body_mass_kg, 3),
+            shells_shed_kg=round(flight.shells_shed_kg, 1),
             duration_days=round(
                 (flight.arrival_tick - flight.depart_tick) * TICK_SECONDS / 86400.0, 1
             ),
@@ -1638,7 +1765,7 @@ class SimState:
             ship.ue_ms,
             ship.stages,
         )
-        grant = max(0.0, min(DRONE_FUEL_CAP_KG, ship.fuel_kg - reserve))
+        grant = max(0.0, min(surface.units[rid].fuel_cap_kg, ship.fuel_kg - reserve))
         ship.fuel_kg -= grant
         surface.units[rid].fuel_kg = grant
         self._emit(

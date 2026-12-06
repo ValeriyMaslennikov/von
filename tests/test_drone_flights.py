@@ -15,9 +15,9 @@ from vnp_sim.units.unit import (
     BODY_MASS_KG,
     DRONE_FUEL_CAP_KG,
 )
+from vnp_sim.universe.propulsion import ascent_dv_ms
 from vnp_sim.universe.sim import (
     ENGINES,
-    LOSS_ASCENT,
     LOSS_LANDING,
     DroneHopPlan,
     SimState,
@@ -25,6 +25,7 @@ from vnp_sim.universe.sim import (
     low_orbit_speed_ms,
     rover_unit_id,
     star_mu,
+    surface_gravity_ms2,
 )
 
 
@@ -82,9 +83,17 @@ def test_drone_hop_plan_matches_tsiolkovsky_on_total_dv() -> None:
     assert isinstance(plan, DroneHopPlan)
     ue = ENGINES["nuclear-pulse"].exhaust_velocity_ms
     m1 = BODY_MASS_KG + 40.0
-    dv_asc = LOSS_ASCENT * low_orbit_speed_ms(dep)
     dv_land = LOSS_LANDING * low_orbit_speed_ms(tgt)
     dv_hoh, _t_s = hohmann(dep.a_au, tgt.a_au, star_mu(sim.stars["sol"]))
+    # PHYS stage 9: the ascent dv is the honest Meshchersky launch of the
+    # stack the plan itself loads. The fixed point must CLOSE: re-deriving
+    # the ascent from m1 + the plan's own ticket reproduces the plan's dv.
+    dv_asc = ascent_dv_ms(
+        low_orbit_speed_ms(dep),
+        m1 + plan.fuel_kg,
+        ENGINES["nuclear-pulse"].thrust_n,
+        surface_gravity_ms2(dep),
+    )
     total = dv_asc + dv_hoh + dv_land
     expected = m1 * (math.exp(total / ue) - 1.0)
     assert plan.fuel_kg == pytest.approx(expected, rel=1e-9)

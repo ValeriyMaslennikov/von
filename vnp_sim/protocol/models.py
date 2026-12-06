@@ -46,6 +46,9 @@ class Command(_Frozen):
     seed: int | None = None
     ticks_per_second: float | None = None
     multiplier: float | None = None  # for set_time_scale
+    # spawn (PHYS stage 9, spec §7): drop-tank modules on the new drone
+    # (0..DROP_TANK_MAX, clamped by the sim; shells enter the dry mass)
+    drop_tanks: int | None = None
     star_id: str | None = None
     planet_id: str | None = None
     ship_id: str | None = None  # programmatic control target
@@ -109,6 +112,8 @@ class UnitView(_Frozen):
     cargo_cap_kg: float
     fuel_kg: float = 0.0  # DRONE-F: own propellant (ISRU-fed, hop budget)
     fuel_cap_kg: float = 0.0
+    drop_tanks: int = 0  # PHYS stage 9 (spec §7): attached jettisonable modules
+    body_mass_kg: float = 0.0  # PHYS stage 9: shells included when tanked
     temp_c: float = 20.0  # PHYS stage 3: bus temperature of the thermal node
     panel_health: float = 1.0  # PHYS stage 8 (§14): photovoltaic BOL->EOL
     wear: float

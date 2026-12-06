@@ -186,6 +186,7 @@ class WorldState:
         body_mass_kg: float = BODY_MASS_KG,
         *,
         source: str = "spawn",
+        drop_tanks: int = 0,
     ) -> Unit:
         """Spawn a unit at the landing site (death is I-2 final).
 
@@ -196,14 +197,21 @@ class WorldState:
         is booked on the IMPORT side -- the mass came from off-world
         hardware, and creating it here would double-count (directive
         2026-12-04: no mass out of nothing).
+        PHYS stage 9 (spec §7): `drop_tanks` attaches jettisonable
+        propellant modules; their shells ride in body_mass_kg (the caller
+        books the real mass) and each module extends the tank capacity.
         """
         self._spawn_counter += 1
         uid = unit_id or f"u-{self._spawn_counter:03d}"
         if uid in self.units:
             raise ValueError(f"duplicate unit id: {uid}")
         unit = Unit(
-            uid, self.landing_site[0], self.landing_site[1], ScriptedBrain(),
+            uid,
+            self.landing_site[0],
+            self.landing_site[1],
+            ScriptedBrain(),
             body_mass_kg=body_mass_kg,
+            drop_tanks=drop_tanks,
         )
         # PHYS stage 3: the bus starts soaked to the local environment.
         unit.temp_c = self.temperature_c
@@ -240,6 +248,8 @@ class WorldState:
             cargo_cap_kg=CARGO_CAP_KG,
             fuel_kg=round(unit.fuel_kg, 3),
             fuel_cap_kg=round(unit.fuel_cap_kg, 3),
+            drop_tanks=unit.drop_tanks,
+            body_mass_kg=round(unit.body_mass_kg, 3),
             temp_c=round(unit.temp_c, 2),
             panel_health=round(unit.panel_health, 4),
             wear=round(unit.wear, 6),

@@ -76,6 +76,71 @@ Tests: pytest 221 green (10 new: lineage registry ×5, panel ageing ×5);
 `verify.tscn` must be re-run on the owner machine (Godot not available in
 this sandbox): headless `--path client_godot res://verify.tscn`.
 
+## [Unreleased] — LAUNCH-PHYS9: honest Meshchersky ascent + drone drop tanks (2026-12-07)
+
+Roadmap portion (этап 3 remainder, spec §7/§8/§11.2; foundation:
+`docs/REVIEW-launch_vehicle.md`). Report: `reports/STAGE-LAUNCH-PHYS9.md`.
+
+### Added — PHYS stage 9: drop tanks / отстрел баков (spec §7)
+
+- A rover may carry up to 2 jettisonable propellant modules (`spawn
+  {drop_tanks}` / `spawn_drone(planet, drop_tanks)`): each adds 12 t of
+  tank capacity (24 -> 48 t pool at two). The shell is the honest
+  hoop-stress sizing of the same vessel class as the core tank
+  (Ti-6Al-4V, 2 MPa) — 634.3 kg per module; shells ride in the craft's
+  bookable dry mass through spawn/export/import (no mass out of nothing).
+- The flight burns the modules FIRST (feed order: tank 1, tank 2, core);
+  an EMPTIED module sheds its shell at craft velocity the moment it runs
+  dry — the shed carries no momentum and never enters the rocket equation
+  (the same sequential rule as the ships' staged model, PHYS stage 4). A
+  module the ticket does not empty stays aboard with its leftover.
+- Per-burn fuel shares are the exact telescoped chain ACROSS shed
+  boundaries (a phase may cross a shed and continue on the lighter stack);
+  they keep pricing the burn heat soak (§13).
+- Capability, not discount: a FULL bay could not honestly cross Sol p1->p2
+  on the 24 t core tank; with two modules the loaded hop flies (39.4 t
+  ticket out of a 48 t pool, both shells shed en route). Range is now a
+  function of the design, and the shells honestly ride the ascent.
+- Ledger: the origin exports the full body (shells aboard); the arrival
+  books the lighter craft; the difference = shed shells = orbital debris
+  (the same books treatment as jettison). `DRONE_DEPARTED`/`DRONE_ARRIVED`
+  carry `drop_tanks` and `shells_shed_kg`; the surface `UnitView` carries
+  `drop_tanks` and `body_mass_kg` for the viewer.
+- Protocol: the `spawn` command accepts `drop_tanks` (clamped 0..2 by the
+  gateway). The bot does not order modules yet (my_bot policy adaptation is
+  the follow-up; the mechanics are tested and available to the researcher
+  console).
+
+### Changed — honest ascent for DRONE launches (Meshchersky, spec §8/§11.2)
+
+- The drone ascent used to pay a blind `1.3 x v_orb`. It is now priced by
+  `propulsion.ascent_dv_ms`: gravity losses integrated over the REAL burn
+  time (t = dv*m0/F, constant-start convention) with the mean-sine-of-pitch
+  factor K calibrated on real launch families (K ~ 0.2, Saturn V anchor),
+  a hover-blend below TWR 1, and honest refusals: `too_heavy_to_lift` when
+  no pitch program of this class can climb (K(T) >= T) or the program-class
+  cap (3x orbital) is exceeded.
+- A 6 t rover on the 3 MN pulse drive has TWR 7-25 on the working worlds,
+  so the honest tax is ~1-2% — the 1.3x constant was overcharging light
+  craft by design. Tickets dropped accordingly (unloaded p1->p2: 21.0 t ->
+  12.9 t); hop plans are fixed-point priced (pool -> ignition stack ->
+  ascent dv -> pool) to float precision, so menus stay stable with an
+  empty tank and the plan closes on its own stack exactly (audit test at
+  rel=1e-9).
+- SHIP ascents deliberately stay on the documented class-C constant: the
+  570 t seed stack has TWR 0.55-0.84 on the working worlds, so an honest
+  ship ascent needs a stack/thrust redesign first — an owner-facing
+  decision with options tabled in `reports/STAGE-LAUNCH-PHYS9.md`.
+
+Tests: pytest 236 green (11 new in `tests/test_honest_launch.py`: ascent
+limits/monotonicity/refusal, the walk's textbook collapse, shed rules and
+the exact phase chain, the loaded-hop capability, the ledger across a
+tanked flight, spawn books, the honest refusal path; 2 tests pinned to the
+old constant re-derived for the honest model). ruff over the touched files
+is clean (3 pre-existing baseline notes remain elsewhere). Headless
+evolution sanity (seed 42, 689 y): fleet 24/24, gen 2, tech 3, 21 builds,
+49 landings, zero deaths, zero bot errors — no deadlocks on honest prices.
+
 ## [Unreleased] — ASTRO-7b: rate-based animation gates, volumetric stars, clean chart (2026-12-05 evening)
 
 Owner report: «анимация для всего, кроме межзвёздных перелётов — off выше

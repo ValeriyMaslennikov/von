@@ -35,6 +35,7 @@ from vnp_sim.units.unit import (
 from vnp_sim.universe.propulsion import (
     ENGINES,
     UE_LOSS_MAX,
+    ascent_dv_ms,
     burn_time_s,
     fuel_for_dv,
     staged_fuel_for_dv,
@@ -45,6 +46,7 @@ from vnp_sim.universe.sim import (
     LOSS_LANDING,
     SimState,
     low_orbit_speed_ms,
+    surface_gravity_ms2,
 )
 
 
@@ -111,8 +113,16 @@ def test_ship_burn_hours_accumulate_on_every_burn() -> None:
     # fuel moves to the rover tank are a fuel line, not engine hours. The
     # seed design is a 2-stage stack (2026-12-04): the sim prices burns by
     # the staged equation, so the test must too.
-    t_land = dv_land * (stack + staged_fuel_for_dv(stack, dv_land, ue_nom, ship.stages)) / ship.thrust_n
-    t_asc = dv_asc * (stack + staged_fuel_for_dv(stack, dv_asc, ue_nom, ship.stages)) / ship.thrust_n
+    t_land = (
+        dv_land
+        * (stack + staged_fuel_for_dv(stack, dv_land, ue_nom, ship.stages))
+        / ship.thrust_n
+    )
+    t_asc = (
+        dv_asc
+        * (stack + staged_fuel_for_dv(stack, dv_asc, ue_nom, ship.stages))
+        / ship.thrust_n
+    )
     assert sim.deploy("probe-1") is True  # landing burn
     assert ship.engine_s == pytest.approx(t_land)
     assert sim.recall("probe-1") is True  # ascent burn on top
@@ -280,9 +290,16 @@ def test_hop_fuel_split_matches_the_forward_burn_sequence() -> None:
     plan = sim.drone_hop_plan(dep, tgt, unit)
     ue = ENGINES["nuclear-pulse"].exhaust_velocity_ms
     m1 = BODY_MASS_KG
-    dv_asc = LOSS_ASCENT * low_orbit_speed_ms(dep)
     dv_land = LOSS_LANDING * low_orbit_speed_ms(tgt)
     dv_hoh, _ = hohmann(dep.a_au, tgt.a_au, star_mu(sim.stars["sol"]))
+    # PHYS stage 9: the honest ascent of the stack the plan itself loads
+    # (the fixed point must close on the plan's own ticket).
+    dv_asc = ascent_dv_ms(
+        low_orbit_speed_ms(dep),
+        m1 + plan.fuel_kg,
+        ENGINES["nuclear-pulse"].thrust_n,
+        surface_gravity_ms2(dep),
+    )
     big_m = m1 + plan.fuel_kg  # the stack at the pad
     f_asc = big_m * (1.0 - math.exp(-dv_asc / ue))
     f_hoh = (big_m - f_asc) * (1.0 - math.exp(-dv_hoh / ue))
