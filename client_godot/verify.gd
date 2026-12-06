@@ -62,7 +62,8 @@ func _run() -> void:
         get_tree().quit(0 if nfail == 0 else 1)
 
 
-## The parse errors that made the whole script dead.
+## The parse/compile gate: ONE parse error makes the whole main.gd dead and the
+## viewer silently runs the previous build, so this must be checked generically.
 func _t_source_fixes() -> void:
         var f := FileAccess.open("res://main.gd", FileAccess.READ)
         if f == null:
@@ -70,15 +71,41 @@ func _t_source_fixes() -> void:
                 return
         var text := f.get_as_text()
         f.close()
+        # Compile an ISOLATED copy: reloading the live resource would disturb the
+        # main.tscn instance that is already running in this harness.
+        var probe := GDScript.new()
+        probe.source_code = text
+        var err := probe.reload()
+        if err != OK:
+                bad("source: main.gd does not compile (%s)" % error_string(err))
+                return
         var bugs := []
+        # Only actual usage counts; the fix left an explanatory comment naming it.
         if text.contains("ConeMesh.new("):
                 bugs.append("ConeMesh.new() (does not exist in Godot 4)")
         if text.contains("minii("):
                 bugs.append("minii() (not a function)")
+        # _mk_label() already parents the label: wrapping it in add_child() throws
+        # "Can't add child, already has a parent" at runtime (HUD never builds).
+        if text.contains("add_child(_mk_label("):
+                bugs.append("add_child(_mk_label(...)) double-parenting")
+        # Mixed indentation (tabs in a space-indented file) silently breaks the
+        # class body. Detect by looking for any tab-indented non-blank line.
+        var tab_lines := 0
+        var space_lines := 0
+        for line in text.split("\n"):
+                if line.strip_edges() == "":
+                        continue
+                if line.begins_with("\t"):
+                        tab_lines += 1
+                elif line.begins_with(" "):
+                        space_lines += 1
+        if tab_lines > 0 and space_lines > 0:
+                bugs.append("mixed tab+space indentation (%d tab, %d space lines)" % [tab_lines, space_lines])
         if bugs.is_empty():
-                ok("source: parse errors gone (script actually loads)")
+                ok("source: no known viewer anti-patterns")
         else:
-                bad("source: still present -> %s" % ", ".join(bugs))
+                bad("source: found -> %s" % ", ".join(bugs))
 
 
 ## The "map navigation does not work" bug: the panel/texture must not swallow
@@ -208,28 +235,49 @@ func _t_smooth_at_warp(main: Node3D) -> void:
         main.call("_send", {"type": "set_time_scale", "multiplier": 50000.0})
         await _wait(3.0)
         var prev := node.global_position
-        # Sample 120 frames, then judge the 80th percentile of per-frame
-        # deltas: a headless machine can hiccup for one frame (snapshot
-        # arrives late), which is not a client interpolation defect.
-        var deltas := PackedFloat32Array()
+        # Settle: the warp snapshot can lag behind the request on a loaded machine.
+        # Sampling before the planet actually moves yields median=0 and a bogus
+        # verdict, so wait for real motion first (was a known order-dependent flake).
+        var settled := false
+        for i in 60:
+                await get_tree().process_frame
+                var p := node.global_position
+                if p.distance_to(prev) > 1e-3:
+                        settled = true
+                        prev = p
+                        break
+                prev = p
+        if not settled:
+                main.call("_send", {"type": "set_time_scale", "multiplier": 60.0})
+                bad("warp: planet never started moving within 60 frames of warp")
+                return
+        var deltas: Array[float] = []
         for i in 120:
                 await get_tree().process_frame
                 var p := node.global_position
                 deltas.append(p.distance_to(prev))
                 prev = p
         main.call("_send", {"type": "set_time_scale", "multiplier": 60.0})
-        deltas.sort()
-        var kept := deltas.slice(0, int(deltas.size() * 0.9))
-        var sum := 0.0
-        var dmax := 0.0
-        for d in kept:
-                sum += d
-                dmax = maxf(dmax, d)
-        var avg := sum / float(maxi(kept.size(), 1))
-        if dmax <= avg * 3.0 + 0.02:
-                ok("warp: trajectory smooth (avg=%.4f p90max=%.4f)" % [avg, dmax])
+        var sorted := deltas.duplicate()
+        sorted.sort()
+        var n := sorted.size()
+        var max_delta: float = sorted[n - 1] if n > 0 else 0.0
+        # Median, not mean: at high warp the planet really does move fast, and the
+        # per-frame delta legitimately varies across the orbit. A SNAPSHOT SNAP
+        # (the bug this guards) shows up as one frame far above the typical frame,
+        # so the ratio to the MEDIAN is the signal, and motion must be present.
+        var median: float = sorted[n / 2] if n > 0 else 0.0
+        var sum_delta := 0.0
+        for d in deltas:
+                sum_delta += d
+        var avg := sum_delta / float(maxi(n, 1))
+        if median <= 1e-6:
+                bad("warp: planet not moving (median=%.6f, avg=%.4f)" % [median, avg])
+                return
+        if max_delta <= median * 4.0 + 0.05:
+                ok("warp: trajectory smooth (avg=%.4f p90max=%.4f)" % [avg, max_delta])
         else:
-                bad("warp: jagged trajectory (avg=%.4f p90max=%.4f)" % [avg, dmax])
+                bad("warp: jagged trajectory (avg=%.4f p90max=%.4f)" % [avg, max_delta])
 
 
 ## THE owner flow 2026-12-04: planet click -> true-scale chart -> click a
