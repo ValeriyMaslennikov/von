@@ -422,6 +422,11 @@ class Bot:
             # дефект стендовых испытаний (модуль рождается с часами > 0).
             "engine_hours": max(0.0, _num(s.get("engine_hours"), -1.0)),
             "engine_rated_hours": max(0.0, _num(s.get("engine_rated_hours"), -1.0)),
+            # PHYS stage 12 (§15): отказ бьёт по конкретному модулю — бот
+            # видит, сколько модулей ещё стреляют, и течь ли бак.
+            "modules_ok": max(0, int(_num(s.get("modules_ok"), 0.0))),
+            "modules_mounted": max(1, int(_num(s.get("modules_mounted"), 1.0))),
+            "tank_leak_pct": max(0.0, _num(s.get("tank_leak_pct"), 0.0)),
         }
         # EVO-V1: чертёж приходит в каждом опросе — обновляем физику, чтобы
         # стоимость перелёта считалась по фактическому двигателю и ступеням,
@@ -564,13 +569,18 @@ class Bot:
         # до жёсткого отказа на 150%: обнаружить дефект и решить — ремонт
         # или новый модуль. Если трюм не тянет — модуль честно летает
         # деградировавшим (ue −8% к 150%), перелёты считает среда.
+        # PHYS stage 12 (§15/§16): среда теперь ПРИНИМАЕТ плановую переборку
+        # (модули ≥ 1.0× паспорта и/или текущий бак) — цикл «обнаружить и
+        # решить» замкнут с обеих сторон.
         rated = ship.get("engine_rated_hours")
         hours = ship.get("engine_hours")
         proactive = (
             rated is not None and rated > 0.0 and hours is not None
             and hours >= rated
         )
-        if ship.get("engine_worn") or proactive:
+        leaky = ship.get("tank_leak_pct", 0.0) > 0.0
+        module_dead = ship.get("modules_ok", 1) < ship.get("modules_mounted", 1)
+        if ship.get("engine_worn") or proactive or leaky or module_dead:
             cost = ship.get("refit_cost")
             if cost is not None and ship["hold"] >= cost:
                 return {"type": "refit"}
@@ -1610,8 +1620,21 @@ class Bot:
         ):
             return None
         if kind == "refit":
-            # Переборка имеет смысл только при выработанном приводе.
-            return {"type": "refit"} if ship.get("engine_worn") else None
+            # Переборка имеет смысл, когда привод выработан (жёсткий отказ),
+            # модуль прослужил паспорт (плановая, §16) или течёт бак (§15):
+            # среда принимает переборку ровно при этих условиях и отклонит
+            # её с drive_serviceable на свежем приводе — не долбим впустую.
+            due = (
+                ship.get("engine_worn")
+                or (
+                    ship.get("engine_rated_hours", 0.0) > 0.0
+                    and ship.get("engine_hours", 0.0)
+                    >= ship.get("engine_rated_hours", 0.0)
+                )
+                or ship.get("tank_leak_pct", 0.0) > 0.0
+                or ship.get("modules_ok", 1) < ship.get("modules_mounted", 1)
+            )
+            return {"type": "refit"} if due else None
         if kind == "refine":
             # Переработка трюма в топливо: пустому трюму нечего перерабатывать.
             return {"type": "refine"} if ship["hold"] > 0.0 else None

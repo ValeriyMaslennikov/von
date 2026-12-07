@@ -3,6 +3,71 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — PHYS-12: local component failures (§15) — per-module drive + tank leak (2026-12-07)
+
+Owner directive: «продолжай улучшение физики по плану». Spec §15: «Отказ
+должен затрагивать конкретный компонент и иметь последствия для всей системы»
+(the fuel-valve example — not an abstract reliability stat). Report:
+`reports/STAGE-FAILURES-PHYS12.md`.
+
+### Added — the drive is a cluster of individual modules (§15)
+
+- `Ship.module_s` — a per-module thrust-hours ledger. Every burn banks its
+  real duration `t = dv·m₀/F` into every ALIVE module (they fire together);
+  a module past `ENGINE_FAIL_FRACTION × rated` (1.5×) is DEAD: it stops
+  firing, the cluster thrust and ue drop (ue = mean over the ALIVE modules),
+  the survivors bank LONGER burns for the same dv, and the liftoff margin
+  (`too_heavy_to_lift`) shrinks. The craft is grounded only when the LAST
+  module dies. `ENGINE_MODULE_FAILED` fires once per dying module with
+  `alive_left`/`thrust_kn` after the loss.
+- `engine_s`/`engine_hours` telemetry = the most-worn module's ledger
+  (derived, never stale); for the seed's 1-module craft the numbers are
+  bit-identical to the previous single-counter semantics.
+
+### Added — leaking tank seal (§15 утечка, §16 герметичность)
+
+- The bench's seal check (§16's own example) now runs at every birth:
+  `bench_tank_defect_p` (base 6%, same novelty×tier scaling, blind-bench
+  doubling). A found leak carries a measured share of the priced burn that
+  seeps past the closure (`TANK_LEAK_FRAC_MIN..MAX = 1..5%`): every burn —
+  Hohmann departure, landing, ascent — pays priced + surcharge; the seeped
+  mass produces no thrust, vents overboard, and is tracked in `leaked_kg`
+  so the mass books close (`Δfuel = priced + leaked`). Menus/quotes carry
+  the surcharge (`reachable_targets`, `landing_fuel_kg`, `ascent_fuel_kg`).
+  Leaks are OPERATING-stress events (same class-C principle as bus_wear): a
+  coasting probe does not leak.
+- `SHIP_BUILT` telemetry: `bench_tank_defect`, `bench_leak_frac`; `SHIP_DEPARTED`/
+  `LANDING_BURN`/`ASCENT_BURN`: `leaked_kg`.
+
+### Changed — overhaul touches only what is due (§10.4/§16)
+
+- `refit` replaces exactly the modules at/past the SERVICE limit (1.0×
+  rated — the planned-overhaul threshold behind the bot's §16 policy) or
+  dead, at THEIR per-module mass (`ENGINE_MODULE_KG × count × build loss`),
+  and reseals a leaking tank (seal kit = 10% of the hoop-stress shell ×
+  build loss). Healthy modules keep their hours. The replacement batch
+  passes the bench acceptance fire (propellant from own tank; the bench
+  samples ONE unit of the batch). Refusals: `drive_serviceable` only when
+  nothing is due — the proactive (≥1.0×) refit now works on BOTH sides of
+  the firewall (previously the sim refused it below 1.5× while the bot
+  offered it — a broken decision loop, fixed).
+- Bot: refit decision/validator include `tank_leak_pct > 0`, a dead module,
+  and the proactive hours rule; ship info carries `modules_ok`,
+  `modules_mounted`, `tank_leak_pct`, `leaked_kg`.
+- Viewer tech passport (summary card): «Модули привода: N из M стреляют»,
+  a leak warning line, and a thrust-drop warning for a lamed cluster.
+
+### Tests
+
+- New `tests/test_module_failures.py` (15): dead module stops firing (thrust
+  halves, ue = alive-mean), survivors bank longer burns, event emitted once,
+  last-module grounding, refit replaces only due modules at per-module
+  price, proactive refit at 1.0×, reseal pricing/behaviour, bench finds a
+  measured leak (deterministic), surcharge charged and booked, landing
+  reserve covers the leak, menu prices carry the surcharge, birth bench
+  feeds the child's tank condition, spawn seeds the sampled module only.
+- Suite: **256 green** (241 + 15). Ruff at baseline on the touched files.
+
 ## [Unreleased] — PHYS-11: bench acceptance tests + honest clock + viewer UI/3D fixes (2026-12-07)
 
 Owner messages 2026-12-07: сводка перекрывает счётчик годов; «сделать честные

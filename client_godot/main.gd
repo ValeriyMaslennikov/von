@@ -4917,12 +4917,23 @@ func _refresh_summary_card() -> void:
                         float(e.get("hold_kg", 0.0)) / 1000.0,
                         str(e.get("engine_hours", "?")),
                 ]
+                # PHYS stage 12 (§15): кластер — из отдельных модулей; отказ
+                # бьёт по конкретному модулю, и техпаспорт это показывает.
+                var m_ok := int(e.get("modules_ok", -1))
+                var m_all := int(e.get("modules_mounted", -1))
+                if m_all > 1:
+                        t += "Модули привода: %d из %d стреляют\n" % [m_ok, m_all]
+                var leak_pct := float(e.get("tank_leak_pct", 0.0))
+                if leak_pct > 0.0:
+                        t += "[color=#ffb36b]Течь бака: %.1f%% расхода на прожиге — переборка (refit) меняет уплотнения.[/color]\n" % leak_pct
                 t += "Износ шины: %s · панели: %d%%\n" % [
                         str(e.get("bus_wear", "?")),
                         int(round(float(e.get("panel_health", 1.0)) * 100.0)),
                 ]
                 if bool(e.get("engine_worn", false)):
                         t += "[color=#ff8888]Двигатель выработан — нужна переборка (refit).[/color]\n"
+                elif m_all > 1 and m_ok < m_all:
+                        t += "[color=#ff8888]Модуль отказал — тяга кластера снижена.[/color]\n"
                 t += "\n[b]Маршрут[/b]\n"
                 t += "Состояние: %s\n" % _lineage_state_text(e)
                 t += "Локация/цель: %s\n" % _lineage_route_text(e)

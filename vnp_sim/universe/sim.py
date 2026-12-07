@@ -30,7 +30,7 @@ WARP_FAST_THRESHOLD freeze surfaces (class-C warp artifact, documented).
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from vnp_sim.core.rng import RngRegistry, generator, stream_seed
@@ -73,6 +73,7 @@ from vnp_sim.universe.propulsion import (
     CRUISE_CAP_MS,
     ENGINE_CLUSTER_MAX,
     ENGINE_FAIL_FRACTION,
+    ENGINE_SERVICE_FRACTION,
     FUEL_CAP_KG,
     HOLD_CAP_KG,
     SHIP_DRY_KG,
@@ -80,6 +81,7 @@ from vnp_sim.universe.propulsion import (
     ascent_dv_ms,
     bench_acceptance,
     bench_defect_p,
+    bench_tank_defect_p,
     burn_time_s,
     drop_tank_fuel_for_dv,
     drop_tank_walk,
@@ -490,7 +492,23 @@ class Ship:
     # the honest liftoff becomes a function of the genome, not a constant.
     engines: int = 1
     hops: int = 0
-    engine_s: float = 0.0  # PHYS stage 3: cumulative seconds of thrust (§6)
+    # PHYS stage 12 (spec §15 "отказ затрагивает конкретный компонент"): the
+    # drive is a CLUSTER of individual modules, each with its own thrust-hours
+    # ledger. Every burn banks t into every ALIVE module (they fire together);
+    # a module past ENGINE_FAIL_FRACTION x rated is DEAD: it stops firing, the
+    # cluster thrust and ue drop, the survivors bank longer burns. The craft is
+    # grounded only when the LAST module dies. `engine_s` (the telemetry age
+    # of the drive) is derived as the most-worn module's ledger.
+    module_s: list[float] = field(default_factory=list)
+    # Module indices whose ENGINE_MODULE_FAILED event was emitted already
+    # (event bookkeeping; the live truth is module_s vs the fail threshold).
+    modules_announced: set[int] = field(default_factory=set)
+    # PHYS stage 12 (§15 "утечки"): share of every priced burn that seeps
+    # past a defective tank seal (0.0 = sealed). Found by the bench (§16
+    # герметичность), fixed by refit. `leaked_kg` is the vented-propellant
+    # counter so the mass books close visibly.
+    tank_leak_frac: float = 0.0
+    leaked_kg: float = 0.0
     # PHYS stage 7 (spec §10.3): irreparable burn-heat fatigue of the bus
     # systems (D(t)+kΔt, spec §4). Grows with every km/s of burn dv; at 1.0
     # the probe is lost (level 4, terminal). Never resets -- the drive can be
@@ -511,57 +529,113 @@ class Ship:
             self.genome = Genome.seed_genome()
         if not self.visited_stars:
             self.visited_stars = (self.star_id,)
+        if len(self.module_s) != max(1, self.engines):
+            # A fresh/legacy construction: every module starts pristine.
+            self.module_s = [0.0] * max(1, self.engines)
 
     @property
     def engine(self) -> EngineSpec:
         return ENGINES.get(self.engine_name, ENGINES["nuclear-pulse"])
 
+    # --- PHYS stage 12: per-module drive ledger (§15) ---------------------
+    @property
+    def engine_s(self) -> float:
+        """Drive age: the most-worn module's thrust seconds (PHYS stage 12).
+
+        The aggregate the ue-degradation telemetry and the §16 service
+        decision read. Derived, never stale: banking grows the live modules,
+        refit resets the replaced ones, and this follows.
+        """
+        return max(self.module_s) if self.module_s else 0.0
+
+    @engine_s.setter
+    def engine_s(self, value: float) -> None:
+        # Legacy/test shim: sets EVERY module (a real ledger edit goes
+        # through bank_burn/replace). With the seed's 1-module cluster this
+        # is exactly the old single-counter semantics.
+        v = max(0.0, float(value))
+        if len(self.module_s) != max(1, self.engines):
+            self.module_s = [v] * max(1, self.engines)
+        else:
+            self.module_s = [v] * len(self.module_s)
+
+    def _module_fail_s(self) -> float:
+        return ENGINE_FAIL_FRACTION * self.engine.rated_burn_s
+
+    def alive_module_count(self) -> int:
+        """Modules still under the hard-failure threshold (they fire)."""
+        thr = self._module_fail_s()
+        return sum(1 for s in self.module_s if s < thr)
+
+    def bank_burn(self, t: float) -> None:
+        """Bank t seconds of thrust into every ALIVE module (§15).
+
+        Modules fire together; the seconds are real thrust time, so the burn
+        duration computed on the REDUCED alive cluster is banked into the
+        survivors (a lamed cluster works its live modules harder). A module
+        that crosses the fail threshold during this burn still banked it --
+        it fired -- and is dead for the NEXT burn (class-C: no mid-burn
+        thrust transients).
+        """
+        thr = self._module_fail_s()
+        for i, s in enumerate(self.module_s):
+            if s < thr:
+                self.module_s[i] = s + max(0.0, float(t))
+
     @property
     def ue_ms(self) -> float:
-        """Effective exhaust velocity: nominal, degraded by engine hours (§6).
+        """Effective exhaust velocity of the ALIVE cluster (§6 degradation).
 
-        A drive past 50% of its rated operating time loses efficiency (linear
-        to -8% at 150%); all fuel pricing and the dv budget use THIS value,
-        so an old engine honestly flies shorter hops on the same tank.
+        Each module degrades by its OWN hours; the cluster's ue is their
+        mean (identical modules, thrust-weighted = arithmetic mean). A bench
+        defect or a refit survivor honestly shifts the mean. Grounded (all
+        dead): the floor value -- nothing flies on it anyway.
         """
         nominal = self.engine.exhaust_velocity_ms
-        return nominal * ue_degradation_factor(self.engine_s, self.engine.rated_burn_s)
+        thr = self._module_fail_s()
+        alive = [s for s in self.module_s if s < thr]
+        if not alive:
+            alive = list(self.module_s) or [0.0]
+        rated = self.engine.rated_burn_s
+        mean_factor = sum(
+            ue_degradation_factor(s, rated) for s in alive
+        ) / len(alive)
+        return nominal * mean_factor
 
     @property
     def engine_hours(self) -> float:
-        """Cumulative burn time in hours (telemetry for pilots/viewers)."""
+        """Cumulative burn time of the most-worn module, in hours."""
         return self.engine_s / 3600.0
 
     def burn_time_s(self, dv_ms: float, fuel_burned_kg: float) -> float:
-        """Impulsive-burn duration at ignition mass; ALSO banks the engine hours.
+        """Impulsive-burn duration at ignition mass; ALSO banks engine hours.
 
         t = dv * m0 / F with m0 = dry + hold + propellant (class-C constant
-        start mass). The ship's engine accumulates the returned seconds, and
-        the bus banks its heat-cycling fatigue (PHYS stage 7, spec §10.3):
-        D += BUS_WEAR_PER_DV_KMS * dv -- same wear family as the drones'
-        per-hop rate, sized for the tonnage stack.
+        start mass). The ALIVE modules accumulate the returned seconds (the
+        dead ones stopped firing -- stage 12), and the bus banks its
+        heat-cycling fatigue (PHYS stage 7, spec §10.3).
         """
         t = burn_time_s(dv_ms, self.thrust_n, self.dry_kg + self.hold_kg + fuel_burned_kg)
-        self.engine_s += t
+        self.bank_burn(t)
         self.bus_wear += BUS_WEAR_PER_DV_KMS * (dv_ms / 1000.0)
         return t
 
     @property
     def engine_worn_out(self) -> bool:
-        """PHYS stage 7: the drive resource is spent -- hard failure (spec §6).
+        """PHYS stage 7/12: the drive resource is spent -- hard failure (§6).
 
-        Past ENGINE_FAIL_FRACTION of the rated operating time the chamber
-        erosion / pulse-plate fatigue that degraded the ue finally breaks the
-        drive: no more burns until an overhaul (refit). A grounded craft can
-        still assemble children in orbit and mine through its rovers on the
-        surface -- only its own burns are gone.
+        A module past ENGINE_FAIL_FRACTION of its rated time is dead (it no
+        longer fires, the cluster loses its thrust -- stage 12 §15). The
+        craft is grounded only when the LAST module is gone; a grounded
+        craft can still assemble children in orbit and mine through its
+        rovers -- only its own burns are gone.
         """
-        return self.engine_s >= ENGINE_FAIL_FRACTION * self.engine.rated_burn_s
+        return self.alive_module_count() == 0
 
     @property
     def thrust_n(self) -> float:
-        """Cluster thrust: the family thrust times the mounted modules (stage 10)."""
-        return self.engine.thrust_n * max(1, self.engines)
+        """Cluster thrust: the family thrust times the ALIVE modules (stage 12)."""
+        return self.engine.thrust_n * self.alive_module_count()
 
     def dv_budget_kms(self) -> float:
         """Staged Δv the ship could spend with everything it carries now."""
@@ -614,6 +688,12 @@ class Ship:
             "engine_hours": round(self.engine_hours, 2),
             "engine_rated_hours": round(self.engine.rated_burn_s / 3600.0, 1),
             "engine_worn": self.engine_worn_out,
+            # PHYS stage 12 (§15): the drive is a cluster of individual
+            # modules -- the viewer/pilot see how many still fire.
+            "modules_ok": self.alive_module_count(),
+            "modules_mounted": max(1, self.engines),
+            "tank_leak_pct": round(self.tank_leak_frac * 100.0, 1),
+            "leaked_kg": round(self.leaked_kg, 1),
             "bus_wear": round(self.bus_wear, 4),
             "panel_health": round(self.panel_health, 4),
             # PHYS stage 10: the honest CLUSTER thrust (modules x family).
@@ -846,8 +926,13 @@ class SimState:
         ship.engines = max(1, min(ENGINE_CLUSTER_MAX, int(ship.genome.engines)))
         ship.fuel_kg = min(ship.fuel_cap_kg, max(0.0, fuel_kg))
         # PHYS stage 11: a bench-tested module starts with the hours its
-        # acceptance fire measured (0.0 for a clean bench).
-        ship.engine_s = max(0.0, float(engine_s))
+        # acceptance fire measured (0.0 for a clean bench). PHYS stage 12:
+        # the bench samples ONE unit of the batch -- the seeded hours go to
+        # the first module, the rest start pristine (an honest batch is not
+        # uniformly defective).
+        bench_s = max(0.0, float(engine_s))
+        ship.module_s = [bench_s] + [0.0] * (max(1, ship.engines) - 1)
+        ship.modules_announced = set()
         self._spawn_counter += 1
         if bot_class is not None:
             ship.bot_class = bot_class
@@ -930,6 +1015,11 @@ class SimState:
                     "hold_kg": round(ship.hold_kg, 1),
                     "visited_stars_n": len(ship.visited_stars),
                     "engine_worn": ship.engine_worn_out,
+                    # PHYS stage 12 (§15): the tech passport shows the honest
+                    # per-module drive state and the tank condition.
+                    "modules_ok": ship.alive_module_count(),
+                    "modules_mounted": max(1, ship.engines),
+                    "tank_leak_pct": round(ship.tank_leak_frac * 100.0, 1),
                     "bus_wear": round(ship.bus_wear, 4),
                     "panel_health": round(ship.panel_health, 4),
                     "engine_hours": round(ship.engine_hours, 2),
@@ -947,6 +1037,9 @@ class SimState:
                     "hold_kg": 0.0,
                     "visited_stars_n": None,
                     "engine_worn": False,
+                    "modules_ok": 0,
+                    "modules_mounted": None,
+                    "tank_leak_pct": None,
                     "bus_wear": 1.0,
                     "panel_health": None,
                     "engine_hours": None,
@@ -1133,13 +1226,20 @@ class SimState:
             fuel_req = staged_fuel_for_dv(
                 final_mass, dv_ms, ship.ue_ms, ship.stages
             )
-            if ship.fuel_kg + 1e-9 < fuel_req + landing_fuel:
+            # PHYS stage 12 (§15): a leaking seal passes extra propellant on
+            # every burn -- the departure surcharge AND the honest landing
+            # reserve (the arrival descent leaks too) ride in the tank.
+            leak_dep = self._leak_kg(ship, fuel_req)
+            leak_land = self._leak_kg(ship, landing_fuel)
+            if ship.fuel_kg + 1e-9 < fuel_req + leak_dep + landing_fuel + leak_land:
                 return self._fail(ship, "not_enough_fuel")
             total_s = wait_ticks * TICK_SECONDS + t_h_s
             duration_ticks = max(1, int(total_s / TICK_SECONDS))
             ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
             # PHYS stage 3: the departure burn runs on the ship's own drive.
             ship.burn_time_s(dv_ms, fuel_req)
+            leak = self._charge_leak(ship, fuel_req)
+            self._announce_module_failures(ship)
             ship.state = "TRANSIT"
             ship.depart_planet_id = dep.id
             ship.target_planet_id = planet_id
@@ -1156,6 +1256,7 @@ class SimState:
                 window_wait_days=round(wait_ticks * TICK_SECONDS / 86400.0, 1),
                 dv_kms=round(dv_ms / 1000.0, 2),
                 fuel_spent_kg=round(fuel_req, 1),
+                leaked_kg=round(leak, 1),
                 transfer="hohmann",
             )
             return True
@@ -1170,7 +1271,11 @@ class SimState:
         # (see the intra-system branch); the landing reserve below stays on
         # the non-staged equation, which is conservative for the bus.
         fuel_req = staged_fuel_for_dv(final_mass, dv, ship.ue_ms, ship.stages)
-        if ship.fuel_kg + 1e-9 < fuel_req + landing_fuel:
+        # PHYS stage 12 (§15): the leak surcharge rides with the ticket and
+        # the landing reserve, exactly like the intra-system branch.
+        leak_dep = self._leak_kg(ship, fuel_req)
+        leak_land = self._leak_kg(ship, landing_fuel)
+        if ship.fuel_kg + 1e-9 < fuel_req + leak_dep + landing_fuel + leak_land:
             return self._fail(ship, "not_enough_fuel")
         accel = engine.thrust_n / (final_mass + fuel_req)
         total_s = hop_duration_s(dist_m, v, accel)
@@ -1178,6 +1283,8 @@ class SimState:
         ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
         # PHYS stage 3: boost + brake both run this drive (dv = out and back).
         ship.burn_time_s(dv, fuel_req)
+        leak = self._charge_leak(ship, fuel_req)
+        self._announce_module_failures(ship)
         ship.state = "TRANSIT"
         ship.depart_planet_id = dep.id
         ship.target_planet_id = planet_id
@@ -1193,6 +1300,7 @@ class SimState:
             duration_days=round(total_s / 86400.0, 2),
             dist_au=round(dist_m / AU_M, 3),
             fuel_spent_kg=round(fuel_req, 1),
+            leaked_kg=round(leak, 1),
             cruise_kms=round(v / 1000.0, 1),
             transfer="boost-cruise-brake",
         )
@@ -1706,16 +1814,22 @@ class SimState:
         dv_ms, fuel_req = ticket
         # The ship burns AS DESIGNED: a staged stack pays the staged
         # (sequential) price for the landing too -- same physics as hops.
-        if ship.fuel_kg + 1e-9 < fuel_req:
+        # PHYS stage 12 (§15): the leaking seal passes its share during the
+        # descent as well -- the tank must cover priced + surcharge.
+        leak = self._leak_kg(ship, fuel_req)
+        if ship.fuel_kg + 1e-9 < fuel_req + leak:
             return self._fail(ship, "not_enough_fuel")
         ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
         ship.burn_time_s(dv_ms, fuel_req)  # PHYS stage 3: landing-burn hours
+        leak = self._charge_leak(ship, fuel_req)
+        self._announce_module_failures(ship)
         ship.state = "LANDED"
         self._emit(
             "LANDING_BURN",
             ship_id=ship_id,
             dv_kms=round(dv_ms / 1000.0, 2),
             fuel_spent_kg=round(fuel_req, 1),
+            leaked_kg=round(leak, 1),
         )
         if rover_away or rid in self.drone_flights:
             # The rover works on another planet -- or is IN FLIGHT toward this
@@ -2079,18 +2193,24 @@ class SimState:
             # mass (jettison the ballast, refine less). Stay LANDED.
             return self._fail(ship, "too_heavy_to_lift")
         dv_ms, fuel_req = ticket
-        if ship.fuel_kg + 1e-9 < fuel_req:
+        # PHYS stage 12 (§15): the ascent leak surcharge rides the ticket --
+        # the tank must cover priced + surcharge at ignition.
+        leak = self._leak_kg(ship, fuel_req)
+        if ship.fuel_kg + 1e-9 < fuel_req + leak:
             # Not enough propellant even after pumping: stay LANDED, keep
             # mining (the depot grows). No teleport to orbit, ever.
             return self._fail(ship, "not_enough_fuel")
         ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
         ship.burn_time_s(dv_ms, fuel_req)  # PHYS stage 3: ascent-burn hours
+        leak = self._charge_leak(ship, fuel_req)
+        self._announce_module_failures(ship)
         ship.state = "ORBITING"
         self._emit(
             "ASCENT_BURN",
             ship_id=ship_id,
             dv_kms=round(dv_ms / 1000.0, 2),
             fuel_spent_kg=round(fuel_req, 1),
+            leaked_kg=round(leak, 1),
         )
         self._emit("SHIP_ORBITING", ship_id=ship_id, planet_id=ship.planet_id)
         return True
@@ -2132,78 +2252,145 @@ class SimState:
         )
         return True
 
+    # ---------------- PHYS stage 12: local component failures (§15) ----
+
+    def _announce_module_failures(self, ship: Ship) -> None:
+        """Emit ENGINE_MODULE_FAILED once per module that just died (§15).
+
+        Called after every burn: a module's hours crossed the hard-failure
+        threshold during it. The consequence is PHYSICAL, not a stat: the
+        cluster thrust and ue drop (the Ship properties derive from the
+        alive count), the survivors bank longer burns, the liftoff margin
+        shrinks. The pilot sees the event and the telemetry and decides
+        (§10.4/§16): refit the module or fly lamed.
+        """
+        thr = ship._module_fail_s()
+        for i, s in enumerate(ship.module_s):
+            if s >= thr and i not in ship.modules_announced:
+                ship.modules_announced.add(i)
+                self._emit(
+                    "ENGINE_MODULE_FAILED",
+                    ship_id=ship.id,
+                    module_idx=i,
+                    hours=round(s / 3600.0, 2),
+                    alive_left=ship.alive_module_count(),
+                    thrust_kn=round(ship.thrust_n / 1000.0, 1),
+                )
+
+    def _leak_kg(self, ship: Ship, priced_fuel_kg: float) -> float:
+        """Extra propellant a leaking seal passes during THIS burn (§15).
+
+        The leak is proportional to the priced burn (hot pressurized feed
+        past the closure); the seeped mass produces no thrust and vents
+        overboard -- tracked in ship.leaked_kg so the mass books close.
+        """
+        return ship.tank_leak_frac * max(0.0, priced_fuel_kg)
+
+    def _charge_leak(self, ship: Ship, priced_fuel_kg: float) -> float:
+        """Deduct the leak surcharge for a burn already priced at fuel_kg.
+
+        Returns the leaked mass. The caller has ALREADY checked the tank
+        covers priced + leak (the sufficiency checks include the surcharge).
+        """
+        leak = self._leak_kg(ship, priced_fuel_kg)
+        if leak > 0.0:
+            ship.fuel_kg = max(0.0, ship.fuel_kg - leak)
+            ship.leaked_kg += leak
+        return leak
+
     # ---------------- PHYS stage 7: overhaul of a spent drive (§10.4) ----
 
     def _refit_cost_kg(self, ship: Ship) -> float:
-        """Hold-mass price of a new engine module set for THIS design.
+        """Hold-mass price of the overhaul THIS craft currently needs.
 
-        Priced from the probe's own assembly (the p-engine components of the
-        genome design point) times the §9.2 production loss -- the same
-        ledger a child's build pays. The old module is scrapped. PHYS stage
-        10: the overhaul replaces the WHOLE mounted cluster (the modules
-        wear as one drive -- engine_s is one counter), so the price is the
-        sum of the module masses.
+        PHYS stage 12: per-component pricing (§15 -- the failure hits a
+        specific module): every module at/past the SERVICE limit (1.0x rated,
+        §16 planned overhaul) or dead (1.5x) is replaced at ITS module mass;
+        a leaking tank adds the seal kit. All prices carry the §9.2
+        production loss -- the same ledger a child's build pays.
         """
-        from vnp_sim.engineering.probe import build_vn_probe
+        module_mass = _engine_module_kg().get(ship.engine_name, 0.0)
+        rated = ship.engine.rated_burn_s
+        service = ENGINE_SERVICE_FRACTION * rated
+        k = sum(1 for s in ship.module_s if s >= service)
+        cost = k * module_mass * BUILD_LOSS_FACTOR
+        if ship.tank_leak_frac > 1e-12:
+            cost += self._tank_seal_kit_kg(ship) * BUILD_LOSS_FACTOR
+        return cost
 
-        build = build_vn_probe(
-            ship.genome.dry_kg,
-            ship.engine_name,
-            ship.genome.rover_count,
-            ship.genome.fuel_cap_kg,
-            ship.genome.stages,
-            ship.genome.engines,
-        )
-        engine_mass = sum(
-            c.mass_kg for c in build.components if c.cid.startswith("p-engine")
-        )
-        return engine_mass * BUILD_LOSS_FACTOR
+    def _tank_seal_kit_kg(self, ship: Ship) -> float:
+        """Mass of the tank seal kit: 10% of the hoop-stress tank shell."""
+        return _tank_kg_per_prop() * ship.fuel_cap_kg * 0.10
 
     def refit_drive(self, ship_id: str) -> bool:
-        """Overhaul a spent drive: hold stock -> a new engine module (§10.4).
+        """Overhaul the components that are due: dead/worn drive modules and
+        a leaking tank seal (§10.4, §15, §16).
 
-        The replicator bay machine-shops a replacement drive from cargo
-        stock; the worn module is scrapped into the production waste (no
-        mass is conjured). Engine hours reset -- the ue degradation goes
-        with them. The BUS wear does NOT reset: hull/power/computers age
-        permanently, that is the mortality clock behind every overhaul.
-        Refusals: drive_serviceable (no preventive churn), not_enough_mass.
-        Works in orbit and on the surface (assembly needs no drive).
+        The replicator bay machine-shops replacements from cargo stock; the
+        worn hardware is scrapped into the production waste (no mass is
+        conjured). Replaced modules pass the SAME bench acceptance fire
+        (stage 11; its propellant from this craft's own tank) -- a defect
+        found here seeds the new ledger, refit is honest, not a magic reset.
+        Healthy modules keep their hours. The BUS wear does NOT reset: hull/
+        power/computers age permanently, that is the mortality clock behind
+        every overhaul. Refusals: drive_serviceable (nothing due),
+        not_enough_mass. Works in orbit and on the surface.
         """
         ship = self.ships[ship_id]
         if ship.state not in ("ORBITING", "LANDED"):
             return self._fail(ship, "not_in_orbit")
-        if not ship.engine_worn_out:
+        rated = ship.engine.rated_burn_s
+        service_s = ENGINE_SERVICE_FRACTION * rated
+        replace = [i for i, s in enumerate(ship.module_s) if s >= service_s]
+        leaky = ship.tank_leak_frac > 1e-12
+        if not replace and not leaky:
             return self._fail(ship, "drive_serviceable")
         cost = self._refit_cost_kg(ship)
         if ship.hold_kg < cost:
             return self._fail(ship, "not_enough_mass")
         ship.hold_kg -= cost
-        self.production_waste_kg += cost - cost / BUILD_LOSS_FACTOR
-        # PHYS stage 11 (§16): the replacement module passes the SAME bench
-        # acceptance fire (its propellant from this craft's own tank); a
-        # defect found here seeds the new ledger -- refit is honest, not a
-        # magic reset (the controller decides again: accept or rebuild).
-        bench, bench_wear_s = self._bench_new_drive(
-            stream=f"bench-refit:{ship_id}:{self.tick}",
-            thrust_n=ship.thrust_n,
-            engine_name=ship.engine_name,
-            novelty=0,
-            fuel_available_kg=ship.fuel_kg,
-        )
-        ship.fuel_kg = max(0.0, ship.fuel_kg - bench["burn_kg"])
-        old_hours = ship.engine_hours
-        ship.engine_s = bench_wear_s
+        new_mass = cost / BUILD_LOSS_FACTOR
+        self.production_waste_kg += cost - new_mass
+        # The replacement batch passes the bench acceptance fire (§16): the
+        # batch burns at its own rated thrust -- the replaced module count
+        # times the family thrust (for the seed's 1-module craft this is
+        # exactly the old whole-cluster fire). Propellant from own tank.
+        bench_burn_kg = 0.0
+        bench_hours_s = 0.0
+        bench_complete = False
+        bench_defect = False
+        if replace:
+            bench, bench_hours_s = self._bench_new_drive(
+                stream=f"bench-refit:{ship_id}:{self.tick}",
+                thrust_n=ship.engine.thrust_n * len(replace),
+                engine_name=ship.engine_name,
+                novelty=0,
+                fuel_available_kg=ship.fuel_kg,
+            )
+            bench_burn_kg = bench["burn_kg"]
+            bench_complete = bench["complete"]
+            bench_defect = bench["defect"]
+            ship.fuel_kg = max(0.0, ship.fuel_kg - bench_burn_kg)
+            # The bench samples ONE unit of the batch: the defect hours go
+            # to the first replaced module, the rest start pristine.
+            for j, idx in enumerate(replace):
+                ship.module_s[idx] = bench_hours_s if j == 0 else 0.0
+                ship.modules_announced.discard(idx)
+        if leaky:
+            # The seal kit is pressure-tested as part of the kit's own
+            # acceptance (§16): a reseal is not a fresh defect source.
+            ship.tank_leak_frac = 0.0
         self._emit(
             "ENGINE_REFIT",
             ship_id=ship_id,
             engine=ship.engine_name,
             cost_kg=round(cost, 1),
-            hours_reset=round(old_hours, 2),
-            bench_burn_kg=round(bench["burn_kg"], 1),
-            bench_complete=bench["complete"],
-            bench_defect=bench["defect"],
-            bench_hours=round(bench_wear_s / 3600.0, 2),
+            modules_replaced=len(replace),
+            resealed_tank=leaky,
+            bench_burn_kg=round(bench_burn_kg, 1),
+            bench_complete=bench_complete,
+            bench_defect=bench_defect,
+            bench_hours=round(bench_hours_s / 3600.0, 2),
             bus_wear=round(ship.bus_wear, 4),
         )
         return True
@@ -2293,6 +2480,7 @@ class SimState:
         engine_name: str,
         novelty: int,
         fuel_available_kg: float,
+        tank_defect_p: float = 0.0,
     ) -> tuple[dict[str, Any], float]:
         """PHYS stage 11 (spec §16): bench acceptance fire of a fresh stack.
 
@@ -2301,6 +2489,9 @@ class SimState:
         worn hours the bench leaves in the new module's ledger). A defect is
         MEASURED at the bench -- never invented mid-flight -- and the
         controller decides (§16): refit the module or accept degraded ue.
+        PHYS stage 12: with tank_defect_p > 0 the bench also checks the
+        TANK seal (§16 герметичность); a found leak sets the craft's
+        tank_leak_frac -- the caller applies it from the report.
         """
         from vnp_sim.universe.bots import DeterministicRng
 
@@ -2313,6 +2504,7 @@ class SimState:
             fuel_available_kg=max(0.0, fuel_available_kg),
             defect_p=bench_defect_p(novelty, tech_level(self)),
             rng=rng,
+            tank_defect_p=tank_defect_p,
         )
         return report, report["wear_s"]
 
@@ -2452,6 +2644,7 @@ class SimState:
             engine_name=child_genome.engine_name,
             novelty=novelty,
             fuel_available_kg=ship.fuel_kg - child_fuel,
+            tank_defect_p=bench_tank_defect_p(novelty, tech_level(self)),
         )
         ship.fuel_kg = max(0.0, ship.fuel_kg - bench["burn_kg"])
         ship.fuel_kg -= child_fuel
@@ -2467,6 +2660,12 @@ class SimState:
             parent_id=ship.id,
             engine_s=bench_wear_s,
         )
+        # PHYS stage 12 (§16 герметичность): the bench's seal check decides
+        # the child's tank condition -- a found leak starts the craft's life
+        # with a measurable tank_leak_frac (the pilot sees it in telemetry
+        # and decides: refit the seal or fly with the surcharge).
+        child = self.ships[child_id]
+        child.tank_leak_frac = float(bench["leak_frac"])
         self._emit(
             "SHIP_BUILT",
             parent_id=ship_id,
@@ -2479,6 +2678,8 @@ class SimState:
             bench_complete=bench["complete"],
             bench_defect=bench["defect"],
             bench_hours=round(bench_wear_s / 3600.0, 2),
+            bench_tank_defect=bench["tank_defect"],
+            bench_leak_frac=round(bench["leak_frac"], 4),
             parent_genome=ship.genome.as_dict(),
             child_genome=child_genome.as_dict(),
             evolved=(child_genome.as_dict() != ship.genome.as_dict()),
@@ -2544,6 +2745,10 @@ class SimState:
                 land_ok = landing_ticket is not None
                 land_req = landing_ticket[1] if land_ok else float("inf")
                 fuel_req += land_req
+                # PHYS stage 12 (§15): a leaking seal's surcharge is part of
+                # the honest ticket (the menu the wallet cannot disagree
+                # with -- travel_to_planet charges priced + surcharge).
+                fuel_req *= 1.0 + ship.tank_leak_frac
             except (KeyError, ValueError, OverflowError):
                 continue
             years = total_s / YEAR_S
@@ -2635,6 +2840,12 @@ class SimState:
                 ue, ship.stages, phase="ascent",
             )
             ascent_fuel = ascent_ticket[1] if ascent_ticket else None
+            # PHYS stage 12 (§15): the quoted tickets carry the leak
+            # surcharge (deploy/recall check priced + surcharge).
+            if landing_fuel is not None:
+                landing_fuel *= 1.0 + ship.tank_leak_frac
+            if ascent_fuel is not None:
+                ascent_fuel *= 1.0 + ship.tank_leak_frac
             can_land = (
                 landing_ticket is not None and ship.fuel_kg + 1e-9 >= landing_fuel
             )
@@ -2667,6 +2878,13 @@ class SimState:
                 "engine_hours": round(ship.engine_hours, 2),
                 "engine_rated_hours": round(ship.engine.rated_burn_s / 3600.0, 1),
                 "engine_worn": ship.engine_worn_out,
+                # PHYS stage 12 (§15): the pilot sees the per-module state and
+                # the tank condition -- the §16 detect-and-decide loop needs
+                # honest telemetry to act on.
+                "modules_ok": ship.alive_module_count(),
+                "modules_mounted": max(1, ship.engines),
+                "tank_leak_pct": round(ship.tank_leak_frac * 100.0, 1),
+                "leaked_kg": round(ship.leaked_kg, 1),
                 "bus_wear": round(ship.bus_wear, 4),
                 "refit_cost_kg": round(self._refit_cost_kg(ship), 1),
                 "ue_effective_kms": round(ship.ue_ms / 1000.0, 2),

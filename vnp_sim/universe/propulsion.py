@@ -151,6 +151,23 @@ BENCH_WEAR_MIN = 0.25  # defect leaves 25..85% of the rated life burned
 BENCH_WEAR_MAX = 0.85
 BENCH_P_CAP = 0.9  # the bench may be unlucky, never rigged
 
+# PHYS stage 12 (spec §15/§16): the bench also checks the TANK SEAL
+# (герметичность, §16's own example). A defective seal passes hot propellant
+# past the closure during every burn: the craft pays leak_frac EXTRA propellant
+# on top of each priced ticket -- the mass seeps overboard (vented, tracked in
+# leaked_kg so the books stay closed), it produces no thrust. Leaks are
+# OPERATING-stress events (same documented class-C principle as bus_wear): a
+# coasting probe does not leak, calendar time alone does not drain a tank.
+TANK_LEAK_P_BASE = 0.06  # tank-seal defect odds at tech 2, zero novelty
+TANK_LEAK_FRAC_MIN = 0.01  # a leaking seal passes 1..5% of the priced burn
+TANK_LEAK_FRAC_MAX = 0.05
+
+# PHYS stage 12 (spec §15/§10.4): planned-overhaul threshold. A module past
+# SERVICE_FRACTION of its rated resource is due for replacement even before
+# the hard ENGINE_FAIL_FRACTION failure -- the controller's §16 decision
+# ("detect the defect and decide: repair or rebuild") can act early.
+ENGINE_SERVICE_FRACTION = 1.0
+
 
 def bench_defect_p(novelty: int, tech: int) -> float:
     """Defect odds of a freshly printed module (§16, measurable causes).
@@ -168,6 +185,22 @@ def bench_defect_p(novelty: int, tech: int) -> float:
     return min(BENCH_P_CAP, p)
 
 
+def bench_tank_defect_p(novelty: int, tech: int) -> float:
+    """Tank-seal defect odds of a freshly built tank (§16 герметичность).
+
+    Same measurable-cause scaling as the drive odds (novelty x tech tier);
+    the base is lower -- a welded vessel is simpler hardware than a pulsed
+    drive. The seal check shares the bench's completeness rule: a fuel-starved
+    (blind) bench doubles the odds.
+    """
+    p = (
+        TANK_LEAK_P_BASE
+        * (1.0 + BENCH_DEFECT_NOVELTY * max(0, int(novelty)))
+        * (0.5 ** max(0, int(tech) - 2))
+    )
+    return min(BENCH_P_CAP, p)
+
+
 def bench_acceptance(
     *,
     thrust_n: float,
@@ -176,6 +209,7 @@ def bench_acceptance(
     fuel_available_kg: float,
     defect_p: float,
     rng: Any,
+    tank_defect_p: float = 0.0,
 ) -> dict[str, Any]:
     """Static acceptance fire of a new drive stack (spec §16).
 
@@ -185,7 +219,13 @@ def bench_acceptance(
     module is a blind module). A defect means the bench measured worn hours
     on the fresh module: they start the module's engine_s ledger (stage 3
     degradation + stage 7 hard-failure accounting apply on top, unchanged).
-    Deterministic: `rng` is the caller's stream (same seed -> same verdict).
+
+    PHYS stage 12: with `tank_defect_p` > 0 the bench ALSO checks the tank
+    seal (§16: герметичность). The tank draws come AFTER the drive draws, so
+    every pre-existing verdict stream is bit-identical. A found leak carries
+    the measured share of propellant the bad seal passes per burn
+    (TANK_LEAK_FRAC_MIN..MAX). Deterministic: `rng` is the caller's stream
+    (same seed -> same verdict).
     """
     burn_kg = (thrust_n / ue_ms * BENCH_BURN_S) if ue_ms > 0.0 else 0.0
     burned = min(max(0.0, burn_kg), max(0.0, fuel_available_kg))
@@ -197,12 +237,21 @@ def bench_acceptance(
         if defect
         else 0.0
     )
+    tp = tank_defect_p if complete else min(BENCH_P_CAP, tank_defect_p * BENCH_PARTIAL_MULT)
+    tank_defect = bool(rng.random() < tp)
+    leak_frac = (
+        float(rng.uniform(TANK_LEAK_FRAC_MIN, TANK_LEAK_FRAC_MAX))
+        if tank_defect
+        else 0.0
+    )
     return {
         "burn_kg": burned,
         "requested_kg": burn_kg,
         "complete": complete,
         "defect": defect,
         "wear_s": wear_s,
+        "tank_defect": tank_defect,
+        "leak_frac": leak_frac,
     }
 
 
