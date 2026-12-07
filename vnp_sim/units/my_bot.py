@@ -111,6 +111,42 @@ def _ue_of(engine_name):
 # Двигатели по возрастанию у (для пессимистичной оценки потомка).
 _ENGINE_BY_UE = ("chemical", "nuclear-thermal", "nuclear-pulse", "fusion")
 
+# --- PHYS stage 10: открытая физика поверхностного старта -----------------
+# Тяга одного модуля по семейству (кН) и масса модуля (кг) — те же таблицы,
+# что у среды (propulsion.ENGINES, engineering/probe.ENGINE_MODULE_KG).
+# Чертёж — ПРЕДЛОЖЕНИЕ: среда валидирует его по тем же формулам (firewall),
+# поэтому бот обязан считать по тем же открытым константам, иначе будет
+# стабильно предлагать нежизнеспособные стеки.
+ENGINE_THRUST_KN = {
+    "chemical": 12000.0,
+    "nuclear-thermal": 6000.0,
+    "nuclear-pulse": 3000.0,
+    "fusion": 4000.0,
+}
+ENGINE_MODULE_MASS_KG = {
+    "chemical": 12_000.0,
+    "nuclear-thermal": 16_000.0,
+    "nuclear-pulse": 18_000.0,
+    "fusion": 24_000.0,
+}
+# Гравпотери прожигов (те же class-B калибровки, что в propulsion): средний
+# синус тангажа программы подъёма K ~ 0.2, посадочной программы ~ 0.25
+# (Аполлон: ~2.0 км/с на ~1.7 км/с идеала при T ~ 1.85). Ниже T = 1 — K
+# подмешивается к hover-физике; потолки кратности — 3.0x и 2.0x.
+ASCENT_K = 0.2
+LANDING_K = 0.25
+ASCENT_MULT_CAP = 3.0
+LANDING_MULT_CAP = 2.0
+TWR_FILL_MIN = 1.15          # топливопровод не лъёт выше этого T (как у среды)
+TWR_DESIGN = 1.30            # проектный запас тяговооружённости стека потомка
+CLUSTER_MAX = 3              # модулей в кластере (ENGINE_CLUSTER_MAX среды)
+# Замыкание корпуса (design_limits.cluster_ref среды; дубликат для старых
+# протоколов): шина масштабируется линейно от референс-зонда.
+BUS_REF_TOTAL_KG = 58_720.0
+REF_DRY_KG = 120_000.0
+REF_ROVER_KG = 12_000.0
+TANK_KG_PER_PROP_KG = 23_786.0795 / 450_000.0  # обечайка на кг топлива (линейный фит)
+
 
 def _worse_engine(engine_name):
     """Двигатель на одну ступень ниже по у (не ниже chemical)."""
@@ -124,7 +160,9 @@ def _worse_engine(engine_name):
 FAILURES = ("not_in_orbit", "not_landed", "already_there", "invalid_target",
             "not_enough_fuel", "not_enough_mass", "fleet_limit", "no_rover_aboard",
             "drone_refused", "rover_not_deployed", "nothing_to_jettison",
-            "engine_worn_out", "drive_serviceable")
+            "engine_worn_out", "drive_serviceable", "nothing_to_load",
+            # PHYS stage 10: honest surface burns + the birth guarantee.
+            "too_heavy_to_lift", "landing_impossible", "child_stranded")
 
 RULE_UNKNOWN, RULE_FUEL_FIRST, RULE_HOLD_FIRST, RULE_INDEPENDENT = 0, 1, 2, 3
 
@@ -272,6 +310,11 @@ class Bot:
                 "a": _num(p.get("a_au"), 0.0),
                 "rich": _num(p.get("resource_rich"), 1.0),
                 "temp": _num(p.get("temp_c"), 0.0),
+                # PHYS stage 10 (design-for-mission): поверхностная гравитация
+                # и скорость низкой орбиты — открытые факты мира (спека 2.1),
+                # по ним мать считает честный старт и посадку потомка.
+                "g": _num(p.get("gravity_ms2"), 0.0),
+                "v_orb": _num(p.get("v_orb_ms"), 0.0),
             })
         self.planets.sort(key=lambda p: p["id"])
         self.planet_ids = set(p["id"] for p in self.planets)
@@ -579,6 +622,14 @@ class Bot:
                 self.visited.append(target)
         elif fail == "no_rover_aboard":
             self.no_rover = True
+        elif fail == "child_stranded":
+            # PHYS stage 10, гарантия при рождении: среда отказала стройке —
+            # родитель не может прокормить жизнеспособного потомка (посадка +
+            # взлёт его стека). Это не барахло-чертёж, а нехватка топлива:
+            # идём копать (та же реакция, что на not_enough_fuel), и только
+            # когда бак богат, стройка пройдёт гарантию.
+            self.fuel_blocked = True
+            self.margin = min(1.6, self.margin + 0.05)
 
     def _infer_rules(self, o):
         """По дельтам между опросами узнаём, как симулятор делит склад и берёт ли топливо за стройку."""
@@ -815,11 +866,11 @@ class Bot:
 
     def _child_build_cost(self, o):
         """Руда на СЛЕДУЮЩЕГО потомка — цена ТОГО чертежа, который бот реально
-        предложит, а не своего генома (диагностика 2026-12-06): у колониста
-        геном может быть ЖИРНЕЕ его собственного трюма (hold_cap 125 т против
-        build_cost 129 т) — тогда сравнение с геномом навсегда блокирует
-        стройку, хотя минимальный чертёж (dry_lo 100 т -> 125 т) собирается.
-        Цена чертежа = его dry_kg x 1.25 (BUILD_LOSS_FACTOR, §9.2)."""
+        предложит (диагностика 2026-12-06). PHYS stage 10: цена = dry_kg
+        чертежа x 1.25 БЕЗ занижающего min() с геномом: диагностика заморозки
+        2026-12-07 (матки y=2222, орбита, полные трюмы, decide=None) — жирный
+        чертёж (кластер+бак) дороже генома, min() маскировал цену, валидатор
+        ветоировал каждую стройку, ветка добычи не запускалась вообще."""
         genome_cost = _num((self.genome0 or {}).get("build_cost_kg"), BUILD_COST_KG)
         try:
             design = self._child_design(o)
@@ -828,7 +879,7 @@ class Bot:
             return genome_cost
         if design_cost <= 0.0:
             return genome_cost
-        return min(genome_cost, design_cost)
+        return design_cost
 
     def _when_orbiting(self, o):
         self.land_poll, self.stall_ref = None, None
@@ -970,6 +1021,144 @@ class Bot:
 
     # --- EVO-V1: предложение чертёжа потомка ---
 
+    def _dv_surface(self, v_orb_ms, m_ignition_kg, thrust_n, g_ms2, k_base):
+        """Честный dv поверхностного прожига (та же формула, что у среды).
+
+        dv = v_orb * T / (T - K), T = F / (m0 * g); при T < 1 программа
+        круче (K подмешивается к hover-физике). None — прожиг физически
+        невозможен (T <= K или кратность вышла за класс программ).
+        """
+        if v_orb_ms <= 0.0 or m_ignition_kg <= 0.0 or thrust_n <= 0.0 or g_ms2 <= 0.0:
+            return None
+        twr = thrust_n / (m_ignition_kg * g_ms2)
+        k = k_base if twr >= 1.0 else min(twr, k_base + 0.8 * (1.0 - twr))
+        if twr <= k:
+            return None
+        cap = ASCENT_MULT_CAP if k_base == ASCENT_K else LANDING_MULT_CAP
+        mult = twr / (twr - k)
+        if mult > cap:
+            return None
+        return v_orb_ms * mult
+
+    def _staged_fuel(self, final_mass_kg, dv_kms, ue_kms, stages):
+        """Ступенчатая цена билета (зеркало staged_fuel_for_dv среды).
+
+        Прямая модель: ступень сначала жжёт свою долю топлива (Циолковский
+        на текущем стеке), потом сбрасывает конструкцию; цена — бисекция по
+        монотонной прямой модели. inf — недостижимо вовсе.
+        """
+        n = max(1, int(stages))
+        ue = _num(ue_kms, UE_KMS) or UE_KMS
+        if dv_kms <= 0.0 or final_mass_kg <= 0.0:
+            return 0.0
+
+        def forward(fuel_kg):
+            per_fuel = fuel_kg / n
+            per_struct = final_mass_kg / n
+            mass = final_mass_kg + fuel_kg
+            dv = 0.0
+            for j in range(n):
+                if mass <= 0.0:
+                    break
+                burn = min(per_fuel, mass)
+                if burn <= 0.0:
+                    break
+                dv += ue * math.log(mass / (mass - burn))
+                mass -= burn
+                if j < n - 1:
+                    mass -= min(per_struct, mass)
+            return dv
+
+        if forward(final_mass_kg * math.expm1(dv_kms / ue)) >= dv_kms:
+            hi = final_mass_kg * math.expm1(dv_kms / ue)
+        else:
+            hi = max(1.0, final_mass_kg)
+            ok = False
+            for _ in range(100):
+                if forward(hi) >= dv_kms:
+                    ok = True
+                    break
+                hi *= 2.0
+            if not ok:
+                return float("inf")
+        lo = 0.0
+        for _ in range(60):
+            mid = 0.5 * (lo + hi)
+            if forward(mid) < dv_kms:
+                lo = mid
+            else:
+                hi = mid
+        return 0.5 * (lo + hi)
+
+    def _surface_ticket(self, final_mass_kg, v_orb_ms, thrust_n, g_ms2,
+                        ue_kms, stages, phase):
+        """Честный фикспойнт-билет (dv_ms, fuel_kg) на старт или посадку.
+
+        Тот же фикспойнт, что у среды (surface_burn_ticket): бассейн топлива
+        сам себе утяжеляет стек — dv пересчитывается, пока не сойдётся.
+        None — физический отказ (не взлетит / не сядет).
+        """
+        k_base = ASCENT_K if phase == "ascent" else LANDING_K
+        pool = self._staged_fuel(final_mass_kg, v_orb_ms / 1000.0, ue_kms, stages)
+        if pool == float("inf"):
+            return None
+        for _ in range(80):
+            dv = self._dv_surface(v_orb_ms, final_mass_kg + pool, thrust_n, g_ms2, k_base)
+            if dv is None:
+                return None
+            new_pool = self._staged_fuel(final_mass_kg, dv / 1000.0, ue_kms, stages)
+            if new_pool == float("inf"):
+                return None
+            if abs(new_pool - pool) < 1.0:
+                pool = new_pool
+                break
+            pool = new_pool
+        else:
+            return None
+        dv = self._dv_surface(v_orb_ms, final_mass_kg + pool, thrust_n, g_ms2, k_base)
+        if dv is None:
+            return None
+        return (dv, pool)
+
+    def _cluster_floor_dry(self, engine, n_eng, propellant_kg, rover_count):
+        """Минимальная сухая масса, при которой корпус закрывается вокруг
+        кластера из n_eng модулей (публичные константы замыкания среды).
+
+        hull = dry - (n*mod + bus(dry) + rovers + tank) >= 0, где
+        bus(dry) = BUS_REF * (dry - rovers) / (REF_DRY - REF_ROVER).
+        """
+        mod = ENGINE_MODULE_MASS_KG.get(engine, 18_000.0)
+        rovers = max(1, int(rover_count)) * 6_000.0
+        tank = TANK_KG_PER_PROP_KG * max(0.0, propellant_kg)
+        denom = 1.0 - BUS_REF_TOTAL_KG / max(1.0, REF_DRY_KG - REF_ROVER_KG)
+        if denom <= 0.05:
+            return 100_000.0
+        floor = (n_eng * mod + rovers + tank
+                 - BUS_REF_TOTAL_KG * rovers / (REF_DRY_KG - REF_ROVER_KG)) / denom
+        return max(100_000.0, floor)
+
+    def _child_target_star(self, o):
+        """Звезда, которую ребёнок выберет себе сам при первом опросе.
+
+        Это точное зеркало раздачи _assign_role: для ребёнка корня номер
+        звезды = (номер ребёнка - 1 + номер корня) mod N, для внука —
+        размер флота на момент рождения. Мать обязана знать цель заранее:
+        под неё проектируется бак и кластер (задача владельца 2026-12-07:
+        «комбинирует ступени и двигатели, чтобы взлететь и долететь»).
+        """
+        ship = o["ship"]
+        others = self._other_stars(ship["star"])
+        if not others:
+            return ship["star"]
+        child_no = int(_num(ship.get("children"), 0)) + 1
+        if self.path is None or not self.path:
+            birth_idx = (child_no - 1 + max(0, self.root_idx))
+        else:
+            # Внук: его ships_total на первом опросе = текущий + 1,
+            # birth_idx = ships_total - 1 (та же формула, что у среды).
+            birth_idx = int(_num(o.get("ships_total"), 0))
+        return others[birth_idx % len(others)]
+
     def _child_design(self, o):
         """Составить чертёж для build-действия (EVO-V1).
 
@@ -1031,10 +1220,19 @@ class Bot:
             engine = ranked[0]
         else:
             engine = g.get("engine", DEFAULT_ENGINE)
+            ranked = [str(engine)]
+        # PHYS stage 10: полная лестница семейств от выбранного вниз по у —
+        # проектировщик спускается по ней, когда билет выбранного семейства
+        # не влезает в бак (fusion: 240 км/с не купить никаким баком).
+        _ladder = ("nuclear-pulse", "nuclear-thermal", "chemical") if engine == "fusion" \
+                else ("chemical",) if engine == "nuclear-pulse" else []
+        _ladder = [f for f in _ladder if (not candidates or f in candidates)]
+        engine_ladder_all = [str(engine)] + [f for f in ranked[1:] if f not in (str(engine),)] + _ladder
         dry_lo, dry_hi = lim.get("dry_kg", [100_000.0, 320_000.0])
         stages_lo, stages_hi = lim.get("stages", [1, 5])
         fuel_lo, fuel_hi = lim.get("fuel_frac", [0.35, 1.6])
         hold_lo, hold_hi = lim.get("hold_frac", [0.35, 2.0])
+        cl_lo, cl_hi = lim.get("engines", [1, CLUSTER_MAX])
         own_stages = max(stages_lo, int(_num(g.get("stages"), 1) or 1))
         # 2026-12-04: бюджет стройки. Потомок стоит dry x 1.25 руды, и руду
         # берёт из ТРЮМА родителя — проектировать сухую массу дороже трюма
@@ -1044,29 +1242,149 @@ class Bot:
             _num(g.get("hold_cap_kg"), HOLD_CAP_KG) or HOLD_CAP_KG
         ) * 0.95 / 1.25 / 1.1
         dry_hi = min(dry_hi, max(dry_lo, hold_budget))
+        # --- PHYS stage 10: проект под ЦЕЛЬ ПОЛЁТА --------------------------
+        # Мать знает звезду, которую ребёнок выберет себе сам (зеркало
+        # раздачи), и гравитацию места рождения. Комбинирует СТУПЕНИ
+        # (максимум первопроходцу), КЛАСТЕР (тяговооружённость под честный
+        # старт на этой планете) и БАК (билет до цели + посадка там + один
+        # взлёт оттуда). Всё — по открытым формулам среды; среда валидирует
+        # чертёж (гарантия при рождении: нежизнеспособный отклоняется).
+        ship_o = o["ship"]
+        birth = self.by_id.get(ship_o["planet"]) or {}
+        g_birth = _num(birth.get("g"), 0.0)
+        v_orb_birth = _num(birth.get("v_orb"), 0.0)
+        target_star = self._child_target_star(o)
+        mission_planets = [
+            p for p in self.by_star.get(target_star, [])
+            if p["id"] != ship_o["planet"]
+        ]
+        mission_planets.sort(key=lambda p: (-_num(p.get("rich"), 0.0), p["id"]))
+        tgt = mission_planets[0] if mission_planets else None
+        ue_child = _ue_of(engine)
+        rover_child = max(
+            int(lim.get("rover_count", [1, 4])[0]),
+            int(_num(g.get("rover_count"), 2) or 2),
+        )
         if self.role == "local":
             # Грузовик своей системы: Δv почти не нужен, важен трюм.
             dry = round(dry_lo + 0.5 * (dry_hi - dry_lo), 1)
             stages = own_stages
             fuel = round(fuel_lo + 0.3 * (fuel_hi - fuel_lo), 2)
             hold = round(hold_lo + 0.7 * (hold_hi - hold_lo), 2)
+            n_eng = int(max(cl_lo, min(cl_hi, _num(g.get("engines"), 1) or 1)))
+            floor = self._cluster_floor_dry(engine, n_eng, fuel * FUEL_CAP_KG, rover_child) * 1.12
+            dry = round(max(dry, min(floor, dry_hi)), 1)
         else:
             # Матка растит будущих первопроходцев, первопроходец летит сам,
             # колонист оставляет запасной вариант — всем нужен максимум Δv.
-            lean = 0.15 if self.role == "pioneer" else 0.25
-            dry = round(dry_lo + lean * (dry_hi - dry_lo), 1)
             stages = stages_hi
-            # Бак масштабируется с корпусом: у референс-зонда 450 т топлива на
-            # 120 т сухой массы (бак ~20% сухой массы). Просить fuel_frac 1.6
-            # на лёгком корпусе — конструктивно несходящийся бюджет (симулятор
-            # честно откажет: корпус не закрывает массу). Ограничиваем бак
-            # отношением 3.4:1 к сухой массе потомка — 3.75 минус запас ~10%
-            # на мутацию (HARDWARE_MUTATION_SIGMA: трюк может вырасти ещё на
-            # десяток процентов после нашего клампа, и бюджет должен сходиться
-            # И у мутированной сборки, см. design_invalid:nonpositive_mass).
-            tank_frac_cap = min(fuel_hi, 3.4 * dry / FUEL_CAP_KG)
-            fuel = round(max(fuel_lo, tank_frac_cap), 2)
             hold = round(hold_lo + 0.2 * (hold_hi - hold_lo), 2)
+            # Билет миссии РЕБЁНКА (не роль родителя!): дети матки — это и
+            # есть первопроходцы, поэтому смотрим на цель, которую ребёнок
+            # выберет сам: чужая звезда — межзвёздный билет (2 x крейсерская
+            # семейства), другая планета своей системы — внутрисистемный.
+            if tgt is not None and tgt["star"] != ship_o["star"]:
+                inter_mission = True
+            elif tgt is not None and tgt["id"] != ship_o["planet"]:
+                inter_mission = False
+            else:
+                inter_mission = None  # резервный вариант без перелёта
+            # PHYS stage 10 (диагностика заморозки 2026-12-07): чертёж обязан
+            # быть В РАМКАХ ВОЗМОЖНОГО (задача владельца) — по КОШЕЛЬКУ матери
+            # (dry_hi = её трюм/1.25) и по БАКУ (билет миссии <= fuel_hi).
+            # Жирное семейство (fusion: крейсер 120 км/с -> билет 240 км/с)
+            # не влезает ни в какой бак — лестница семейств спускается вниз,
+            # пока билет не сойдётся; пол кластера зажимает модули и бак.
+            engine_ladder = engine_ladder_all
+            dry = round(dry_lo + 0.25 * (dry_hi - dry_lo), 1)
+            fuel = fuel_lo
+            n_eng = int(max(cl_lo, min(cl_hi, _num(g.get("engines"), 2) or 2)))
+            mission_fuel = 0.0
+            for fam in engine_ladder:
+                ue_fam = _ue_of(fam)
+                thrust_fam = ENGINE_THRUST_KN.get(fam, 3000.0) * 1000.0
+                if inter_mission is True:
+                    dv_m = 2.0 * CRUISE_STAR_BY_ENGINE.get(fam, CRUISE_STAR_KMS)
+                elif inter_mission is False:
+                    dv_m = 2.0 * CRUISE_SYS_KMS
+                else:
+                    dv_m = 0.0
+                engine = fam
+                fuel = fuel_lo
+                n_eng = int(max(cl_lo, min(cl_hi, _num(g.get("engines"), 2) or 2)))
+                feasible = False
+                prev_state = None
+                for _ in range(12):
+                    # Стабильность: полный проход без изменений состояния —
+                    # чертёж сошёлся (кошелёк, бак и TWR согласованы).
+                    state = (dry, fuel, n_eng)
+                    if state == prev_state:
+                        feasible = True
+                        break
+                    prev_state = state
+                    prop = fuel * FUEL_CAP_KG
+                    floor = self._cluster_floor_dry(fam, n_eng, prop, rover_child) * 1.12
+                    if floor > dry_hi + 1.0:
+                        # Не по кошельку: меньше топлива (бак тяжелее корпуса),
+                        # затем меньше модулей; на нижней границе — сухой
+                        # минимум кошелька (валидатор проверит замыкание).
+                        if fuel > fuel_lo + 0.011:
+                            fuel = round(max(fuel_lo, fuel - 0.15), 2)
+                        elif n_eng > cl_lo:
+                            n_eng -= 1
+                        else:
+                            dry = round(dry_hi, 1)
+                            feasible = True  # честная попытка; живучесть судит среда
+                        continue
+                    dry = round(max(dry_lo + 0.25 * (dry_hi - dry_lo), floor), 1)
+                    # Честный билет при УХУДШЁННОМ ue потомка нельзя знать
+                    # заранее (наработка мутирует) — считаем по номиналу, а
+                    # запас 1.15 покрывает деградацию и мутацию ±10%.
+                    mission_fuel = self._staged_fuel(
+                        dry, dv_m, ue_fam, stages
+                    ) if dv_m > 0.0 else 0.0
+                    if tgt is not None and g_birth > 0.0:
+                        land = self._surface_ticket(
+                            dry, _num(tgt.get("v_orb"), 0.0), n_eng * thrust_fam,
+                            _num(tgt.get("g"), 0.0), ue_fam, stages, "landing",
+                        )
+                        if land is not None:
+                            mission_fuel += land[1]
+                        if v_orb_birth > 0.0:
+                            asc = self._surface_ticket(
+                                dry, v_orb_birth, n_eng * thrust_fam,
+                                g_birth, ue_fam, stages, "ascent",
+                            )
+                            if asc is not None:
+                                mission_fuel += asc[1]
+                    need_frac = (
+                        1.15 * mission_fuel / FUEL_CAP_KG if mission_fuel > 0.0 else fuel_lo
+                    )
+                    if need_frac > fuel_hi + 1e-6:
+                        # Билет не влезает даже в максимальный бак: семейство
+                        # для этой миссии неосуществимо — спускаемся по
+                        # лестнице (комбинируем двигатели в рамках возможного).
+                        break
+                    fuel = round(max(fuel_lo, min(fuel_hi, 3.4 * dry / FUEL_CAP_KG, need_frac)), 2)
+                    # Кластер: TWR >= TWR_DESIGN на старте с полным баком/трюмом,
+                    # но КОШЕЛЁК ГЛАВНЕЕ тяговооружённости: модули, которые не
+                    # помещаются в сухую массу чертежа, не существуют — child
+                    # с T ниже проектной честно летает на меньшем заправе
+                    # (топливопровод среды зажмёт бак до T = 1.15).
+                    if g_birth > 0.0 and thrust_fam > 0.0:
+                        m_ign = dry + fuel * FUEL_CAP_KG + hold * HOLD_CAP_KG
+                        need = TWR_DESIGN * m_ign * g_birth
+                        want_eng = math.ceil(need / thrust_fam)
+                        while want_eng > cl_lo and self._cluster_floor_dry(
+                            fam, want_eng, fuel * FUEL_CAP_KG, rover_child
+                        ) * 1.12 > dry_hi:
+                            want_eng -= 1
+                        n_eng = int(max(cl_lo, min(cl_hi, want_eng)))
+                    else:
+                        n_eng = int(max(cl_lo, min(cl_hi, _num(g.get("engines"), 2) or 2)))
+                    feasible = True
+                if feasible:
+                    break
         traits = dict(g.get("traits", {}))
         # Первопроходец выбирает межзвёздную цель — ему нужны смелость и напор.
         if self.role == "pioneer":
@@ -1084,7 +1402,6 @@ class Bot:
         if fuel_now > 0.0 and landing is not None and landing > 0.0 and mass_now > 0.0:
             k_land_parent = landing / mass_now          # кг топлива на кг массы
             ue_parent = self.ue or UE_KMS
-            ue_child = _ue_of(engine)
             if ue_child > 0.0 and k_land_parent > 0.0:
                 # k = expm1(dv/ue); dv фиксирован планетой, поэтому
                 # k_child = expm1( ln(1+k_parent) * ue_parent / ue_child )
@@ -1092,13 +1409,20 @@ class Bot:
                 budget = CHILD_FUEL_SHARE * fuel_now
                 # посадка + один взлёт (с запасом 1.25 на груз и потери)
                 dry_max = budget / max(1e-9, 2.0 * k_child * 1.25)
-                dry = round(min(dry, max(dry_lo, dry_max)), 1)
+                # PHYS stage 10: ужимаем dry, но НЕ ниже пола кластера —
+                # мёртворождённый по TWR не лучше мёртворождённого по баку.
+                floor = self._cluster_floor_dry(
+                    engine, n_eng, fuel * FUEL_CAP_KG, rover_child
+                ) * 1.12
+                dry = round(max(floor, min(dry, max(dry_lo, dry_max))), 1)
         return {
             "engine": engine,
             "stages": stages,
             "dry_kg": dry,
             "fuel_frac": fuel,
             "hold_frac": hold,
+            # PHYS stage 10: кластер — часть чертежа (переменная конструкции).
+            "engines": n_eng,
             "traits": {k: round(min(1.0, max(0.0, v)), 3) for k, v in traits.items()},
         }
 

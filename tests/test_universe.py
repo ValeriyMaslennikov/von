@@ -15,13 +15,11 @@ from vnp_sim.universe.catalog import (
     equilibrium_temp_c,
     kepler_period_years,
 )
-from vnp_sim.universe.propulsion import BUILD_LOSS_FACTOR, staged_fuel_for_dv
+from vnp_sim.universe.propulsion import BUILD_LOSS_FACTOR, staged_fuel_for_dv, surface_burn_ticket
 from vnp_sim.universe.sim import (
     ENGINES,
     FUEL_CAP_KG,
     HOLD_CAP_KG,
-    LOSS_ASCENT,
-    LOSS_LANDING,
     MAX_SHIPS,
     SHIP_DRY_KG,
     START_FUEL_KG,
@@ -34,6 +32,7 @@ from vnp_sim.universe.sim import (
     rover_unit_id,
     speed_at,
     star_mu,
+    surface_gravity_ms2,
 )
 
 
@@ -135,17 +134,23 @@ def test_ship_starts_fueled_at_sol() -> None:
 def test_landing_and_ascent_burn_fuel() -> None:
     sim = _sim(bots=1)
     ship = next(iter(sim.ships.values()))
+    dry_spawn = ship.dry_kg  # the rover rolls OFF at deploy and boards back
+    # at recall (net zero), so the ascent stack is dry_spawn + cargo.
     planet = sim.planet(ship.planet_id)
     ue = ENGINES["nuclear-pulse"].exhaust_velocity_ms
-    land_fuel = staged_fuel_for_dv(
-        SHIP_DRY_KG, LOSS_LANDING * low_orbit_speed_ms(planet), ue, ship.stages
-    )
+    # PHYS stage 10: BOTH surface burns are priced by the honest fixed-point
+    # tickets (gravity losses from the real stack and the cluster thrust).
+    land_fuel = surface_burn_ticket(
+        ship.dry_kg, low_orbit_speed_ms(planet), ship.thrust_n,
+        surface_gravity_ms2(planet), ue, ship.stages, phase="landing",
+    )[1]
     # DRONE-F: deploy also tops the rover's tank up from the bus (one fuel
     # line); the ship keeps its own ascent reserve. The bus pays real
     # propellant for the rover's range — nothing appears from nothing.
-    reserve = staged_fuel_for_dv(
-        SHIP_DRY_KG, LOSS_ASCENT * low_orbit_speed_ms(planet), ue, ship.stages
-    )
+    reserve = surface_burn_ticket(
+        ship.dry_kg, low_orbit_speed_ms(planet), ship.thrust_n,
+        surface_gravity_ms2(planet), ue, ship.stages, phase="ascent",
+    )[1]
     grant = max(0.0, min(DRONE_FUEL_CAP_KG, START_FUEL_KG - land_fuel - reserve))
     assert sim.deploy(ship.id)
     assert ship.fuel_kg == pytest.approx(START_FUEL_KG - land_fuel - grant, rel=1e-6)
@@ -163,14 +168,18 @@ def test_landing_and_ascent_burn_fuel() -> None:
     surface.stored_kg["metal_ore"] = HOLD_CAP_KG + 120_000.0
     sim.get_surface(ship.planet_id).units[rover_unit_id(ship.id)].fuel_kg = 0.0
     ship.fuel_kg = 10.0
-    ue = ENGINES["nuclear-pulse"].exhaust_velocity_ms
     # Recall loads the HOLD first (cap 200 t), then the tanks; the ascent
     # burn is computed on dry+cargo (you launch with the cargo aboard).
     hold_load = HOLD_CAP_KG
     fuel_pumped = 120_000.0
-    ascend_fuel = staged_fuel_for_dv(
-        SHIP_DRY_KG + hold_load, LOSS_ASCENT * low_orbit_speed_ms(planet), ue, ship.stages
-    )
+    # PHYS stage 10: the honest ascent ticket of the actual ignition stack
+    # (the boarding rover's 6 t body nets out against the spare that rolled
+    # off at deploy -- dry_spawn is the honest bookkeeping base).
+    ascend_fuel = surface_burn_ticket(
+        dry_spawn + hold_load, low_orbit_speed_ms(planet),
+        ship.thrust_n, surface_gravity_ms2(planet), ue, ship.stages,
+        phase="ascent",
+    )[1]
     assert sim.recall(ship.id)
     assert ship.hold_kg == pytest.approx(hold_load, rel=1e-6)
     assert ship.fuel_kg == pytest.approx(10.0 + fuel_pumped - ascend_fuel, rel=1e-6)
@@ -226,10 +235,20 @@ def test_intra_hop_is_hohmann_with_window() -> None:
     dep = sim.planet(ship.depart_planet_id)
     tgt = sim.planet(others[0].id)
     dv_ms, t_h_s = hohmann(dep.a_au, tgt.a_au, star_mu(sim.stars["sol"]))
-    # The seed design sheds a spent stage (2-stage stack, 2026-12-04).
+    # The seed design sheds a spent stage (2-stage stack, 2026-12-04). The
+    # hop charge is the staged price; the HONEST landing reserve at the
+    # target (PHYS stage 10) is a required CHECK (the flight must leave the
+    # ship able to deorbit), not an extra spend -- the fuel stays in the tank
+    # for the arrival burn.
     expected_fuel = staged_fuel_for_dv(
-        SHIP_DRY_KG, dv_ms, ENGINES["nuclear-pulse"].exhaust_velocity_ms, ship.stages
+        ship.dry_kg, dv_ms, ENGINES["nuclear-pulse"].exhaust_velocity_ms, ship.stages
     )
+    landing_reserve = surface_burn_ticket(
+        ship.dry_kg, low_orbit_speed_ms(tgt), ship.thrust_n,
+        surface_gravity_ms2(tgt), ENGINES["nuclear-pulse"].exhaust_velocity_ms,
+        ship.stages, phase="landing",
+    )
+    assert START_FUEL_KG >= expected_fuel + landing_reserve[1]
     assert ship.fuel_kg == pytest.approx(START_FUEL_KG - expected_fuel, rel=1e-6)
     # Duration = window wait + transfer time (exact closed form).
     assert ship.wait_ticks >= 0
@@ -244,17 +263,19 @@ def test_intra_hop_is_hohmann_with_window() -> None:
 def test_interstellar_hop_takes_tens_of_thousands_of_years() -> None:
     sim = _sim(bots=1)
     ship = next(iter(sim.ships.values()))
-    # The viable 2-stage seed (2026-12-04) CAN buy the ~239 t ticket from its
-    # 340 t start fuel -- the physics no longer refuses. Pin the refusal arm
-    # on a 1-stage stack: its ~418 t ticket exceeds the start fuel (no
-    # propellant from nothing).
+    # PHYS stage 10: the seed is a 160 t dry machine (the hull closes around
+    # its two pusher modules), so a 1-stage stack honestly CANNOT buy the
+    # ~557 t interstellar ticket even from a full 450 t tank — the refusal
+    # arm pins that. The viable 2-stage seed flies from the full tank.
     ship.stages = 1
+    ship.fuel_kg = FUEL_CAP_KG
     assert not sim.travel_to(ship.id, "alpha-cen")
+    ship.stages = 2  # the seed design again
     ship.fuel_kg = FUEL_CAP_KG  # white-box: a fully tanked probe
     assert sim.travel_to(ship.id, "alpha-cen")
     span_years = (ship.arrival_tick - ship.depart_tick) / TICKS_PER_YEAR
     assert 40_000.0 < span_years < 48_000.0
-    assert ship.fuel_kg < FUEL_CAP_KG - 410_000.0  # the big burn happened
+    assert ship.fuel_kg < FUEL_CAP_KG - 300_000.0  # the big burn happened
 
 
 def test_travel_rejected_without_fuel() -> None:
@@ -272,6 +293,8 @@ def test_travel_rejected_without_fuel() -> None:
 def test_recall_loads_ore_and_refuels_isru() -> None:
     sim = _sim(bots=1)
     ship = next(iter(sim.ships.values()))
+    dry_spawn = ship.dry_kg  # the rover rolls OFF at deploy and boards back
+    # at recall (net zero), so the ascent stack is dry_spawn + cargo.
     sim.deploy(ship.id)
     surface = sim.get_surface(ship.planet_id)
     # White-box: the rover hauled this to the depot.
@@ -283,9 +306,13 @@ def test_recall_loads_ore_and_refuels_isru() -> None:
     sim.get_surface(ship.planet_id).units[rover_unit_id(ship.id)].fuel_kg = 0.0
     ue = ENGINES["nuclear-pulse"].exhaust_velocity_ms
     planet = sim.planet(ship.planet_id)
-    ascend_fuel = staged_fuel_for_dv(
-        SHIP_DRY_KG + HOLD_CAP_KG, LOSS_ASCENT * low_orbit_speed_ms(planet), ue, ship.stages
-    )
+    # PHYS stage 10: the ascent is the honest fixed-point ticket of the
+    # dry+cargo stack (gravity losses from the real cluster thrust); the
+    # boarding rover's 6 t nets out against the spare that rolled off.
+    ascend_fuel = surface_burn_ticket(
+        dry_spawn + HOLD_CAP_KG, low_orbit_speed_ms(planet), ship.thrust_n,
+        surface_gravity_ms2(planet), ue, ship.stages, phase="ascent",
+    )[1]
     assert sim.recall(ship.id)
     assert ship.state == "ORBITING"
     assert ship.hold_kg == pytest.approx(HOLD_CAP_KG)  # hold loads first, to cap
@@ -316,12 +343,17 @@ def test_fleet_limit_enforced() -> None:
     sim = _sim(bots=1)
     ship = next(iter(sim.ships.values()))
     # An unbuildable mutation (e.g. a chemical-drive child that cannot fly
-    # the class mission) is honestly refused -- the parent redraws next
-    # attempt (build_attempts), so the wave still fills the fleet.
+    # the class mission, or a cluster that does not fit the hull budget) is
+    # honestly refused -- the parent redraws next attempt (build_attempts),
+    # so the wave still fills the fleet. The birth guarantee (PHYS stage 10)
+    # requires the parent to FEED each child up to its honest land+ascend
+    # tank: a real mother mines between builds, so the white-box loop tops
+    # the tank up the same way.
     attempts = 0
     while len(sim.ships) < MAX_SHIPS:
         assert attempts < 500  # every draw is fresh: this must terminate
         ship.hold_kg = CHILD_STOCK_KG
+        ship.fuel_kg = FUEL_CAP_KG
         sim.build_child(ship.id)
         attempts += 1
     assert len(sim.ships) == MAX_SHIPS
@@ -345,14 +377,19 @@ def test_bot_build_veto_uses_blueprint_price_not_constant() -> None:
     sim.spawn_bot_ship(MyBot)
     ship = next(iter(sim.ships.values()))
     assert ship.state == "ORBITING"
-    ship.hold_kg = 140_000.0
-    ship.fuel_kg = 500_000.0
     bot = ship.bot
     obs = sim._bot_observation(ship)
     o = bot._norm(obs)
     design = bot._child_design(o)
     price = design["dry_kg"] * 1.25
-    assert price < 150_000.0            # lean blueprint under the constant
+    # PHYS stage 10: the mission blueprint (cluster + mission tank) is bigger
+    # than the old flat constant -- the veto must still price the BLUEPRINT,
+    # so the hold is set to the honest design price (a rich-enough mother).
+    assert price > 100_000.0            # a real tonnage blueprint
+    ship.hold_kg = price * 1.5
+    ship.fuel_kg = 500_000.0
+    obs = sim._bot_observation(ship)
+    o = bot._norm(obs)
     assert ship.hold_kg >= price        # the hold can honestly pay for it
     action = bot.decide(obs)
     assert isinstance(action, dict) and action.get("type") == "build"
@@ -538,25 +575,39 @@ def test_staged_ship_pays_less_for_the_same_interstellar_hop() -> None:
     menu5 = {t["planet_id"]: t for t in sim.reachable_targets(staged)
              if t["interstellar"]}
     assert menu5["alpha-cen-p1"]["fuel_kg"] < menu1["alpha-cen-p1"]["fuel_kg"]
-    # The menu price must be exactly what the flight will charge:
+    # The menu price must be exactly what the flight will charge: the staged
+    # hop + the HONEST landing reserve at the target (PHYS stage 10) -- the
+    # reserve is a required check, the charge itself is the hop fuel only
+    # (the landing fuel stays in the tank for the arrival burn).
     staged.fuel_kg = staged.fuel_cap_kg
     staged.hold_kg = 0.0
-    single.fuel_kg = single.fuel_cap_kg
-    single.hold_kg = 0.0
     final_mass = staged.dry_kg
-    expected = staged_fuel_for_dv(
+    landing = surface_burn_ticket(
+        final_mass, low_orbit_speed_ms(sim.planet("alpha-cen-p1")),
+        staged.thrust_n, surface_gravity_ms2(sim.planet("alpha-cen-p1")),
+        staged.ue_ms, 5, phase="landing",
+    )
+    hop5 = staged_fuel_for_dv(
         final_mass, 2.0 * hop_cruise_ms("sol", "alpha-cen", staged.engine_name),
         staged.ue_ms, 5,
     )
+    assert staged.fuel_cap_kg >= hop5 + landing[1]  # the flight is honestly payable
+    expected = hop5
     assert sim.travel_to_planet("s5", "alpha-cen-p1")
     assert staged.state == "TRANSIT"
     assert staged.fuel_kg == pytest.approx(staged.fuel_cap_kg - expected, abs=0.1)
-    # Single stage still pays the textbook price (v3 numbers intact).
+    # Single stage still pays the textbook price on an intra-system hop
+    # (the v3 algebra; its interstellar ticket honestly exceeds the tank of
+    # the 160 t seed -- the refusal is pinned in the interstellar test).
+    tgt = sim.planet("sol-p2")
+    dv_ms, _t = hohmann(sim.planet(planet).a_au, tgt.a_au, star_mu(sim.stars["sol"]))
     expected1 = fuel_for_dv(
-        single.dry_kg, 2.0 * hop_cruise_ms("sol", "alpha-cen", single.engine_name),
-        single.ue_ms,
+        single.dry_kg, dv_ms, single.ue_ms,
     )
-    assert sim.travel_to_planet("s1", "alpha-cen-p1")
+    single.fuel_kg = single.fuel_cap_kg
+    single.hold_kg = 0.0
+    assert sim.travel_to_planet("s1", tgt.id)
+    assert single.state == "TRANSIT"
     assert single.fuel_kg == pytest.approx(single.fuel_cap_kg - expected1, abs=0.1)
 
 

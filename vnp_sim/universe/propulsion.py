@@ -261,6 +261,7 @@ def staged_fuel_for_dv(
 
 
 # --- PHYS stage 9 (spec §7/§11.2): honest surface launch + drone drop tanks ---
+# --- PHYS stage 10 (2026-12-07): honest LANDING + engine clusters -----------
 
 # Gravity losses of a surface-to-orbit ascent. The burn is impulsive (class-C
 # trajectory) but its DURATION is real: t = dv*m0/F (burn_time_s convention,
@@ -279,46 +280,174 @@ ASCENT_K_BASE = 0.2  # mean sin(pitch), T >= 1 launch family (class-B anchor)
 ASCENT_K_HOVER_SLOPE = 0.8  # dK per unit of (1 - T) below T = 1
 ASCENT_DV_MAX_MULT = 3.0  # refusal ceiling on dv/v_orb (program-class cap)
 
+# Powered LANDING pays gravity losses too (PHYS stage 10, honesty audit): the
+# textbook "kill v_orb" is the T->infinity ideal (a suicide burn of zero
+# duration). A real descent burn lasts t = dv*m0/F and while it lasts gravity
+# keeps accelerating the craft toward the surface, so the thrust must ALSO
+# cancel g*t*mean_component(thrust vs gravity). The descent thrust vector
+# points mostly UP (against gravity) all the way down, so K_land is well
+# above the ascent family. Class-B anchor: Apollo LM powered descent paid
+# ~2.0 km/s on a ~1.7 km/s ideal at T ~ 1.85 -> K_land ~ 0.25; the same
+# formula gives mult = 1.85/(1.85-0.25) = 1.16 -- matching the LM numbers.
+# The cap halves (real landers never pay 2x v_orb on a nominal descent).
+LANDING_K_BASE = 0.25  # mean thrust-vs-gravity component of a descent burn
+LANDING_K_HOVER_SLOPE = 0.8  # same hover blend as ascent (T < 1 cannot hold)
+LANDING_DV_MAX_MULT = 2.0  # program-class ceiling on dv/v_orb (descent)
 
-def ascent_k_factor(twr: float) -> float:
-    """Mean sin(pitch) of the ascent program for a thrust-to-weight T.
+# The FUEL LINE is an engineering constraint, not free will (PHYS stage 10):
+# a surface craft is topped up only to the fill its OWN thrust-to-weight can
+# still lift (real launch vehicles launch at their liftoff T margin; a tank
+# filled past it would sink the craft back onto its nozzles). The pilot's
+# fill is capped at T = ASCENT_TWR_FILL_MIN on the full ignition stack
+# (dry + hold + fuel); a stack that cannot reach this margin even DRY is
+# honestly refused at ignition (too_heavy_to_lift).
+ASCENT_TWR_FILL_MIN = 1.15
 
-    T >= 1: the calibrated gravity-turn family (K ~ 0.2). T < 1: the program
-    must stay steeper to keep climbing, K blends linearly toward the hover
-    ceiling (K -> T as T drops: at the blend point all thrust fights gravity).
+# Engine CLUSTERS (PHYS stage 10, owner decision 2026-12-07 "А. Кластеры"):
+# a genome may mount 1..ENGINE_CLUSTER_MAX identical drive modules. Thrust is
+# additive, mass is per module (engineering/probe.py prints one component per
+# module), and the fuel books never change (Tsiolkovsky does not care about
+# thrust). This is the redesign that makes the honest ship ascent physically
+# possible: the seed stack has T = 0.55-0.84 on catalog worlds with ONE
+# nuclear-pulse module (reports/STAGE-LAUNCH-PHYS9.md) -- the fleet would be
+# grounded forever. With a cluster the TWR becomes a DESIGN VARIABLE the
+# mother probe trades against dry mass per generation.
+ENGINE_CLUSTER_MAX = 3
+
+
+def ascent_k_factor(twr: float, k_base: float = ASCENT_K_BASE) -> float:
+    """Mean gravity-facing component of the burn program for thrust-to-weight T.
+
+    T >= 1: the calibrated gravity-turn (ascent, K ~ 0.2) or descent
+    (landing, K ~ 0.25) family. T < 1: the program must stay steeper to keep
+    climbing / from slamming down, K blends linearly toward the hover ceiling
+    (K -> T as T drops: at the blend point all thrust fights gravity).
     """
     if twr >= 1.0:
-        return ASCENT_K_BASE
-    return min(twr, ASCENT_K_BASE + ASCENT_K_HOVER_SLOPE * (1.0 - twr))
+        return k_base
+    return min(twr, k_base + ASCENT_K_HOVER_SLOPE * (1.0 - twr))
+
+
+def gravity_loss_dv_ms(
+    v_orb_ms: float,
+    m_ignition_kg: float,
+    thrust_n: float,
+    g_ms2: float,
+    k_base: float = ASCENT_K_BASE,
+    max_mult: float = ASCENT_DV_MAX_MULT,
+) -> float:
+    """Honest Meshchersky surface burn (PHYS stage 9/10, spec §8/§11.2).
+
+    The burn must BUY the circular orbital speed on top of gravity losses
+    priced from the craft's REAL stack (mass at ignition, engine thrust, local
+    gravity) -- not from a blind constant. dv = v_orb*T/(T-K(K_base)) where
+    T = F/(m0*g) and t = dv*m0/F is the burn duration the gravity tax
+    integrates over (t = dv*m0/F is linear in dv, hence the closed form).
+    Ascent uses k_base = ASCENT_K_BASE; powered landing uses LANDING_K_BASE.
+
+    Returns math.inf when the burn is refused: K(T) >= T (no program of this
+    class works) or the honest multiplier would exceed `max_mult` (the
+    program-class fiction ceiling). Drag is NOT modelled (the sim has no
+    atmosphere yet -- class-C, documented); the rotation bonus of the launch
+    site is neglected (conservative).
+    """
+    if v_orb_ms <= 0.0 or m_ignition_kg <= 0.0 or thrust_n <= 0.0 or g_ms2 <= 0.0:
+        return math.inf
+    twr = thrust_n / (m_ignition_kg * g_ms2)
+    k = ascent_k_factor(twr, k_base)
+    if twr <= k:
+        return math.inf
+    mult = twr / (twr - k)
+    if mult > max_mult:
+        return math.inf
+    return v_orb_ms * mult
 
 
 def ascent_dv_ms(
     v_orb_ms: float, m_ignition_kg: float, thrust_n: float, g_ms2: float
 ) -> float:
-    """Honest Meshchersky surface launch (PHYS stage 9, spec §8/§11.2).
+    """Honest Meshchersky ASCENT (surface -> orbit). See gravity_loss_dv_ms."""
+    return gravity_loss_dv_ms(
+        v_orb_ms, m_ignition_kg, thrust_n, g_ms2, ASCENT_K_BASE, ASCENT_DV_MAX_MULT
+    )
 
-    The ascent must BUY the circular orbital speed on top of gravity losses
-    priced from the craft's REAL stack (mass at ignition, engine thrust, local
-    gravity) -- not from a blind constant. dv = v_orb*T/(T-K(T)) where
-    T = F/(m0*g) and t = dv*m0/F is the burn duration the gravity tax
-    integrates over (t = dv*m0/F is linear in dv, hence the closed form).
 
-    Returns math.inf when the launch is refused: K(T) >= T (no pitch program
-    of this class climbs) or the honest multiplier would exceed
-    ASCENT_DV_MAX_MULT (the program-class fiction ceiling). Drag is NOT
-    modelled (the sim has no atmosphere yet -- class-C, documented); the
-    rotation bonus of the launch site is neglected (conservative).
+def landing_dv_ms(
+    v_orb_ms: float, m_ignition_kg: float, thrust_n: float, g_ms2: float
+) -> float:
+    """Honest powered LANDING (orbit -> surface), PHYS stage 10.
+
+    Same gravity-loss family as the ascent with the descent calibration
+    (LANDING_K_BASE): the burn is impulsive (class-C) but its duration is
+    real, and while it lasts gravity works AGAINST the deceleration. The old
+    "1.0 x v_orb" was the T->infinity ideal -- optimistic, not conservative
+    (honesty audit 2026-12-07). Returns math.inf when even a nominally flown
+    descent program cannot arrest the fall (T <= K(T) or the honest
+    multiplier would exceed LANDING_DV_MAX_MULT).
     """
-    if v_orb_ms <= 0.0 or m_ignition_kg <= 0.0 or thrust_n <= 0.0 or g_ms2 <= 0.0:
-        return math.inf
-    twr = thrust_n / (m_ignition_kg * g_ms2)
-    k = ascent_k_factor(twr)
-    if twr <= k:
-        return math.inf
-    mult = twr / (twr - k)
-    if mult > ASCENT_DV_MAX_MULT:
-        return math.inf
-    return v_orb_ms * mult
+    return gravity_loss_dv_ms(
+        v_orb_ms, m_ignition_kg, thrust_n, g_ms2, LANDING_K_BASE, LANDING_DV_MAX_MULT
+    )
+
+
+def safe_fill_cap_kg(
+    dry_hold_kg: float, thrust_n: float, g_ms2: float
+) -> float:
+    """Max propellant content a surface stack can still LIFT (fuel line).
+
+    PHYS stage 10: the tank is topped up to T = ASCENT_TWR_FILL_MIN on the
+    ignition stack (dry + hold + fuel). Returns the max FUEL kg (not the
+    stack mass); 0.0 when even the dry+hold stack misses the margin (nothing
+    may be added -- the craft is already at or past its liftoff limit).
+    """
+    if thrust_n <= 0.0 or g_ms2 <= 0.0 or dry_hold_kg < 0.0:
+        return 0.0
+    return max(0.0, thrust_n / (ASCENT_TWR_FILL_MIN * g_ms2) - dry_hold_kg)
+
+
+def surface_burn_ticket(
+    final_mass_kg: float,
+    v_orb_ms: float,
+    thrust_n: float,
+    g_ms2: float,
+    ue_ms: float,
+    stages: int,
+    phase: str = "ascent",
+) -> tuple[float, float] | None:
+    """Fixed-point ticket (dv_ms, fuel_kg) of a surface burn (PHYS stage 10).
+
+    Prices the STANDARD burn the way the drone hop plan does (PHYS stage 9):
+    the craft loads exactly what the burn needs (pool = ticket, final mass =
+    `final_mass_kg` = dry + hold), so the price is INDEPENDENT of the pilot's
+    current tank state and menus stay stable. The honest dv depends on the
+    loaded pool (heavier stack -> lower T -> bigger gravity losses), the pool
+    on the dv; monotone in both -> converged by iteration to float precision.
+    Refusals come back as None: "ascent" -> too_heavy_to_lift (TWR cannot
+    climb / program-class cap), "landing" -> the descent cannot arrest the
+    fall. The fuel side is the STAGED inverse (PHYS stage 4): the stack sheds
+    spent modules during the burn exactly as it does on a hop.
+    """
+    dv_of = ascent_dv_ms if phase == "ascent" else landing_dv_ms
+    if final_mass_kg <= 0.0:
+        return None
+    pool = staged_fuel_for_dv(final_mass_kg, v_orb_ms, ue_ms, stages)
+    for _ in range(80):
+        dv = dv_of(v_orb_ms, final_mass_kg + pool, thrust_n, g_ms2)
+        if math.isinf(dv):
+            return None
+        new_pool = staged_fuel_for_dv(final_mass_kg, dv, ue_ms, stages)
+        if math.isinf(new_pool):
+            return None  # the dv is beyond any finite staged stack of this drive
+        if abs(new_pool - pool) < 1e-6:
+            pool = new_pool
+            break
+        pool = new_pool
+    else:
+        return None  # the fixed point did not settle: refuse (honest)
+    dv = dv_of(v_orb_ms, final_mass_kg + pool, thrust_n, g_ms2)
+    if math.isinf(dv):
+        return None
+    return (dv, pool)
 
 
 def drop_tank_walk(
@@ -492,15 +621,20 @@ __all__ = [
     "ASCENT_DV_MAX_MULT",
     "ASCENT_K_BASE",
     "ASCENT_K_HOVER_SLOPE",
+    "ASCENT_TWR_FILL_MIN",
     "BUS_WEAR_PER_DV_KMS",
     "CHILD_FUEL_SHARE",
     "CRUISE_CAP_MS",
     "CRUISE_INTRA_MS",
     "DEFAULT_ENGINE",
     "ENGINES",
+    "ENGINE_CLUSTER_MAX",
     "ENGINE_FAIL_FRACTION",
     "FUEL_CAP_KG",
     "HOLD_CAP_KG",
+    "LANDING_DV_MAX_MULT",
+    "LANDING_K_BASE",
+    "LANDING_K_HOVER_SLOPE",
     "SHIP_DRY_KG",
     "UE_LOSS_MAX",
     "Engine",
@@ -511,9 +645,13 @@ __all__ = [
     "drop_tank_walk",
     "engine",
     "fuel_for_dv",
+    "gravity_loss_dv_ms",
     "hop_duration_s",
     "hop_dv_ms",
+    "landing_dv_ms",
+    "safe_fill_cap_kg",
     "staged_delta_v_kms",
     "staged_fuel_for_dv",
+    "surface_burn_ticket",
     "ue_degradation_factor",
 ]

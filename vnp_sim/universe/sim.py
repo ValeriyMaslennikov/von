@@ -71,6 +71,7 @@ from vnp_sim.universe.propulsion import (
     BUILD_LOSS_FACTOR,
     BUS_WEAR_PER_DV_KMS,
     CRUISE_CAP_MS,
+    ENGINE_CLUSTER_MAX,
     ENGINE_FAIL_FRACTION,
     FUEL_CAP_KG,
     HOLD_CAP_KG,
@@ -81,8 +82,11 @@ from vnp_sim.universe.propulsion import (
     drop_tank_fuel_for_dv,
     drop_tank_walk,
     engine,
+    landing_dv_ms,
+    safe_fill_cap_kg,
     staged_delta_v_kms,
     staged_fuel_for_dv,
+    surface_burn_ticket,
     ue_degradation_factor,
 )
 from vnp_sim.universe.propulsion import ENGINES as ENGINE_ROSTER
@@ -95,19 +99,47 @@ AU_M = 1.495978707e11
 LIGHT_YEAR_M = 9.4607e15
 YEAR_S = 3600.0 * 24.0 * 365.25
 TICK_SECONDS = 60.0  # 1 tick = 1 sim minute (PLAN.md 4.2)
-# Landing burns kill the orbital velocity exactly (airless bodies, propulsive);
-# ascent pays gravity/steering losses on top (class-B margin consistent with
-# the owner's launch_vehicle.cpp integrator: real launches spend ~1.2-1.4x
-# the ideal orbital delta-v).
+# --- Surface-burn loss models (PHYS stage 9/10) -----------------------------
+# PHYS stage 10 (2026-12-07, honesty audit): BOTH surface burns are priced by
+# the honest Meshchersky model with the craft's REAL stack (mass at ignition,
+# cluster thrust, local gravity):
+#   ascent  = propulsion.surface_burn_ticket(..., phase="ascent")  -- K ~ 0.2
+#   landing = propulsion.surface_burn_ticket(..., phase="landing") -- K ~ 0.25
+# The old constants below were blind multipliers: LOSS_LANDING = 1.0 was the
+# T->infinity ideal (optimistic -- real descents pay gravity losses, Apollo LM
+# paid ~1.16x), LOSS_ASCENT = 1.3 was a guess that MASKED an unlaunchable
+# stack (T = 0.55-0.84, reports/STAGE-LAUNCH-PHYS9.md). They are kept only as
+# legacy references for tests/telemetry comparisons.
 LOSS_LANDING = 1.0
-# PHYS stage 9: DRONE ascents are priced by the honest Meshchersky model
-# (propulsion.ascent_dv_ms: gravity losses from the craft's real stack and
-# thrust). SHIP ascents keep this documented class-C constant for now: the
-# seed stack's TWR on the working worlds is 0.55-0.84 (Sol p1/p2), so an
-# honest ship ascent needs a stack/thrust redesign first -- an owner-facing
-# decision recorded in reports/STAGE-LAUNCH-PHYS9.md, not a constant tweak.
 LOSS_ASCENT = 1.3
 ORBIT_ALT_M = 500_000.0  # low parking orbit altitude for deploy/recall burns
+
+
+def _engine_module_kg() -> dict[str, float]:
+    """Per-family mass of ONE drive module (PHYS stage 10 design facts)."""
+    from vnp_sim.engineering.probe import ENGINE_MODULE_KG
+
+    return dict(ENGINE_MODULE_KG)
+
+
+def _bus_ref_total_kg() -> float:
+    """Reference replicator-bus mass the hull closure scales (public fact)."""
+    from vnp_sim.engineering.probe import _REF_BUS_TOTAL
+
+    return float(_REF_BUS_TOTAL)
+
+
+def _tank_kg_per_prop() -> float:
+    """Tank shell mass per kg of propellant (hoop-stress sized, linear fit)."""
+    from vnp_sim.engineering.components import tank_component
+    from vnp_sim.engineering.materials import material
+    from vnp_sim.engineering.probe import PROBE_PROPELLANT_KG, PROBE_TANK_PRESSURE_MPA
+
+    ref = tank_component(
+        "ref-tank", PROBE_PROPELLANT_KG, PROBE_TANK_PRESSURE_MPA,
+        material("Ti-6Al-4V"),
+    )
+    return ref.mass_kg / PROBE_PROPELLANT_KG
 
 
 def star_mu(star: Star) -> float:
@@ -452,6 +484,9 @@ class Ship:
     fuel_cap_kg: float = FUEL_CAP_KG
     hold_cap_kg: float = HOLD_CAP_KG
     stages: int = 1
+    # PHYS stage 10: drive modules mounted (cluster). Thrust is additive:
+    # the honest liftoff becomes a function of the genome, not a constant.
+    engines: int = 1
     hops: int = 0
     engine_s: float = 0.0  # PHYS stage 3: cumulative seconds of thrust (§6)
     # PHYS stage 7 (spec §10.3): irreparable burn-heat fatigue of the bus
@@ -523,7 +558,8 @@ class Ship:
 
     @property
     def thrust_n(self) -> float:
-        return self.engine.thrust_n
+        """Cluster thrust: the family thrust times the mounted modules (stage 10)."""
+        return self.engine.thrust_n * max(1, self.engines)
 
     def dv_budget_kms(self) -> float:
         """Staged Δv the ship could spend with everything it carries now."""
@@ -556,6 +592,9 @@ class Ship:
             "hold_cap_kg": round(self.hold_cap_kg, 2),
             "fuel_kg": round(self.fuel_kg, 1),
             "fuel_cap_kg": round(self.fuel_cap_kg, 1),
+            # PHYS stage 10: the mounted cluster size (the honest cluster
+            # thrust is reported below, next to the drive telemetry).
+            "engines": max(1, self.engines),
             "rover_available": self.rover_available,
             "is_bot": self.is_bot,
             "children": self.children,
@@ -575,7 +614,8 @@ class Ship:
             "engine_worn": self.engine_worn_out,
             "bus_wear": round(self.bus_wear, 4),
             "panel_health": round(self.panel_health, 4),
-            "thrust_kn": round(self.engine.thrust_n / 1000.0, 1),
+            # PHYS stage 10: the honest CLUSTER thrust (modules x family).
+            "thrust_kn": round(self.thrust_n / 1000.0, 1),
             "dv_budget_kms": round(self.dv_budget_kms(), 1),
             "speed_kms": round(speed_kms, 2),
             "speed_reference": speed_ref,
@@ -719,6 +759,13 @@ class SimState:
                 "radius_km": p.radius_km,
                 "temp_c": p.temp_c,
                 "resource_rich": p.resource_rich,
+                # PHYS stage 10 (design-for-mission): surface gravity and the
+                # low-orbit speed are PUBLIC world facts the same way periods
+                # and temperatures are -- a mother probe prices a child's
+                # honest liftoff against them (the sim still validates every
+                # blueprint -- firewall I-1).
+                "gravity_ms2": round(surface_gravity_ms2(p), 3),
+                "v_orb_ms": round(low_orbit_speed_ms(p), 1),
             }
             for planets in self.planets_by_star.values()
             for p in planets
@@ -792,6 +839,8 @@ class SimState:
         ship.rover_slots = ship.genome.rover_count
         ship.fuel_cap_kg = ship.genome.fuel_cap_kg
         ship.hold_cap_kg = ship.genome.hold_cap_kg
+        # PHYS stage 10: the mounted cluster comes from the genome too.
+        ship.engines = max(1, min(ENGINE_CLUSTER_MAX, int(ship.genome.engines)))
         ship.fuel_kg = min(ship.fuel_cap_kg, max(0.0, fuel_kg))
         self._spawn_counter += 1
         if bot_class is not None:
@@ -1048,10 +1097,22 @@ class SimState:
         # A trip must leave the ship able to DEORBIT at the destination, not
         # just to reach it: a probe that arrives in orbit with no landing fuel
         # is stranded (it can mine nothing and can neither build nor leave).
-        landing_fuel = staged_fuel_for_dv(
-            final_mass, LOSS_LANDING * low_orbit_speed_ms(target),
-            ship.ue_ms, ship.stages,
+        # PHYS stage 10: the landing reserve is the HONEST descent ticket at
+        # the TARGET world (its gravity, the ship's cluster thrust). A craft
+        # that physically cannot land there refuses the hop before burning
+        # anything -- honest, instead of stranding it in a new orbit.
+        landing_ticket = surface_burn_ticket(
+            final_mass,
+            low_orbit_speed_ms(target),
+            ship.thrust_n,
+            surface_gravity_ms2(target),
+            ship.ue_ms,
+            ship.stages,
+            phase="landing",
         )
+        if landing_ticket is None:
+            return self._fail(ship, "landing_impossible")
+        landing_fuel = landing_ticket[1]
 
         if dep.star_id == target.star_id:
             # --- Intra-system: classic Hohmann between circular orbits ---
@@ -1141,15 +1202,17 @@ class SimState:
     def drone_hop_plan(
         self, dep: Planet, tgt: Planet, unit: Any, out: dict[str, str] | None = None
     ) -> DroneHopPlan | None:
-        """Physics of a drone hop: honest ascent + Hohmann + landing.
+        """Physics of a drone hop: honest ascent + Hohmann + honest landing.
 
         PHYS stage 9 (spec §7/§8/§11.2): the ascent dv is the HONEST
         Meshchersky launch (`ascent_dv_ms`) -- gravity losses priced from the
         craft's REAL ignition stack (body incl. drop-tank shells + cargo + the
         whole loaded pool -- every gram aboard lifts off) and the drive's real
-        thrust; refused (math.inf) when the stack's TWR cannot climb. The
-        landing stays the documented class-C ideal kill of the orbital
-        velocity (1.0 x v_orb).
+        thrust; refused (math.inf) when the stack's TWR cannot climb. PHYS
+        stage 10: the LANDING is honest now too (`landing_dv_ms`) -- the old
+        1.0 x v_orb was the T->infinity ideal (optimistic physics, honesty
+        audit 2026-12-07); a descent that cannot arrest the fall is refused
+        ("landing_impossible").
 
         The plan prices the STANDARD flight (spec §7): the craft loads exactly
         what the flight burns (pool = ticket, dry arrival), so the plan is
@@ -1163,9 +1226,10 @@ class SimState:
         class-C undercharge the legacy model had.
 
         Returns None when the transfer window never opens (degenerate orbits).
-        Physics refusals (honest ascent impossible / target unreachable) come
-        back as None with `out["refusal"]` set ("too_heavy_to_lift" /
-        "unreachable") -- the dispatcher turns them into ACTION_FAILED events.
+        Physics refusals (honest ascent/landing impossible / target
+        unreachable) come back as None with `out["refusal"]` set
+        ("too_heavy_to_lift" / "landing_impossible" / "unreachable") -- the
+        dispatcher turns them into ACTION_FAILED events.
         """
         eng = ENGINES.get(getattr(unit, "engine_name", ""), ENGINES[DRONE_ENGINE_NAME])
         # PHYS stage 3: a worn drive pays MORE (effective ue, §6).
@@ -1181,24 +1245,41 @@ class SimState:
         if wait is None:
             return None
         v_orb_dep = low_orbit_speed_ms(dep)
-        dv_land = LOSS_LANDING * low_orbit_speed_ms(tgt)
         g_dep = surface_gravity_ms2(dep)
         thrust = eng.thrust_n
+        v_orb_tgt = low_orbit_speed_ms(tgt)
+        g_tgt = surface_gravity_ms2(tgt)
 
-        # Fixed point: pool -> ignition stack -> honest ascent dv -> pool.
-        # Monotone; starts from the legacy dry-stack estimate (no ascent).
-        # Converges to float precision: the plan's numbers must close on the
-        # plan's own stack exactly (audit tests re-derive them at rel 1e-9).
-        pool = fuel_for_dv(base, dv_land + dv_hoh_ms, ue)
-        for _ in range(80):
-            probe = ascent_dv_ms(
+        # JOINT fixed point (PHYS stage 10): the honest ascent, the honest
+        # landing and the ticket pool close on EACH OTHER. The flight starts
+        # with the lift-off, so a stack that cannot climb reports
+        # too_heavy_to_lift first; a stack that cannot arrest the descent
+        # reports landing_impossible. Every dv is priced from the plan's OWN
+        # stacks: the ascent from base + shells + the priced pool, the
+        # landing from base + the plan's own landing-phase share (the
+        # standard flight arrives with exactly that fuel aboard), and the
+        # pool buys the whole dv_total through the drop-tank sequence.
+        # Monotone maps, converged to float precision (audit tests re-derive
+        # the plan at rel 1e-9 from these very formulas).
+        land_fuel = fuel_for_dv(base, LOSS_LANDING * v_orb_tgt, ue)
+        pool = fuel_for_dv(base, dv_hoh_ms + LOSS_LANDING * v_orb_tgt, ue)
+        dv_asc = dv_land = math.inf
+        for _ in range(200):
+            # The ascent is priced first inside each pass: its refusal is the
+            # flight's honest FIRST answer (the lift-off starts the flight).
+            dv_asc = ascent_dv_ms(
                 v_orb_dep, base + n_tanks * shell + pool, thrust, g_dep
             )
-            if math.isinf(probe):
+            if math.isinf(dv_asc):
                 if out is not None:
                     out["refusal"] = "too_heavy_to_lift"
                 return None  # honest refusal: this stack cannot climb here
-            dv_total = probe + dv_hoh_ms + dv_land
+            dv_land = landing_dv_ms(v_orb_tgt, base + land_fuel, thrust, g_tgt)
+            if math.isinf(dv_land):
+                if out is not None:
+                    out["refusal"] = "landing_impossible"
+                return None  # honest refusal: this stack cannot land there
+            dv_total = dv_asc + dv_hoh_ms + dv_land
             new_pool = drop_tank_fuel_for_dv(
                 core_body, cargo, n_tanks, shell, DROP_TANK_CAP_KG, dv_total, ue
             )
@@ -1206,22 +1287,36 @@ class SimState:
                 if out is not None:
                     out["refusal"] = "unreachable"
                 return None  # unreachable even in theory with this drive
-            if abs(new_pool - pool) < 1e-6:
+            walk = drop_tank_walk(
+                core_body, cargo, n_tanks, shell, DROP_TANK_CAP_KG,
+                new_pool, ue, (dv_asc, dv_hoh_ms, dv_land),
+            )
+            new_land = walk["fuel_by_phase"][2]
+            if (
+                abs(new_pool - pool) < 1e-9
+                and abs(new_land - land_fuel) < 1e-9
+            ):
                 pool = new_pool
+                land_fuel = new_land
                 break
             pool = new_pool
+            land_fuel = new_land
         else:
             if out is not None:
                 out["refusal"] = "unreachable"
             return None  # the fixed point did not settle: refuse (honest)
-        # Exact closure: the plan's ascent dv is derived from the plan's OWN
-        # stack (body incl. shells + cargo + the priced pool).
+        # Exact closure: both dv's are re-derived from the plan's OWN stacks.
         dv_asc = ascent_dv_ms(
             v_orb_dep, base + n_tanks * shell + pool, thrust, g_dep
         )
+        dv_land = landing_dv_ms(v_orb_tgt, base + land_fuel, thrust, g_tgt)
         if math.isinf(dv_asc):
             if out is not None:
                 out["refusal"] = "too_heavy_to_lift"
+            return None
+        if math.isinf(dv_land):
+            if out is not None:
+                out["refusal"] = "landing_impossible"
             return None
         dv_total = dv_asc + dv_hoh_ms + dv_land
         # Per-burn split + shed accounting of the STANDARD flight (pool =
@@ -1534,9 +1629,11 @@ class SimState:
     def deploy(self, ship_id: str) -> bool:
         """ORBITING -> LANDED; the descent costs fuel (deorbit + landing burn).
 
-        Delta-v = LOSS_LANDING x low-orbit speed (airless body: the landing
-        burn must kill the orbital velocity; no aerobraking). Real mechanics,
-        the same family as the owner's launch_vehicle.cpp ascent integrator.
+        PHYS stage 10: delta-v is the HONEST powered-landing ticket
+        (propulsion.surface_burn_ticket, phase="landing"): gravity losses
+        from the craft's real stack and cluster thrust on top of the orbital
+        speed (airless body: propulsive descent, no aerobraking). The same
+        family of formulas the owner's launch_vehicle.cpp integrates.
 
         DRONE-F: the rover may be away on a hop of its own. Then the probe bus
         lands WITHOUT it (the rover keeps working on its planet) — deploy is
@@ -1584,12 +1681,25 @@ class SimState:
         # with no spares left the replicator bay fabricates a replacement
         # from hold stock at component-sum x loss — never out of nothing.
         planet = self._ship_planet(ship)
-        dv_ms = LOSS_LANDING * low_orbit_speed_ms(planet)
+        # PHYS stage 10: the descent is priced by the HONEST powered-landing
+        # model (gravity losses from the REAL stack and cluster thrust; the
+        # old 1.0 x v_orb was the T->infinity ideal -- optimistic physics the
+        # honesty audit replaced). A craft whose TWR cannot arrest the fall
+        # (landing_dv_ms refuses) stays in orbit -- it must not fly here.
+        ticket = surface_burn_ticket(
+            ship.dry_kg + ship.hold_kg,
+            low_orbit_speed_ms(planet),
+            ship.thrust_n,
+            surface_gravity_ms2(planet),
+            ship.ue_ms,
+            ship.stages,
+            phase="landing",
+        )
+        if ticket is None:
+            return self._fail(ship, "landing_impossible")
+        dv_ms, fuel_req = ticket
         # The ship burns AS DESIGNED: a staged stack pays the staged
         # (sequential) price for the landing too -- same physics as hops.
-        fuel_req = staged_fuel_for_dv(
-            ship.dry_kg + ship.hold_kg, dv_ms, ship.ue_ms, ship.stages
-        )
         if ship.fuel_kg + 1e-9 < fuel_req:
             return self._fail(ship, "not_enough_fuel")
         ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
@@ -1759,12 +1869,19 @@ class SimState:
         # The bus tops the rover's tank up from its own before landing ops
         # end (a fuel line, not magic): the rover must never be stranded
         # with an empty tank, and the ship keeps its own ascent reserve.
-        reserve = staged_fuel_for_dv(
+        # PHYS stage 10: the reserve is the honest ascent ticket of THIS
+        # stack (real cluster thrust, gravity losses); a stack that cannot
+        # lift at all keeps no reserve (it is grounded either way).
+        reserve_ticket = surface_burn_ticket(
             ship.dry_kg + ship.hold_kg,
-            LOSS_ASCENT * low_orbit_speed_ms(planet),
+            low_orbit_speed_ms(planet),
+            ship.thrust_n,
+            surface_gravity_ms2(planet),
             ship.ue_ms,
             ship.stages,
+            phase="ascent",
         )
+        reserve = reserve_ticket[1] if reserve_ticket is not None else 0.0
         grant = max(0.0, min(surface.units[rid].fuel_cap_kg, ship.fuel_kg - reserve))
         ship.fuel_kg -= grant
         surface.units[rid].fuel_kg = grant
@@ -1911,8 +2028,21 @@ class SimState:
         hold_load = self._take_from_depot(surface, want_hold)
         ship.hold_kg += hold_load
         # 2) ISRU: depot ore -> propellant, pumped into the tanks BEFORE
-        #    ignition (you fill up on the surface, then launch).
-        fuel_load = self._take_from_depot(surface, ship.fuel_cap_kg - ship.fuel_kg)
+        #    ignition (you fill up on the surface, then launch). PHYS stage 10:
+        #    the FUEL LINE tops the tank only to the fill the stack can still
+        #    LIFT (safe_fill_cap_kg: T = ASCENT_TWR_FILL_MIN on dry + hold +
+        #    fuel) -- a real launch vehicle is fueled to its liftoff margin,
+        #    not to a number a blind constant used to mask. A stack that
+        #    cannot reach the margin even dry simply gets no fuel here and is
+        #    refused honestly at ignition below.
+        planet = self._ship_planet(ship)
+        g_ms2 = surface_gravity_ms2(planet)
+        fill_cap = safe_fill_cap_kg(
+            ship.dry_kg + ship.hold_kg, ship.thrust_n, g_ms2
+        )
+        fuel_load = self._take_from_depot(
+            surface, min(ship.fuel_cap_kg - ship.fuel_kg, max(0.0, fill_cap - ship.fuel_kg))
+        )
         ship.fuel_kg += fuel_load
         if hold_load > 0 or fuel_load > 0:
             surface.export_mass(hold_load + fuel_load)
@@ -1922,15 +2052,27 @@ class SimState:
                 ore_kg=round(hold_load, 3),
                 fuel_kg=round(fuel_load, 3),
             )
-        # 3) Ascent burn: delta-v = LOSS_ASCENT x low-orbit speed (gravity
-        #    and steering losses on top of the ideal orbital speed — the same
-        #    loss family the owner's launch_vehicle.cpp integrates step by
-        #    step for atmospheric ascents; airless bodies pay somewhat less).
-        planet = self._ship_planet(ship)
-        dv_ms = LOSS_ASCENT * low_orbit_speed_ms(planet)
-        fuel_req = staged_fuel_for_dv(
-            ship.dry_kg + ship.hold_kg, dv_ms, ship.ue_ms, ship.stages
+        # 3) Ascent burn -- HONEST Meshchersky launch (PHYS stage 10): the
+        #    gravity losses are priced from the craft's REAL ignition stack
+        #    (dry + hold + the loaded pool) and its REAL cluster thrust; the
+        #    ticket is the fixed point "pool -> stack -> dv -> pool" exactly
+        #    like the drone hop plan (PHYS stage 9). The old 1.3x constant
+        #    masked unlaunchable stacks (T = 0.55-0.84 on catalog worlds).
+        ticket = surface_burn_ticket(
+            ship.dry_kg + ship.hold_kg,
+            low_orbit_speed_ms(planet),
+            ship.thrust_n,
+            g_ms2,
+            ship.ue_ms,
+            ship.stages,
+            phase="ascent",
         )
+        if ticket is None:
+            # No pitch program of this class can lift this stack here: the
+            # honest answer is more thrust (a refit/bigger cluster) or less
+            # mass (jettison the ballast, refine less). Stay LANDED.
+            return self._fail(ship, "too_heavy_to_lift")
+        dv_ms, fuel_req = ticket
         if ship.fuel_kg + 1e-9 < fuel_req:
             # Not enough propellant even after pumping: stay LANDED, keep
             # mining (the depot grows). No teleport to orbit, ever.
@@ -1987,11 +2129,14 @@ class SimState:
     # ---------------- PHYS stage 7: overhaul of a spent drive (§10.4) ----
 
     def _refit_cost_kg(self, ship: Ship) -> float:
-        """Hold-mass price of a new engine module for THIS design.
+        """Hold-mass price of a new engine module set for THIS design.
 
-        Priced from the probe's own assembly (the p-engine component of the
+        Priced from the probe's own assembly (the p-engine components of the
         genome design point) times the §9.2 production loss -- the same
-        ledger a child's build pays. The old module is scrapped.
+        ledger a child's build pays. The old module is scrapped. PHYS stage
+        10: the overhaul replaces the WHOLE mounted cluster (the modules
+        wear as one drive -- engine_s is one counter), so the price is the
+        sum of the module masses.
         """
         from vnp_sim.engineering.probe import build_vn_probe
 
@@ -2001,9 +2146,10 @@ class SimState:
             ship.genome.rover_count,
             ship.genome.fuel_cap_kg,
             ship.genome.stages,
+            ship.genome.engines,
         )
-        engine_mass = next(
-            c.mass_kg for c in build.components if c.cid == "p-engine"
+        engine_mass = sum(
+            c.mass_kg for c in build.components if c.cid.startswith("p-engine")
         )
         return engine_mass * BUILD_LOSS_FACTOR
 
@@ -2161,6 +2307,7 @@ class SimState:
             child_genome.rover_count,
             child_genome.fuel_cap_kg,
             child_genome.stages,
+            child_genome.engines,
         )
         violations = design_build.validate()
         if violations:
@@ -2180,34 +2327,59 @@ class SimState:
         # least its own landing cost. Conservation holds: this is transferred,
         # never created, and capped by the parent's remaining tank.
         child_fuel = ship.fuel_kg * CHILD_FUEL_SHARE
+        child_stranded = False
         try:
             planet = self.planet(ship.planet_id)
             v_orb = low_orbit_speed_ms(planet)
+            g_ms2 = surface_gravity_ms2(planet)
+            child_thrust = child_genome.thrust_kn * 1000.0
+            child_ue_ms = child_genome.ue_kms * 1000.0
             # 2026-12-04: viability is LAND + ASCEND. A child that can land
             # but never take off again (a heavy low-ue mutation) is a dead
             # fleet slot that squats on the depot -- the top-up must cover the
-            # full round trip, not just the deorbit burn.
-            need_land = (
-                staged_fuel_for_dv(
-                    child_genome.dry_kg, LOSS_LANDING * v_orb,
-                    child_genome.ue_kms * 1000.0, child_genome.stages,
-                )
-                + staged_fuel_for_dv(
-                    child_genome.dry_kg, LOSS_ASCENT * v_orb,
-                    child_genome.ue_kms * 1000.0, child_genome.stages,
-                )
+            # full round trip, not just the deorbit burn. PHYS stage 10: both
+            # tickets are the HONEST surface burns priced on the CHILD's own
+            # cluster thrust and local gravity, and the BIRTH GUARANTEE
+            # (owner decision 2026-12-07) refuses a blueprint that is
+            # physically unlaunchable here (too_heavy) or that the parent
+            # cannot feed up to a landable+ascendable tank (stranded).
+            land_ticket = surface_burn_ticket(
+                child_genome.dry_kg, v_orb, child_thrust, g_ms2,
+                child_ue_ms, child_genome.stages, phase="landing",
             )
-            # Reserve the parent's own landing fuel: the top-up may never strand
-            # the builder to feed the child.
-            parent_keep = staged_fuel_for_dv(
-                ship.dry_kg, LOSS_LANDING * v_orb, ship.ue_ms, ship.stages
+            asc_ticket = surface_burn_ticket(
+                child_genome.dry_kg, v_orb, child_thrust, g_ms2,
+                child_ue_ms, child_genome.stages, phase="ascent",
             )
-            spare = max(0.0, ship.fuel_kg - child_fuel - parent_keep)
-            headroom = min(spare, child_genome.fuel_cap_kg - child_fuel, need_land - child_fuel)
-            if headroom > 0.0:
-                child_fuel += headroom
+            if land_ticket is None or asc_ticket is None:
+                child_stranded = True  # physically dead here: refuse the print
+            else:
+                need_land = land_ticket[1] + asc_ticket[1]
+                # Reserve the parent's own landing fuel: the top-up may never
+                # strand the builder to feed the child.
+                parent_keep_ticket = surface_burn_ticket(
+                    ship.dry_kg + ship.hold_kg, v_orb, ship.thrust_n, g_ms2,
+                    ship.ue_ms, ship.stages, phase="landing",
+                )
+                parent_keep = (
+                    parent_keep_ticket[1] if parent_keep_ticket else 0.0
+                )
+                spare = max(0.0, ship.fuel_kg - child_fuel - parent_keep)
+                headroom = min(spare, child_genome.fuel_cap_kg - child_fuel, need_land - child_fuel)
+                if headroom > 0.0:
+                    child_fuel += headroom
+                if child_fuel + 1e-9 < need_land:
+                    child_stranded = True  # fed to the cap and still cannot land+ascend
         except KeyError:
             pass
+        if child_stranded:
+            ship.children -= 1  # the blueprint was refused: no slot consumed
+            ship.hold_kg += cost  # the ore is not spent on a stillborn build
+            self.production_waste_kg -= cost - design_build.dry_mass_kg
+            return self._fail(
+                ship,
+                "child_stranded" if asc_ticket is not None else "too_heavy_to_lift",
+            )
         ship.fuel_kg -= child_fuel
         self.spawn_ship(
             child_id,
@@ -2270,18 +2442,28 @@ class SimState:
                     wait = self._window_wait_ticks(here, tgt) or 0
                     total_s = wait * TICK_SECONDS + t_h_s
                 # PHYS stage 4: menu prices match what travel_to_planet
-                # charges (staged inverse for the hop, textbook equation for
-                # the landing reserve) -- a menu the wallet cannot disagree
-                # with.
+                # charges (staged inverse for the hop) -- a menu the wallet
+                # cannot disagree with.
                 fuel_req = staged_fuel_for_dv(
                     dry, dv_ms, ship.ue_ms, ship.stages
                 )
                 # Reserve the deorbit burn at the target: a hop must leave the
-                # ship able to land, not merely to arrive in orbit.
-                land_req = staged_fuel_for_dv(
-                    dry, LOSS_LANDING * low_orbit_speed_ms(tgt),
-                    ship.ue_ms, ship.stages,
+                # ship able to land, not merely to arrive in orbit. PHYS
+                # stage 10: the honest descent ticket at the TARGET world
+                # (its gravity, this ship's cluster thrust); a craft that
+                # physically cannot land there is marked land_ok=False and
+                # never counted affordable.
+                landing_ticket = surface_burn_ticket(
+                    dry,
+                    low_orbit_speed_ms(tgt),
+                    ship.thrust_n,
+                    surface_gravity_ms2(tgt),
+                    ship.ue_ms,
+                    ship.stages,
+                    phase="landing",
                 )
+                land_ok = landing_ticket is not None
+                land_req = landing_ticket[1] if land_ok else float("inf")
                 fuel_req += land_req
             except (KeyError, ValueError, OverflowError):
                 continue
@@ -2297,7 +2479,10 @@ class SimState:
                     "fuel_kg": round(fuel_req, 1),
                     "years": round(years, 2),
                     "window_wait_days": round(wait * TICK_SECONDS / 86400.0, 1),
-                    "affordable": ship.fuel_kg + 1e-9 >= fuel_req,
+                    # PHYS stage 10: whether this craft can physically land
+                    # there at all (its cluster thrust vs the target gravity).
+                    "land_ok": land_ok,
+                    "affordable": land_ok and ship.fuel_kg + 1e-9 >= fuel_req,
                 }
             )
         out.sort(key=lambda t: (not t["affordable"], t["years"], t["planet_id"]))
@@ -2348,21 +2533,35 @@ class SimState:
         # The pilot cannot see planet radii, so the sim tells it what a landing
         # and an ascent would cost right now. Without this a heavy child born
         # with a low-ue drive keeps proposing deploys it can never pay for.
+        # PHYS stage 10: both tickets are the HONEST surface burns (gravity
+        # losses from the real stack and cluster thrust); when the burn is
+        # physically impossible (the stack's TWR cannot climb / arrest the
+        # fall) the ticket is None and can_land/can_ascend come back False --
+        # the physics refusal, not a fuel shortage.
         landing_fuel = ascent_fuel = None
         can_land = can_ascend = None
         if ship.state in ("ORBITING", "LANDED"):
             planet = self._ship_planet(ship)
             v_orb = low_orbit_speed_ms(planet)
+            g_ms2 = surface_gravity_ms2(planet)
             ue = ship.ue_ms  # effective: an old drive pays more (PHYS stage 3)
-            landing_fuel = staged_fuel_for_dv(
-                ship.dry_kg + ship.hold_kg, LOSS_LANDING * v_orb, ue, ship.stages
+            landing_ticket = surface_burn_ticket(
+                ship.dry_kg + ship.hold_kg, v_orb, ship.thrust_n, g_ms2,
+                ue, ship.stages, phase="landing",
             )
+            landing_fuel = landing_ticket[1] if landing_ticket else None
             # Ascent is quoted worst-case: return with a full cargo bay aboard.
-            ascent_fuel = staged_fuel_for_dv(
-                ship.dry_kg + ship.hold_cap_kg, LOSS_ASCENT * v_orb, ue, ship.stages
+            ascent_ticket = surface_burn_ticket(
+                ship.dry_kg + ship.hold_cap_kg, v_orb, ship.thrust_n, g_ms2,
+                ue, ship.stages, phase="ascent",
             )
-            can_land = ship.fuel_kg + 1e-9 >= landing_fuel
-            can_ascend = ship.fuel_kg + 1e-9 >= ascent_fuel
+            ascent_fuel = ascent_ticket[1] if ascent_ticket else None
+            can_land = (
+                landing_ticket is not None and ship.fuel_kg + 1e-9 >= landing_fuel
+            )
+            can_ascend = (
+                ascent_ticket is not None and ship.fuel_kg + 1e-9 >= ascent_fuel
+            )
         return {
             "tick": self.tick,
             "years": self.years,
@@ -2376,6 +2575,9 @@ class SimState:
                 "hold_cap_kg": round(ship.hold_cap_kg, 3),
                 "fuel_kg": round(ship.fuel_kg, 3),
                 "fuel_cap_kg": round(ship.fuel_cap_kg, 3),
+                # PHYS stage 10: mounted cluster + honest cluster thrust.
+                "engines": max(1, ship.engines),
+                "thrust_kn": round(ship.thrust_n / 1000.0, 1),
                 "rover_available": ship.rover_available,
                 "rover_planet_id": ship.rover_planet_id,
                 "rover": rover_info,
@@ -2412,6 +2614,17 @@ class SimState:
                 "rover_count": [1, 4],
                 "fuel_frac": [0.35, 1.6],
                 "hold_frac": [0.35, 2.0],
+                # PHYS stage 10: the cluster space + the public closure
+                # constants a mother probe needs to design a child that both
+                # fits its dry target (hull budget) and lifts off honestly.
+                "engines": [1, ENGINE_CLUSTER_MAX],
+                "engine_module_kg": dict(_engine_module_kg()),
+                "cluster_ref": {
+                    "bus_ref_total_kg": _bus_ref_total_kg(),
+                    "ref_dry_kg": SHIP_DRY_KG,
+                    "ref_rover_kg": 2 * 6_000.0,  # 2 x research-drone build
+                    "tank_kg_per_prop_kg": _tank_kg_per_prop(),
+                },
             },
             # --- environment menu, scored with THIS ship's physics ---
             "targets": self.reachable_targets(ship) if ship.state == "ORBITING" else [],
@@ -2589,6 +2802,14 @@ class SimState:
             rover_count = int(design.get("rover_count", g.rover_count))
         except (TypeError, ValueError):
             rover_count = g.rover_count
+        try:
+            # PHYS stage 10: the cluster count is a design field too. It is
+            # pure CONSTRUCTION (more identical modules, no new physics), so
+            # it is not gated by the technology tier -- only by the hull
+            # budget, which the validator referees.
+            engines = int(design.get("engines", g.engines))
+        except (TypeError, ValueError):
+            engines = g.engines
         return replace(
             g,
             engine_name=name,
@@ -2597,6 +2818,7 @@ class SimState:
             rover_count=max(1, min(4, rover_count)),
             fuel_frac=max(0.35, min(1.6, fuel_frac)),
             hold_frac=max(0.35, min(2.0, hold_frac)),
+            engines=max(1, min(ENGINE_CLUSTER_MAX, engines)),
             traits=traits,
         ).clamp_to_tech(tech)
 

@@ -60,7 +60,7 @@ def test_death_is_recorded_and_ship_leaves_the_fleet() -> None:
 def test_build_child_registers_birth_with_parent() -> None:
     sim = _fresh_sim()
     ship = sim.ships["probe-01"]
-    ship.hold_kg = 160_000.0  # afford the child
+    ship.hold_kg = 260_000.0  # afford the child (seed dry 160 t x 1.25 = 200 t)
     ship.state = "ORBITING"
     assert sim.build_child("probe-01") is True
     lv = {r["id"]: r for r in sim.lineage_view()}
@@ -84,7 +84,7 @@ def test_lineage_view_is_view_only_data() -> None:
     sim_b.births["probe-01"]["dry_kg"] = -1.0
     for sim in (sim_a, sim_b):
         ship = sim.ships["probe-01"]
-        ship.hold_kg = 160_000.0
+        ship.hold_kg = 260_000.0  # afford the child (seed dry 160 t x 1.25 = 200 t)
         ship.state = "ORBITING"
         assert sim.build_child("probe-01") is True
         child = sim.ships["probe-01-c1"]

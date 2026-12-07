@@ -1200,7 +1200,12 @@ func _update_sky_flux(flux: float, _ang: float) -> void:
                 if sun_disc != null:
                         sun_disc.visible = flux >= 0.05
                 env.ambient_light_color = Color(0.10, 0.11, 0.15)
-                env.ambient_light_energy = lerpf(0.55, 0.60, clampf(flux / 0.5, 0.0, 1.0))
+                env.ambient_light_energy = lerpf(0.50, 0.55, clampf(flux / 0.5, 0.0, 1.0))
+                # 3D-правка (владелец 2026-12-07): без атмосферы свет тьмы не
+                # размывает рельеф -- солнце доминирует днём, контраст даёт
+                # нормал-карту и холмшейд.
+                sun.light_energy = lerpf(0.05, 1.55, clampf(flux / 0.65, 0.0, 1.0))
+                sun.light_color = Color(1.0, 0.97, 0.92)
                 return
         if sky_mat == null:
                 return
@@ -1231,9 +1236,16 @@ func _update_sky_flux(flux: float, _ang: float) -> void:
         sky_mat.ground_bottom_color = horizon.darkened(0.85)
         sky_mat.ground_horizon_color = horizon.darkened(0.65)
         env.ambient_light_color = horizon.lerp(top, 0.5)
-        env.ambient_light_energy = lerpf(0.50, 0.55, day)
+        # 3D-правка (владелец 2026-12-07): амбиент приглушён -- контраст
+        # рельефа должен давать СВЕТ, а не плоская заливка (прежние 0.50-0.55
+        # вместе с 0.9-кратным солнцем делали склоны неотличимыми).
+        env.ambient_light_energy = lerpf(0.40, 0.30, day)
         env.fog_light_color = horizon
         env.fog_light_energy = lerpf(0.55, 1.0, day)
+        # Солнце: днём сильное (1.45), в сумерках тёплое и слабое, ночью
+        # почти нулевое -- читаемость ночи держит амбиент, не солнце.
+        sun.light_energy = lerpf(0.06, 1.45, day)
+        sun.light_color = Color(1.0, 0.84, 0.66).lerp(Color(1.0, 0.97, 0.92), day)
 
 
 ## The sun disc position/scale of airless bodies: a bright billboard at the
@@ -3446,6 +3458,17 @@ func _cell_offset_km(gx: int, gy: int) -> Vector2:
         return Vector2(float(dx) * cell_km, float(cy - gy) * cell_km)
 
 
+## Terrain code of a patch subcell (mirror of the mapgen payload's own
+## classification; 0 = plains, 1 = hills, 2 = rocks, 3 = cliff, 4 = ice).
+func _patch_terrain_code_at(i: int, j: int) -> int:
+        if region_terrain.is_empty() or i < 0 or i >= region_terrain.size():
+                return 0
+        var row: Array = region_terrain[i]
+        if j < 0 or j >= row.size():
+                return 0
+        return clampi(int(row[j]), 0, 4)
+
+
 func _patch_box_color(i: int, j: int) -> Color:
         # Presentation-only palette (mirror of mapgen._PALETTES): the subcell's
         # terrain code + slope shading from the true-aspect heights, tinted by
@@ -3464,7 +3487,9 @@ func _patch_box_color(i: int, j: int) -> Color:
         var slope := sqrt(dx * dx + dz * dz) / maxf(0.05, region_sub_km)
         # Baked hillshade, strong enough to read at landscape distance (the
         # real-material sun shading alone is too subtle on gentle slopes).
-        var shade := clampf(0.88 + 1.4 * (dx * 0.6 + dz * 0.5) - 1.1 * slope, 0.35, 1.35)
+        # 3D-правка (владелец 2026-12-07): контраст усилен (2.2/1.6, диапазон
+        # 0.30..1.45) -- прежние 1.4/1.1 сливали склоны в плоскость.
+        var shade := clampf(0.84 + 2.2 * (dx * 0.6 + dz * 0.5) - 1.6 * slope, 0.30, 1.45)
         var out := Color(col.r * shade, col.g * shade, col.b * shade)
         var ore := _patch_ore_at(i, j)
         if ore >= 0 and deposit_colors.has(ore):
@@ -3566,24 +3591,78 @@ func _make_terrain_material() -> StandardMaterial3D:
         var mat := StandardMaterial3D.new()
         mat.vertex_color_use_as_albedo = true
         mat.roughness = 1.0
+        # 3D-правка (владелец 2026-12-07: "отображение поверхности всё ещё
+        # ужасно"): плоский вид давали ±10% серого зерна БЕЗ нормал-карты и
+        # слабое солнце -- честные километровые октавы рельефа были незаметны.
+        # Тайл теперь собирается из ДВУХ октав шума с тёмными вкраплениями
+        # (реголитовые ямы) до ±18% контраста, а та же карта высот становится
+        # NORMAL MAP: направленное солнце ловит микрорельеф на любом
+        # расстоянии. World-anchored triplanar не даёт зерну плыть.
         var fn := FastNoiseLite.new()
         fn.seed = 7
         fn.frequency = 0.05
         fn.fractal_octaves = 4
+        var fn2 := FastNoiseLite.new()
+        fn2.seed = 19
+        fn2.frequency = 0.22
+        fn2.fractal_octaves = 2
         var img := Image.create(256, 256, false, Image.FORMAT_RGB8)
+        var himg := Image.create(256, 256, false, Image.FORMAT_R8)
         for py in 256:
                 for px in 256:
                         # Tileable: blend two phase-shifted samples on the seam.
-                        var g := clampf(0.90 + 0.10 * fn.get_noise_2d(float(px), float(py)), 0.80, 1.0)
-                        var b := int(g * 255.0)
+                        var g1 := clampf(0.90 + 0.16 * fn.get_noise_2d(float(px), float(py)), 0.70, 1.08)
+                        var g2 := clampf(0.92 + 0.13 * fn2.get_noise_2d(float(px), float(py)), 0.76, 1.10)
+                        var v := g1 * g2
+                        # Deterministic speckle (regolith pits), no RNG draws:
+                        # a cheap hash keeps the tile byte-stable between runs.
+                        var sp := fposmod(sin(float(px * 73 + py * 151)) * 43758.5453, 1.0)
+                        if sp > 0.958:
+                                v *= 0.74
+                        elif sp < 0.035:
+                                v *= 1.14
+                        var b := int(clampf(v, 0.0, 1.2) * 255.0 / 1.2)
                         img.set_pixel(px, py, Color8(b, b, b))
+                        # Height field for the normal map (same noises + speckle).
+                        var h := 0.62 * fn.get_noise_2d(float(px), float(py)) \
+                                + 0.38 * fn2.get_noise_2d(float(px), float(py)) \
+                                + (0.5 if sp > 0.958 else (-0.4 if sp < 0.035 else 0.0))
+                        himg.set_pixel(px, py, Color(
+                                clampf(0.5 + 0.5 * h, 0.0, 1.0), 0.0, 0.0))
         mat.albedo_texture = ImageTexture.create_from_image(img)
         # Godot 4 property names (SpatialMaterial remap warning meant the
         # grain silently didn't apply under 4.7).
         mat.uv1_triplanar = true
         mat.uv1_world_triplanar = true  # world-anchored: grain does not swim
-        mat.uv1_scale = Vector3(0.02, 0.02, 0.02)  # ~50 m tiles
+        mat.uv1_scale = Vector3(0.03, 0.03, 0.03)  # ~33 m tiles
+        # Normal map from the same height field: 1-pixel Sobel, tangent-space.
+        var nimg := Image.create(256, 256, false, Image.FORMAT_RGB8)
+        for py in 256:
+                for px in 256:
+                        var hl := _tile_h(himg, px - 1, py)
+                        var hr := _tile_h(himg, px + 1, py)
+                        var hu := _tile_h(himg, px, py - 1)
+                        var hd := _tile_h(himg, px, py + 1)
+                        var nx := (hl - hr) * 2.2
+                        var ny2 := (hu - hd) * 2.2
+                        var nz := 1.0
+                        var len := sqrt(nx * nx + ny2 * ny2 + nz * nz)
+                        nimg.set_pixel(px, py, Color(
+                                (nx / len + 1.0) * 0.5,
+                                (ny2 / len + 1.0) * 0.5,
+                                (nz / len + 1.0) * 0.5,
+                        ))
+        mat.normal_enabled = true
+        mat.normal_texture = ImageTexture.create_from_image(nimg)
+        mat.normal_scale = 1.7
         return mat
+
+
+## Wrap-sample the R8 height tile (the normal map must stay tileable).
+func _tile_h(himg: Image, px: int, py: int) -> float:
+        var x := (px + 256) % 256
+        var y := (py + 256) % 256
+        return himg.get_pixel(x, y).r * 2.0 - 1.0
 
 
 ## Horizon ring from the sim's coarse far_ring payload (mapgen.region_far_ring):
@@ -3777,16 +3856,27 @@ func _build_region() -> void:
         # разбросанные по пустоте"). Half-buried, randomly tilted, scaled
         # 2-11 m, tinted with the deposit colour so the province reads both
         # from the air (tint) and up close (relief).
+        # 3D-правка (владелец 2026-12-07): скальные склоны тоже несут валуны
+        # (нейтральный серый, реже) -- прежде рельеф вблизи существовал только
+        # над рудой, голые плато выглядели бетоном.
         if _boulder_mesh == null:
                 _boulder_mesh = _make_boulder_mesh()
         var rocks := []
         for i in n:
                 for j in n:
-                        if _patch_ore_at(i, j) < 0:
-                                continue
-                        if (i * 31 + j * 17) % 7 != 0:
-                                continue
-                        rocks.append([i, j])
+                        if _patch_ore_at(i, j) >= 0:
+                                if (i * 31 + j * 17) % 7 != 0:
+                                        continue
+                                rocks.append([i, j])
+                        else:
+                                var tcode := _patch_terrain_code_at(i, j)
+                                # Terrain codes mirror mapgen/terrain: 1 = hills,
+                                # 2+ = rocks/cliff (ice keeps the bare look).
+                                var keep := 11 if tcode >= 2 else (
+                                        23 if tcode == 1 else 37)
+                                if (i * 57 + j * 41) % keep != 0:
+                                        continue
+                                rocks.append([i, j])
         var rmm := MultiMesh.new()
         rmm.transform_format = MultiMesh.TRANSFORM_3D
         rmm.use_colors = true

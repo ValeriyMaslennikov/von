@@ -38,11 +38,12 @@ from vnp_sim.universe.propulsion import (
     ascent_dv_ms,
     burn_time_s,
     fuel_for_dv,
+    landing_dv_ms,
     staged_fuel_for_dv,
+    surface_burn_ticket,
     ue_degradation_factor,
 )
 from vnp_sim.universe.sim import (
-    LOSS_ASCENT,
     LOSS_LANDING,
     SimState,
     low_orbit_speed_ms,
@@ -107,8 +108,19 @@ def test_ship_burn_hours_accumulate_on_every_burn() -> None:
     assert ship.engine_s == 0.0 and ship.ue_ms == pytest.approx(ue_nom)
     stack = ship.dry_kg + ship.hold_kg
     planet = sim.planet(ship.planet_id)
-    dv_land = LOSS_LANDING * low_orbit_speed_ms(planet)
-    dv_asc = LOSS_ASCENT * low_orbit_speed_ms(planet)
+    # PHYS stage 10: both surface burns are priced by the HONEST fixed-point
+    # ticket (gravity losses from the real stack and the cluster thrust), so
+    # the engine hours are re-derived from the same tickets the sim charges.
+    land_ticket = surface_burn_ticket(
+        stack, low_orbit_speed_ms(planet), ship.thrust_n,
+        surface_gravity_ms2(planet), ue_nom, ship.stages, phase="landing",
+    )
+    asc_ticket = surface_burn_ticket(
+        stack, low_orbit_speed_ms(planet), ship.thrust_n,
+        surface_gravity_ms2(planet), ue_nom, ship.stages, phase="ascent",
+    )
+    dv_land, f_land = land_ticket
+    dv_asc, f_asc = asc_ticket
     # The ignition mass counts the propellant ABOUT to burn (Tsiolkovsky);
     # fuel moves to the rover tank are a fuel line, not engine hours. The
     # seed design is a 2-stage stack (2026-12-04): the sim prices burns by
@@ -123,6 +135,8 @@ def test_ship_burn_hours_accumulate_on_every_burn() -> None:
         * (stack + staged_fuel_for_dv(stack, dv_asc, ue_nom, ship.stages))
         / ship.thrust_n
     )
+    assert f_land == pytest.approx(staged_fuel_for_dv(stack, dv_land, ue_nom, ship.stages))
+    assert f_asc == pytest.approx(staged_fuel_for_dv(stack, dv_asc, ue_nom, ship.stages))
     assert sim.deploy("probe-1") is True  # landing burn
     assert ship.engine_s == pytest.approx(t_land)
     assert sim.recall("probe-1") is True  # ascent burn on top
@@ -289,9 +303,24 @@ def test_hop_fuel_split_matches_the_forward_burn_sequence() -> None:
     unit = sim.spawn_drone("sol-p1")
     plan = sim.drone_hop_plan(dep, tgt, unit)
     ue = ENGINES["nuclear-pulse"].exhaust_velocity_ms
+    thrust = ENGINES["nuclear-pulse"].thrust_n
     m1 = BODY_MASS_KG
-    dv_land = LOSS_LANDING * low_orbit_speed_ms(tgt)
     dv_hoh, _ = hohmann(dep.a_au, tgt.a_au, star_mu(sim.stars["sol"]))
+    # PHYS stage 10: the honest LANDING of the arrival stack (m1 + land_fuel,
+    # the plan's own fixed point -- the descent happens LAST).
+    land_fuel = m1 * math.expm1(LOSS_LANDING * low_orbit_speed_ms(tgt) / ue)
+    for _ in range(200):
+        dv_land = landing_dv_ms(
+            low_orbit_speed_ms(tgt), m1 + land_fuel, thrust, surface_gravity_ms2(tgt)
+        )
+        new_lf = m1 * math.expm1(dv_land / ue)
+        if abs(new_lf - land_fuel) < 1e-9:
+            land_fuel = new_lf
+            break
+        land_fuel = new_lf
+    dv_land = landing_dv_ms(
+        low_orbit_speed_ms(tgt), m1 + land_fuel, thrust, surface_gravity_ms2(tgt)
+    )
     # PHYS stage 9: the honest ascent of the stack the plan itself loads
     # (the fixed point must close on the plan's own ticket).
     dv_asc = ascent_dv_ms(

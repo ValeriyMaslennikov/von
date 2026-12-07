@@ -44,6 +44,7 @@ from vnp_sim.engineering.drone import DRONE_TOTAL_DRY_KG
 from vnp_sim.engineering.materials import material
 from vnp_sim.universe.propulsion import (
     BUILD_LOSS_FACTOR,
+    ENGINE_CLUSTER_MAX,
     FUEL_CAP_KG,
     SHIP_DRY_KG,
 )
@@ -55,7 +56,13 @@ PROBE_TANK_PRESSURE_MPA = 2.0
 PROBE_MISSION_DV_KMS = 20.0  # dearest intra-system hop + reserves (class req.)
 PROBE_ROVER_COUNT = 2  # the reference complement (heritable via the genome)
 
-# Engine module mass per family (t-scale pusher structures; scaled with the bus).
+# Engine module mass per family (t-scale pusher structures; FIXED per module).
+# PHYS stage 10 (clusters): a module's thrust is a fixed family constant
+# (3 MN for the Orion pulse plate), so its mass is one too -- the old "scaled
+# with the bus" filler made a heavier engine with the SAME thrust, which is
+# exactly the fictitious physics the honesty audit hunts. A cluster of n
+# modules prints n components at this mass and the hull frame closes the
+# rest (a design whose budget does not close is refused by the validator).
 ENGINE_MODULE_KG = {
     "chemical": 12_000.0,
     "nuclear-thermal": 16_000.0,
@@ -90,6 +97,7 @@ def build_vn_probe(
     rover_count: int = PROBE_ROVER_COUNT,
     propellant_kg: float = PROBE_PROPELLANT_KG,
     stages: int = 1,
+    engines: int = 1,
 ) -> Assembly:
     """Assemble the probe class for a (genome) design point.
 
@@ -99,6 +107,11 @@ def build_vn_probe(
     payload components, and the hull frame closes the budget. A design whose
     budget does not close (hull <= 0) is returned anyway — `validate()` flags
     it, and build_child refuses to print it (firewall I-1: no free mass).
+
+    PHYS stage 10: `engines` mounts a CLUSTER of identical drive modules
+    (1..ENGINE_CLUSTER_MAX). Every module is a separate component at the
+    family's fixed mass/thrust (thrust is additive, mass is per module) --
+    the TWR becomes a design variable the hull budget must pay for.
     """
     rover_total = rover_count * DRONE_TOTAL_DRY_KG
     scale = max(0.0, (dry_kg - rover_total)) / (PROBE_TOTAL_DRY_KG - _REF_ROVER_KG)
@@ -107,6 +120,15 @@ def build_vn_probe(
     tank = tank_component(
         "p-tank", propellant_kg, PROBE_TANK_PRESSURE_MPA, material("Ti-6Al-4V")
     )
+    n_eng = max(1, min(ENGINE_CLUSTER_MAX, int(engines)))
+    engines_c = [
+        engine_component(
+            f"p-engine-{i + 1}",
+            engine_name,
+            ENGINE_MODULE_KG.get(engine_name, 18_000.0),
+        )
+        for i in range(n_eng)
+    ]
     rovers = [
         ComponentSpec(
             cid=f"p-rover-{i + 1}",
@@ -120,7 +142,7 @@ def build_vn_probe(
         for i in range(rover_count)
     ]
     fixed: list[ComponentSpec] = [
-        engine_component("p-engine", engine_name, ENGINE_MODULE_KG.get(engine_name, 18_000.0) * scale),
+        *engines_c,
         tank,
         solar_component("p-solar", 700.0 * scale, 0.32, f["solar"] * scale),
         battery_component("p-battery", 2_000.0 * scale, f["battery"] * scale),
@@ -195,6 +217,7 @@ def probe_build_cost_kg(
     rover_count: int = PROBE_ROVER_COUNT,
     propellant_kg: float = PROBE_PROPELLANT_KG,
     stages: int = 1,
+    engines: int = 1,
 ) -> float:
     """Ore price of one probe: its COMPONENT SUM x the §9.2 production loss.
 
@@ -204,16 +227,16 @@ def probe_build_cost_kg(
     factor — swarf, slag and failed prints. It replaces the old flat 240 kg
     "print" that conjured a 500 kg bus + a free 300 kg rover out of nowhere.
     """
-    build = build_vn_probe(dry_kg, engine_name, rover_count, propellant_kg, stages)
+    build = build_vn_probe(dry_kg, engine_name, rover_count, propellant_kg, stages, engines)
     return build.dry_mass_kg * BUILD_LOSS_FACTOR
 
 
 __all__ = [
-    "PROBE_TOTAL_DRY_KG",
-    "PROBE_PROPELLANT_KG",
-    "PROBE_MISSION_DV_KMS",
-    "PROBE_ROVER_COUNT",
     "ENGINE_MODULE_KG",
+    "PROBE_MISSION_DV_KMS",
+    "PROBE_PROPELLANT_KG",
+    "PROBE_ROVER_COUNT",
+    "PROBE_TOTAL_DRY_KG",
     "build_vn_probe",
     "probe_build_cost_kg",
 ]

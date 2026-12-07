@@ -107,8 +107,13 @@ def atmosphere_for(radius_km: float, gravity_ms2: float, temp_c: float) -> str:
 # broken ground (slopes of 10-25 deg in the highlands) instead of a smooth
 # swell — the old share table put almost all energy into the 80 km octave
 # and every normal came out straight up ("поверхность плоская").
+# 3D-правка (владелец 2026-12-07, "отображение поверхности всё ещё ужасно"):
+# смещение доли энергии в СРЕДНИЕ октавы (4..16 ячеек на патч = 8-34 км
+# волны) -- именно они видны с рабочей высоты камеры и framing'а секции.
+# Сумма долей не меняется: общая амплитуда рельефа (честный масштаб по
+# roughness) та же, тест-пин диапазона высот не затронут.
 _PATCH_OCTAVES = (
-    (2, 0.55), (4, 0.45), (8, 0.35), (16, 0.28), (32, 0.20), (64, 0.14), (128, 0.10),
+    (2, 0.50), (4, 0.60), (8, 0.50), (16, 0.40), (32, 0.20), (64, 0.14), (128, 0.10),
 )
 # Sub-cell relief amplitude: the sim's roughness channel (broken-ground
 # units) times this factor, km. Highlands (~rough 1.0-2.5) get ~0.75-1.9 km

@@ -34,6 +34,7 @@ from typing import Any
 from vnp_sim.universe.propulsion import (
     BUILD_LOSS_FACTOR,
     DEFAULT_ENGINE,
+    ENGINE_CLUSTER_MAX,
     ENGINES,
     FUEL_CAP_KG,
     HOLD_CAP_KG,
@@ -52,6 +53,15 @@ DRY_MIN, DRY_MAX = 100_000.0, 320_000.0  # kg: >=100 t per directive; buildable
 ROVER_MIN, ROVER_MAX = 1, 4  # working rovers aboard (part of the dry mass)
 FUEL_FRAC_MIN, FUEL_FRAC_MAX = 0.35, 1.6  # x FUEL_CAP_KG
 HOLD_FRAC_MIN, HOLD_FRAC_MAX = 0.35, 2.0  # x HOLD_CAP_KG
+# PHYS stage 10 (owner decision 2026-12-07, "А. Кластеры"): the genome may
+# mount 1..ENGINE_CLUSTER_MAX identical drive modules. Thrust is additive,
+# every module is printed and PAID for (engineering/probe.py), so the TWR
+# becomes a heritable DESIGN VARIABLE: a mother on a heavy world lays a
+# 3-module child that can honestly lift off, a mother on a light world lays
+# a lean 1-module tanker. The hull budget closes the mass (a cluster that
+# does not fit the dry target is design_invalid -- the validator refuses).
+CLUSTER_MIN, CLUSTER_MAX = 1, ENGINE_CLUSTER_MAX
+CLUSTER_MUTATION_PROB = 0.22
 
 TRAIT_KEYS = ("boldness", "drive", "patience", "curiosity")
 TRAIT_MUTATION_SIGMA = 0.12
@@ -68,6 +78,7 @@ class Genome:
     rover_count: int = 2
     fuel_frac: float = 1.0
     hold_frac: float = 1.0
+    engines: int = 1  # PHYS stage 10: drive modules mounted (cluster)
     traits: dict[str, float] = field(default_factory=dict)
 
     # ---------------- derived design ----------------
@@ -77,7 +88,8 @@ class Genome:
 
     @property
     def thrust_kn(self) -> float:
-        return engine(self.engine_name).thrust_kn
+        """Cluster thrust: the family thrust times the module count (stage 10)."""
+        return engine(self.engine_name).thrust_kn * self.engines
 
     @property
     def fuel_cap_kg(self) -> float:
@@ -112,6 +124,7 @@ class Genome:
             "stages": self.stages,
             "dry_kg": round(self.dry_kg, 1),
             "rover_count": self.rover_count,
+            "engines": self.engines,
             "fuel_cap_kg": round(self.fuel_cap_kg, 1),
             "hold_cap_kg": round(self.hold_cap_kg, 1),
             "build_cost_kg": round(self.build_cost_kg, 1),
@@ -136,10 +149,11 @@ class Genome:
         return Genome(
             engine_name=DEFAULT_ENGINE,
             stages=2,
-            dry_kg=SHIP_DRY_KG,
+            dry_kg=160_000.0,
             rover_count=2,
             fuel_frac=1.0,
             hold_frac=1.0,
+            engines=2,
             traits={
                 "boldness": 0.5,
                 "drive": 0.5,
@@ -169,6 +183,15 @@ class Genome:
         stages = int(
             max(STAGES_MIN, min(STAGES_MAX, self.stages + (1 if rng.random() < 0.28 else 0)))
         )
+        # PHYS stage 10: the cluster count mutates in whole modules (an extra
+        # pusher is a whole module, half of one does not exist). The hull
+        # budget is the referee: a mutation that does not fit the dry target
+        # is refused by the validator (design_invalid) -- that failure mode is
+        # the measured cost of an ambitious cluster.
+        engines = self.engines
+        if rng.random() < CLUSTER_MUTATION_PROB:
+            engines += 1 if rng.random() < 0.5 else -1
+        engines = int(max(CLUSTER_MIN, min(CLUSTER_MAX, engines)))
         dry = self._jitter(rng, self.dry_kg, HARDWARE_MUTATION_SIGMA, DRY_MIN, DRY_MAX)
         # Rover complement mutates in whole units: a heavier complement is a
         # bigger part of the dry mass (the hull budget closes around it).
@@ -189,7 +212,8 @@ class Genome:
                 4,
             )
         return replace(self, engine_name=name, stages=stages, dry_kg=dry,
-                       rover_count=rover_count, fuel_frac=fuel, hold_frac=hold, traits=traits)
+                       rover_count=rover_count, fuel_frac=fuel, hold_frac=hold,
+                       engines=engines, traits=traits)
 
     def clamp_to_tech(self, tech: int) -> Genome:
         """Never let a genome claim a drive the fleet cannot build yet."""

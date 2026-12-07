@@ -144,8 +144,18 @@ class Assembly:
         if missing:
             return [Violation("missing_subsystem", ", ".join(sorted(missing)))]
         engines = [c for c in self.components if c.kind == "engine"]
-        if len(engines) > 1:
-            return [Violation("engine_ambiguous", f"{len(engines)} engine components")]
+        # PHYS stage 10: a CLUSTER of identical drive modules is a legal
+        # design (one family, n mounted copies -- the genome's `engines`).
+        # Ambiguity is mixing FAMILIES: two different exhaust velocities in
+        # one stack have no single ue to fly the rocket equation with.
+        families = {round(c.exhaust_velocity_ms, 3) for c in engines}
+        if len(families) > 1:
+            return [
+                Violation(
+                    "engine_ambiguous",
+                    f"{len(engines)} engine components of {len(families)} families",
+                )
+            ]
         return []
 
     def _check_masses(self) -> list[Violation]:

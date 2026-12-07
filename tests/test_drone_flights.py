@@ -15,7 +15,7 @@ from vnp_sim.units.unit import (
     BODY_MASS_KG,
     DRONE_FUEL_CAP_KG,
 )
-from vnp_sim.universe.propulsion import ascent_dv_ms
+from vnp_sim.universe.propulsion import ascent_dv_ms, landing_dv_ms
 from vnp_sim.universe.sim import (
     ENGINES,
     LOSS_LANDING,
@@ -82,9 +82,25 @@ def test_drone_hop_plan_matches_tsiolkovsky_on_total_dv() -> None:
     plan = sim.drone_hop_plan(dep, tgt, unit)
     assert isinstance(plan, DroneHopPlan)
     ue = ENGINES["nuclear-pulse"].exhaust_velocity_ms
+    thrust = ENGINES["nuclear-pulse"].thrust_n
     m1 = BODY_MASS_KG + 40.0
-    dv_land = LOSS_LANDING * low_orbit_speed_ms(tgt)
     dv_hoh, _t_s = hohmann(dep.a_au, tgt.a_au, star_mu(sim.stars["sol"]))
+    # PHYS stage 10: the LANDING is honest too. The descent happens LAST: the
+    # standard flight arrives with exactly the landing fuel aboard, so the
+    # landing dv is priced on m1 + land_fuel -- the plan's own fixed point.
+    land_fuel = m1 * (math.exp(LOSS_LANDING * low_orbit_speed_ms(tgt) / ue) - 1.0)
+    for _ in range(200):
+        dv_land = landing_dv_ms(
+            low_orbit_speed_ms(tgt), m1 + land_fuel, thrust, surface_gravity_ms2(tgt)
+        )
+        new_lf = m1 * (math.exp(dv_land / ue) - 1.0)
+        if abs(new_lf - land_fuel) < 1e-9:
+            land_fuel = new_lf
+            break
+        land_fuel = new_lf
+    dv_land = landing_dv_ms(
+        low_orbit_speed_ms(tgt), m1 + land_fuel, thrust, surface_gravity_ms2(tgt)
+    )
     # PHYS stage 9: the ascent dv is the honest Meshchersky launch of the
     # stack the plan itself loads. The fixed point must CLOSE: re-deriving
     # the ascent from m1 + the plan's own ticket reproduces the plan's dv.

@@ -3,6 +3,78 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — PHYS-10: inherited mission-driven stacks, honest ship ascent/landing, 3D surface overhaul (2026-12-07)
+
+Owner decisions: «А. Кластеры» + «Б. Отстрел баков» (редизайн стека),
+«Расчёт под билет» (мозг стройки), «Гарантия при рождении», 3D — все четыре
+аспекта; ремарка: «нужна честная физика с реалистичными двигателями… проверь,
+что ещё нечестного, и исправь». Report: `reports/STAGE-LAUNCH-PHYS10.md`.
+
+### Added — engine clusters (the TWR becomes a heritable design variable)
+
+- `Genome.engines` (1..3): cluster thrust = family × modules; modules are
+  printed at FIXED per-family mass (`p-engine-i` components — the old
+  "scaled with the bus" made a heavier engine with the SAME thrust), the
+  hull budget referees (2 pulse modules need dry ≥ ~143 t, 3 need ≥ ~183 t).
+- The seed probe is now a two-module 160 t stack: with one module the honest
+  liftoff T = 0.55–0.84 on catalog worlds (PHYS9 report) — the fleet would
+  never leave the ground.
+- Design channel: `apply_design`/design_limits accept `engines`; telemetry
+  (`ShipView`, bot observation) carries the cluster size and honest thrust.
+
+### Added — the mother designs the child FOR THE FLIGHT GOAL
+
+- `_child_target_star` mirrors the fleet's own star assignment, so the
+  mother knows the child's mission BEFORE printing it. The blueprint sizes
+  STAGES (max for pioneers), the CLUSTER (TWR ≥ 1.3 at the birth world,
+  wallet-clamped — modules that do not fit the dry target do not exist) and
+  the TANK (mission ticket + landing at the target + one ascent there).
+- Family LADDER: a family whose ticket cannot fit any tank (fusion: cruise
+  120 km/s ⇒ 240 km/s ticket) steps down to one that converges — the owner's
+  «комбинирует ступени и двигатели в рамках возможного» as a rule.
+- Birth guarantee (`build_child`): the child's own honest land+ascend tickets
+  at its birth world must exist and be fuelable from the endowment+top-up —
+  otherwise the print is refused (`too_heavy_to_lift` / `child_stranded`),
+  ore and slot returned; the bot responds by maturing fuel.
+- Intel now carries per-planet surface gravity and v_orb (public world facts
+  for design); design_limits expose the cluster bounds and closure constants.
+
+### Fixed — honesty audit (ship ascent + landing + fuel line)
+
+- SHIP ascent is the honest Meshchersky launch now (`surface_burn_ticket`,
+  fixed point on the real cluster thrust and stack) — the 1.3× constant that
+  masked unlaunchable stacks is retired (option Г not needed: clusters fix T).
+- Landing is honest on BOTH craft classes: the old 1.0×v_orb was the T→∞
+  ideal (optimistic — Apollo LM paid ~1.16×); `landing_dv_ms` (K = 0.25,
+  class-B anchor, cap 2.0×) prices `deploy`, the target landing reserve
+  (`land_ok` in the hop menus) and the drone hop plan (joint fixed point —
+  ascent, landing and pool close on each other at rel 1e-9).
+- The FUEL LINE tops a surface tank only to T = 1.15 on its own stack
+  (`safe_fill_cap_kg`) — a real vehicle is fueled to its liftoff margin.
+- `my_bot._child_build_cost` no longer under-quotes the blueprint (the old
+  `min(genome, design)` let a fat cluster design deadlock the mothers: full
+  holds, every build vetoed, decide=None — diagnosed at y≈2222 and fixed by
+  wallet-clamped sizing + the family ladder).
+
+### Improved — 3D surface (owner: «отображение всё ещё ужасно»)
+
+- Terrain material: two-octave albedo tile with regolith pits (±18%) and a
+  PROCEDURAL NORMAL MAP from the same height field (tileable Sobel) — the
+  micro relief finally catches the sun; world-anchored triplanar ~33 m.
+- Light: sun 0.06→1.45 following the flux (warm at dusk), ambient 0.40→0.30 —
+  relief contrast comes from light, not flat fill; nights stay readable.
+- Baked hillshade contrast raised (2.2/1.6, range 0.30..1.45).
+- Boulders on rocky slopes and hills too (neutral grey, sparser), ore
+  outcrops as before; honest cell-centre snap.
+- mapgen detail octaves shifted toward the mid-scale (8–34 km waves — what
+  the section camera actually sees); total amplitude unchanged (test pin).
+
+### Tests
+
+- 236 green; pins updated to the honest tickets (surface burns, interstellar
+  ranges, TWR-limited fills, cluster budgets); validator regression test now
+  prices the real blueprint; mapgen pins untouched by the octave reshuffle.
+
 ## [Unreleased] — SURF-3D + SUMMARY + PHYS-8: honest terrain frame, summary menu, panel ageing (2026-12-06)
 
 Owner report: «при открытии поверхности в три де все еще много багов и
