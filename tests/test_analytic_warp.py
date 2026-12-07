@@ -325,3 +325,93 @@ def test_fabrication_refusal_never_leaks_the_depot() -> None:
     assert ok is False  # the honest dead end: no hold, no depot, no wrecks
     assert dict(surface.stored_kg) == stored_before  # THE FIX: nothing drawn
     assert abs(surface.mass_balance_error) < 1e-6
+
+
+# ---------------- analytic walk along a committed path (exact) ----------------
+def _walk_world(seed: int) -> tuple[WorldState, object, tuple[int, int], tuple[int, int]]:
+    """A unit mid-walk on a real pathfinding path (no rng involved)."""
+    from vnp_sim.units import pathfinding
+    from vnp_sim.units.actions import MoveTo
+
+    ws, unit, (x, y) = _mining_world(seed)
+    path = None
+    target = (x, y)
+    candidates = [
+        (cx, cy)
+        for radius in (2, 4, 6, 8)
+        for cx, cy in ((x + radius, y), (x - radius, y), (x, y + radius), (x, y - radius))
+        if 0 <= cx < ws.width and 0 <= cy < ws.height
+    ]
+    for cand in candidates:
+        path = pathfinding.find_path(ws._graph, (x, y), cand)
+        if path is not None and len(path) >= 2:
+            target = cand
+            break
+    assert path is not None and len(path) >= 2, "test world must allow a walk"
+    target = (int(path[-1][0]), int(path[-1][1]))
+    unit.path = [tuple(p) for p in path]
+    unit.path_pos = 1
+    unit.move_delay_left = ws._move_delay_for(unit, unit.path[1])
+    unit.current = MoveTo(x=target[0], y=target[1])
+    unit.action_ticks_left = len(path) - 1
+    return ws, unit, (x, y), target
+
+
+def _walk_state(unit: object) -> tuple:
+    return (
+        unit.x,
+        unit.y,
+        unit.path_pos,
+        int(unit.move_delay_left),
+        unit.path is None,
+        unit.current is None,
+        round(float(unit.parts["chassis"].wear), 12),
+    )
+
+
+def test_catch_up_walk_matches_stepwise_exactly() -> None:
+    """The analytic walk reproduces the stepwise walk exactly (no rng):
+    same cells entered at the same ticks, same wear, same end state."""
+    n = 600
+    ws_a, unit_a, _, _ = _walk_world(37)
+    _mine_forever(ws_a, 2)  # both walks start identically, join mid-delay
+    a0 = _walk_state(unit_a)
+
+    ws_b, unit_b, _, _ = _walk_world(37)
+    _mine_forever(ws_b, 2)
+    assert _walk_state(unit_b) == a0
+
+    _mine_forever(ws_a, n - 2)
+    ws_b.catch_up(n - 2, n)
+    assert _walk_state(unit_a) == _walk_state(unit_b)
+    assert abs(unit_a.energy_kwh - unit_b.energy_kwh) < 3.0  # accrual tolerance
+    assert abs(ws_a.mass_balance_error) < 1e-6
+    assert abs(ws_b.mass_balance_error) < 1e-6
+
+
+def test_catch_up_walk_arrives_with_exact_stamp() -> None:
+    ws, unit, _start_xy, target = _walk_world(37)
+    # generous window: cell delays run ~1000+ ticks; the whole walk fits
+    report = ws.catch_up(20000, 20000)
+    assert (unit.x, unit.y) == target
+    assert unit.path is None and unit.current is None
+    arrivals = [ev for ev in report.events if ev["event"] == "ARRIVED"]
+    assert arrivals and arrivals[0]["x"] == target[0] and arrivals[0]["y"] == target[1]
+    assert arrivals[0]["tick"] <= 20000
+    assert abs(ws.mass_balance_error) < 1e-6
+
+
+def test_catch_up_walk_brownout_stops_the_walk() -> None:
+    from vnp_sim.units.unit import MOVE_COST_PER_TILE
+
+    ws, unit, _, _ = _walk_world(41)
+    # less than one tile of energy; the first entry lands one tick out, so
+    # the interval accrual cannot recharge the pack in between
+    unit.move_delay_left = 1
+    unit.energy_kwh = MOVE_COST_PER_TILE * 0.9
+    report = ws.catch_up(30000, 30000)
+    failures = [ev for ev in report.events if ev["event"] == "ACTION_FAILED"]
+    assert failures and failures[0]["reason"] == "brownout"
+    assert failures[0]["tick"] <= 30000
+    assert unit.path is None and unit.current is None
+    assert abs(ws.mass_balance_error) < 1e-6

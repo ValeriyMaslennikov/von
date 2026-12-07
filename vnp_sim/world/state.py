@@ -256,66 +256,135 @@ class WorldState:
         integral / TICKS_PER_YEAR, §14), solar charge (the same integral
         times the post-dose panel health), idle drain, heater draw vs cold
         stress (the cold-tick count is exact; the reserve-floor clamp is a
-        documented approximation), bus temperature relaxation. Returns the
-        wear applied by this interval.
+        documented approximation), bus temperature relaxation.
+
+        The interval is integrated per SOL-ALIGNED segment: charge and drain
+        do not commute across nights -- the battery must refill through
+        every day cycle before the night draws on it, exactly like the
+        stepwise path does. One big charge-then-drain block over a
+        multi-sol interval would book the day's income against the whole
+        interval's heater bill and starve packs that never starve stepwise
+        (found by the P2-T3 benchmark: power wear from phantom starvation).
+        Returns the wear applied by this interval.
         """
-        n = t_to - t_from
-        if n <= 0:
+        if t_to <= t_from:
             return 0.0
         wear = 0.0
-        flux_sum = self._flux_sum(t_from + 1, t_to + 1)
-        unit.panel_dose += flux_sum / TICKS_PER_YEAR
-        unit.panel_health = panel_health_of_dose(unit.panel_dose)
-        unit.energy_kwh = min(
-            BATTERY_KWH,
-            unit.energy_kwh + flux_sum * CHARGE_KWH_PER_FLUX_TICK * unit.panel_health,
-        )
-        unit.energy_kwh = max(0.0, unit.energy_kwh - IDLE_DRAIN_PER_TICK * n)
-        cold = self._cold_ticks(t_from + 1, t_to + 1)
-        if cold > 0:
-            want = HEATER_KWH_PER_TICK * cold
-            reserve = unit.energy_kwh - HEATER_ENERGY_FLOOR_KWH
-            fed = min(want, max(0.0, reserve))
-            unit.energy_kwh -= fed
-            if fed < want - 1e-12:
-                # Heaters starved for part of the cold stretch: the power
-                # part takes the cold wear (the stepwise rule, clamped form).
-                starved_ticks = (want - fed) / HEATER_KWH_PER_TICK
-                amount = THERMAL_WEAR_PER_TICK * starved_ticks
-                local: list[dict[str, Any]] = []
-                self._apply_wear(unit, "power", amount, local)
-                self._stamp_and_extend(events, local, stamp_tick)
-                wear += amount
-        # Bus temperature relaxes toward the environment (linear clamp form;
-        # sampled at the interval end -- documented approximation).
-        target_c = max(DRONE_COOL_FLOOR_C, self.temperature_c)
-        gap_c = target_c - unit.temp_c
-        step_c = max(
-            -DRONE_COOL_K_PER_TICK * n, min(DRONE_COOL_K_PER_TICK * n, gap_c)
-        )
-        unit.temp_c += step_c
+        seg = t_from + 1
+        while seg <= t_to:
+            # integrate one sol-aligned chunk [seg, seg_end]
+            seg_end = min(t_to, (seg // 1440) * 1440 + 1440)
+            n = seg_end - seg + 1
+            flux_sum = self._flux_sum(seg, seg_end + 1)
+            unit.panel_dose += flux_sum / TICKS_PER_YEAR
+            unit.panel_health = panel_health_of_dose(unit.panel_dose)
+            unit.energy_kwh = min(
+                BATTERY_KWH,
+                unit.energy_kwh
+                + flux_sum * CHARGE_KWH_PER_FLUX_TICK * unit.panel_health,
+            )
+            unit.energy_kwh = max(
+                0.0, unit.energy_kwh - IDLE_DRAIN_PER_TICK * n
+            )
+            cold = self._cold_ticks(seg, seg_end + 1)
+            if cold > 0:
+                want = HEATER_KWH_PER_TICK * cold
+                reserve = unit.energy_kwh - HEATER_ENERGY_FLOOR_KWH
+                fed = min(want, max(0.0, reserve))
+                unit.energy_kwh -= fed
+                if fed < want - 1e-12:
+                    # Heaters starved for part of the cold stretch: the
+                    # power part takes the cold wear (the stepwise rule,
+                    # clamped form).
+                    starved_ticks = (want - fed) / HEATER_KWH_PER_TICK
+                    amount = THERMAL_WEAR_PER_TICK * starved_ticks
+                    local: list[dict[str, Any]] = []
+                    self._apply_wear(unit, "power", amount, local)
+                    self._stamp_and_extend(events, local, stamp_tick)
+                    wear += amount
+            # Bus temperature relaxes toward the environment (linear clamp
+            # form; env sampled at the segment end -- approximation).
+            target_c = max(DRONE_COOL_FLOOR_C, self.temperature_c)
+            gap_c = target_c - unit.temp_c
+            step_c = max(
+                -DRONE_COOL_K_PER_TICK * n, min(DRONE_COOL_K_PER_TICK * n, gap_c)
+            )
+            unit.temp_c += step_c
+            seg = seg_end + 1
+        return wear
+
+    def _catch_up_move_step(
+        self,
+        unit: Unit,
+        events: list[dict[str, Any]],
+        t: int,
+        end: int,
+        heap: list[tuple[int, int, str]],
+    ) -> float:
+        """One analytic cell entry at tick ``t`` (exact: movement has no rng).
+
+        Mirrors the stepwise ``_tick_action`` move branch: pay the tile
+        energy (brownout stops the walk exactly like the stepwise gate),
+        enter the cell, take the terrain impact wear, and either arrive
+        (path cleared, ARRIVED event) or schedule the next cell entry at
+        ``t + delay``. When the next entry falls past the window, the
+        remaining delay is left on the unit for the stepwise window to
+        continue. Returns the wear applied.
+        """
+        local: list[dict[str, Any]] = []
+        nxt = unit.path[unit.path_pos]
+        if not unit.consume(MOVE_COST_PER_TILE):
+            self._fail(unit, "brownout", local)
+            unit.queue.clear()
+            unit.current = None
+            unit.path = None
+            self._stamp_and_extend(events, local, t)
+            return 0.0
+        unit.x, unit.y = int(nxt[0]), int(nxt[1])
+        wear = MOVE_WEAR_BY_TERRAIN[int(self.terrain[nxt])]
+        self._apply_wear(unit, "chassis", wear, local)
+        unit.path_pos += 1
+        if unit.path_pos >= len(unit.path):
+            unit.current = None
+            unit.path = None
+            unit.action_ticks_left = 0
+            local.append(
+                {"event": "ARRIVED", "unit_id": unit.id, "x": unit.x, "y": unit.y}
+            )
+            self._stamp_and_extend(events, local, t)
+            return wear
+        unit.move_delay_left = self._move_delay_for(unit, unit.path[unit.path_pos])
+        t_next = t + int(unit.move_delay_left)
+        if t_next <= end:
+            heapq.heappush(heap, (t_next, 0, unit.id))
+        else:
+            # mid-delay at the window edge: leave the remaining ticks
+            unit.move_delay_left = t_next - end
+        self._stamp_and_extend(events, local, t)
         return wear
 
     def catch_up(
         self, n_ticks: int, end_tick: int, *, fingerprint: bool = False
     ) -> SurfaceReport:
-        """Advance the surface's RESOURCE layer analytically to ``end_tick``.
+        """Advance the surface's resource layer analytically to ``end_tick``.
 
         P2-T2 (instructions §6.4-6.6; approved spec 2026-12-08): instead of
         per-tick stepping, the resource processes integrate in closed form
-        over the span. Exact forms (mining op chains, panel doses, energy
-        between op boundaries, thermal stress) run through the SAME shared
-        helpers and rng streams the stepwise path uses (invariant I-3).
-        Event boundaries are honored (§6.6): depletion/completion/failure
-        events fire at their exact sim-ticks (stamped ``tick``), death stops
-        all accrual for the unit, deposits never go negative, mass stays on
-        the ledger.
+        over the span. Exact forms run through the SAME shared helpers and
+        rng streams the stepwise path uses (invariant I-3): mining op
+        chains, panel doses, energy between boundaries, thermal stress, AND
+        the walk along an already-committed path (movement is a linear
+        process: deterministic per-cell delays, per-tile energy and terrain
+        wear -- no rng, exact). Event boundaries are honored (§6.6):
+        depletion/completion/failure/arrival events fire at their exact
+        sim-ticks (stamped ``tick``), death stops all accrual for the unit,
+        deposits never go negative, mass stays on the ledger.
 
         NOT accelerated (§6.4 fallback: "if a model does not support an
         equivalent accelerated computation, it explicitly falls back to the
-        detailed calculation"): the rover state machine -- movement, brain
-        decisions, unload/refuel/repair/salvage. Those keep the stepwise
-        warp windows; the P2-T3 benchmark quantifies the gap.
+        detailed calculation"): brain decisions and NEW action starts --
+        unload/refuel/repair/salvage ops and fresh path choices stay with
+        the stepwise warp windows; the P2-T3 benchmark quantifies the gap.
 
         Args:
             n_ticks: ticks to advance (must equal ``end_tick - self.tick``).
@@ -337,17 +406,29 @@ class WorldState:
             return SurfaceReport(mass_balance_error=self.mass_balance_error)
         mined_total = 0.0
         wear_total = 0.0
-        # One chronological boundary queue for the whole surface: mining op
-        # completions (phase 0) plus a tail accrual at end_tick (phase 1).
-        # Ties break by unit id (the wreck-id order may differ from the
-        # stepwise insertion order for simultaneous deaths -- documented).
+        # One chronological boundary queue for the whole surface: action
+        # events (mining op completions, path cell entries, wait ends --
+        # phase 0) plus a tail accrual at end_tick (phase 1). Ties break by
+        # unit id (the wreck-id order may differ from the stepwise insertion
+        # order for simultaneous deaths -- documented).
         heap: list[tuple[int, int, str]] = []  # (t, phase, uid)
+        move_seed: dict[str, int] = {}  # uid -> the seeded next-entry tick
         for uid in sorted(self.units):
             unit = self.units[uid]
             if not unit.alive:
                 continue
             action = unit.current
-            if (
+            if isinstance(action, (MoveTo, ReturnHome)) and unit.path is not None:
+                # the next cell entry lands after move_delay_left ticks
+                t_next = start + max(1, int(unit.move_delay_left))
+                move_seed[uid] = t_next
+                if t_next <= end:
+                    heapq.heappush(heap, (t_next, 0, uid))
+            elif isinstance(action, Wait) and unit.action_ticks_left > 0:
+                t_wait_end = start + int(unit.action_ticks_left)
+                if t_wait_end <= end:
+                    heapq.heappush(heap, (t_wait_end, 0, uid))
+            elif (
                 isinstance(action, Mine)
                 and unit.action_ticks_left > 0
                 and start + unit.action_ticks_left <= end
@@ -363,6 +444,16 @@ class WorldState:
             t_prev = last.get(uid, start)
             if t < t_prev:
                 continue  # stale boundary of a chained op
+            if (
+                phase == 1
+                and t_prev == start
+                and uid in move_seed
+                and move_seed[uid] > end
+                and isinstance(unit.current, (MoveTo, ReturnHome))
+            ):
+                # no cell entry inside the window: the walk is mid-delay --
+                # hand the remaining ticks to the stepwise window
+                unit.move_delay_left = move_seed[uid] - end
             self._advance_environment(t)
             wear_total += self._catch_up_unit_interval(unit, t_prev, t, events_out, t)
             last[uid] = t
@@ -372,7 +463,16 @@ class WorldState:
                 self._stamp_and_extend(events_out, local, t)
                 continue
             action = unit.current
-            if phase == 0 and isinstance(action, Mine):
+            if phase == 0 and isinstance(action, (MoveTo, ReturnHome)):
+                if unit.path is not None:
+                    wear_total += self._catch_up_move_step(
+                        unit, events_out, t, end, heap
+                    )
+            elif phase == 0 and isinstance(action, Wait):
+                unit.current = None
+                unit.state_label = "idle"
+                unit.action_ticks_left = 0
+            elif phase == 0 and isinstance(action, Mine):
                 mined_total += self._mine_op_complete(
                     unit, action.x, action.y, events_out, t
                 )
