@@ -3,6 +3,74 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — PHASE 1 complete (contract+SI) + PHASE 2 P2-T1/P2-T2/P2-T3-first (2026-12-08)
+
+Owner approved the PHASE 1–3 specs (ТЗ, `03b2c67`) and ordered a 3x work
+portion. Delivered in one reply, per-task commits: the whole PHASE 1 (P1-T1…T4),
+P2-T1 (Event Scheduler), P2-T2 (analytic warp catch-up incl. the analytic walk
+and the honest-ledger fix it exposed), and the first P2-T3 benchmark evidence
+(3-year window; the 100-year acceptance run stays with the owner).
+
+### Added
+
+- `vnp_sim/core/si.py` (P1-T1) — single home of the sim-time constants
+  (TICKS_PER_YEAR derived, TICK_SECONDS/SOL_TICKS/YEAR_DAYS/DECIDE_EVERY_TICKS)
+  + CLASS_C_REGISTER pinning all six audit §3 simplifications; consumers
+  rewired (catalog re-exports, world/state imports core.si — the
+  world→universe edge is gone, my_bot imports instead of a drifting literal,
+  sim.py takes DECIDE_EVERY_TICKS from si); single-definition test enforces
+  `rg 525600 == core/si.py`.
+- `vnp_sim/core/contract.py` (P1-T2) — the boundary contract: frozen slots
+  dataclasses SurfaceLease / TimeCommand / SurfaceReport, pure data (no rng,
+  no clocks, no vnp_sim imports — AST-tested).
+- `SimState.get_surface(planet_id, lease=None)` (P1-T3) — the lease seam:
+  validates the lease against the derived stream seed and registers it in
+  `SimState.leases`; lease=None is bit-identical (goldens: same truth
+  fingerprint as an independent same-seed build; mismatches raise and never
+  register).
+- `tests/test_layer_contracts.py` (P1-T4) — TRANSITIONAL burned down to `{}`;
+  the guard tightened to "must stay empty forever" (a new leak is an owner
+  decision per §38).
+- `vnp_sim/core/scheduler.py` (P2-T1) — deterministic Event Scheduler per
+  §6.3: SimEventRecord (full field list), release order = (t_min, priority,
+  seq), lazy-tombstone cancel/reschedule keeping FIFO seq, causality guard
+  (no scheduling into the past), kind+"*" handler rules, EventBusBridge
+  publishing released records as corpus SimEvents with the exact t_min;
+  no wall clock (I-5 scan test).
+- `WorldState.catch_up(n_ticks, end_tick)` (P2-T2) — the analytic warp
+  catch-up lifting class-C #4 behind `ANALYTIC_WARP=False` (default until the
+  benchmark acceptance): mining op chains through the shared stepwise helpers
+  and the same "mining" rng stream in chronological boundary order (I-3),
+  exact flux-prefix panel doses, per-SOL-ALIGNED energy/thermal integration
+  (charge and drain do not commute across nights — found by the benchmark),
+  analytic walk along committed paths (no rng, exact, with brownout gates),
+  exact-tick stamped events (depletion/completion/failure/arrival/death),
+  death at the boundary tick (I-2), mass ledger closed.
+- `_step_fast` analytic branch (P2-T2) — complement catch-up before every
+  window + tail to the exact stride end; surface.tick == sim.tick when True;
+  the fallback path stays bit-identical (golden fingerprint pins the freeze
+  signature); complement events enter the corpus chronologically
+  (`_emit_payload_chronological`).
+- `scripts/bench_time_modes.py` + `reports/STAGE-PHASE2-BENCH.md` (P2-T3
+  first evidence, §6.7) — mode A vs mode B on identical conditions: 3-year
+  window, energy −0.76%, ledger closed in both, rover alive in both, 558x
+  wall speedup; production throughput −86% is the documented
+  WARP_SURFACE_BUDGET duty limit (brain consults happen only in windows),
+  not an accrual error; the 100-year acceptance run protocol documented for
+  the owner.
+
+### Fixed
+
+- Honest-ledger bug (pre-existing, exposed by the analytic warp): the
+  replicator bay drew the planet depot BEFORE the wreck-recovery check, so a
+  refused fabrication vanished the drawn depot mass off the books (export
+  never booked). Now nothing is drawn until every source is KNOWN sufficient;
+  regression test added (mode-independent).
+- Phantom starvation in the analytic complement: one charge-then-drain block
+  over a multi-sol interval booked the day income against the whole
+  interval's heater bill (pack 120→15 where stepwise never starves; power
+  wear from nothing). Fixed by sol-aligned segment integration.
+
 ## [Unreleased] — PHASE 1–3 detailed specs (§48) + layer import-direction CI gate (2026-12-08)
 
 Owner approved the §39/§47 conclusion and pushed `c20ca4e`; per §48 the detailed
