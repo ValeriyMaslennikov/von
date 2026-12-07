@@ -30,6 +30,12 @@
 
 import math
 
+# P1-T1 (approved ТЗ 2026-12-08): the year constant lives in core/si.py; the
+# repository copy of the bot imports it instead of keeping a private literal
+# copy that could drift from the sim's calendar convention. This is the ONLY
+# vnp_sim import in the bot file — the bot itself stays stdlib-only logic.
+from vnp_sim.core.si import TICKS_PER_YEAR
+
 # --- Константы мира (ТЗ §5–§6; директива 2026-12-04: тонnage-масштаб) ---
 DRY_KG = 120_000.0             # сухая масса корабля, кг (>=100 t)
 UE_KMS = 40.0                  # nuclear-pulse: скорость истечения, км/с
@@ -47,7 +53,6 @@ BUILD_COST_KG = 150_000.0      # руда на копию, кг
 FLEET_LIMIT = 24
 CHILD_FUEL_SHARE = 0.4         # доля топлива родителя, уходящая потомку
 TICKS_PER_POLL = 60
-TICKS_PER_YEAR = 525600
 POLLS_PER_YEAR = TICKS_PER_YEAR // TICKS_PER_POLL
 
 MIN_FUEL_KG = 70_000.0         # мобильный запас: ~2 перелёта внутри системы

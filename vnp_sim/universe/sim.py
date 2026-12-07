@@ -34,6 +34,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from vnp_sim.core.rng import RngRegistry, generator, stream_seed
+from vnp_sim.core.si import DECIDE_EVERY_TICKS
 from vnp_sim.units.unit import (
     BODY_MASS_KG,
     DRONE_BURN_SOAK_J_PER_KG,
@@ -246,7 +247,7 @@ INTER_CRUISE_MS = 30_000.0  # star-to-star: tens of thousands of years
 # the propellant you kept, so cruise scales with ue).
 ENGINE_CRUISE_MS = dict(CRUISE_CAP_MS)
 
-DECIDE_EVERY_TICKS = 60  # bot poll cadence (1 sim hour)
+# DECIDE_EVERY_TICKS (bot poll cadence, 1 sim hour) is imported from core.si (P1-T1).
 WARP_FAST_THRESHOLD = 600  # strides above this take the bounded-work path
 # Owner directive 2026-12-01: warp must NOT stop the simulation. These cap how
 # much work a single huge stride is allowed to do, so millions of years per

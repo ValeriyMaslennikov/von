@@ -25,6 +25,7 @@ import networkx as nx
 import numpy as np
 
 from vnp_sim.core.rng import RngRegistry
+from vnp_sim.core.si import TICKS_PER_YEAR  # P1-T1 single home; dose priced in sim years (§14)
 from vnp_sim.protocol.models import ObservationSnapshot, UnitView, ViewerSnapshot
 from vnp_sim.units import pathfinding
 from vnp_sim.units.actions import (
@@ -71,9 +72,6 @@ from vnp_sim.units.unit import (
     Unit,
     panel_health_of_dose,
 )
-
-# PHYS stage 8 (§14): the panel dose is priced in sim years (catalog clock).
-from vnp_sim.universe.catalog import TICKS_PER_YEAR
 from vnp_sim.world import deposits as deposits_mod
 from vnp_sim.world import environment
 from vnp_sim.world import terrain as terrain_mod
