@@ -17,6 +17,7 @@ alive-unit bodies is invariant across ticks; `mass_balance_error` must stay ~0.
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import math
 from typing import Any
@@ -24,6 +25,7 @@ from typing import Any
 import networkx as nx
 import numpy as np
 
+from vnp_sim.core.contract import SurfaceReport
 from vnp_sim.core.rng import RngRegistry
 from vnp_sim.core.si import TICKS_PER_YEAR  # P1-T1 single home; dose priced in sim years (§14)
 from vnp_sim.protocol.models import ObservationSnapshot, UnitView, ViewerSnapshot
@@ -82,6 +84,12 @@ _WORLD_VERSION = 4  # 4: shared crater list kept on the world (map/patch rendere
 # --- Wear model (spec 4.3 D(t+dt)=D(t)+k*dt; class-C constants, P2-T01/T05) ---
 THERMAL_WEAR_PER_TICK = 5e-5  # power stress while the bus is colder than THERMAL_COLD_C
 THERMAL_COLD_C = -65.0
+# P2-T2: the flux at which the environment crosses the cold-stress threshold
+# (temperature_c(flux) < THERMAL_COLD_C  <=>  flux < (THERMAL_COLD_C + 70)/60).
+# Derived, so the analytic catch-up shares ONE definition with the stepwise path.
+COLD_FLUX_MAX = (THERMAL_COLD_C + 70.0) / 60.0  # == 1/12
+# P2-T2: per-tick energy constants folded for the closed-form integration:
+CHARGE_KWH_PER_FLUX_TICK = SOLAR_M2 * SOLAR_ETA / 60.0  # charge at flux 1.0
 # Chassis wear per tile entered (PHYS: ice fields of cold worlds are smooth —
 # found by the seed-2026 sweep when a rover crossed TERRAIN_ICE; before that
 # the dict only held the codes warm worlds produce).
@@ -176,6 +184,227 @@ class WorldState:
         self.tick = tick
         self.sun_flux, self.sun_angle_rad = environment.sun_state(tick, 1440)
         self.temperature_c = environment.temperature_c(self.sun_flux)
+
+    # ---------------- Analytic resource catch-up (P2-T2, §6.4-6.6) ----------------
+    # The warp complement: resource processes advance in closed form over the
+    # span between stepwise windows, so a multi-year stride no longer freezes
+    # the surface (class-C #4 lift). Everything analytic shares helpers and
+    # rng streams with the stepwise path (I-3); everything without an exact
+    # analytic form (movement, brains, unload/refuel/repair/salvage) stays
+    # with the stepwise windows per §6.4's fallback rule.
+    def _sol_tables(self) -> tuple[list[float], list[int]]:
+        """Prefix sums of flux and cold-tick counts over one sol (1440 ticks).
+
+        The environment is a pure function of the tick (world/environment,
+        invariant I-5), so any window's flux integral and cold-tick count are
+        exact O(1) lookups once the one-sol prefix tables exist.
+        """
+        cached: tuple[list[float], list[int]] | None = getattr(self, "_sol_cache", None)
+        if cached is None:
+            n = 1440
+            flux_pref = [0.0] * (n + 1)
+            cold_pref = [0] * (n + 1)
+            for t in range(n):
+                flux, _ = environment.sun_state(t, n)
+                flux_pref[t + 1] = flux_pref[t] + flux
+                cold_pref[t + 1] = cold_pref[t] + (1 if flux < COLD_FLUX_MAX else 0)
+            cached = (flux_pref, cold_pref)
+            self._sol_cache = cached
+        return cached
+
+    def _flux_sum(self, t0: int, t1: int) -> float:
+        """Exact sum of sun flux over the half-open tick interval [t0, t1)."""
+        if t1 <= t0:
+            return 0.0
+        flux_pref, _ = self._sol_tables()
+        n = 1440
+        cycles, r = divmod(t1 - t0, n)
+        p = t0 % n
+        s = cycles * flux_pref[n]
+        if p + r <= n:
+            s += flux_pref[p + r] - flux_pref[p]
+        else:
+            s += (flux_pref[n] - flux_pref[p]) + flux_pref[p + r - n]
+        return s
+
+    def _cold_ticks(self, t0: int, t1: int) -> int:
+        """Exact count of cold-stress ticks (flux < COLD_FLUX_MAX) in [t0, t1)."""
+        if t1 <= t0:
+            return 0
+        _, cold_pref = self._sol_tables()
+        n = 1440
+        cycles, r = divmod(t1 - t0, n)
+        p = t0 % n
+        c = cycles * cold_pref[n]
+        if p + r <= n:
+            c += cold_pref[p + r] - cold_pref[p]
+        else:
+            c += (cold_pref[n] - cold_pref[p]) + cold_pref[p + r - n]
+        return c
+
+    def _catch_up_unit_interval(
+        self,
+        unit: Unit,
+        t_from: int,
+        t_to: int,
+        events: list[dict[str, Any]],
+        stamp_tick: int | None,
+    ) -> float:
+        """Closed-form per-unit resource accrual over ticks (t_from, t_to].
+
+        Exact integrals of the per-tick stepwise terms: panel dose (flux
+        integral / TICKS_PER_YEAR, §14), solar charge (the same integral
+        times the post-dose panel health), idle drain, heater draw vs cold
+        stress (the cold-tick count is exact; the reserve-floor clamp is a
+        documented approximation), bus temperature relaxation. Returns the
+        wear applied by this interval.
+        """
+        n = t_to - t_from
+        if n <= 0:
+            return 0.0
+        wear = 0.0
+        flux_sum = self._flux_sum(t_from + 1, t_to + 1)
+        unit.panel_dose += flux_sum / TICKS_PER_YEAR
+        unit.panel_health = panel_health_of_dose(unit.panel_dose)
+        unit.energy_kwh = min(
+            BATTERY_KWH,
+            unit.energy_kwh + flux_sum * CHARGE_KWH_PER_FLUX_TICK * unit.panel_health,
+        )
+        unit.energy_kwh = max(0.0, unit.energy_kwh - IDLE_DRAIN_PER_TICK * n)
+        cold = self._cold_ticks(t_from + 1, t_to + 1)
+        if cold > 0:
+            want = HEATER_KWH_PER_TICK * cold
+            reserve = unit.energy_kwh - HEATER_ENERGY_FLOOR_KWH
+            fed = min(want, max(0.0, reserve))
+            unit.energy_kwh -= fed
+            if fed < want - 1e-12:
+                # Heaters starved for part of the cold stretch: the power
+                # part takes the cold wear (the stepwise rule, clamped form).
+                starved_ticks = (want - fed) / HEATER_KWH_PER_TICK
+                amount = THERMAL_WEAR_PER_TICK * starved_ticks
+                local: list[dict[str, Any]] = []
+                self._apply_wear(unit, "power", amount, local)
+                self._stamp_and_extend(events, local, stamp_tick)
+                wear += amount
+        # Bus temperature relaxes toward the environment (linear clamp form;
+        # sampled at the interval end -- documented approximation).
+        target_c = max(DRONE_COOL_FLOOR_C, self.temperature_c)
+        gap_c = target_c - unit.temp_c
+        step_c = max(
+            -DRONE_COOL_K_PER_TICK * n, min(DRONE_COOL_K_PER_TICK * n, gap_c)
+        )
+        unit.temp_c += step_c
+        return wear
+
+    def catch_up(
+        self, n_ticks: int, end_tick: int, *, fingerprint: bool = False
+    ) -> SurfaceReport:
+        """Advance the surface's RESOURCE layer analytically to ``end_tick``.
+
+        P2-T2 (instructions §6.4-6.6; approved spec 2026-12-08): instead of
+        per-tick stepping, the resource processes integrate in closed form
+        over the span. Exact forms (mining op chains, panel doses, energy
+        between op boundaries, thermal stress) run through the SAME shared
+        helpers and rng streams the stepwise path uses (invariant I-3).
+        Event boundaries are honored (§6.6): depletion/completion/failure
+        events fire at their exact sim-ticks (stamped ``tick``), death stops
+        all accrual for the unit, deposits never go negative, mass stays on
+        the ledger.
+
+        NOT accelerated (§6.4 fallback: "if a model does not support an
+        equivalent accelerated computation, it explicitly falls back to the
+        detailed calculation"): the rover state machine -- movement, brain
+        decisions, unload/refuel/repair/salvage. Those keep the stepwise
+        warp windows; the P2-T3 benchmark quantifies the gap.
+
+        Args:
+            n_ticks: ticks to advance (must equal ``end_tick - self.tick``).
+            end_tick: global tick to catch up to (inclusive).
+            fingerprint: compute the expensive full truth hash; warp calls
+                leave it off and get ``state_hash=""``.
+
+        Returns:
+            SurfaceReport with the period's deltas, exact-tick events, the
+            mass ledger residual and (optionally) the truth hash.
+        """
+        start = self.tick
+        end = int(end_tick)
+        span = end - start
+        if int(n_ticks) != span:
+            raise ValueError(f"n_ticks {n_ticks} != end_tick - tick ({span})")
+        events_out: list[dict[str, Any]] = []
+        if span <= 0:
+            return SurfaceReport(mass_balance_error=self.mass_balance_error)
+        mined_total = 0.0
+        wear_total = 0.0
+        # One chronological boundary queue for the whole surface: mining op
+        # completions (phase 0) plus a tail accrual at end_tick (phase 1).
+        # Ties break by unit id (the wreck-id order may differ from the
+        # stepwise insertion order for simultaneous deaths -- documented).
+        heap: list[tuple[int, int, str]] = []  # (t, phase, uid)
+        for uid in sorted(self.units):
+            unit = self.units[uid]
+            if not unit.alive:
+                continue
+            action = unit.current
+            if (
+                isinstance(action, Mine)
+                and unit.action_ticks_left > 0
+                and start + unit.action_ticks_left <= end
+            ):
+                heapq.heappush(heap, (start + unit.action_ticks_left, 0, uid))
+            heapq.heappush(heap, (end, 1, uid))
+        last: dict[str, int] = {}
+        while heap:
+            t, phase, uid = heapq.heappop(heap)
+            unit = self.units.get(uid)
+            if unit is None or not unit.alive:
+                continue  # died at an earlier boundary (I-2: no resurrection)
+            t_prev = last.get(uid, start)
+            if t < t_prev:
+                continue  # stale boundary of a chained op
+            self._advance_environment(t)
+            wear_total += self._catch_up_unit_interval(unit, t_prev, t, events_out, t)
+            last[uid] = t
+            if unit.alive and unit.energy_kwh <= 0.0:
+                local: list[dict[str, Any]] = []
+                self._die(unit, "energy_starvation", local)
+                self._stamp_and_extend(events_out, local, t)
+                continue
+            action = unit.current
+            if phase == 0 and isinstance(action, Mine):
+                mined_total += self._mine_op_complete(
+                    unit, action.x, action.y, events_out, t
+                )
+                if not unit.alive:
+                    continue  # a critical failure resolved with the op (I-2)
+                # Chain straight into the next op (same tick -- the stepwise
+                # loop chains the same way). The start validation is the
+                # honest gate: dead drill, depleted cell, brownout -> idle.
+                if self._mine_op_start(unit, action.x, action.y, events_out, t):
+                    t_finish = t + int(unit.action_ticks_left)
+                    if t_finish <= end:
+                        heapq.heappush(heap, (t_finish, 0, uid))
+                    else:
+                        # The op runs past the window: leave the remainder
+                        # for the next stepwise window to continue mid-op.
+                        unit.action_ticks_left = t_finish - end
+                else:
+                    unit.current = None
+                    unit.state_label = "idle"
+                    unit.action_ticks_left = 0
+        self._advance_environment(end)
+        self._pending.extend(events_out)
+        return SurfaceReport(
+            mined_kg=mined_total,
+            refined_kg=0.0,
+            built=0,
+            wear_h=wear_total,
+            leaked_kg=0.0,
+            events=events_out,
+            mass_balance_error=self.mass_balance_error,
+            state_hash=self.truth_fingerprint() if fingerprint else "",
+        )
 
     # ---------------- Units ----------------
     def spawn_unit(
@@ -566,19 +795,40 @@ class WorldState:
         return True
 
     def _start_mine(self, unit: Unit, action: Mine, events: list) -> bool:
+        return self._mine_op_start(unit, action.x, action.y, events)
+
+    def _mine_op_start(
+        self,
+        unit: Unit,
+        x: int,
+        y: int,
+        events: list,
+        stamp_tick: int | None = None,
+    ) -> bool:
+        """Validate and start one mining op (stepwise + analytic shared, P2-T2).
+
+        The exact historical ``_start_mine`` body. ``stamp_tick`` (analytic
+        catch-up only) stamps every emitted event dict with the op's EXACT
+        sim-tick; stepwise callers pass None and get byte-identical events.
+        """
+        local: list[dict[str, Any]] = []
         if unit.parts["drill"].failed or unit.parts["manipulator"].failed:
-            self._fail(unit, "part_failed_drill", events)
+            self._fail(unit, "part_failed_drill", local)
+            self._stamp_and_extend(events, local, stamp_tick)
             return False
-        if (action.x, action.y) != (unit.x, unit.y):
-            self._fail(unit, "not_on_target", events)
+        if (x, y) != (unit.x, unit.y):
+            self._fail(unit, "not_on_target", local)
+            self._stamp_and_extend(events, local, stamp_tick)
             return False
-        dep_id = int(self.deposit_ids[action.x, action.y])
-        ab = float(self.deposit_abundance[action.x, action.y])
+        dep_id = int(self.deposit_ids[x, y])
+        ab = float(self.deposit_abundance[x, y])
         if dep_id < 0 or ab < MIN_USABLE_ABUNDANCE:
-            self._fail(unit, "cell_depleted", events)
+            self._fail(unit, "cell_depleted", local)
+            self._stamp_and_extend(events, local, stamp_tick)
             return False
         if not unit.consume(MINE_COST_PER_OP):
-            self._fail(unit, "brownout", events)
+            self._fail(unit, "brownout", local)
+            self._stamp_and_extend(events, local, stamp_tick)
             return False
         hardness = self.deposit_fields[dep_id].hardness
         # A worn drill takes longer (class-C degradation; spec 4.3).
@@ -590,7 +840,20 @@ class WorldState:
         duration *= min(1.0, max(0.12, ab / MINE_OP_CAP_KG))
         unit.action_ticks_left = int(duration)
         unit.state_label = "mining"
+        self._stamp_and_extend(events, local, stamp_tick)
         return True
+
+    @staticmethod
+    def _stamp_and_extend(
+        events: list[dict[str, Any]],
+        local: list[dict[str, Any]],
+        stamp_tick: int | None,
+    ) -> None:
+        """Append helper events, stamping them with the exact tick when analytic."""
+        if stamp_tick is not None:
+            for ev in local:
+                ev["tick"] = stamp_tick
+        events.extend(local)
 
     def _wreck_at(self, x: int, y: int) -> Wreck | None:
         for wreck in self.wrecks.values():
@@ -849,39 +1112,7 @@ class WorldState:
         """Resolve a finished long action — mining or salvage (the only rng draw)."""
         action = unit.current
         if isinstance(action, Mine):
-            x, y = action.x, action.y
-            dep_id = int(self.deposit_ids[x, y])
-            field = self.deposit_fields[dep_id]
-            rng = self._rngs.get("mining")
-            factor = 0.75 + 0.5 * float(rng.random())
-            space = CARGO_CAP_KG - unit.cargo_kg
-            available = float(self.deposit_abundance[x, y])
-            # Yield can never exceed what the ground actually holds (spec 23:
-            # no matter from nothing) nor the cargo space.
-            yield_kg = min(available * factor, MINE_OP_CAP_KG, space, available)
-            if yield_kg <= 0:
-                self._fail(unit, "no_yield", events)
-                return
-            self.deposit_abundance[x, y] -= yield_kg
-            unit.cargo[field.kind] = unit.cargo.get(field.kind, 0.0) + yield_kg
-            unit.mined_total_kg += yield_kg
-            unit.wear += 0.001
-            self._apply_wear(unit, "drill", MINE_DRILL_WEAR, events)
-            self._apply_wear(unit, "manipulator", MINE_MANIP_WEAR, events)
-            events.append(
-                {
-                    "event": "MINING_COMPLETED",
-                    "unit_id": unit.id,
-                    "kind": field.kind,
-                    "yield_kg": round(yield_kg, 3),
-                    "x": x,
-                    "y": y,
-                }
-            )
-            if float(self.deposit_abundance[x, y]) < MIN_USABLE_ABUNDANCE:
-                events.append(
-                    {"event": "DEPOSIT_CELL_DEPLETED", "unit_id": unit.id, "x": x, "y": y}
-                )
+            self._mine_op_complete(unit, action.x, action.y, events)
         elif isinstance(action, Salvage):
             wreck = self._wreck_at(action.x, action.y)
             if wreck is None:
@@ -917,6 +1148,60 @@ class WorldState:
                         "y": wreck.y,
                     }
                 )
+
+    def _mine_op_complete(
+        self,
+        unit: Unit,
+        x: int,
+        y: int,
+        events: list,
+        stamp_tick: int | None = None,
+    ) -> float:
+        """Resolve one finished mining op; returns the extracted mass (kg).
+
+        The exact historical Mine branch of ``_complete_action`` (shared by
+        the stepwise path and the analytic catch-up, P2-T2): the per-op rng
+        factor draw stays in the "mining" registry stream (I-3), the yield
+        can never exceed the ground or the cargo space (spec 23), wear goes
+        through ``_apply_wear`` (PART_FAILED once at the crossing).
+        ``stamp_tick`` stamps every event with the op's exact sim-tick.
+        """
+        local: list[dict[str, Any]] = []
+        dep_id = int(self.deposit_ids[x, y])
+        field = self.deposit_fields[dep_id]
+        rng = self._rngs.get("mining")
+        factor = 0.75 + 0.5 * float(rng.random())
+        space = CARGO_CAP_KG - unit.cargo_kg
+        available = float(self.deposit_abundance[x, y])
+        # Yield can never exceed what the ground actually holds (spec 23:
+        # no matter from nothing) nor the cargo space.
+        yield_kg = min(available * factor, MINE_OP_CAP_KG, space, available)
+        if yield_kg <= 0:
+            self._fail(unit, "no_yield", local)
+            self._stamp_and_extend(events, local, stamp_tick)
+            return 0.0
+        self.deposit_abundance[x, y] -= yield_kg
+        unit.cargo[field.kind] = unit.cargo.get(field.kind, 0.0) + yield_kg
+        unit.mined_total_kg += yield_kg
+        unit.wear += 0.001
+        self._apply_wear(unit, "drill", MINE_DRILL_WEAR, local)
+        self._apply_wear(unit, "manipulator", MINE_MANIP_WEAR, local)
+        local.append(
+            {
+                "event": "MINING_COMPLETED",
+                "unit_id": unit.id,
+                "kind": field.kind,
+                "yield_kg": round(yield_kg, 3),
+                "x": x,
+                "y": y,
+            }
+        )
+        if float(self.deposit_abundance[x, y]) < MIN_USABLE_ABUNDANCE:
+            local.append(
+                {"event": "DEPOSIT_CELL_DEPLETED", "unit_id": unit.id, "x": x, "y": y}
+            )
+        self._stamp_and_extend(events, local, stamp_tick)
+        return float(yield_kg)
 
     # ---------------- Conservation & fingerprints (P1-T05 support) ----------------
     @property

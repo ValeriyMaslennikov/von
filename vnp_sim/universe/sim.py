@@ -273,6 +273,17 @@ WARP_SURFACE_WINDOW = 720
 WARP_SURFACE_BUDGET = 720
 WARP_SURFACE_DUTY = 64
 WARP_SURFACE_BUDGET_MAX = 30_000
+# P2-T2 (§6.4; approved spec 2026-12-08): the analytic warp catch-up. While
+# False (the default until the P2-T3 benchmark report and the owner's
+# confirmation), _step_fast is bit-identical to the historical warp -- the
+# surfaces stay bounded-work frozen between windows (class-C #4, audit §3).
+# When True, every active surface additionally advances its RESOURCE layer
+# analytically over the complement of the stepwise windows: mining op
+# chains, panel doses, energy and thermal stress integrate in closed form
+# with exact-tick events (WorldState.catch_up); the rover state machine
+# keeps its stepwise windows (§6.4 fallback). WARP_SURFACE_* handles stay
+# the fallback budget source in both modes.
+ANALYTIC_WARP = False
 
 ROVER_BODY_MASS_KG = 300.0  # must equal units.unit.BODY_MASS_KG
 
@@ -1712,6 +1723,7 @@ class SimState:
             body_mass_kg=BODY_MASS_KG + n * DROP_TANK_SHELL_KG,
             drop_tanks=n,
         )
+        self._stamp_fresh_surface_event(surface)
         self._emit(
             "DRONE_SPAWNED",
             unit_id=uid,
@@ -1972,29 +1984,38 @@ class SimState:
             from_hold = min(max(0.0, ship.hold_kg), fab_cost)
             need = fab_cost - from_hold
             from_depot = 0.0
-            if need > 1e-9:
-                depot_total = sum(float(v) for v in surface.stored_kg.values())
-                if depot_total > 1e-9:
-                    from_depot = min(depot_total, need)
-                    self._take_stored(surface, from_depot)
-                    need -= from_depot
             from_wrecks = 0.0
             if need > 1e-9:
+                # Second source: the PLANET DEPOT the bus is parked on -- the
+                # mass the rovers hauled to the base, including salvaged
+                # scrap of the machines this very bay replaces. 2026-12-05
+                # (owner: "зонды всё же покидают планету"). Without it a
+                # landed bus with an empty hold and a dead rover was a
+                # permanent dead slot.
+                depot_total = sum(float(v) for v in surface.stored_kg.values())
+                from_depot = min(depot_total, need)
+                need_wrecks = need - from_depot
                 # Last honest source: strip the dead machines lying on this
                 # very planet (the bus is a factory; a casualty is feedstock).
                 # The mass flows through "scrap" into the depot, so a partial
-                # recovery stays on the books and simply feeds the next try;
-                # the draw happens only once the recovery is KNOWN sufficient
-                # (drawing first would leak mass into a failed build).
-                recovered = self._recover_wreck_mass(
-                    surface, need, ship.id, ship.planet_id
-                )
-                if recovered <= 0.0:
-                    return False  # neither the hold, nor the depot, nor wrecks
-                if recovered + 1e-9 < need:
-                    return False  # still short: recovered scrap waits in the depot
-                self._take_stored(surface, need)
-                from_wrecks = need
+                # recovery stays on the books and simply feeds the next try.
+                if need_wrecks > 1e-9:
+                    recovered = self._recover_wreck_mass(
+                        surface, need_wrecks, ship.id, ship.planet_id
+                    )
+                    if recovered + 1e-9 < need_wrecks:
+                        # Still short: NOTHING has been drawn (the fix
+                        # 2026-12-08: the depot draw used to happen before
+                        # this check, so a refused build vanished the drawn
+                        # depot mass off the books -- found by the P2-T2
+                        # analytic-warp harness, where dead rovers make
+                        # refused builds frequent). The recovered scrap
+                        # waits in the depot and feeds the next try.
+                        return False
+                    from_wrecks = need_wrecks
+                # All sources are now KNOWN sufficient: draw the depot once
+                # (the recovered scrap is already in it).
+                self._take_stored(surface, from_depot + from_wrecks)
                 need = 0.0
             if from_hold > 0.0:
                 ship.hold_kg -= from_hold
@@ -2014,6 +2035,7 @@ class SimState:
                 from_wrecks_kg=round(from_wrecks, 1),
             )
         surface.spawn_unit(unit_id=rid, source="fleet")
+        self._stamp_fresh_surface_event(surface)
         # The bus tops the rover's tank up from its own before landing ops
         # end (a fuel line, not magic): the rover must never be stranded
         # with an empty tank, and the ship keeps its own ascent reserve.
@@ -3207,6 +3229,9 @@ class SimState:
         target = self.tick + ticks
         if target <= self.tick:
             return
+        # P2-T2: read at call time so tests/owners can flip the mode per run;
+        # False keeps this method byte-identical to the historical warp.
+        analytic = ANALYTIC_WARP
         decide_every = max(
             DECIDE_EVERY_TICKS, ticks // max(1, WARP_MAX_DECIDE_ROUNDS)
         )
@@ -3282,8 +3307,77 @@ class SimState:
                 # of real work per surface step, spread evenly across the
                 # stride (see WARP_SURFACE_WINDOW / WARP_SURFACE_DUTY).
                 for pid in sorted(active):
+                    if analytic:
+                        # P2-T2: the complement BEFORE the window is advanced
+                        # analytically (resources only), so the surface's
+                        # clock runs with sim time instead of freezing.
+                        self._catch_up_surface_to(pid, self.tick - step_ticks)
                     self._advance_surface(pid, step_ticks, self.tick)
                 next_surface += surface_every
+        if analytic:
+            # P2-T2 tail: the last window may end before the stride does --
+            # bring every still-active surface up to the exact stride end.
+            active = {s.planet_id for s in self.ships.values() if s.state == "LANDED"}
+            if extra_active_planet:
+                active.add(extra_active_planet)
+            for pid in sorted(active):
+                self._catch_up_surface_to(pid, target)
+
+    def _catch_up_surface_to(self, planet_id: str, end_tick: int) -> None:
+        """Analytic resource catch-up of one surface to ``end_tick`` (P2-T2).
+
+        Calls WorldState.catch_up for the complement span and moves the
+        exact-tick event payloads into the universe's pending stream (the
+        same channel the stepwise windows drain into). No-op when the
+        surface is already at/past the target.
+        """
+        surface = self.get_surface(planet_id)
+        gap = int(end_tick) - surface.tick
+        if gap <= 0:
+            return
+        surface.catch_up(gap, int(end_tick))
+        for payload in surface.drain_pending():
+            self._emit_payload_chronological(payload)
+
+    def _emit_payload_chronological(self, payload: dict[str, Any]) -> None:
+        """Append an event payload keeping the pending stream tick-ordered.
+
+        The complement events describe the span BEFORE the current jump
+        tick, but they are produced after that jump's bot-decision events
+        (which carry the jump tick). §6.6: the corpus must stay
+        chronological, so a stamped payload is inserted before any
+        already-queued stamped event with a LATER tick; unstamped payloads
+        (stepwise window events, stamped by the corpus sink) keep their
+        queue position.
+        """
+        tick = payload.get("tick")
+        if tick is None:
+            self.pending.append(payload)
+            return
+        idx = len(self.pending)
+        while idx > 0:
+            prev_tick = self.pending[idx - 1].get("tick")
+            if prev_tick is not None and prev_tick > tick:
+                idx -= 1
+            else:
+                break
+        self.pending.insert(idx, payload)
+
+    def _stamp_fresh_surface_event(self, surface: Any) -> None:
+        """P2-T2: stamp the just-raised spawn/boarding event (analytic only).
+
+        ``WorldState.spawn_unit`` raises its UNIT_LANDED/UNIT_SPAWNED event
+        without a tick (the stepwise convention: the corpus sink anchors it).
+        During an analytic warp the complement inserts stamped events into
+        the pending stream and anchors on unstamped window events -- a
+        decide-round spawn is NEWER than the complement target, so it must
+        carry the universe tick or it would mis-anchor the insert. Gated on
+        ANALYTIC_WARP: the fallback corpus stays byte-identical.
+        """
+        if ANALYTIC_WARP and surface._pending:
+            last = surface._pending[-1]
+            if "tick" not in last:
+                last["tick"] = self.tick
 
     def _arrive(self, ship: Ship) -> None:
         target = self.planet(ship.target_planet_id)
