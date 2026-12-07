@@ -3,6 +3,35 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — instructions v1.2 bundle-protocol fix + §39 architecture conclusion (2026-12-08)
+
+Continuation of the 2026-12-08 directive. Owner report: `fatal: couldn't find remote
+ref main` when applying the previous bundle — it was created as `<BASE>..HEAD` and
+carried no named branch ref. Sandbox recovery: the local repo had not been fetched
+since 325b65a and lacked the audit chain entirely; the chain (`747aed2` instructions
+v1.1 + `5103da9` PHASE 0 audit) was recovered from the previously delivered bundle
+(`git fetch <bundle> HEAD:refs/heads/recovered-audit`) and fast-forwarded on top of
+origin/main `165dc12` (PHYS 7–12 included). Original commit SHAs preserved.
+
+### Added
+
+- `reports/architecture_conclusion.md` — the §39/§47 control-point document:
+  surface↔universe contract formalized (SurfaceLease / TimeCommand / SurfaceReport
+  + 5 import-direction rules to be enforced by a test), A/B/C comparison across
+  7 criteria (complexity, risk, compatibility, performance, testability, migration
+  cost, extensibility), PHASE 1–3 transition sketch (B: contract + SI registry →
+  C: Event Scheduler + analytical warp catch-up → sim.py decomposition), owner
+  approval checklist. STATUS: awaiting owner approval — no core refactoring starts
+  before it (§47).
+
+### Fixed
+
+- `instructions.md` v1.2 §51: bundles are created as `<BASE_SHA>..main` and MUST
+  carry the named `main` branch — a `..HEAD` bundle carries only `HEAD` and breaks
+  the owner's apply command; `git bundle list-heads` must show `refs/heads/main`;
+  owner-side recipe fixed to the exact `git pull --ff-only ../von.bundle main`;
+  added the missing-BASE_SHA note and the recovery-from-bundle protocol (§51 item 4).
+
 ## [Unreleased] — docs: instructions v1.1 reconciliation + PHASE 0 audit (2026-12-08)
 
 Owner directive: study the new instructions.md (commit 165dc12), verify it against
