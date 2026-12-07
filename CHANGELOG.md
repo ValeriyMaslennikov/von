@@ -3,6 +3,41 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — docs: instructions v1.1 reconciliation + PHASE 0 audit (2026-12-08)
+
+Owner directive: study the new instructions.md (commit 165dc12), verify it against
+the repo, fix inaccuracies, add the working-environment/delivery protocol, then
+start implementing it. Owner decisions 2026-12-08: instructions.md > PLAN.md
+(PLAN §2 owner decisions and §10 invariants stay in force); minimal single-report
+audit; core direction B (two domain levels + contracts) migrating to C in PHASE 2;
+PHYS stages continue in parallel with the audit; ONE git bundle at the end of
+EVERY agent reply (bundle-only, never zip/patch); work in parts.
+
+### Added
+
+- `instructions.md` v1.1: document hierarchy (§3.7: instructions > PLAN, I-1…I-11
+  referenced); §39 rewritten from "two duplicate cores" to the verified fact (two
+  domain levels per owner decision #16: `universe/sim.py` is the live gateway core,
+  `core/engine.py`+`world/` is the P0–P1 surface episode stack); §43 minimal audit
+  scope + PHYS-in-parallel; §44 updated for the already-built honest clock
+  (PHYS-11) and reframed to the remaining delta (event-driven mode B);
+  new PART XXV: git bundle protocol (fetch+rebase on the last GitHub commit,
+  bundle per reply relative to BASE_SHA, verify+list-heads, apply recipe),
+  sandbox constraints (120 s command timeouts — no repo-wide rg/find, sandbox
+  recycling between messages, no display — Godot validated via e2e/headless/code,
+  context limits), standard verification loop (pytest 256 / ruff / evo_headless /
+  e2e_gateway_check), incremental work rule.
+- `reports/architecture_audit.md` — PHASE 0 minimal consolidated audit: subsystem
+  status table (18 rows: implemented/partial/missing), dependency map, class-C
+  physics register, tech debt (universe/sim.py 3337-line monolith, EventBus != Event
+  Scheduler, zoo/ and LLM provider missing, VKL not started), doc-vs-code
+  discrepancies found and their fixes.
+
+### Fixed
+
+- instructions.md v1.0 §4 listed `zoo/` as an existing landmark — marked planned
+  (ADR-003); gateway added to the landmarks; PLAN.md described as the working plan.
+
 ## [Unreleased] — PHYS-12: local component failures (§15) — per-module drive + tank leak (2026-12-07)
 
 Owner directive: «продолжай улучшение физики по плану». Spec §15: «Отказ
