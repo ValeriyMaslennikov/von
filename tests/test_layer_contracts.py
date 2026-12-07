@@ -9,8 +9,10 @@ Scans every module of the vnp_sim package for `from vnp_sim.<pkg> ...` /
                 lineage, protocol, units, engineering forbidden.
 - world       — the surface domain: core/config/units/engineering/protocol allowed
                 (protocol = the shared wire vocabulary: the surface builds
-                ObservationSnapshot/ViewerSnapshot itself); universe forbidden
-                (except the TRANSITIONAL edge below).
+                ObservationSnapshot/ViewerSnapshot itself); universe forbidden.
+                (P1-T1 re-homed TICKS_PER_YEAR into core/si.py, so the
+                world/state.py -> universe.catalog edge is GONE; P1-T4 emptied
+                this table -- nothing transitional remains.)
 - universe    — the interstellar domain: world/units/engineering/core allowed;
                 gateway forbidden (the gateway is the composition root, not a
                 library the domains may call).
@@ -24,8 +26,10 @@ Scans every module of the vnp_sim package for `from vnp_sim.<pkg> ...` /
                 firewall (I-1) has exactly one front door.
 
 TRANSITIONAL edges (burned down during PHASE 1, task ids in the value):
-- world/state.py -> universe.catalog (TICKS_PER_YEAR): P1-T1 re-homes the time
-  constants into core/si.py and this entry disappears.
+- (burned 2026-12-08, P1-T1+P1-T4): world/state.py -> universe.catalog
+  (TICKS_PER_YEAR) re-homed into core/si.py. The table now stays empty: a new
+  leak is a design decision, not a write-in -- stop and renegotiate with the
+  owner (§38).
 """
 
 import re
@@ -56,9 +60,8 @@ ALLOWED: dict[str, set[str]] = {
 }
 
 # (relative posix path, target package) -> the PHASE 1 task that removes the edge.
-TRANSITIONAL: dict[tuple[str, str], str] = {
-    ("world/state.py", "universe"): "P1-T1 (core/si.py re-homes TICKS_PER_YEAR)",
-}
+# P1-T4: EMPTY. The world -> universe edge died with P1-T1 (core/si.py).
+TRANSITIONAL: dict[tuple[str, str], str] = {}
 
 IMPORT_RE = re.compile(r"^\s*(?:from|import)\s+vnp_sim\.([a-z_]+)")
 ROOT_MODULES = {"__init__.py", "__main__.py", "demo.py"}
@@ -102,8 +105,10 @@ def test_gateway_has_a_single_front_door() -> None:
     )
 
 
-def test_transitional_allowlist_is_bounded() -> None:
-    # The table must shrink to empty by the end of PHASE 1 (P1-T1/P1-T4).
-    assert len(TRANSITIONAL) <= 2, (
-        "too many transitional leaks - stop and renegotiate the plan with the owner"
+def test_transitional_allowlist_is_empty() -> None:
+    # P1-T4: the table burned down to empty by the end of PHASE 1. It must
+    # STAY empty -- a new leak is a design decision requiring the owner (§38),
+    # not a write-in.
+    assert TRANSITIONAL == {}, (
+        "new transitional leak - stop and renegotiate the plan with the owner"
     )
