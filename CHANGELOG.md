@@ -3,6 +3,43 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — PHASE 1–3 detailed specs (§48) + layer import-direction CI gate (2026-12-08)
+
+Owner approved the §39/§47 conclusion and pushed `c20ca4e`; per §48 the detailed
+specifications for PHASE 1–3 come next. Sandbox rollback recovery: the recycled
+sandbox reverted the working tree to the 942b92e snapshot; recovered by the §51
+item-4 protocol (the whole chain was already on GitHub — fast-forward, zero loss);
+first live exercise of the recovery rule. Code fact-check grounded the specs:
+`SimState.get_surface` (sim.py:1093) is the surface-attach seam; TICKS_PER_YEAR=525600
+is duplicated as a literal in units/my_bot.py:50; K-constants live correctly in
+propulsion.py:387–427 (no sim.py duplication found — audit debt #7 narrowed);
+analytic precedent already in code (panel dose, sim.py:1088).
+
+### Added
+
+- `reports/phase_plan_1_3.md` — §48 task #6 detailed specs (files/interfaces/
+  algorithms/formulas/tests/acceptance/dependencies per task): PHASE 1 (P1-T1
+  core/si.py time-constant registry burning the TICKS_PER_YEAR duplication incl.
+  the my_bot literal; P1-T2 contract types core/contract.py; P1-T3 get_surface
+  lease seam, bit-identical behavior; P1-T4 TRANSITIONAL burn-down), PHASE 2
+  (P2-T1 Event Scheduler per §6.3; P2-T2 analytic warp catch-up removing class-C
+  #4 behind ANALYTIC_WARP=False default; P2-T3 §6.7 mode benchmark; P2-T4 adaptive
+  timestep §6.5), PHASE 3 (sim.py 3338-line decomposition into
+  orbits/economy/reproduction/panels/fleet, move-don't-rewrite behind the SimState
+  facade). STATUS: awaiting owner approval before implementation starts (§48).
+- `tests/test_layer_contracts.py` — the approved conclusion §3 rules as CI:
+  domain import matrix (core/world/universe/gateway/units/engineering/lineage/
+  protocol/config), gateway single front door (I-1), TRANSITIONAL table with task
+  references (world/state.py→universe.catalog TICKS_PER_YEAR → P1-T1). Green on
+  today's graph — freezes it; any new leak fails CI.
+
+### Fixed
+
+- `reports/architecture_conclusion.md` §3 rule 2 clarified against the code
+  (dated): core hosts the surface episode engine — SimEngine composes world by
+  design; the enforced rule is: core must not import
+  universe/gateway/lineage/protocol/units/engineering.
+
 ## [Unreleased] — instructions v1.2 bundle-protocol fix + §39 architecture conclusion (2026-12-08)
 
 Continuation of the 2026-12-08 directive. Owner report: `fatal: couldn't find remote
