@@ -89,3 +89,75 @@ def test_landed_ship_replaces_a_dead_rover_on_the_spot() -> None:
     # The ledger stays balanced through the whole operation.
     assert abs(surface.mass_balance_error) < 1e-6
     assert depot_before >= 0.0
+
+
+# ---------------- P1-T3/P2-T2 golden baseline ----------------
+def _warp_fingerprint(sim: SimState) -> str:
+    """Full deterministic state snapshot: universe + every attached surface."""
+    import hashlib
+    import json
+
+    payload = {
+        "tick": sim.tick,
+        "ships": sorted(
+            (
+                s.id,
+                s.state,
+                s.planet_id,
+                round(s.fuel_kg, 6),
+                round(s.dry_kg, 6),
+                round(s.hold_kg, 6),
+                round(s.engine_hours, 6),
+                round(s.bus_wear, 6),
+                s.gen,
+                s.children,
+            )
+            for s in sim.ships.values()
+        ),
+        "surfaces": sorted(
+            (
+                pid,
+                surface.tick,
+                surface.truth_fingerprint(),
+                round(sum(surface.stored_kg.values()), 6),
+                sorted(u.id for u in surface.units.values() if u.alive),
+            )
+            for pid, surface in sim.surfaces.items()
+        ),
+        "evolution": sim.evolution_report(),
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def test_warp_fallback_path_is_deterministic_and_freezes_surfaces() -> None:
+    """Golden baseline (P1-T3): the fallback warp path (ANALYTIC_WARP=False,
+    pinned in P2-T2) is the historical warp -- deterministic across runs, and
+    surfaces stay bounded-work frozen between windows (class-C #4 signature:
+    surface.tick << sim.tick)."""
+
+    def run() -> str:
+        Bot = load_bot_class()
+        sim = SimState.create(seed=42)
+        sim.spawn_bot_ship(Bot)
+        for _ in range(6):
+            sim.step(ticks=100_000)
+        return _warp_fingerprint(sim)
+
+    fp1 = run()
+    fp2 = run()
+    assert fp1 == fp2, "warp fallback must be deterministic"
+
+    # The freeze signature: at least one active surface lags its universe.
+    Bot = load_bot_class()
+    sim = SimState.create(seed=42)
+    sim.spawn_bot_ship(Bot)
+    for _ in range(6):
+        sim.step(ticks=100_000)
+    lagging = [
+        (pid, s.tick)
+        for pid, s in sim.surfaces.items()
+        if s.units and s.tick < sim.tick
+    ]
+    assert lagging, "expected at least one frozen surface at warp (class-C #4)"

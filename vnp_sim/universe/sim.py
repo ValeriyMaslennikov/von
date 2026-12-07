@@ -33,6 +33,7 @@ import math
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from vnp_sim.core.contract import SurfaceLease
 from vnp_sim.core.rng import RngRegistry, generator, stream_seed
 from vnp_sim.core.si import DECIDE_EVERY_TICKS
 from vnp_sim.units.unit import (
@@ -796,6 +797,11 @@ class SimState:
         self.stars, self.planets_by_star = build_universe(seed)
         self.ships: dict[str, Ship] = {}
         self.surfaces: dict[str, Any] = {}
+        # P1-T3: the boundary contract's lease registry. A lease REGISTERS the
+        # parameters a surface was built from (the seed it names is validated
+        # against the derived one); it never alters construction (behavior
+        # unchanged, phase_plan_1_3.md P1-T3).
+        self.leases: dict[str, SurfaceLease] = {}
         self.pending: list[dict[str, Any]] = []
         self._spawn_counter = 0
         self._drone_counter = 0  # DRONE-F: globally unique standalone drone ids
@@ -1091,8 +1097,29 @@ class SimState:
         ship.panel_health = panel_health_of_dose(ship.panel_dose)
 
     # ---------------- surfaces (lazy, frozen when inactive) ----------------
-    def get_surface(self, planet_id: str):
-        """Lazy-build the planet's WorldState from (seed, planet_id)."""
+    def get_surface(self, planet_id: str, lease: SurfaceLease | None = None):
+        """Lazy-build the planet's WorldState from (seed, planet_id).
+
+        P1-T3: an optional `SurfaceLease` attaches the boundary contract to
+        the attach seam. The lease REGISTERS the truth parameters -- it is
+        validated against the seed the surface is actually derived from and
+        stored in `self.leases`; it never alters the construction. `lease=None`
+        (and the pre-lease call shape) is bit-identical to the historical
+        behavior.
+        """
+        if lease is not None:
+            if lease.planet_id != planet_id:
+                raise ValueError(
+                    f"lease is for {lease.planet_id!r}, not {planet_id!r}"
+                )
+            derived = stream_seed(self.seed, f"surface:{planet_id}")
+            if lease.landscape_seed != derived:
+                raise ValueError(
+                    f"lease names landscape_seed={lease.landscape_seed}, but the "
+                    f"surface of {planet_id!r} derives {derived} (the lease "
+                    "registers truth parameters, it cannot rewrite them)"
+                )
+            self.leases[planet_id] = lease
         if planet_id not in self.surfaces:
             from vnp_sim.world.state import WorldState
 
