@@ -59,9 +59,16 @@ def test_build_child_charges_component_sum_and_vents_waste() -> None:
     waste = sim.production_waste_kg
     assert ore_spent == pytest.approx(child.dry_kg * BUILD_LOSS_FACTOR)
     assert waste == pytest.approx(ore_spent - child.dry_kg)
-    # Fleet mass: the child appeared, the ore left the hold; only the vented
-    # production waste is gone (fuel was only TRANSFERRED to the child).
-    assert _fleet_mass(sim) - fleet_before == pytest.approx(-waste)
+    # PHYS stage 11: the child's fresh stack passed the bench acceptance fire
+    # BEFORE the endowment left the parent's tank -- that propellant left the
+    # fleet as exhaust and is booked in the SHIP_BUILT telemetry.
+    ev = [e for e in sim.drain_events() if e.get("event") == "SHIP_BUILT"]
+    assert ev, "SHIP_BUILT event missing"
+    bench_burn = float(ev[0]["bench_burn_kg"])
+    # Fleet mass: the child appeared, the ore left the hold; the vented
+    # production waste AND the bench exhaust are gone (the fuel for the
+    # child itself was only TRANSFERRED).
+    assert _fleet_mass(sim) - fleet_before == pytest.approx(-waste - bench_burn)
 
 
 def test_rover_is_part_of_the_ship_mass() -> None:
@@ -236,11 +243,14 @@ def test_fleet_mass_balance_over_a_full_colony_cycle() -> None:
     assert sim.recall(ship.id)
     assert sim.build_child(ship.id)
     after = _fleet_mass(sim) + _surface_mass(sim)
-    # Every burn event reports the propellant it vented as exhaust.
+    # Every burn event reports the propellant it vented as exhaust; the
+    # bench acceptance fire of the child's fresh stack vents too (PHYS 11).
     burned = 0.0
     for e in sim.drain_events():
-        if e.get("event") in ("LANDING_BURN", "ASCENT_BURN"):
-            burned += float(e.get("fuel_spent_kg", 0.0))
+        if e.get("event") in ("LANDING_BURN", "ASCENT_BURN", "SHIP_BUILT"):
+            burned += float(e.get("fuel_spent_kg", 0.0)) + float(
+                e.get("bench_burn_kg", 0.0)
+            )
     assert burned > 0.0  # the cycle really flew
     assert before - after == pytest.approx(sim.production_waste_kg + burned)
     assert sim.production_waste_kg > 0.0

@@ -102,6 +102,7 @@ def test_refit_restores_drive_and_pays_from_hold() -> None:
     cost = sim._refit_cost_kg(ship)
     assert cost > 0.0
     ship.hold_kg = cost + 500.0
+    fuel0 = ship.fuel_kg
     waste0 = sim.production_waste_kg
 
     # a serviceable drive refuses the overhaul (no preventive churn)
@@ -111,12 +112,22 @@ def test_refit_restores_drive_and_pays_from_hold() -> None:
     ship.engine_s = ENGINE_FAIL_FRACTION * rated
 
     assert sim.refit_drive(ship.id) is True
-    assert ship.engine_s == pytest.approx(0.0)
+    # PHYS stage 11: the replacement module passed the bench acceptance fire
+    # first -- a clean bench seeds 0 hours, a defect 25..85% of the rated
+    # life (measured at the bench, never invented mid-flight).
+    assert ship.engine_s == pytest.approx(0.0) or (
+        0.25 * rated <= ship.engine_s <= 0.85 * rated
+    )
     assert not ship.engine_worn_out
     assert ship.hold_kg == pytest.approx(500.0)
     assert sim.production_waste_kg == pytest.approx(waste0 + cost - cost / BUILD_LOSS_FACTOR)
     ev = [e for e in sim.drain_events() if e.get("event") == "ENGINE_REFIT"]
     assert ev and ev[0]["cost_kg"] == pytest.approx(cost, rel=1e-6)
+    # the bench is in the telemetry: propellant is real mass (F/ue * t)
+    assert ev[0]["bench_burn_kg"] >= 0.0
+    assert ev[0]["bench_defect"] == (ship.engine_s > 0.0)
+    assert ev[0]["bench_hours"] == pytest.approx(ship.engine_hours, rel=1e-6)
+    assert ship.fuel_kg == pytest.approx(fuel0 - ev[0]["bench_burn_kg"])
     # the bus wear is NOT reset by the overhaul (it is the mortality clock)
     assert ev[0]["bus_wear"] == pytest.approx(ship.bus_wear, rel=1e-6)
 

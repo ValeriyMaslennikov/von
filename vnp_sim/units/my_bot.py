@@ -418,6 +418,10 @@ class Bot:
             "engine_worn": bool(s.get("engine_worn", False)),
             "bus_wear": max(0.0, _num(s.get("bus_wear"))),
             "refit_cost": max(0.0, _num(s.get("refit_cost_kg"), -1.0)),
+            # PHYS stage 11 (§16): часы наработки и паспорт — по ним видно
+            # дефект стендовых испытаний (модуль рождается с часами > 0).
+            "engine_hours": max(0.0, _num(s.get("engine_hours"), -1.0)),
+            "engine_rated_hours": max(0.0, _num(s.get("engine_rated_hours"), -1.0)),
         }
         # EVO-V1: чертёж приходит в каждом опросе — обновляем физику, чтобы
         # стоимость перелёта считалась по фактическому двигателю и ступеням,
@@ -555,7 +559,18 @@ class Bot:
         # делом — переборка (§10.4: «ремонтировать, модернизировать или
         # отказаться»); пока денег нет, перелёты не предлагаем — среда их
         # отклонит (engine_worn_out), а опросы пусть идут на добычу/стройку.
-        if ship.get("engine_worn"):
+        # PHYS stage 11 (§16): решение ПРИНИМАЕТСЯ ЗАРАНЕЕ — модуль с часами
+        # ≥ паспортных (дефект стендовых испытаний или наработка) меняется
+        # до жёсткого отказа на 150%: обнаружить дефект и решить — ремонт
+        # или новый модуль. Если трюм не тянет — модуль честно летает
+        # деградировавшим (ue −8% к 150%), перелёты считает среда.
+        rated = ship.get("engine_rated_hours")
+        hours = ship.get("engine_hours")
+        proactive = (
+            rated is not None and rated > 0.0 and hours is not None
+            and hours >= rated
+        )
+        if ship.get("engine_worn") or proactive:
             cost = ship.get("refit_cost")
             if cost is not None and ship["hold"] >= cost:
                 return {"type": "refit"}

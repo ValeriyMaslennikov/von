@@ -3,6 +3,70 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — PHYS-11: bench acceptance tests + honest clock + viewer UI/3D fixes (2026-12-07)
+
+Owner messages 2026-12-07: сводка перекрывает счётчик годов; «сделать честные
+n лет за секунду, а если не получается — честно сообщить, что у ПК не хватает
+мощности и показать реальную скорость»; чёрные точки и квадратные тени на 3D-
+поверхности; «продолжай улучшение физики по плану». Report:
+`reports/STAGE-UI-TIME-3D-PHYS11.md`.
+
+### Added — bench acceptance tests (PHYS stage 11, spec §16)
+
+- A freshly printed drive stack (child build AND drive refit) passes a bench
+  acceptance fire BEFORE service: `propulsion.bench_acceptance` burns
+  `BENCH_BURN_S = 8 s` of rated cluster thrust, propellant = F/ue·t real mass
+  from the builder's spare tank (child) or own tank (refit), booked in
+  `SHIP_BUILT`/`ENGINE_REFIT` telemetry (`bench_burn_kg`, `bench_complete`,
+  `bench_defect`, `bench_hours`).
+- The pass is NOT guaranteed (spec): defect odds come from measurable causes
+  (`bench_defect_p`: +6%/mutated hardware field, halved per tech tier above
+  the seed baseline, capped 0.9; an incomplete bench doubles the odds). A
+  defect seeds the new module's engine-hours ledger (25–85% of rated life) —
+  measured AT THE BENCH, never invented mid-flight; stage 3 degradation and
+  stage 7 hard-failure accounting apply on top unchanged.
+- The controller sees honest telemetry (`engine_hours`/`engine_rated_hours`
+  in the bot observation) and decides (§16): the pilot now refits proactively
+  at ≥1.0× rated hours (before the 1.5× hard failure) when hold stock
+  affords it, otherwise flies degraded (ue −8% at saturation) — environment
+  prices every hop anyway.
+- `spawn_ship(..., engine_s=...)` seeds the ledger; the seed probes (built by
+  the launching civilisation) enter service unbenched, as before.
+
+### Fixed — honest clock (owner: «честные n лет за секунду»)
+
+- The gateway paced `sleep(1/tps) AFTER the step`: every step's compute time
+  became permanent drift (a 30 ms step at 20 tps ran the clock at ~80% of the
+  promised rate). Now the beat is deadline-based (`next_beat += 1/tps`,
+  resync on lag, no debt banking): the requested years-per-second is actually
+  delivered whenever the PC can.
+- When it cannot, the gateway MEASURES: `real_tps` (steps per wall second,
+  1 s window) and `overloaded` (real < 0.90×requested) go into every snapshot
+  and `/api/health`.
+- The viewer measures independently (tick deltas between snapshots, both
+  space and surface packets feed the same estimator) and shows the HONEST
+  rate next to the slider (`×N · X лет/с`); all animation gates
+  (day/night strobe 1.4 d/s, orbit freeze 3.8 y/s) now key off the measured
+  rate. Overload shows «⚠ ПК не тянет: реально X лет/с (запрошено Y)».
+
+### Fixed — viewer UI and 3D surface
+
+- Summary menu: its CanvasLayer was BELOW the HUD (6 vs 10) — the year
+  counter, speed slider and info/fleet panels drew over the full-screen
+  summary and mixed with its header. Summary is now layer 20 AND hides the
+  HUD while open (restored on close, respecting the collapse state).
+- Black dots on the surface: the regolith-pit speckle was single-texel
+  (256-px tile ≈ 33 m → 13 cm dots) with NO mipmaps — it aliased into black
+  sparkle everywhere. Pits are now rarer and softer (×0.90 vs ×0.74), the
+  normal-map dip is 3× shallower, normal_scale 1.7→1.25, and the albedo tile
+  generates mipmaps.
+- Square midday «cloud» shadows: terrain self-shadowing with a 4000 m shadow
+  range (≈1 m texels = acne blocks). Terrain meshes (center, far ring,
+  neighbours) no longer cast shadows (baked hillshade keeps the relief);
+  object shadows stay, range 900 m (≈22 cm texels), bias tuned.
+- Optimisation: the terrain material (200k+ noise samples + Sobel normal
+  tile) was rebuilt for EVERY streamed patch — now built once and cached.
+
 ## [Unreleased] — PHYS-10: inherited mission-driven stacks, honest ship ascent/landing, 3D surface overhaul (2026-12-07)
 
 Owner decisions: «А. Кластеры» + «Б. Отстрел баков» (редизайн стека),

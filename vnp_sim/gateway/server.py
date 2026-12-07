@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -44,6 +45,12 @@ MAX_TPS = 60.0
 OUTBOX_MAX = 256
 # Any transit resolves in ~this many gateway steps (wall seconds at 1 tps=1s).
 TRANSIT_STEPS_TARGET = 240
+# Honest-rate window (owner 2026-12-07): measured gateway steps/s over this
+# many wall seconds go into the snapshot, so the viewer can tell the truth
+# when the PC cannot keep the requested pace.
+RATE_WINDOW_S = 1.0
+# Below this fraction of the requested tps the session flags itself overloaded.
+OVERLOAD_FRACTION = 0.90
 
 log = structlog.get_logger("vnp_sim.gateway")
 
@@ -79,6 +86,10 @@ class SimSession:
         self.tps = float(tps)
         self.paused = False
         self.multiplier = 60.0  # sim minutes per gateway step (time slider)
+        # Honest-rate telemetry (owner 2026-12-07): measured steps/s and the
+        # overload verdict from the last RATE_WINDOW_S window of actual work.
+        self.real_tps: float = float(tps)
+        self.overloaded: bool = False
         self.view_planet: str | None = None
         self.runs_root = Path(runs_root) / "realtime"
         self.episode_id = f"rt-{seed}"
@@ -197,6 +208,8 @@ class SimSession:
                     "mode": "surface",
                     "paused": self.paused,
                     "tps": self.tps,
+                    "real_tps": round(self.real_tps, 2),
+                    "overloaded": self.overloaded,
                     "star_name": star.name,
                     "planet_name": planet.name,
                     "planet_id": planet.id,
@@ -213,6 +226,8 @@ class SimSession:
                 "years": round(sim.years, 4),
                 "paused": self.paused,
                 "tps": self.tps,
+                "real_tps": round(self.real_tps, 2),
+                "overloaded": self.overloaded,
                 "multiplier": self.multiplier,
                 "ships": ships,
                 "drones_in_transit": sim.drones_in_transit(),
@@ -490,7 +505,19 @@ async def _apply_command(app: FastAPI, cmd: Command) -> None:
 
 
 async def _run_loop(app: FastAPI) -> None:
-    """Drive the sim; adaptive warp so every flight lasts ~half a minute."""
+    """Drive the sim; adaptive warp so every flight lasts ~half a minute.
+
+    Pacing is deadline-based (owner 2026-12-07 "честные n лет за секунду"):
+    the old `sleep(1/tps) AFTER the step` turned every step's compute time
+    into a permanent slowdown (a 30 ms step at 20 tps ran the clock at 80%
+    of the promised rate). Now each beat is scheduled at next_beat = start +
+    k/tps; if the PC cannot hold the beat, the loop runs flat-out and the
+    measured rate + overload flag go into every snapshot so the viewer can
+    honestly report the real years-per-second.
+    """
+    next_beat = time.monotonic()
+    win_t0 = next_beat
+    win_steps = 0
     while True:
         try:
             while not app.state.queue.empty():
@@ -499,6 +526,7 @@ async def _run_loop(app: FastAPI) -> None:
             session: SimSession = app.state.session
             if not session.paused:
                 sim = session.sim
+                tick_before = sim.tick
                 remaining = sim.min_transit_remaining()
                 stride = max(1, int(session.multiplier))
                 if remaining is not None:
@@ -511,6 +539,13 @@ async def _run_loop(app: FastAPI) -> None:
                 # artifact; the viewer shows a warp notice). At research pace
                 # (multiplier <= threshold) everything stays live as before.
                 sim.step(stride, extra_active_planet=session.view_planet)
+                win_steps += 1
+                _measure_rate(
+                    session, win_t0, win_steps, sim.tick - tick_before
+                )
+                if time.monotonic() - win_t0 >= RATE_WINDOW_S:
+                    win_t0 = time.monotonic()
+                    win_steps = 0
                 _publish_events(session)
                 for pkt in _EVENT_OUT.drain():
                     _broadcast(app, pkt)
@@ -518,7 +553,37 @@ async def _run_loop(app: FastAPI) -> None:
         except Exception as exc:
             log.error("gateway_loop_error", error=str(exc))
         session = app.state.session
-        await asyncio.sleep(1.0 / session.tps)
+        now = time.monotonic()
+        next_beat += 1.0 / session.tps
+        if next_beat < now:
+            # Behind the beat (slow step or paused gap): resync instead of
+            # banking the debt -- otherwise a single hiccup slows every
+            # following beat forever and the honest rate never recovers.
+            next_beat = now
+        await asyncio.sleep(max(0.0, next_beat - now))
+
+
+def _measure_rate(
+    session: SimSession, win_t0: float, win_steps: int, win_ticks: int
+) -> None:
+    """Fold a finished step into the window; close it when the window is due.
+
+    Called right after sim.step: win_t0/win_steps track real wall time since
+    the window opened, win_ticks the sim ticks actually advanced (the stride
+    may be clamped by an exact arrival). The snapshot carries real_tps (the
+    measured pace) and overloaded (real_tps < OVERLOAD_FRACTION * tps).
+    """
+    elapsed = time.monotonic() - win_t0
+    if elapsed <= 0.0 or win_steps <= 0:
+        return
+    if elapsed < RATE_WINDOW_S:
+        # Rolling estimate mid-window keeps the flag fresh on the slider
+        # jumps; the window close in the loop refreshes it again.
+        est = win_steps / elapsed
+        session.real_tps = session.real_tps * 0.7 + est * 0.3
+        return
+    session.real_tps = win_steps / elapsed
+    session.overloaded = session.real_tps < OVERLOAD_FRACTION * session.tps
 
 
 def create_app(
@@ -564,6 +629,8 @@ def create_app(
             "ships": len(s.sim.ships),
             "paused": s.paused,
             "tps": s.tps,
+            "real_tps": round(s.real_tps, 2),
+            "overloaded": s.overloaded,
             "multiplier": s.multiplier,
             "warp": s.multiplier > simmod.WARP_FAST_THRESHOLD,
             "clients": len(app.state.clients),

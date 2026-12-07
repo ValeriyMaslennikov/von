@@ -335,8 +335,24 @@ def test_build_child_transfers_fuel_and_generation() -> None:
     child = sim.ships[f"{parent.id}-c1"]
     assert child.gen == parent.gen + 1
     assert child.fuel_kg == pytest.approx(200_000.0)  # 40% endowment
-    assert parent.fuel_kg == pytest.approx(300_000.0)  # conservation: transferred
-    assert abs(parent.fuel_kg + child.fuel_kg - fuel_total_before) < 1e-6
+    # PHYS stage 11 (§16): the child's fresh stack passed the bench acceptance
+    # fire BEFORE the endowment left the parent's tank -- the propellant is
+    # real mass (F/ue * BENCH_BURN_S) and is in the SHIP_BUILT telemetry.
+    ev = [e for e in sim.drain_events() if e.get("event") == "SHIP_BUILT"]
+    assert ev, "SHIP_BUILT event missing"
+    bench_burn = float(ev[0]["bench_burn_kg"])
+    assert bench_burn > 0.0
+    assert parent.fuel_kg == pytest.approx(300_000.0 - bench_burn)
+    # conservation: the endowment transferred, the bench propellant exhausted
+    assert abs(
+        parent.fuel_kg + child.fuel_kg + bench_burn - fuel_total_before
+    ) < 1e-6
+    # the bench verdict is visible: a defect leaves 25..85% of rated hours
+    rated = child.engine.rated_burn_s
+    if ev[0]["bench_defect"]:
+        assert 0.25 * rated <= child.engine_s <= 0.85 * rated
+    else:
+        assert child.engine_s == pytest.approx(0.0)
 
 
 def test_fleet_limit_enforced() -> None:

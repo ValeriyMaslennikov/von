@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Any
 
 # --- Mass model (kg) ---
 SHIP_DRY_KG = 120_000.0  # the von Neumann seed bus (>= 100 t, directive 2026-12-04)
@@ -130,6 +131,79 @@ ENGINE_FAIL_FRACTION = 1.5
 # (interstellar transit ~30-40 kyr) ages negligibly, no calendar death
 # can kill a flight. Refit (§10.4) restores the DRIVE, never the bus.
 BUS_WEAR_PER_DV_KMS = 1.0e-3
+
+# PHYS stage 11 (spec section 16, bench acceptance tests): a freshly printed
+# drive stack passes a bench acceptance fire BEFORE entering service. The
+# burn is real physics: BENCH_BURN_S seconds of rated cluster thrust, propellant
+# = F/ue * t (Meshchersky), charged from the builder's tank. The test is NOT
+# guaranteed to pass (the spec forbids promising a pass):
+# a defect found at the bench leaves the module with worn hours -- measured
+# HERE, never invented mid-flight -- and the controller decides: refit (make
+# a new module) or accept and fly with degraded ue (PHYS stage 3 degradation).
+# Defect odds come from measurable causes: manufacturing novelty (how many
+# design fields the mutation changed) and the fleet's tech tier, never from
+# a naked dice roll hidden from the telemetry.
+BENCH_BURN_S = 8.0  # static-fire duration of the acceptance test
+BENCH_DEFECT_P_BASE = 0.10  # defect odds at tech 2, zero novelty
+BENCH_DEFECT_NOVELTY = 0.06  # odds multiplier per mutated design field
+BENCH_PARTIAL_MULT = 2.0  # an incomplete bench (tank ran dry) doubles the odds
+BENCH_WEAR_MIN = 0.25  # defect leaves 25..85% of the rated life burned
+BENCH_WEAR_MAX = 0.85
+BENCH_P_CAP = 0.9  # the bench may be unlucky, never rigged
+
+
+def bench_defect_p(novelty: int, tech: int) -> float:
+    """Defect odds of a freshly printed module (§16, measurable causes).
+
+    `novelty` = how many design fields the child's genome changed against the
+    parent's (an unmutated reprint is the baseline); `tech` is the fleet's
+    tech tier -- industry above the seed baseline (tier 2) halves the odds
+    per tier: better tooling, fewer flawed prints.
+    """
+    p = (
+        BENCH_DEFECT_P_BASE
+        * (1.0 + BENCH_DEFECT_NOVELTY * max(0, int(novelty)))
+        * (0.5 ** max(0, int(tech) - 2))
+    )
+    return min(BENCH_P_CAP, p)
+
+
+def bench_acceptance(
+    *,
+    thrust_n: float,
+    ue_ms: float,
+    rated_burn_s: float,
+    fuel_available_kg: float,
+    defect_p: float,
+    rng: Any,
+) -> dict[str, Any]:
+    """Static acceptance fire of a new drive stack (spec §16).
+
+    Burns BENCH_BURN_S at rated cluster thrust; propellant is REAL mass
+    (ṁ = F/ue), drawn from `fuel_available_kg`. If the tank cannot cover the
+    full burn the test is INCOMPLETE and the defect odds double (an untested
+    module is a blind module). A defect means the bench measured worn hours
+    on the fresh module: they start the module's engine_s ledger (stage 3
+    degradation + stage 7 hard-failure accounting apply on top, unchanged).
+    Deterministic: `rng` is the caller's stream (same seed -> same verdict).
+    """
+    burn_kg = (thrust_n / ue_ms * BENCH_BURN_S) if ue_ms > 0.0 else 0.0
+    burned = min(max(0.0, burn_kg), max(0.0, fuel_available_kg))
+    complete = burned + 1e-9 >= burn_kg
+    p = defect_p if complete else min(BENCH_P_CAP, defect_p * BENCH_PARTIAL_MULT)
+    defect = bool(rng.random() < p)
+    wear_s = (
+        float(rng.uniform(BENCH_WEAR_MIN, BENCH_WEAR_MAX)) * rated_burn_s
+        if defect
+        else 0.0
+    )
+    return {
+        "burn_kg": burned,
+        "requested_kg": burn_kg,
+        "complete": complete,
+        "defect": defect,
+        "wear_s": wear_s,
+    }
 
 
 def ue_degradation_factor(

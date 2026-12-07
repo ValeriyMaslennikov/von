@@ -73,6 +73,12 @@ var _space_anim_tick := 0.0
 var _snap_wall := 0.0
 var _snap_interval := 0.05
 var _ticks_per_snap := 1.0
+# Честная скорость (владелец 2026-12-07): сколько СИМ-лет реально проходит за
+# одну стенную секунду — измерено по приходу снапшотов, а не по формуле
+# tps × multiplier / 525600. Отрицательное = ещё не измерено (первый снапшот).
+var _honest_yps := -1.0
+var _rate_last_wall := 0.0
+var _rate_last_tick := -1.0
 
 # ---- view state ----
 var view_level := "galaxy"
@@ -529,21 +535,56 @@ func _rate_per_sec() -> float:
         return tps * multiplier / TICKS_PER_YEAR
 
 
+## Честная скорость (владелец 2026-12-07): измеренные сим-леты за стенную
+## секунду. Пока измерения нет (первый снапшот), возвращаем номинал.
+func _honest_years_per_sec() -> float:
+        return _honest_yps if _honest_yps >= 0.0 else _rate_per_sec()
+
+
+## ПК не тянет запрошенный темп: измеренная скорость просела ниже 85% номинала.
+func _overloaded() -> bool:
+        return _honest_yps >= 0.0 and _honest_yps < 0.85 * _rate_per_sec() - 1e-12
+
+
+func _rate_line() -> String:
+        return "%.1f лет/с" % _honest_years_per_sec()
+
+
+## Единое измерение честной скорости (владелец 2026-12-07): сколько сим-лет
+## реально проходит за стенную секунду. Питается ЛЮБЫМИ снапшотами (космос
+## и поверхность — часы сима глобальные), поэтому работает и в режиме 3D-
+## участка, где space-снапшоты не приходят вовсе.
+func _measure_honest_rate(tick: float) -> void:
+        var now := float(Time.get_ticks_msec()) / 1000.0
+        if _rate_last_wall > 0.0 and _rate_last_tick >= 0.0 and not paused:
+                var dtw := now - _rate_last_wall
+                var dtick := tick - _rate_last_tick
+                if dtw > 0.01 and dtw < 2.0 and dtick > 0.0:
+                        var yps := dtick / dtw / TICKS_PER_YEAR
+                        _honest_yps = (
+                                yps if _honest_yps < 0.0
+                                else lerpf(_honest_yps, yps, 0.30)
+                        )
+        _rate_last_wall = now
+        _rate_last_tick = tick
+
+
 func _days_per_sec() -> float:
         return tps * multiplier / 1440.0
 
 
 ## Surface day/night animation gate (owner rule: OFF above 1.4 days/s —
-## the strobe crosses a sol in under a second). The caps are RATE-based, so
-## they stay honest at any gateway tps, not only at the default 20.
+## the strobe crosses a sol in under a second). The caps are RATE-based and
+## honest: measured wall-rate, not the nominal formula (overload = slower
+## sim = the strobe gate must open, not stay shut by a paper number).
 func _surface_anim_on() -> bool:
-        return _days_per_sec() <= 1.4
+        return _honest_years_per_sec() * 1440.0 / TICKS_PER_YEAR <= 1.4
 
 
 ## Orbit/trail/planet-motion gate (owner rule: OFF above 3.8 years/s for
 ## everything EXCEPT interstellar flights, which keep riding their path).
 func _orbit_anim_on() -> bool:
-        return _rate_per_sec() <= 3.8
+        return _honest_years_per_sec() <= 3.8
 
 
 ## Sphere-cap drop (m) for a point d metres from the section centre: the
@@ -617,7 +658,14 @@ func _build_scene() -> void:
         sun = DirectionalLight3D.new()
         sun.shadow_enabled = true
         sun.light_energy = 0.9
-        sun.directional_shadow_max_distance = 4000.0
+        # Квадратные «облачные» тени днём (владелец 2026-12-07) — это acne
+        # карты теней: 4000 м дистанции на 4096-карту давали тексель ~1 м,
+        # и плоская поверхность самозатенялась квадратными блоками. Теперь:
+        # рельеф НЕ отбрасывает тень (см. cast_shadow у мешей), тени остаются
+        # только у машин/валунов, дистанция 900 м даёт тексель ~22 см.
+        sun.directional_shadow_max_distance = 900.0
+        sun.shadow_bias = 0.15
+        sun.shadow_normal_bias = 3.0
         add_child(sun)
 
         cam = Camera3D.new()
@@ -656,11 +704,15 @@ func _build_scene() -> void:
         add_child(surface_root)
         # The section terrain: one smooth-shaded true-aspect mesh (metres).
         terrain_mesh = MeshInstance3D.new()
+        # Рельеф не самозатеняется: hillshade/нормал-карта уже несут рельеф,
+        # а самозатенение давало квадратные блоки-тени посреди дня.
+        terrain_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
         surface_root.add_child(terrain_mesh)
         # Horizon ring: coarse sim truth (mapgen.region_far_ring) continuing
         # the landscape to ~400 km, bent on the planet's curvature — the
         # owner 2026-12-05 remedy for the plate-in-the-void look.
         far_mesh = MeshInstance3D.new()
+        far_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
         surface_root.add_child(far_mesh)
         # Ore outcrops: sparse rock props on the ore-bearing subcells.
         ore_mmi = MultiMeshInstance3D.new()
@@ -965,7 +1017,7 @@ func _on_viewport_size_changed() -> void:
 
 func _on_slider(value: float) -> void:
         var m: float = pow(10.0, value)
-        slider_label.text = "×%s" % _fmt_mult(m)
+        slider_label.text = "×%s · %s" % [_fmt_mult(m), _rate_line()]
         _send({"type": "set_time_scale", "multiplier": m})
 
 
@@ -2114,7 +2166,8 @@ func _ship_progress(sdata: Dictionary, inter := false) -> float:
 func _on_space_snapshot(d: Dictionary) -> void:
         var now := float(Time.get_ticks_msec()) / 1000.0
         var dt_wall := now - _snap_wall
-        if _snap_wall > 0.0 and dt_wall > 0.01 and dt_wall < 2.0:
+        var dt_ok := _snap_wall > 0.0 and dt_wall > 0.01 and dt_wall < 2.0
+        if dt_ok:
                 _snap_interval = lerpf(_snap_interval, dt_wall, 0.25)
         _snap_wall = now
         var new_tick := float(int(d["tick"]))
@@ -2123,6 +2176,10 @@ func _on_space_snapshot(d: Dictionary) -> void:
                 _ticks_per_snap = step
         elif _ticks_per_snap <= 0.0:
                 _ticks_per_snap = 1.0
+        # Честная скорость (владелец 2026-12-07): измеряем по снапшотам —
+        # если ПК не тянет запрошенный темп, число меньше номинала и идёт
+        # в HUD и во все скоростные гейты вместо бумажной формулы.
+        _measure_honest_rate(new_tick)
         # The glide segment starts where the interpolated clock actually is and is
         # retargeted to the fresh tick. Snapping render_tick to sim_tick here is
         # exactly what used to make orbits/trajectories polygonal at high warp.
@@ -2144,12 +2201,19 @@ func _on_space_snapshot(d: Dictionary) -> void:
                 hud_warp.text = "⏩ варп · поверхности на паузе" + (
                         " · орбиты статичны" if not _orbit_anim_on() else ""
                 )
+        elif _overloaded():
+                # Честное сообщение (владелец 2026-12-07): ПК не тянет запрошенный
+                # темп — показываем реальную скорость вместо номинальной.
+                hud_warp.text = "⚠ ПК не тянет: реально %s (запрошено %.1f лет/с)" % [
+                        _rate_line(), _rate_per_sec(),
+                ]
         elif not _surface_anim_on():
                 hud_warp.text = "⏩ варп · сутки остановлены (презентация)"
         else:
                 hud_warp.text = ""
         btn_pause.text = "Продолжить" if paused else "Пауза"
         hud_time.text = "Год %s" % fmt_years(sim_years)
+        slider_label.text = "×%s · %s" % [_fmt_mult(multiplier), _rate_line()]
         _sync_fleet(d["ships"])
         _sync_transit_drones(d.get("drones_in_transit", []))
         _upd_space_hud(d)
@@ -3280,6 +3344,8 @@ func _build_neighbor_node(key: String) -> void:
         var meshi := MeshInstance3D.new()
         meshi.mesh = _build_patch_mesh(d, root.position)
         meshi.material_override = _make_terrain_material()
+        # Соседний патч тоже не самозатеняется (квадратные блоки-тени).
+        meshi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
         root.add_child(meshi)
         _build_neighbor_boulders(d, root)
         _neighbor_nodes[key] = {"root": root, "n": int(d.get("n", 96)), "sub_km": float(d.get("sub_km", 4.167))}
@@ -3587,7 +3653,15 @@ func _push_tri(
 
 ## Shared section/ring material: vertex albedo + world-anchored triplanar
 ## grain (seamless CPU noise; NoiseTexture2D races frames in headless runs).
+## Кэш (владелец 2026-12-07 «проверь оптимизацию»): тайл 256×256 с нормал-
+## картой — 200k+ сэмплов шума; раньше он пересобирался для ЦЕНТРА, кольца
+## и КАЖДОГО соседнего патча (пакетный рецентр давал сотни мс CPU).
+var _terrain_mat: StandardMaterial3D = null
+
+
 func _make_terrain_material() -> StandardMaterial3D:
+        if _terrain_mat != null:
+                return _terrain_mat
         var mat := StandardMaterial3D.new()
         mat.vertex_color_use_as_albedo = true
         mat.roughness = 1.0
@@ -3614,21 +3688,28 @@ func _make_terrain_material() -> StandardMaterial3D:
                         var g1 := clampf(0.90 + 0.16 * fn.get_noise_2d(float(px), float(py)), 0.70, 1.08)
                         var g2 := clampf(0.92 + 0.13 * fn2.get_noise_2d(float(px), float(py)), 0.76, 1.10)
                         var v := g1 * g2
-                        # Deterministic speckle (regolith pits), no RNG draws:
-                        # a cheap hash keeps the tile byte-stable between runs.
+                        # Реголитовые ямы (владелец 2026-12-07: «много чёрных
+                        # точек» — прежние одиночные пиксели ×0.74 без мипмапов
+                        # алиасили в чёрный шум на любом расстоянии). Теперь:
+                        # вдвое реже, контраст ×0.90 вместо ×0.74 (лёгкое
+                        # пятнышко, а не дыра), и mipmaps усредняют дальние
+                        # тексели вместо мерцания одиночных пикселей.
                         var sp := fposmod(sin(float(px * 73 + py * 151)) * 43758.5453, 1.0)
-                        if sp > 0.958:
-                                v *= 0.74
-                        elif sp < 0.035:
-                                v *= 1.14
+                        if sp > 0.988:
+                                v *= 0.90
+                        elif sp < 0.008:
+                                v *= 1.06
                         var b := int(clampf(v, 0.0, 1.2) * 255.0 / 1.2)
                         img.set_pixel(px, py, Color8(b, b, b))
-                        # Height field for the normal map (same noises + speckle).
+                        # Height field for the normal map (same noises + speckle;
+                        # яма в высоте ослаблена: −0.4 давал чёрную точку от
+                        # нормали при любом свете).
                         var h := 0.62 * fn.get_noise_2d(float(px), float(py)) \
                                 + 0.38 * fn2.get_noise_2d(float(px), float(py)) \
-                                + (0.5 if sp > 0.958 else (-0.4 if sp < 0.035 else 0.0))
+                                + (0.5 if sp > 0.988 else (-0.12 if sp < 0.008 else 0.0))
                         himg.set_pixel(px, py, Color(
                                 clampf(0.5 + 0.5 * h, 0.0, 1.0), 0.0, 0.0))
+        img.generate_mipmaps()
         mat.albedo_texture = ImageTexture.create_from_image(img)
         # Godot 4 property names (SpatialMaterial remap warning meant the
         # grain silently didn't apply under 4.7).
@@ -3654,7 +3735,10 @@ func _make_terrain_material() -> StandardMaterial3D:
                         ))
         mat.normal_enabled = true
         mat.normal_texture = ImageTexture.create_from_image(nimg)
-        mat.normal_scale = 1.7
+        # 1.7 ловил каждую ямку как чёрную точку (владелец 2026-12-07);
+        # 1.25 оставляет микрорельеф, но без точечного шума.
+        mat.normal_scale = 1.25
+        _terrain_mat = mat
         return mat
 
 
@@ -4053,12 +4137,20 @@ func _on_snapshot(d: Dictionary) -> void:
         multiplier = float(d.get("multiplier", 60.0))
         btn_pause.text = "Продолжить" if paused else "Пауза"
         hud_time.text = "Год %s" % fmt_years(float(d["tick"]) / TICKS_PER_YEAR)
+        slider_label.text = "×%s · %s" % [_fmt_mult(multiplier), _rate_line()]
+        # Честная скорость работает и на поверхности: снапшоты участка несут
+        # глобальный тик сима (см. _measure_honest_rate).
+        _measure_honest_rate(float(int(d["tick"])))
         hud_status.text = "%s — %s · %s" % [
                 str(d.get("star_name", "")), str(d.get("planet_name", "")),
                 "ПАУЗА" if paused else "идёт",
         ]
         if not _surface_anim_on():
                 hud_warp.text = "⏩ варп · сутки остановлены (презентация)"
+        elif _overloaded():
+                hud_warp.text = "⚠ ПК не тянет: реально %s (запрошено %.1f лет/с)" % [
+                        _rate_line(), _rate_per_sec(),
+                ]
         elif not _orbit_anim_on():
                 hud_warp.text = "⏩ варп · орбиты статичны"
         else:
@@ -4437,7 +4529,10 @@ func _mk_unit(uid: String) -> void:
 
 func _build_summary_menu() -> void:
         summary_layer = CanvasLayer.new()
-        summary_layer.layer = 6
+        # Слой ВЫШЕ hud_root (10): раньше счётчик годов, слайдер скорости и
+        # инфо-панели HUD рисовались ПОВЕРХ сводки и смешивались с её шапкой
+        # (владелец 2026-12-07, скриншоты).
+        summary_layer.layer = 20
         add_child(summary_layer)
         summary_panel = Control.new()
         summary_panel.anchor_right = 1.0
@@ -4546,6 +4641,16 @@ func _set_summary_open(open: bool) -> void:
         summary_open = open
         summary_panel.visible = open
         if open:
+                # HUD прячется целиком: сводка ЗАМЕЩАЕТ весь экран, счётчик
+                # годов и инфо-панели не должны пробивать её фон (владелец
+                # 2026-12-07: «перекрывает счётчик годов и смешивается с
+                # разделом информации»).
+                hud_top.visible = false
+                hud_box.visible = false
+                fleet_box.visible = false
+                hud_hint.visible = false
+                if fly_dialog.visible:
+                        fly_dialog.hide()
                 # Пауза рендера (выбор владельца «только рендер»): все 3D-корни
                 # прячутся — GPU перестаёт рисовать сцену; сим тикает в гейтвее,
                 # меню питается живыми lineage_info/sim_event.
@@ -4558,6 +4663,11 @@ func _set_summary_open(open: bool) -> void:
                 _summary_refresh_clock = 1.0  # refresh on the first frame
                 _send({"type": "view_lineage"})
         else:
+                # HUD возвращается: свёрнутость панелей учитывается честно.
+                hud_top.visible = true
+                hud_box.visible = not panels_collapsed
+                fleet_box.visible = not panels_collapsed
+                hud_hint.visible = true
                 # Вид продолжается по таймлайну: сим не останавливался,
                 # поэтому снапшоты уже рисуют актуальное состояние.
                 space_root.visible = mode == "space"

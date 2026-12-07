@@ -78,6 +78,8 @@ from vnp_sim.universe.propulsion import (
     SHIP_DRY_KG,
     Engine,
     ascent_dv_ms,
+    bench_acceptance,
+    bench_defect_p,
     burn_time_s,
     drop_tank_fuel_for_dv,
     drop_tank_walk,
@@ -817,6 +819,7 @@ class SimState:
         fuel_kg: float = START_FUEL_KG,
         genome: Genome | None = None,
         parent_id: str = "",
+        engine_s: float = 0.0,
     ) -> Ship:
         if ship_id in self.ships:
             raise ValueError(f"duplicate ship id: {ship_id}")
@@ -842,6 +845,9 @@ class SimState:
         # PHYS stage 10: the mounted cluster comes from the genome too.
         ship.engines = max(1, min(ENGINE_CLUSTER_MAX, int(ship.genome.engines)))
         ship.fuel_kg = min(ship.fuel_cap_kg, max(0.0, fuel_kg))
+        # PHYS stage 11: a bench-tested module starts with the hours its
+        # acceptance fire measured (0.0 for a clean bench).
+        ship.engine_s = max(0.0, float(engine_s))
         self._spawn_counter += 1
         if bot_class is not None:
             ship.bot_class = bot_class
@@ -2174,14 +2180,30 @@ class SimState:
             return self._fail(ship, "not_enough_mass")
         ship.hold_kg -= cost
         self.production_waste_kg += cost - cost / BUILD_LOSS_FACTOR
+        # PHYS stage 11 (§16): the replacement module passes the SAME bench
+        # acceptance fire (its propellant from this craft's own tank); a
+        # defect found here seeds the new ledger -- refit is honest, not a
+        # magic reset (the controller decides again: accept or rebuild).
+        bench, bench_wear_s = self._bench_new_drive(
+            stream=f"bench-refit:{ship_id}:{self.tick}",
+            thrust_n=ship.thrust_n,
+            engine_name=ship.engine_name,
+            novelty=0,
+            fuel_available_kg=ship.fuel_kg,
+        )
+        ship.fuel_kg = max(0.0, ship.fuel_kg - bench["burn_kg"])
         old_hours = ship.engine_hours
-        ship.engine_s = 0.0
+        ship.engine_s = bench_wear_s
         self._emit(
             "ENGINE_REFIT",
             ship_id=ship_id,
             engine=ship.engine_name,
             cost_kg=round(cost, 1),
             hours_reset=round(old_hours, 2),
+            bench_burn_kg=round(bench["burn_kg"], 1),
+            bench_complete=bench["complete"],
+            bench_defect=bench["defect"],
+            bench_hours=round(bench_wear_s / 3600.0, 2),
             bus_wear=round(ship.bus_wear, 4),
         )
         return True
@@ -2262,6 +2284,37 @@ class SimState:
             "SHIP_ISRU", ship_id=ship_id, kg=round(conv, 1), state=ship.state
         )
         return True
+
+    def _bench_new_drive(
+        self,
+        *,
+        stream: str,
+        thrust_n: float,
+        engine_name: str,
+        novelty: int,
+        fuel_available_kg: float,
+    ) -> tuple[dict[str, Any], float]:
+        """PHYS stage 11 (spec §16): bench acceptance fire of a fresh stack.
+
+        Real propellant (F/ue · BENCH_BURN_S) drawn from `fuel_available_kg`;
+        the verdict is deterministic through `stream`. Returns (report, the
+        worn hours the bench leaves in the new module's ledger). A defect is
+        MEASURED at the bench -- never invented mid-flight -- and the
+        controller decides (§16): refit the module or accept degraded ue.
+        """
+        from vnp_sim.universe.bots import DeterministicRng
+
+        eng: Engine = ENGINE_ROSTER[engine_name]
+        rng = DeterministicRng(generator(stream_seed(self.seed, stream)))
+        report = bench_acceptance(
+            thrust_n=thrust_n,
+            ue_ms=eng.exhaust_velocity_ms,
+            rated_burn_s=eng.rated_burn_s,
+            fuel_available_kg=max(0.0, fuel_available_kg),
+            defect_p=bench_defect_p(novelty, tech_level(self)),
+            rng=rng,
+        )
+        return report, report["wear_s"]
 
     def build_child(self, ship_id: str, design: dict[str, Any] | None = None) -> bool:
         """ORBITING + hold >= cost -> a child probe with a MUTATED genome.
@@ -2380,6 +2433,27 @@ class SimState:
                 ship,
                 "child_stranded" if asc_ticket is not None else "too_heavy_to_lift",
             )
+        # PHYS stage 11 (§16): the fresh stack passes a bench acceptance fire
+        # BEFORE entering service. Propellant is the builder's spare tank
+        # (the child's endowment is already earmarked); a defect found here
+        # seeds the child's engine-hours ledger -- the pilot sees honest
+        # telemetry (engine_hours > 0 at birth) and decides: refit or accept.
+        _HW_FIELDS = (
+            "engine_name", "stages", "dry_kg", "engines",
+            "fuel_frac", "hold_frac", "rover_count",
+        )
+        base_d = base.as_dict()
+        novelty = sum(
+            1 for k in _HW_FIELDS if base_d.get(k) != child_genome.as_dict().get(k)
+        )
+        bench, bench_wear_s = self._bench_new_drive(
+            stream=f"bench:{child_id}a{ship.build_attempts}",
+            thrust_n=child_genome.thrust_kn * 1000.0,
+            engine_name=child_genome.engine_name,
+            novelty=novelty,
+            fuel_available_kg=ship.fuel_kg - child_fuel,
+        )
+        ship.fuel_kg = max(0.0, ship.fuel_kg - bench["burn_kg"])
         ship.fuel_kg -= child_fuel
         self.spawn_ship(
             child_id,
@@ -2391,6 +2465,7 @@ class SimState:
             fuel_kg=child_fuel,
             genome=child_genome,
             parent_id=ship.id,
+            engine_s=bench_wear_s,
         )
         self._emit(
             "SHIP_BUILT",
@@ -2400,6 +2475,10 @@ class SimState:
             waste_kg=round(cost - design_build.dry_mass_kg, 1),
             child_fuel_kg=round(child_fuel, 1),
             child_gen=ship.gen + 1,
+            bench_burn_kg=round(bench["burn_kg"], 1),
+            bench_complete=bench["complete"],
+            bench_defect=bench["defect"],
+            bench_hours=round(bench_wear_s / 3600.0, 2),
             parent_genome=ship.genome.as_dict(),
             child_genome=child_genome.as_dict(),
             evolved=(child_genome.as_dict() != ship.genome.as_dict()),
