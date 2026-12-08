@@ -2564,11 +2564,38 @@ func _draw_plans() -> void:
                 else:
                         aim = _planet_display_pos(tgt_star, tgt_p, float(sdata["arrival_tick"]))
                 var col: Color = entry["color"]
-                im.surface_begin(Mesh.PRIMITIVE_LINE_STRIP)
-                im.surface_set_color(Color(col.r, col.g, col.b, 0.7))
-                im.surface_add_vertex(cur)
-                im.surface_add_vertex(aim)
-                im.surface_end()
+                if tgt_star == str(sdata["star_id"]) and stars.has(str(sdata["star_id"])):
+                        # The plan IS the transfer ellipse: sample the same
+                        # Hohmann arc the ship rides, from its current progress
+                        # to the arrival apsis — not a straight chord (owner
+                        # 2026-12-09: "траектория, по которой планируется
+                        # лететь, все еще прямая"). The first vertex equals the
+                        # ship's displayed position by construction (same
+                        # inputs as the position code), so the plan grows out
+                        # of the ship seamlessly.
+                        var dep_p: Dictionary = all_planets.get(str(sdata["depart_planet_id"]), {})
+                        if dep_p.is_empty():
+                                continue
+                        var dep_star := str(sdata["star_id"])
+                        var from_pos: Vector3 = _planet_display_pos(dep_star, dep_p, float(sdata["depart_tick"]))
+                        var to_pos: Vector3 = aim
+                        var star_pos: Vector3 = stars[dep_star]["node"].position
+                        var k0 := _ship_progress(sdata, false)
+                        var arc_n := 28
+                        im.surface_begin(Mesh.PRIMITIVE_LINE_STRIP)
+                        im.surface_set_color(Color(col.r, col.g, col.b, 0.7))
+                        for i in arc_n + 1:
+                                var kk := k0 + (1.0 - k0) * float(i) / float(arc_n)
+                                im.surface_add_vertex(_transfer_arc_pos(from_pos, to_pos, star_pos, kk))
+                        im.surface_end()
+                else:
+                        # Interstellar cruise is honestly straight: no central
+                        # body dominates between stars, the sim flies the chord.
+                        im.surface_begin(Mesh.PRIMITIVE_LINE_STRIP)
+                        im.surface_set_color(Color(col.r, col.g, col.b, 0.7))
+                        im.surface_add_vertex(cur)
+                        im.surface_add_vertex(aim)
+                        im.surface_end()
 
 
 func _draw_sun() -> void:
