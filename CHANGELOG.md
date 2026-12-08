@@ -3,6 +3,62 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — P2-T3 closed (owner-gated ANALYTIC_WARP flip + 10-year window) + P3-T2 economy extraction (2026-12-08)
+
+Continuation per the owner's "продолжай по плану, я подтверждаю" (`bf40b9d`
+base). The confirmation fired the acceptance trigger pinned in spec P2-T3 and
+in STAGE-PHASE2-BENCH §4: the flip is done as the owner-gated separate
+commit, the extended benchmark window documents the long-horizon divergence
+classes, and PHASE 3 proceeds with the second move-don't-rewrite extraction.
+
+### Changed
+
+- `ANALYTIC_WARP` default `False → True` (f0e271f, the owner-gated separate
+  commit): the analytic resource catch-up is now the DEFAULT warp path —
+  class-C #4 (warp freeze) is lifted by default. The byte-identical frozen
+  fallback survives behind `ANALYTIC_WARP=False`; the WARP_SURFACE_* handles
+  stay the budget source in both modes. The si.py warp-freeze register entry
+  is reworded (the fallback is now the non-default path); tests re-pinned:
+  a new default-is-analytic test, the fallback tests (warp-mining golden,
+  scheduler fallback stride) set the flag explicitly.
+
+### Added
+
+- 10-year benchmark window (STAGE-PHASE2-BENCH §4c, the §6.7 protocol §4
+  step runnable in the sandbox; the 100-year run stays on the owner's
+  machine, `python scripts/bench_time_modes.py 100`): mode A 849.8 s wall
+  (6185 ticks/s), mode B 0.9 s (933× faster). Divergence classes match the
+  3-year report: the mass ledger closes on both sides (−3.9e-8 / 2e-9),
+  surfaces ride sim time in BOTH modes (surface_tick = 5,256,000 — the
+  class-C #4 signature is gone at the 10-year horizon), per-unit resource
+  equivalence holds (B's single rover 100.5 kWh ≈ A's ~101.6 kWh per unit);
+  the fleet-size divergence (A 8 ships / 2 generations vs B 1/1) is the
+  documented duty-limit class — B/A mining 10.2 %, inside the same 5–20 %
+  band pinned by the 30-day golden test.
+- `vnp_sim/universe/economy.py` (P3-T2, move-don't-rewrite, 568 lines,
+  fef4a52): the honest fleet-side economy ledger moved VERBATIM into an
+  EconomyMixin that SimState inherits — _take_stored, _recover_wreck_mass,
+  _fabricate_rover + maintain_rovers (the rover fab/maintenance loop incl.
+  the 2026-12-08 refusal-leak fix), refine_propellant + refine (onboard ISRU
+  1:1), load_depot, build_child (EVO-V1 replication + birth guarantee +
+  PHYS-11 bench + PHYS-12 tank seal), _fail (the spec 9.2 rejection
+  taxonomy). sim.py 3498 → 2992 lines; the historical import surface is
+  unchanged. The only seams are three count-checked namespace reads through
+  the late module binding at economy.py's bottom (_sim.MAX_SHIPS,
+  _sim.SHIP_ISRU_KG_PER_TICK, _sim.rover_unit_id) — those globals stay in
+  sim.py because staying code uses them too and runtime patching must keep
+  working (capture_scenarios.py patches simmod.MAX_SHIPS); heavy engineering
+  imports remain lazy exactly where they were.
+
+### Verified
+
+- Bit-identity pre/post extraction: sha256 fingerprints of a 2×1M-tick
+  scenario (analytic warp + explicit fallback; direct calls into every moved
+  method recorded in the payload) are identical (dcc3f287… / e24b6533…).
+- Full §53 loop: pytest 341 green (341 = 340 + the flipped-default test),
+  ruff at the 31-error baseline, evo headless gen=3 tech=3 (the fleet now
+  evolves ON the flipped analytic default), gateway e2e OK.
+
 ## [Unreleased] — PHASE 2 complete (P2-T3 golden + P2-T4 adaptive step) + PHASE 3 started (P3-T1 orbits) (2026-12-08)
 
 Continuation per the owner's "продолжай по плану" (`e651980` base). PHASE 2 is
