@@ -3,6 +3,58 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — PHASE 2 complete (P2-T3 golden + P2-T4 adaptive step) + PHASE 3 started (P3-T1 orbits) (2026-12-08)
+
+Continuation per the owner's "продолжай по плану" (`e651980` base). PHASE 2 is
+now functionally complete: the §6.7 golden tolerance test pins the mode-A↔B
+divergence classes, and the adaptive timestep (§6.5) wires the Event Scheduler
+into the warp walk. PHASE 3 opens with the move-don't-rewrite orbit extraction.
+ANALYTIC_WARP default stays False until the owner's benchmark acceptance (ТЗ
+P2-T3: the flip is a separate owner-gated commit).
+
+### Added
+
+- `tests/test_bench_tolerances.py` (P2-T3) — the golden tolerance test of the
+  §6.7 comparison on a 30-day window (mode A ~8 s, both runs deterministic
+  double-checked): identity points exact (clocks, fleet mass/wear, alive
+  units, wrecks, surface tick), mass ledger closed on BOTH sides, resource
+  equivalence bands (energy ≤2 %, panel dose ≤5 %, deposits ≤0.5 %, power
+  wear 0), and the WARP_SURFACE_BUDGET duty-limit pinned as a band (analytic
+  mining 5–20 % of stepwise, stored > 0, drill wear ≤) — a silent drop to 0,
+  a phantom death or an accrual drift now fails CI.
+- `adaptive_step()` in `core/scheduler.py` (P2-T4, §6.5) — the pure step
+  planner: one jump = min(next scheduled event, characteristic process times,
+  numeric stability limit, target), lands exactly ON every horizon (a
+  discontinuity is never crossed — the step before a boundary shrinks
+  automatically), stale horizons ignored, min-step floor guarantees progress.
+- Scheduler-driven warp walk in `_step_fast` (P2-T4) — every transit launch
+  (2 ship sites + drone launches) registers a physically-fixed
+  (cancellable=False) arrival in `SimState.scheduler`; the ANALYTIC_WARP=True
+  path plans each jump with `adaptive_step` from the scheduler horizon and
+  releases arrivals via `advance_to`, with a §6.6 belt assertion that every
+  released arrival is actually resolved (scheduler and the historical scan
+  are two independent sources of the same truth — disagreement fails loud).
+  The fallback path keeps the historical scan and is byte-identical; the
+  3-year benchmark re-run after the wiring reproduced the STAGE-PHASE2-BENCH
+  report numbers exactly (energy −0.76 %, mined −86.18 %, ledger 2e-9/0.0) —
+  the scheduler ride is jump-identical.
+- `vnp_sim/universe/orbits.py` (P3-T1) — first PHASE 3 extraction
+  (move-don't-rewrite, ~200 lines): star_mu, planet_mass_kg,
+  low_orbit_speed_ms, surface_gravity_ms2, hohmann, mean_motion_rad_s, the
+  pure ephemerides (planet_angle, planet_pos_au), the O(1) closed-form
+  transfer-window solver (window_wait_ticks), and the transfer profile math
+  (fuel_for_dv, hop_duration_s, speed_at) moved VERBATIM from sim.py with
+  their celestial constants (G_MS2/SOLAR_MASS_KG/AU_M/ORBIT_ALT_M — now
+  single-homed); sim.py re-imports every name so the historical import
+  surface (`from vnp_sim.universe.sim import hohmann`) is unchanged;
+  SimState methods became thin delegates. Bit-identity proven by the 30-day
+  mode-B double run (snapshot equal pre/post move).
+
+### Fixed
+
+- 2 pre-existing RUF003 baseline comments in sim.py (cyrillic "ТЗ" in a code
+  comment → "spec 20") — ruff on the touched files now fully clean.
+
 ## [Unreleased] — PHASE 1 complete (contract+SI) + PHASE 2 P2-T1/P2-T2/P2-T3-first (2026-12-08)
 
 Owner approved the PHASE 1–3 specs (ТЗ, `03b2c67`) and ordered a 3x work
