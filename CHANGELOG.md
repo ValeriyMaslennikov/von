@@ -3,6 +3,47 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — NIGHT 2 2026-12-09: plan = Hohmann arc, PHASE 4 slice, revisit cache (base 7669082)
+
+Owner night shift 2 (blanket-confirmed, no questions per §56). Journal:
+reports/night-2026-12-09-2.md.
+
+### Fixed
+
+- **Плановая траектория = реальный путь** (client_godot/main.gd): the
+  intra-system plan was a 2-point straight chord while the ship rides the
+  Hohmann ellipse; the plan now samples the SAME arc from the ship's current
+  progress to the arrival apsis (29 vertices). Interstellar plans stay
+  honestly straight. Proof: verify.gd plan_arc reads the ImmediateMesh back
+  (29 vertices, bulge 52% of chord) + von_traj_arcs.png.
+
+### Added
+
+- **PHASE 4 slice** (spec §2.2 "точный режим" + roadmap "численное
+  интегрирование", "гравитационные манёвры"): universe/transfer_check.py
+  verifies the analytic Hohmann ticket by RK4 integration with a
+  KEPLER-SCALED step (fixed dt lied -17% on the catalog's worst pair,
+  0.05 -> 3.92 AU e=0.975; adaptive certifies 2e-10);
+  scripts/transfer_integrity.py certifies the whole seeded catalog (worst
+  residual 2.2e-10 of orbit radius = 127 m on 782 Mkm); orbits.py gains
+  flyby_turn_angle_rad + gravity_pump_dv_ms (patched conics, library only,
+  not wired); 16 new tests; golden digest 04c0e8f6... bit-in-bit, I-3/I-5
+  clean.
+- **Region revisit cache** (client): the centre mesh + 295k-triangle
+  collider are pure functions of the region payload; revisits now reuse the
+  built pair from an LRU-3 cache keyed by payload hashes (~60 MB cap)
+  instead of re-deriving ~150k vertices in GDScript. Boulders/far ring
+  rebuild as before; shot.gd revisit step + von_revisit_cache.png evidence.
+
+### Notable finding
+
+- **Population pinned at 24 by PILOT POLICY, not physics**: after the
+  ceiling removal (4c89c4c) evo_headless still shows ships=24 at y=1739 —
+  both pilots self-limit (`FLEET_LIMIT = 24` in units/my_bot.py:717 and
+  universe/bots/demo_bot.py:27) and never attempt birth. Raising it is an
+  owner decision about his external bot (my_bot.py is owner-owned per
+  phase_plan) — morning question #1 in the journal.
+
 ## [Unreleased] — NIGHT 2026-12-09: lakes ROOT CAUSE (client clamp typo) + summary fixes + region_patch x6 (base 57853c7)
 
 Owner confirmed the 9f4cc58 payload fix did not cure the "lakes"; this

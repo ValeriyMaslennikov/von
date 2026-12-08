@@ -10,6 +10,7 @@ no clock (I-5).
 from __future__ import annotations
 
 import math
+from itertools import pairwise
 
 from vnp_sim.universe.orbits import (
     flyby_turn_angle_rad,
@@ -138,7 +139,7 @@ def test_pump_zero_turn_gains_nothing() -> None:
 
 def test_pump_gain_is_monotone_in_turn() -> None:
     gains = [gravity_pump_dv_ms(5000.0, 13000.0, t) for t in (0.3, 0.9, 1.5, 2.4, 3.0)]
-    assert all(b > a for a, b in zip(gains, gains[1:], strict=False))
+    assert all(b > a for a, b in pairwise(gains))
 
 
 def test_pump_jupiter_case_is_quoted_correctly() -> None:
