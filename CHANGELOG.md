@@ -3,6 +3,44 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — NIGHT 2026-12-09: lakes ROOT CAUSE (client clamp typo) + summary fixes + region_patch x6 (base 57853c7)
+
+Owner confirmed the 9f4cc58 payload fix did not cure the "lakes"; this
+night found the real layer and closed it, plus the two summary-window
+tasks and a server-side perf pass.
+
+### Fixed
+
+- **«Озёра» — корневая причина** (client_godot/main.gd): the defensive
+  cell-size clamp was written `maxf(50.0, sub_km)` in
+  `_build_patch_mesh`/`_build_neighbor_rocks` — 50 KILOMETRES per cell
+  (the intended 50-metre form `maxf(0.05, sub_km)` lives in
+  `_heights_bilinear`). The lod payload's sub_km is 1.42 km, so every
+  streamed neighbour mesh stretched to 96x50 km = 4800 km across and
+  draped a gentle blanket plane over the honest centre patch; the centre
+  hid under it, depressions read as flat lakes. Present since streaming
+  was born (c66bfd3). Evidence chain: payload healthy (5.44 km span,
+  20.6% pits), the flat plane survives hiding the centre mesh AND killing
+  the sky -> streamed geometry. After the clamp: von_lakes_oblique shows
+  rolling shaded relief, von_diag_noterrain shows honest lod neighbours.
+- **Сводка: закрытие без «промотки»** — render_tick froze while the
+  summary was open while snapshots kept retargeting _tick_to; on close
+  the clock raced the whole missed span in one snapshot interval. Now
+  the render clock keeps gliding while the summary is open (3D still not
+  drawn), so closing simply continues the animation; the sim untouched.
+- **Сводка: шкала времени** — the meta row now carries the menu's
+  `x<multiplier> · <honest лет/с>` (refreshed ~1 Hz with measurements).
+
+### Performance
+
+- `mapgen.region_patch` full-res 578 ms -> 96 ms (x6): every Pike crater
+  stamp (planet list + fine tiers) now cuts only its bounding box
+  instead of full-grid 384x384 temporaries; heights serialization
+  vectorized. Payloads verified BIT-IDENTICAL against before-fixtures
+  (8 payloads, 8.5 MB JSON). Viewer-only, sim untouched, golden digest
+  unchanged. The 578 ms stall hit the gateway on every section
+  open/re-centre; lod patch 14 -> 8 ms.
+
 ## [Unreleased] — "lakes" fix: honest fine-crater population + unified concavity hillshade (owner 2026-12-08b, base 4c89c4c)
 
 Owner report: at zoomed-out 3D-surface views the terrain renders as flat
