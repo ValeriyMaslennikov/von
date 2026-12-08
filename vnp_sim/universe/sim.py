@@ -30,7 +30,7 @@ WARP_FAST_THRESHOLD freeze surfaces (class-C warp artifact, documented).
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any
 
 from vnp_sim.core.contract import SurfaceLease
@@ -68,7 +68,6 @@ from vnp_sim.universe.catalog import (
 )
 from vnp_sim.universe.economy import EconomyMixin
 from vnp_sim.universe.genome import (
-    TRAIT_KEYS,
     Genome,
     best_genome,
     fitness,
@@ -112,7 +111,6 @@ from vnp_sim.universe.propulsion import (
     burn_time_s,
     drop_tank_fuel_for_dv,
     drop_tank_walk,
-    engine,
     landing_dv_ms,
     safe_fill_cap_kg,
     staged_delta_v_kms,
@@ -121,6 +119,7 @@ from vnp_sim.universe.propulsion import (
     ue_degradation_factor,
 )
 from vnp_sim.universe.propulsion import ENGINES as ENGINE_ROSTER
+from vnp_sim.universe.reproduction import ReproductionMixin
 from vnp_sim.world import terrain as terrain_mod
 
 # --- Physical constants (SI) ---
@@ -198,7 +197,10 @@ SHIP_ID = "vnp-01"
 # source, 2026-12-04 tonnage rework: 120 t bus, 200 t hold, 450 t tank);
 # CHILD_FUEL_SHARE / BUILD_LOSS_FACTOR moved to economy.py with P3-T2.
 
-START_FUEL_KG = 340_000.0  # first generation launches ~3/4 fueled
+# START_FUEL_KG moved to reproduction.py with P3-T3 (spawn is its only
+# consumer); re-imported here so the historical import surface is unchanged.
+from vnp_sim.universe.reproduction import START_FUEL_KG  # noqa: E402
+
 # Owner directive 2026-12-03: 12 slots dead-locked reproduction (3 roots + 9
 # children -> builds stop, grandchildren never exist, half the catalog stars
 # never get a probe). 24 slots give the colonization wave redundant coverage
@@ -277,10 +279,8 @@ DRONE_TRANSIT_ARRIVAL = "DRONE_TRANSIT_ARRIVAL"
 
 ROVER_BODY_MASS_KG = 300.0  # must equal units.unit.BODY_MASS_KG
 
-SHIP_COLORS = (
-    "#4fc3f7", "#ffb74d", "#81c784", "#f06292", "#9575cd",
-    "#4db6ac", "#fff176", "#ff8a65",
-)
+# SHIP_COLORS moved to reproduction.py with P3-T3 (spawn is its only
+# consumer; nothing else imported it from sim).
 
 
 def rover_unit_id(ship_id: str) -> str:
@@ -760,7 +760,7 @@ class Ship:
 
 
 
-class SimState(EconomyMixin):
+class SimState(EconomyMixin, ReproductionMixin):
     """Universe + fleet + lazily-generated per-planet surfaces (decision 16)."""
 
     scenario_id = "astro-v3"
@@ -877,183 +877,9 @@ class SimState(EconomyMixin):
         return best_planet(self.planets_by_star[star_id])
 
     # ---------------- ships ----------------
-    def spawn_ship(
-        self,
-        ship_id: str,
-        star_id: str,
-        planet_id: str,
-        *,
-        is_bot: bool,
-        bot_class: Any = None,
-        gen: int = 1,
-        fuel_kg: float = START_FUEL_KG,
-        genome: Genome | None = None,
-        parent_id: str = "",
-        engine_s: float = 0.0,
-    ) -> Ship:
-        if ship_id in self.ships:
-            raise ValueError(f"duplicate ship id: {ship_id}")
-        if len(self.ships) >= MAX_SHIPS:
-            raise RuntimeError("fleet limit reached")
-        ship = Ship(
-            id=ship_id,
-            is_bot=is_bot,
-            star_id=star_id,
-            planet_id=planet_id,
-            color=SHIP_COLORS[self._spawn_counter % len(SHIP_COLORS)],
-            gen=gen,
-        )
-        # EVO-V1: the genome defines the vehicle (2026-12-04: a >=100 t
-        # tonnage machine; the seed genome is the reference probe build).
-        ship.genome = (genome or Genome.seed_genome()).clamp_to_tech(tech_level(self))
-        ship.engine_name = ship.genome.engine_name
-        ship.stages = ship.genome.stages
-        ship.dry_kg = ship.genome.dry_kg
-        ship.rover_slots = ship.genome.rover_count
-        ship.fuel_cap_kg = ship.genome.fuel_cap_kg
-        ship.hold_cap_kg = ship.genome.hold_cap_kg
-        # PHYS stage 10: the mounted cluster comes from the genome too.
-        ship.engines = max(1, min(ENGINE_CLUSTER_MAX, int(ship.genome.engines)))
-        ship.fuel_kg = min(ship.fuel_cap_kg, max(0.0, fuel_kg))
-        # PHYS stage 11: a bench-tested module starts with the hours its
-        # acceptance fire measured (0.0 for a clean bench). PHYS stage 12:
-        # the bench samples ONE unit of the batch -- the seeded hours go to
-        # the first module, the rest start pristine (an honest batch is not
-        # uniformly defective).
-        bench_s = max(0.0, float(engine_s))
-        ship.module_s = [bench_s] + [0.0] * (max(1, ship.engines) - 1)
-        ship.modules_announced = set()
-        self._spawn_counter += 1
-        if bot_class is not None:
-            ship.bot_class = bot_class
-            gen_rng = generator(stream_seed(self.seed, f"bot:{ship_id}"))
-            from vnp_sim.universe.bots import DeterministicRng
-
-            try:
-                ship.bot = bot_class(
-                    ship_id=ship_id,
-                    intel=self._intel,
-                    rng=DeterministicRng(gen_rng),
-                    genome=ship.genome,
-                )
-            except TypeError:
-                # Pre-EVO bot: still valid, it just cannot see its own genome.
-                ship.bot = bot_class(
-                    ship_id=ship_id,
-                    intel=self._intel,
-                    rng=DeterministicRng(gen_rng),
-                )
-        self.ships[ship_id] = ship
-        # Lineage registry (viewer genealogy): record the birth BEFORE the
-        # SHIP_SPAWNED event so the tree is never missing a shipped id.
-        self.births[ship_id] = {
-            "parent": parent_id,
-            "gen": gen,
-            "tick": self.tick,
-            "engine": ship.engine_name,
-            "stages": ship.stages,
-            "dry_kg": ship.dry_kg,
-            "fuel_cap_kg": ship.fuel_cap_kg,
-            "star_id": star_id,
-            "planet_id": planet_id,
-            "is_bot": is_bot,
-        }
-        self._emit(
-            "SHIP_SPAWNED", ship_id=ship_id, star_id=star_id, planet_id=planet_id, gen=gen
-        )
-        return ship
-
-    def spawn_bot_ship(self, bot_class: Any, ship_id: str | None = None) -> Ship:
-        """A first-generation autonomous probe at the Sol anchor."""
-        if len(self.ships) >= MAX_SHIPS:
-            self._emit("SPAWN_BOT_FAILED", reason="fleet_limit")
-            raise RuntimeError("fleet limit reached")
-        n = sum(1 for s in self.ships.values() if s.is_bot)
-        sid = ship_id or f"probe-{n + 1:02d}"
-        anchor_star = "sol"
-        anchor_planet = self.best_planet_of(anchor_star).id
-        return self.spawn_ship(
-            sid, anchor_star, anchor_planet, is_bot=True, bot_class=bot_class
-        )
-
-    def lineage_view(self) -> list[dict[str, Any]]:
-        """The full family tree of the run (viewer-only data, I-8-safe).
-
-        Every probe ever spawned/built: parent link ("" = first generation),
-        birth tick, terminal record for the dead, and LIVE telemetry for the
-        living (state, route, ETA) so the viewer's summary can answer "who
-        flies where" without a second protocol message.
-        """
-        children_of: dict[str, list[str]] = {}
-        for sid, b in self.births.items():
-            children_of.setdefault(b["parent"], []).append(sid)
-        out: list[dict[str, Any]] = []
-        for sid, b in self.births.items():
-            ship = self.ships.get(sid)
-            death = self.deaths.get(sid)
-            kids = sorted(children_of.get(sid, []))
-            if ship is not None:
-                live = {
-                    "alive": True,
-                    "state": ship.state,
-                    "star_id": ship.star_id,
-                    "planet_id": ship.planet_id,
-                    "target_planet_id": ship.target_planet_id,
-                    "depart_tick": ship.depart_tick if ship.state == "TRANSIT" else 0,
-                    "arrival_tick": ship.arrival_tick if ship.state == "TRANSIT" else 0,
-                    "fuel_kg": round(ship.fuel_kg, 1),
-                    "hold_kg": round(ship.hold_kg, 1),
-                    "visited_stars_n": len(ship.visited_stars),
-                    "engine_worn": ship.engine_worn_out,
-                    # PHYS stage 12 (§15): the tech passport shows the honest
-                    # per-module drive state and the tank condition.
-                    "modules_ok": ship.alive_module_count(),
-                    "modules_mounted": max(1, ship.engines),
-                    "tank_leak_pct": round(ship.tank_leak_frac * 100.0, 1),
-                    "bus_wear": round(ship.bus_wear, 4),
-                    "panel_health": round(ship.panel_health, 4),
-                    "engine_hours": round(ship.engine_hours, 2),
-                }
-            else:
-                live = {
-                    "alive": False,
-                    "state": death["state"] if death else "",
-                    "star_id": death["star_id"] if death else b["star_id"],
-                    "planet_id": death["planet_id"] if death else b["planet_id"],
-                    "target_planet_id": "",
-                    "depart_tick": 0,
-                    "arrival_tick": 0,
-                    "fuel_kg": 0.0,
-                    "hold_kg": 0.0,
-                    "visited_stars_n": None,
-                    "engine_worn": False,
-                    "modules_ok": 0,
-                    "modules_mounted": None,
-                    "tank_leak_pct": None,
-                    "bus_wear": 1.0,
-                    "panel_health": None,
-                    "engine_hours": None,
-                }
-            out.append(
-                {
-                    "id": sid,
-                    "parent": b["parent"],
-                    "gen": b["gen"],
-                    "born_tick": b["tick"],
-                    "engine": b["engine"],
-                    "stages": b["stages"],
-                    "dry_kg": b["dry_kg"],
-                    "fuel_cap_kg": b["fuel_cap_kg"],
-                    "birth_star_id": b["star_id"],
-                    "is_bot": b["is_bot"],
-                    "children": kids,
-                    "death_tick": death["tick"] if death else None,
-                    "death_cause": death["cause"] if death else None,
-                    **live,
-                }
-            )
-        return out
-
+    # spawn_ship / spawn_bot_ship / lineage_view moved to universe/
+    # reproduction.py (P3-T3, move-don't-rewrite): they arrive with the
+    # ReproductionMixin SimState inherits below; bodies verbatim.
     # ---------------- PHYS stage 8: panel ageing (§14) ----------------
     def _age_ship_panels(self, ship: Ship, n_ticks: int) -> None:
         """Accrue n sim-minutes of radiation dose on the ship's panels.
@@ -2592,62 +2418,8 @@ class SimState(EconomyMixin):
             else:
                 self._emit("BOT_ERROR", ship_id=ship.id, error=f"unknown action type: {atype}")
 
-    def apply_design(self, ship: Ship, design: dict[str, Any]) -> Genome:
-        """Clamp a bot-proposed child blueprint into legal, buildable bounds."""
-        g = ship.genome
-        tech = tech_level(self)
-        name = str(design.get("engine", g.engine_name))
-        if name not in ENGINES or engine(name).tier > tech:
-            name = g.engine_name  # unbuildable drive: keep the parent's
-        try:
-            stages = int(design.get("stages", g.stages))
-        except (TypeError, ValueError):
-            stages = g.stages
-        try:
-            dry = float(design.get("dry_kg", g.dry_kg))
-        except (TypeError, ValueError):
-            dry = g.dry_kg
-        try:
-            fuel_frac = float(design.get("fuel_frac", g.fuel_frac))
-        except (TypeError, ValueError):
-            fuel_frac = g.fuel_frac
-        try:
-            hold_frac = float(design.get("hold_frac", g.hold_frac))
-        except (TypeError, ValueError):
-            hold_frac = g.hold_frac
-        traits = dict(g.traits)
-        raw_traits = design.get("traits")
-        if isinstance(raw_traits, dict):
-            for k in TRAIT_KEYS:
-                if k in raw_traits:
-                    try:
-                        traits[k] = min(1.0, max(0.0, float(raw_traits[k])))
-                    except (TypeError, ValueError):
-                        pass
-        try:
-            rover_count = int(design.get("rover_count", g.rover_count))
-        except (TypeError, ValueError):
-            rover_count = g.rover_count
-        try:
-            # PHYS stage 10: the cluster count is a design field too. It is
-            # pure CONSTRUCTION (more identical modules, no new physics), so
-            # it is not gated by the technology tier -- only by the hull
-            # budget, which the validator referees.
-            engines = int(design.get("engines", g.engines))
-        except (TypeError, ValueError):
-            engines = g.engines
-        return replace(
-            g,
-            engine_name=name,
-            stages=max(1, min(5, stages)),
-            dry_kg=max(100_000.0, min(400_000.0, dry)),
-            rover_count=max(1, min(4, rover_count)),
-            fuel_frac=max(0.35, min(1.6, fuel_frac)),
-            hold_frac=max(0.35, min(2.0, hold_frac)),
-            engines=max(1, min(ENGINE_CLUSTER_MAX, engines)),
-            traits=traits,
-        ).clamp_to_tech(tech)
-
+    # apply_design (the inheritance firewall) moved to universe/
+    # reproduction.py (P3-T3): it arrives with the ReproductionMixin.
     # ---------------- ticking ----------------
     def step(self, ticks: int = 1, extra_active_planet: str | None = None) -> None:
         """Advance the clock; arrivals always, surfaces/bots when not warping."""
