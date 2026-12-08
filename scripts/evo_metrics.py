@@ -51,7 +51,7 @@ def main() -> int:
     by_gen: dict[int, list] = collections.defaultdict(list)
     for s in ships:
         by_gen[s.gen].append(s)
-    print(f"alive: {len(ships)}  caps: MAX_SHIPS={len(ships)}"
+    print(f"alive: {len(ships)}  fleet_size: {len(ships)}"
           f"  births: {len(births)}  deaths: {len(deaths)}")
     for g in sorted(by_gen):
         n = len(by_gen[g])

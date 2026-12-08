@@ -14,7 +14,6 @@ from vnp_sim.units.unit import BODY_MASS_KG
 from vnp_sim.universe.bots.demo_bot import Bot as DemoBot
 from vnp_sim.universe.propulsion import BUILD_LOSS_FACTOR
 from vnp_sim.universe.sim import (
-    MAX_SHIPS,
     SHIP_DRY_KG,
     SimState,
     rover_unit_id,

@@ -329,7 +329,7 @@ class EconomyMixin:
         ship = self.ships[ship_id]
         if ship.state != "ORBITING":
             return self._fail(ship, "not_in_orbit")
-        if len(self.ships) >= _sim.MAX_SHIPS:
+        if _sim.MAX_SHIPS is not None and len(self.ships) >= _sim.MAX_SHIPS:
             return self._fail(ship, "fleet_limit")
         child_id = f"{ship.id}-c{ship.children + 1}"
         from vnp_sim.universe.bots import DeterministicRng

@@ -3,6 +3,75 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — 3D presentation fixes (owner 2026-12-08b) + fleet ceiling removed (base 7091ddc)
+
+Owner directive on 7091ddc: continue per instructions, and fix the 3D
+surface-view defect list: rovers teleport instead of driving, the whole
+surface reads as black dots (shadows in every dip), the ore rocks look like
+game drops («ископаемые — это не дроп как в играх»), the day/night cycle
+keeps strobing above the freeze threshold, the overload warning fires
+~never, and the summary text/menu mix in the top strip. Owner decisions
+(§55 of instructions.md): the population ceiling is removed ENTIRELY
+(`MAX_SHIPS = None`), rocks stay by terrain code, NO ore markers/tint in
+the 3D section (ore lives on the survey chart), normal map OFF (option B),
+smooth rover driving with wheel roll only for visible machines, day/night
+pin above 1.4 days/s (≈×100), summary polish at the agent's discretion.
+
+### Added
+
+- Server hop telemetry (smooth driving, I-1-safe): `UnitView.move_from/
+  move_to/move_progress/move_delay_total` (additive fields; the bot state
+  already exposed path/path_pos/move_delay, so no new truth leaks).
+  `Unit.move_delay_total` is stamped at every hop start (stepwise
+  `_start_move`/`_tick_action` continuation + scheduler
+  `_catch_up_move_step`), pickled with a pre-telemetry default.
+  `tests/test_move_telemetry.py` — 6 tests: idle/riding/arrival/
+  monotonicity/determinism/old-pickle fallback.
+- `main.gd` `_animate_surface_units()`: per-frame interpolation along the
+  hop between snapshot ticks on the shared render clock, hull heading
+  along the hop, wheel roll by ground covered (capped 2.5 rad/frame —
+  beyond that it is strobe, same reasoning as the day/night pin). Hidden
+  machines skip all per-frame work (owner: not visible → no animation).
+
+### Changed
+
+- Fleet ceiling: `MAX_SHIPS: int | None = None` (was 24) — closes
+  EVO-CHECK decision #1; the clamp mechanism stays (tests pin it via
+  `monkeypatch`, capture_scenarios pins per-scenario fleet caps);
+  `test_fleet_unlimited_by_default` pins the new default.
+- Rocks: terrain-code scatter only, neutral grey — the ore-marker branch
+  and the deposit tint on centre/neighbour terrain are gone; `ore_mmi` →
+  `rock_mmi`; neighbour patches get the same code-based slope rocks
+  instead of ore-only ones; the client no longer stores deposit colors
+  (they live on the server-rendered chart).
+
+### Fixed
+
+- Day/night gate: `_surface_anim_on()` multiplied by 1440/TICKS_PER_YEAR
+  (= yps/365, the INVERSE of days/s) — the pin could not close below
+  ~511 y/s, i.e. never; now yps × 365 (1.4 days/s ≈ ×100 at 20 tps,
+  owner rule 2026-12-05 restored).
+- Overload warning ~never fired: the client ignored the server's
+  `overloaded` flag, the day/night branch won the HUD priority fight and
+  the sun-pin branch stomped the text later in the same snapshot; now the
+  server flag is the primary detector, the warning has top priority, the
+  measure window is 4 s (long gaps happen exactly when the PC struggles).
+- Summary top strip: the year/meta text sits on its own line under the
+  header (was squeezed inline), «ЮНИТ · СОБЫТИЯ» → «КАРТОЧКА ЮНИТА», the
+  ⛽ tofu glyphs replaced with text (hud + summary).
+- verify.gd gate test updated to the corrected rate semantics (forces the
+  measured rate instead of relying on gateway speed) and the boulder check
+  re-pointed at `rock_mmi`.
+
+### Verified
+
+- pytest: 357 green (350 + 6 move-telemetry + 1 unlimited-default).
+- Golden slice digest: re-run after the ceiling change (see commit message
+  for the digest value; the golden scenarios never hit the old cap unless
+  re-baselined there).
+- Client harness: verify.tscn headless (RESULTS N passed, 0 failed),
+  shot.gd evidence before/after (evo_baseline/ in download).
+
 ## [Unreleased] — Evolution check (1233 sim-years) + spec 17.4 inheritance tests + I-1 genome-aliasing fix (2026-12-08)
 
 Continuation per the owner's "продолжай по плану и проверь эволюцию"

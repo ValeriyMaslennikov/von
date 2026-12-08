@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import pytest
 
+import vnp_sim.universe.sim as simmod
 from vnp_sim.universe.genome import Genome
 from vnp_sim.universe.propulsion import (
     BUILD_LOSS_FACTOR,
@@ -20,7 +21,7 @@ from vnp_sim.universe.propulsion import (
     ENGINE_FAIL_FRACTION,
     ENGINES,
 )
-from vnp_sim.universe.sim import MAX_SHIPS, SimState
+from vnp_sim.universe.sim import SimState
 
 
 def _sim() -> SimState:
@@ -164,7 +165,10 @@ def test_grounded_craft_can_still_print_children() -> None:
 
 # ---------------- terminal death (spec 10.3 level 4, PLAN 4.8) ------------
 
-def test_bus_death_is_terminal_and_frees_the_slot() -> None:
+def test_bus_death_is_terminal_and_frees_the_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Owner decision 2026-12-08: the default cap is UNLIMITED; the
+    # slot-turnover semantics is exercised with a pinned finite cap.
+    monkeypatch.setattr(simmod, "MAX_SHIPS", 8)
     sim = _sim()
     ship = _ship(sim)
     ship.bus_wear = 1.0
@@ -176,13 +180,13 @@ def test_bus_death_is_terminal_and_frees_the_slot() -> None:
 
     # the freed slot is usable again: fill the fleet, kill one, build again
     planet = str(sim._intel["planets"][0]["id"])
-    while len(sim.ships) < MAX_SHIPS:
+    while len(sim.ships) < 8:
         sim.spawn_ship(f"f{len(sim.ships)}", "sol", planet, is_bot=False)
-    assert len(sim.ships) == MAX_SHIPS
+    assert len(sim.ships) == 8
     doomed = sim.ships["m1"] if "m1" in sim.ships else next(iter(sim.ships.values()))
     doomed.bus_wear = 1.0
     sim._check_fleet_mortality()
-    assert len(sim.ships) == MAX_SHIPS - 1
+    assert len(sim.ships) == 7
 
 
 def test_fresh_fleet_survives_the_mortality_check() -> None:

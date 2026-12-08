@@ -11,6 +11,15 @@ import vnp_sim.universe.sim as simmod
 from scripts.capture_scenarios import Scenario, build_sim, scenario_list
 
 
+@pytest.fixture(autouse=True)
+def _restore_fleet_cap():
+    """build_sim() patches simmod.MAX_SHIPS for the run's lifetime — restore
+    it after every test so the (owner-decided) default None never leaks."""
+    saved = simmod.MAX_SHIPS
+    yield
+    simmod.MAX_SHIPS = saved
+
+
 def test_scenario_list_is_unique_and_wide() -> None:
     scs = scenario_list()
     ids = [s.id for s in scs]

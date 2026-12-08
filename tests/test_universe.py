@@ -5,6 +5,7 @@ import math
 import pytest
 
 from vnp_sim.units.unit import DRONE_FUEL_CAP_KG
+from vnp_sim.universe import sim as simmod
 from vnp_sim.universe.bots import DeterministicRng, load_bot_class
 from vnp_sim.universe.bots.demo_bot import Bot as DemoBot
 from vnp_sim.universe.catalog import (
@@ -20,7 +21,6 @@ from vnp_sim.universe.sim import (
     ENGINES,
     FUEL_CAP_KG,
     HOLD_CAP_KG,
-    MAX_SHIPS,
     SHIP_DRY_KG,
     START_FUEL_KG,
     SimState,
@@ -355,7 +355,11 @@ def test_build_child_transfers_fuel_and_generation() -> None:
         assert child.engine_s == pytest.approx(0.0)
 
 
-def test_fleet_limit_enforced() -> None:
+def test_fleet_limit_enforced(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Owner decision 2026-12-08: the DEFAULT is unlimited (MAX_SHIPS=None,
+    # physics is the only bound) — so the clamp MECHANISM is exercised by
+    # pinning a finite cap at runtime, exactly like capture_scenarios.py.
+    monkeypatch.setattr(simmod, "MAX_SHIPS", 5)
     sim = _sim(bots=1)
     ship = next(iter(sim.ships.values()))
     # An unbuildable mutation (e.g. a chemical-drive child that cannot fly
@@ -366,16 +370,32 @@ def test_fleet_limit_enforced() -> None:
     # tank: a real mother mines between builds, so the white-box loop tops
     # the tank up the same way.
     attempts = 0
-    while len(sim.ships) < MAX_SHIPS:
+    while len(sim.ships) < 5:
         assert attempts < 500  # every draw is fresh: this must terminate
         ship.hold_kg = CHILD_STOCK_KG
         ship.fuel_kg = FUEL_CAP_KG
         sim.build_child(ship.id)
         attempts += 1
-    assert len(sim.ships) == MAX_SHIPS
+    assert len(sim.ships) == 5
     ship.hold_kg = CHILD_STOCK_KG
     assert not sim.build_child(ship.id)
     assert ship.last_result == "fleet_limit"
+
+
+def test_fleet_unlimited_by_default() -> None:
+    """Owner decision 2026-12-08 (closes EVO-CHECK #1): with no pinned cap
+    births are never refused by a slot count — the fleet grows past the old
+    24-slot ceiling while the parent can fund builds."""
+    assert simmod.MAX_SHIPS is None
+    sim = _sim(bots=1)
+    ship = next(iter(sim.ships.values()))
+    built = 0
+    for _ in range(60):
+        ship.hold_kg = CHILD_STOCK_KG
+        ship.fuel_kg = FUEL_CAP_KG
+        if sim.build_child(ship.id):
+            built += 1
+    assert built > 5
 
 
 def test_bot_build_veto_uses_blueprint_price_not_constant() -> None:
@@ -419,7 +439,7 @@ def test_fuel_never_created_from_nothing() -> None:
         now = sum(s.fuel_kg for s in sim.ships.values())
         # Fuel only decreases (burns) unless ISRU-loading happened from a
         # depot that itself was mined from the planet (checked separately).
-        assert now <= total_fuel + 1e-6 or now <= FUEL_CAP_KG * MAX_SHIPS
+        assert now <= total_fuel + 1e-6 or now <= FUEL_CAP_KG * len(sim.ships)
         total_fuel = max(total_fuel, now)
 
 

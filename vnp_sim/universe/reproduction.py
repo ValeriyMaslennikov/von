@@ -75,7 +75,7 @@ class ReproductionMixin:
     ) -> Ship:
         if ship_id in self.ships:
             raise ValueError(f"duplicate ship id: {ship_id}")
-        if len(self.ships) >= _sim.MAX_SHIPS:
+        if _sim.MAX_SHIPS is not None and len(self.ships) >= _sim.MAX_SHIPS:
             raise RuntimeError("fleet limit reached")
         ship = _sim.Ship(
             id=ship_id,
@@ -147,7 +147,7 @@ class ReproductionMixin:
 
     def spawn_bot_ship(self, bot_class: Any, ship_id: str | None = None) -> Ship:
         """A first-generation autonomous probe at the Sol anchor."""
-        if len(self.ships) >= _sim.MAX_SHIPS:
+        if _sim.MAX_SHIPS is not None and len(self.ships) >= _sim.MAX_SHIPS:
             self._emit("SPAWN_BOT_FAILED", reason="fleet_limit")
             raise RuntimeError("fleet limit reached")
         n = sum(1 for s in self.ships.values() if s.is_bot)

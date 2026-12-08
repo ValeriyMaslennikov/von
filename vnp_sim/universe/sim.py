@@ -201,11 +201,14 @@ SHIP_ID = "vnp-01"
 # consumer); re-imported here so the historical import surface is unchanged.
 from vnp_sim.universe.reproduction import START_FUEL_KG  # noqa: E402
 
-# Owner directive 2026-12-03: 12 slots dead-locked reproduction (3 roots + 9
-# children -> builds stop, grandchildren never exist, half the catalog stars
-# never get a probe). 24 slots give the colonization wave redundant coverage
-# of the 10-star neighborhood (see reports/GALAXY_CONQUEST.md).
-MAX_SHIPS = 24
+# Owner decision 2026-12-08 (base 7091ddc, closes EVO-CHECK decision #1):
+# the population ceiling is REMOVED entirely — «максимальное количество
+# кораблей вообще не ограничено». The fleet is bounded by physics only
+# (propellant, mortality, depleted cells), not by a slot count. The knob
+# stays patchable at runtime (capture_scenarios.py pins a finite fleet_cap
+# per scenario; tests may pin it to exercise the clamp mechanism).
+# None = unlimited. Read through the late binding _sim.MAX_SHIPS.
+MAX_SHIPS: int | None = None
 # Ship ISRU pacing (2026-12-06): the probe carries its own refinery (the
 # p-smelter component of engineering/probe.py). Solar farm ~305 kW at 1 AU,
 # ~20 kWh/kg for oxide reduction + electrolysis + liquefaction -> ~15 kg/h
