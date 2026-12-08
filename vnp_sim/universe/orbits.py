@@ -125,6 +125,48 @@ def window_wait_ticks(
     return max(0, int(t_wait_s / TICK_SECONDS))
 
 
+# ---------------- gravity assists (PHASE 4: patched-conic flyby math) ----
+# Pure-function library for the PHASE 4 roadmap item "гравитационные
+# манёвры". Not wired into route planning yet: the integration commit is a
+# separate owner-gated agreement (the library only answers geometry, it does
+# not spend fuel or change any ticket). All inputs SI (m, m/s, m^3/s^2).
+
+def flyby_turn_angle_rad(v_inf_ms: float, periapsis_m: float, mu_m3s2: float) -> float:
+    """Max turn angle a flyby can bend the incoming v_inf (patched conics).
+
+    delta = 2*asin(1/e) with e = 1 + rp*v_inf^2/mu. A tighter periapsis or a
+    slower v_inf bends more; periapsis below the body surface is the caller's
+    error (no clamp here -- the body's radius is its own honest constraint).
+    """
+    if v_inf_ms <= 0.0 or periapsis_m <= 0.0 or mu_m3s2 <= 0.0:
+        raise ValueError("flyby_turn_angle_rad: positive v_inf/rp/mu required")
+    e = 1.0 + periapsis_m * v_inf_ms * v_inf_ms / mu_m3s2
+    return 2.0 * math.asin(1.0 / e)
+
+
+def gravity_pump_dv_ms(v_inf_ms: float, v_body_ms: float, turn_rad: float) -> float:
+    """Heliocentric speed gain of a flyby turning v_inf by ``turn_rad``.
+
+    Pump geometry: the probe's heliocentric speed is LOWER than the body's
+    (v_inf < v_body), the body overtakes it, and in the body frame the probe
+    approaches head-on with v_inf anti-parallel to the body's motion. The
+    flyby rotates the asymptote by ``turn_rad`` without changing its
+    magnitude (body frame), so the heliocentric speeds are
+    |u - v| before and sqrt((u - v*cos(turn))^2 + (v*sin(turn))^2) after.
+    Signed: positive = the probe gained heliocentric speed (the classic
+    2*v_inf maximum at a 180-degree turn). Pump geometry only: the incoming
+    v_inf must be smaller than the body's heliocentric speed (v_inf_ms <
+    v_body_ms), otherwise the head-on approach does not exist -- raise.
+    """
+    if v_inf_ms < 0.0 or v_body_ms < 0.0:
+        raise ValueError("gravity_pump_dv_ms: non-negative speeds required")
+    if v_inf_ms >= v_body_ms:
+        raise ValueError("gravity_pump_dv_ms: pump geometry needs v_inf < v_body")
+    u, v = v_body_ms, v_inf_ms
+    out = math.hypot(u - v * math.cos(turn_rad), v * math.sin(turn_rad))
+    return out - (u - v)
+
+
 # ---------------- the rocket equation / boost-cruise-brake profile ----------------
 def fuel_for_dv(final_mass_kg: float, dv_ms: float, ue_ms: float) -> float:
     """Tsiolkovsky inverse: propellant to add Δv to a given final mass.

@@ -41,6 +41,7 @@ func _run() -> void:
         _t_ship_model(main)
         await _t_hud_anchors(main)
         _t_progress_interp(main)
+        _t_plan_arc(main)
         await _t_pick_star_with_bots(main)
         await _t_smooth_at_warp(main)
         await _t_map_flow(main)
@@ -189,6 +190,75 @@ func _t_progress_interp(main: Node3D) -> void:
                 ok("interp: progress continuous over 200 sub-steps (5 ticks each)")
         else:
                 bad("interp: %d non-uniform steps" % int(errs))
+
+
+## PHASE 4 night slice (owner 2026-12-09: "траектория, по которой
+## планируется лететь, все еще прямая"): the intra-system PLAN must be the
+## Hohmann arc the ship rides, not a straight chord. Borrow one live ship
+## entry (restored after), aim it at two REAL planets of one star, draw the
+## plans and read the immediate mesh back: the arc must carry the full
+## sample count and bulge off the chord like a half-revolution ellipse.
+func _t_plan_arc(main: Node3D) -> void:
+        main.set("view_level", "system")
+        var fleet: Dictionary = main.get("ships")
+        var all_planets: Dictionary = main.get("all_planets")
+        if fleet.size() == 0 or all_planets.size() < 2:
+                ok("plan_arc: no ships/planets loaded yet, skipping")
+                return
+        var pa := {}
+        var pb := {}
+        var star_id := ""
+        var ids := all_planets.keys()
+        for i in ids.size():
+                var p1: Dictionary = all_planets[ids[i]]
+                var s1 := str(p1.get("star_id", ""))
+                for j in range(i + 1, ids.size()):
+                        var p2: Dictionary = all_planets[ids[j]]
+                        if str(p2.get("star_id", "")) == s1:
+                                pa = p1
+                                pb = p2
+                                star_id = s1
+                                break
+                if not pa.is_empty():
+                        break
+        if pa.is_empty():
+                ok("plan_arc: no two planets share a star, skipping")
+                return
+        var borrowed_sid: String = str(fleet.keys()[0])
+        var entry: Dictionary = fleet[borrowed_sid]
+        var saved: Dictionary = entry["data"]
+        var tick: float = main.get("_space_anim_tick")
+        entry["data"] = {"state": "TRANSIT", "star_id": star_id,
+                "depart_planet_id": str(pa["id"]), "target_planet_id": str(pb["id"]),
+                "depart_tick": tick - 10.0, "arrival_tick": tick + 1000.0,
+                "in_window_wait": false, "progress": 0.0}
+        main.call("_draw_plans")
+        entry["data"] = saved
+        var pm = main.get("plans_mesh")
+        var mesh: Mesh = pm.mesh
+        if mesh == null or mesh.get_surface_count() == 0:
+                bad("plan_arc: plan mesh empty")
+                return
+        var arr := mesh.surface_get_arrays(0)
+        var verts: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
+        if verts.size() < 8:
+                bad("plan_arc: plan has %d vertices (a chord would have 2)" % verts.size())
+                return
+        var p0 := verts[0]
+        var pn := verts[verts.size() - 1]
+        var chord := pn - p0
+        var L := chord.length()
+        var maxdev := 0.0
+        for i in range(1, verts.size() - 1):
+                var t: float = (verts[i] - p0).dot(chord) / maxf(L * L, 1e-9)
+                var proj := p0 + chord * t
+                maxdev = maxf(maxdev, (verts[i] - proj).length())
+        var rel := maxdev / maxf(L, 1e-9)
+        if rel < 0.01:
+                bad("plan_arc: arc bulge %.2f%% of chord (want > 1%%: an ellipse" % (100.0 * rel))
+                return
+        ok("plan_arc: plan is the Hohmann arc (%d vertices, bulge %.0f%% of chord)" % [
+                verts.size(), 100.0 * rel])
 
 
 ## Issue 1b: clicking a star that has bots parked on it must select the star.
