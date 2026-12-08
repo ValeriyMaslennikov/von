@@ -56,7 +56,10 @@ from vnp_sim.units.unit import (
     DROP_TANK_CAP_KG,
     DROP_TANK_MAX,
     DROP_TANK_SHELL_KG,
-    panel_health_of_dose,
+    # P3-T4 re-export: tests read panel_health_of_dose from sim
+    # (historical import surface); the curve itself stays in
+    # units/unit.py (single home).
+    panel_health_of_dose,  # noqa: F401
 )
 from vnp_sim.universe.catalog import (
     TICKS_PER_YEAR,
@@ -94,6 +97,7 @@ from vnp_sim.universe.orbits import (
 from vnp_sim.universe.orbits import (
     window_wait_ticks as window_ticks_orbit,
 )
+from vnp_sim.universe.panels import PanelsMixin
 from vnp_sim.universe.propulsion import (
     BUILD_LOSS_FACTOR,
     BUS_WEAR_PER_DV_KMS,
@@ -214,16 +218,10 @@ MAX_SHIPS = 24
 # (warp-honest: a kyr stride refines the whole batch, real-time refines kg).
 SHIP_ISRU_KG_PER_TICK = 0.25
 
-# PHYS stage 8 (spec §14): radiation ageing of the photovoltaic surface.
-# The dose is measured in "1-AU years" of full flux: dose += flux * dt,
-# where flux ~ 1/a^2 is the same inverse-square normalization the surface
-# sun_flux and the solar charge use. The saturating BOL->EOL curve
-# (health = 1 - EOL_LOSS*(1-exp(-dose/D0))) lives in units/unit.py -- single
-# source for both the surface tick and the fleet-level stride accrual.
-# Ship-side accrual is ANALYTIC per stride (warp-honest): dose = rate * ticks.
-# Transits spend centuries between stars; class-C: a cruising probe accrues
-# at the 1-AU rate (its panels keep facing the sun; the mean system radius
-# effect is folded into D0's calibration).
+# PHYS stage 8 (spec §14) panel ageing moved to universe/panels.py with
+# P3-T4 (move-don't-rewrite): the accrual policy arrives with the
+# PanelsMixin SimState inherits below; units/unit.py keeps the BOL->EOL
+# curve as the single source.
 INTRA_CRUISE_MS = 8_000.0  # hops within a star system: months
 INTER_CRUISE_MS = 30_000.0  # star-to-star: tens of thousands of years
 
@@ -760,7 +758,7 @@ class Ship:
 
 
 
-class SimState(EconomyMixin, ReproductionMixin):
+class SimState(EconomyMixin, ReproductionMixin, PanelsMixin):
     """Universe + fleet + lazily-generated per-planet surfaces (decision 16)."""
 
     scenario_id = "astro-v3"
@@ -880,31 +878,8 @@ class SimState(EconomyMixin, ReproductionMixin):
     # spawn_ship / spawn_bot_ship / lineage_view moved to universe/
     # reproduction.py (P3-T3, move-don't-rewrite): they arrive with the
     # ReproductionMixin SimState inherits below; bodies verbatim.
-    # ---------------- PHYS stage 8: panel ageing (§14) ----------------
-    def _age_ship_panels(self, ship: Ship, n_ticks: int) -> None:
-        """Accrue n sim-minutes of radiation dose on the ship's panels.
-
-        Flux factor by mission phase (class-C, documented): LANDED/ORBITING
-        pay by their planet's orbital radius (1/a^2, the same inverse-square
-        law the surface's sun_flux obeys); TRANSIT pays the 1-AU rate -- the
-        cruise decades dominate fleet age, and the calibration of D0 already
-        assumes full-flux exposure.
-        """
-        if n_ticks <= 0 or ship.panel_health is None:
-            return
-        if ship.state == "TRANSIT" or not ship.planet_id:
-            flux_factor = 1.0
-        else:
-            try:
-                a_au = self.planet(ship.planet_id).a_au
-            except KeyError:
-                flux_factor = 1.0
-            else:
-                flux_factor = 1.0 / max(0.05, a_au * a_au)
-        dose = flux_factor * (n_ticks / TICKS_PER_YEAR)
-        ship.panel_dose += dose
-        ship.panel_health = panel_health_of_dose(ship.panel_dose)
-
+    # _age_ship_panels (the dose ledger) moved to universe/panels.py
+    # (P3-T3/T4): it arrives with the PanelsMixin.
     # ---------------- surfaces (lazy, frozen when inactive) ----------------
     def get_surface(self, planet_id: str, lease: SurfaceLease | None = None):
         """Lazy-build the planet's WorldState from (seed, planet_id).
