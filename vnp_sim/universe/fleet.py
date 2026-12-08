@@ -1,0 +1,615 @@
+"""Fleet lifecycle of the VON probes: deploy, recall, refit, death (P3-T5).
+
+phase_plan_1_3.md P3-T5 (approved 2026-12-08): the ship-lifecycle zone of
+the sim.py monolith moved VERBATIM into this FleetMixin that SimState
+inherits (move-don't-rewrite, golden-slice digest must be bit-identical):
+
+- deploy / recall: the powered descent and the honest Meshchersky ascent
+  (PHYS stage 10 surface_burn_ticket), rover hardware bookkeeping (DRONE-F:
+  the rover is an independent craft that can die on its own; the next
+  landing fabricates a replacement), depot loading (2026-12-04: the pilot
+  chooses the ore load), the PHYS stage 12 leak surcharge riding the ticket;
+- jettison: the 2026-12-03 cargo lock fix -- a real mass-dump, never an
+  ore->fuel trick, the mass leaves the books;
+- _announce_module_failures / _leak_kg / _charge_leak: the PHYS stage 12
+  per-component failure emission and the seal-leak ledger;
+- _refit_cost_kg / _tank_seal_kit_kg / refit_drive: the PHYS stage 7
+  overhaul priced per module at its own mass, with the PHYS stage 11 bench
+  acceptance fire for every replaced module (a defect found here seeds the
+  new ledger -- refit is honest, not a magic reset; bus wear never resets);
+- _check_fleet_mortality: the PHYS stage 7 terminal bus death (death is
+  terminal and visible in the viewer's genealogy, PLAN 4.8);
+- _bench_new_drive: the PHYS stage 11 acceptance fire (real propellant,
+  deterministic verdict through a registry stream, I-3);
+- _arrive: the arrival resolution (orbit insertion, hops, visited stars).
+
+Move seams (the ONLY deviations from verbatim, each a count-checked
+rewrite): the sim.py namespace seam -- _sim.rover_unit_id, _sim.
+_engine_module_kg, _sim._tank_kg_per_prop stay in sim.py because staying
+code (bot observation, travel) uses them too and runtime patching of
+sim.py attributes must keep working; ENGINE_ROSTER is imported from
+propulsion (the historical sim.ENGINE_ROSTER name IS this object, imported
+un-copied); the DeterministicRng import stays lazy exactly where it was.
+
+Pure fleet bookkeeping: no wall clocks (I-5); every random draw goes
+through registry streams (I-3); no protocol change.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from vnp_sim.core.rng import generator, stream_seed
+from vnp_sim.universe.genome import tech_level
+from vnp_sim.universe.orbits import low_orbit_speed_ms, surface_gravity_ms2
+from vnp_sim.universe.propulsion import (
+    BUILD_LOSS_FACTOR,
+    ENGINE_SERVICE_FRACTION,
+    Engine,
+    bench_acceptance,
+    bench_defect_p,
+    safe_fill_cap_kg,
+    surface_burn_ticket,
+)
+from vnp_sim.universe.propulsion import (
+    ENGINES as ENGINE_ROSTER,
+)
+
+if TYPE_CHECKING:  # hints only: a runtime sim import here would be a cycle
+    from vnp_sim.universe.sim import Ship
+
+
+class FleetMixin:
+    """Ship lifecycle methods of SimState (deploy/recall/refit/death)."""
+
+    def deploy(self, ship_id: str) -> bool:
+        """ORBITING -> LANDED; the descent costs fuel (deorbit + landing burn).
+
+        PHYS stage 10: delta-v is the HONEST powered-landing ticket
+        (propulsion.surface_burn_ticket, phase="landing"): gravity losses
+        from the craft's real stack and cluster thrust on top of the orbital
+        speed (airless body: propulsive descent, no aerobraking). The same
+        family of formulas the owner's launch_vehicle.cpp integrates.
+
+        DRONE-F: the rover may be away on a hop of its own. Then the probe bus
+        lands WITHOUT it (the rover keeps working on its planet) — deploy is
+        the ship's landing, not the rover's spawn, and they reunite when the
+        ship lands where the rover already works.
+        """
+        ship = self.ships[ship_id]
+        if ship.state != "ORBITING":
+            return self._fail(ship, "not_in_orbit")
+        if ship.engine_worn_out:
+            return self._fail(ship, "engine_worn_out")
+        if not ship.rover_available:
+            return self._fail(ship, "no_rover_aboard")
+        surface = self.get_surface(ship.planet_id)
+        rid = _sim.rover_unit_id(ship_id)
+        # DRONE-F: the rover is an independent craft and it can DIE on its own
+        # (energy starvation, a failed part). A dead rover is LOST wherever it
+        # lies -- the wreck keeps its body mass (I-2) -- and the bus fabricates
+        # a replacement on this landing: the probe is a self-replicating
+        # factory, the same ledger path as the first deploy. Before this rule a
+        # single rover accident permanently grounded a healthy starship.
+        if ship.rover_planet_id not in ("", ship.planet_id):
+            away = self.get_surface(ship.rover_planet_id)
+            rover = away.units.get(rid)
+            in_flight = rid in self.drone_flights
+            lost = (rover is not None and not rover.alive) or (
+                rover is None and not in_flight
+            )
+            if lost:
+                self._emit(
+                    "ROVER_LOST", ship_id=ship_id, planet_id=ship.rover_planet_id
+                )
+                ship.rover_planet_id = ""
+        else:
+            rover = surface.units.get(rid)
+            if rover is not None and not rover.alive and ship.rover_planet_id:
+                # The bus believed its rover was working here: report the loss
+                # once. A known loss (rover_planet_id already "") stays silent.
+                self._emit("ROVER_LOST", ship_id=ship_id, planet_id=ship.planet_id)
+            if rover is not None and not rover.alive:
+                ship.rover_planet_id = ""
+        rover_away = ship.rover_planet_id not in ("", ship.planet_id)
+        # 2026-12-04: a rover is HARDWARE the ship owns, not free mass. A
+        # spare rolls off the ship's books (the surface books an IMPORT);
+        # with no spares left the replicator bay fabricates a replacement
+        # from hold stock at component-sum x loss — never out of nothing.
+        planet = self._ship_planet(ship)
+        # PHYS stage 10: the descent is priced by the HONEST powered-landing
+        # model (gravity losses from the REAL stack and cluster thrust; the
+        # old 1.0 x v_orb was the T->infinity ideal -- optimistic physics the
+        # honesty audit replaced). A craft whose TWR cannot arrest the fall
+        # (landing_dv_ms refuses) stays in orbit -- it must not fly here.
+        ticket = surface_burn_ticket(
+            ship.dry_kg + ship.hold_kg,
+            low_orbit_speed_ms(planet),
+            ship.thrust_n,
+            surface_gravity_ms2(planet),
+            ship.ue_ms,
+            ship.stages,
+            phase="landing",
+        )
+        if ticket is None:
+            return self._fail(ship, "landing_impossible")
+        dv_ms, fuel_req = ticket
+        # The ship burns AS DESIGNED: a staged stack pays the staged
+        # (sequential) price for the landing too -- same physics as hops.
+        # PHYS stage 12 (§15): the leaking seal passes its share during the
+        # descent as well -- the tank must cover priced + surcharge.
+        leak = self._leak_kg(ship, fuel_req)
+        if ship.fuel_kg + 1e-9 < fuel_req + leak:
+            return self._fail(ship, "not_enough_fuel")
+        ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
+        ship.burn_time_s(dv_ms, fuel_req)  # PHYS stage 3: landing-burn hours
+        leak = self._charge_leak(ship, fuel_req)
+        self._announce_module_failures(ship)
+        ship.state = "LANDED"
+        self._emit(
+            "LANDING_BURN",
+            ship_id=ship_id,
+            dv_kms=round(dv_ms / 1000.0, 2),
+            fuel_spent_kg=round(fuel_req, 1),
+            leaked_kg=round(leak, 1),
+        )
+        if rover_away or rid in self.drone_flights:
+            # The rover works on another planet -- or is IN FLIGHT toward this
+            # one (a duplicate fabrication here would collide with the import
+            # at arrival). The bus lands alone either way.
+            self._emit(
+                "ROVER_AWAY",
+                ship_id=ship_id,
+                unit_id=rid,
+                rover_planet_id=ship.rover_planet_id,
+            )
+        elif rid in surface.units and surface.units[rid].alive:
+            ship.rover_planet_id = ship.planet_id
+            self._emit(
+                "ROVER_REDEPLOYED", ship_id=ship_id, unit_id=rid, planet_id=ship.planet_id
+            )
+        else:
+            if rid in surface.units:
+                # A dead corpse on this planet: drop the stale entry (the mass
+                # is already in the wreck, the corpse carries nothing).
+                del surface.units[rid]
+            ship.rover_planet_id = ship.planet_id
+            if not self._fabricate_rover(ship, surface, planet):
+                return self._fail(ship, "no_rover_aboard")
+        self._emit("SHIP_LANDED", ship_id=ship_id, planet_id=ship.planet_id)
+        return True
+
+    def recall(self, ship_id: str, hold_kg: float | None = None) -> bool:
+        """LANDED -> ORBITING: rover boards (if here); hold loads ore; ISRU.
+
+        `hold_kg` (optional): how much ore the pilot actually wants in the
+        hold for this trip (0 .. hold_cap - hold). The default fills the bay
+        to capacity. A pioneer that needs no balast loads nothing and buys a
+        much cheaper ticket; a builder loads exactly the child's ore price
+        (the old unconditional fill-to-cap made every ascent heavier and
+        every ticket bigger than the plan -- bug fix 2026-12-04).
+
+        DRONE-F: the rover is an independent craft. If it is away on its own
+        hop, the probe bus ascends WITHOUT it (the rover keeps working on its
+        planet; the ship reunites with it by landing there later). A rover
+        that died on THIS surface is lost, as before.
+        """
+        ship = self.ships[ship_id]
+        if ship.state != "LANDED":
+            return self._fail(ship, "not_landed")
+        if ship.engine_worn_out:
+            # PHYS stage 7: no ascent with a spent drive. The ore stays on
+            # the depot (nothing was loaded yet) -- the craft mines on and
+            # pays for its overhaul (refit) instead.
+            return self._fail(ship, "engine_worn_out")
+        surface = self.get_surface(ship.planet_id)
+        rid = _sim.rover_unit_id(ship_id)
+        rover = surface.units.get(rid)
+        if rover is not None and rover.alive:
+            for kind, kg in sorted(rover.cargo.items()):
+                surface.stored_kg[kind] = surface.stored_kg.get(kind, 0.0) + kg
+            rover.cargo.clear()
+            # The rover's leftover propellant is pumped back into the bus (the
+            # same substance, one fuel line): the ISRU work it did on the
+            # surface must not vanish with the boarding unit. Overflow beyond
+            # the ship's tank vents (propellant is fleet-level, off-ledger).
+            moved = min(rover.fuel_kg, max(0.0, ship.fuel_cap_kg - ship.fuel_kg))
+            if moved > 0:
+                ship.fuel_kg += moved
+                rover.fuel_kg -= moved
+                self._emit(
+                    "ROVER_FUEL_TRANSFERRED",
+                    ship_id=ship_id,
+                    unit_id=rid,
+                    fuel_kg=round(moved, 1),
+                )
+            boarded = surface.units[rid]
+            surface.export_unit(rid)  # body mass leaves the planet's books
+            # 2026-12-04: the boarding rover is hardware AGAIN — its mass
+            # returns to the ship's dry books (it left them at deploy).
+            ship.dry_kg += boarded.body_mass_kg
+            ship.rover_slots += 1
+            ship.rover_planet_id = ""  # the rover is aboard again
+            self._emit("ROVER_RECALLED", ship_id=ship_id, unit_id=rid)
+        elif ship.rover_planet_id not in ("", ship.planet_id):
+            away = self.get_surface(ship.rover_planet_id)
+            away_rover = away.units.get(rid)
+            if away_rover is not None and not away_rover.alive:
+                # The rover craft died where it worked: it is lost, and the
+                # next deploy will fabricate a replacement (see deploy()).
+                self._emit(
+                    "ROVER_LOST", ship_id=ship_id, planet_id=ship.rover_planet_id
+                )
+                ship.rover_planet_id = ""
+            else:
+                # Working on another planet of this system: it stays there.
+                self._emit(
+                    "ROVER_AWAY",
+                    ship_id=ship_id,
+                    unit_id=rid,
+                    rover_planet_id=ship.rover_planet_id,
+                )
+        else:
+            # The rover died on this planet (or was never aboard): the loss
+            # is reported ONCE (when the corpse is actually here) -- the
+            # NEXT LANDING FABRICATES A REPLACEMENT (the probe is a self-
+            # replicating factory). rover_available stays True -- a rover
+            # accident must not permanently ground the ship. The event used
+            # to fire on every recall attempt (48x in 11 sim years in the
+            # frozen-fleet diagnosis): now only a real corpse reports.
+            ship.rover_planet_id = ""
+            corpse = surface.units.get(rid)
+            if corpse is not None and not corpse.alive:
+                self._emit("ROVER_LOST", ship_id=ship_id, planet_id=ship.planet_id)
+        # 1) Cargo: depot ore -> hold (the pilot's planned load, capped by the bay).
+        hold_space = max(0.0, ship.hold_cap_kg - ship.hold_kg)
+        want_hold = hold_space if hold_kg is None else max(0.0, min(float(hold_kg), hold_space))
+        hold_load = self._take_from_depot(surface, want_hold)
+        ship.hold_kg += hold_load
+        # 2) ISRU: depot ore -> propellant, pumped into the tanks BEFORE
+        #    ignition (you fill up on the surface, then launch). PHYS stage 10:
+        #    the FUEL LINE tops the tank only to the fill the stack can still
+        #    LIFT (safe_fill_cap_kg: T = ASCENT_TWR_FILL_MIN on dry + hold +
+        #    fuel) -- a real launch vehicle is fueled to its liftoff margin,
+        #    not to a number a blind constant used to mask. A stack that
+        #    cannot reach the margin even dry simply gets no fuel here and is
+        #    refused honestly at ignition below.
+        planet = self._ship_planet(ship)
+        g_ms2 = surface_gravity_ms2(planet)
+        fill_cap = safe_fill_cap_kg(
+            ship.dry_kg + ship.hold_kg, ship.thrust_n, g_ms2
+        )
+        fuel_load = self._take_from_depot(
+            surface, min(ship.fuel_cap_kg - ship.fuel_kg, max(0.0, fill_cap - ship.fuel_kg))
+        )
+        ship.fuel_kg += fuel_load
+        if hold_load > 0 or fuel_load > 0:
+            surface.export_mass(hold_load + fuel_load)
+            self._emit(
+                "DEPOT_LOADED",
+                ship_id=ship_id,
+                ore_kg=round(hold_load, 3),
+                fuel_kg=round(fuel_load, 3),
+            )
+        # 3) Ascent burn -- HONEST Meshchersky launch (PHYS stage 10): the
+        #    gravity losses are priced from the craft's REAL ignition stack
+        #    (dry + hold + the loaded pool) and its REAL cluster thrust; the
+        #    ticket is the fixed point "pool -> stack -> dv -> pool" exactly
+        #    like the drone hop plan (PHYS stage 9). The old 1.3x constant
+        #    masked unlaunchable stacks (T = 0.55-0.84 on catalog worlds).
+        ticket = surface_burn_ticket(
+            ship.dry_kg + ship.hold_kg,
+            low_orbit_speed_ms(planet),
+            ship.thrust_n,
+            g_ms2,
+            ship.ue_ms,
+            ship.stages,
+            phase="ascent",
+        )
+        if ticket is None:
+            # No pitch program of this class can lift this stack here: the
+            # honest answer is more thrust (a refit/bigger cluster) or less
+            # mass (jettison the ballast, refine less). Stay LANDED.
+            return self._fail(ship, "too_heavy_to_lift")
+        dv_ms, fuel_req = ticket
+        # PHYS stage 12 (§15): the ascent leak surcharge rides the ticket --
+        # the tank must cover priced + surcharge at ignition.
+        leak = self._leak_kg(ship, fuel_req)
+        if ship.fuel_kg + 1e-9 < fuel_req + leak:
+            # Not enough propellant even after pumping: stay LANDED, keep
+            # mining (the depot grows). No teleport to orbit, ever.
+            return self._fail(ship, "not_enough_fuel")
+        ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
+        ship.burn_time_s(dv_ms, fuel_req)  # PHYS stage 3: ascent-burn hours
+        leak = self._charge_leak(ship, fuel_req)
+        self._announce_module_failures(ship)
+        ship.state = "ORBITING"
+        self._emit(
+            "ASCENT_BURN",
+            ship_id=ship_id,
+            dv_kms=round(dv_ms / 1000.0, 2),
+            fuel_spent_kg=round(fuel_req, 1),
+            leaked_kg=round(leak, 1),
+        )
+        self._emit("SHIP_ORBITING", ship_id=ship_id, planet_id=ship.planet_id)
+        return True
+
+    @staticmethod
+    def _take_from_depot(surface, want_kg: float) -> float:
+        """Move up to want_kg out of the depot (proportional across kinds)."""
+        return surface.draw_depot(want_kg)
+
+    def jettison(self, ship_id: str, kg: float | None = None) -> bool:
+        """Drop hold cargo overboard (owner bug 2026-12-03: the cargo lock).
+
+        A pioneer with a hold full of ore and a full fleet used to deadlock
+        forever: no build slot to unload the ore into, no action to drop the
+        ballast, and an interstellar ticket priced for dry + cargo that never
+        fit the tank. Now the pilot may vent cargo.
+
+        Honest ledger: the mass LEAVES the books -- vented ore disperses into
+        space (or mixes into the regolith on the surface) and is not delivered
+        to any depot. It is not 'free mass destruction' for gain: the ship pays
+        the mining work and the propellant it burned to lift that ore, and the
+        cargo is simply gone. Only a real mass-dump, never an ore->fuel trick.
+        """
+        ship = self.ships[ship_id]
+        if ship.state not in ("ORBITING", "LANDED"):
+            return self._fail(ship, "not_in_orbit")
+        try:
+            want = ship.hold_kg if kg is None else min(
+                max(0.0, float(kg)), ship.hold_kg
+            )
+        except (TypeError, ValueError):
+            return self._fail(ship, "invalid_target")
+        if want <= 1e-9:
+            return self._fail(ship, "nothing_to_jettison")
+        ship.hold_kg -= want
+        self._emit(
+            "CARGO_JETTISONED", ship_id=ship_id, kg=round(want, 3),
+            state=ship.state,
+        )
+        return True
+
+    # ---------------- PHYS stage 12: local component failures (§15) ----
+
+    def _announce_module_failures(self, ship: Ship) -> None:
+        """Emit ENGINE_MODULE_FAILED once per module that just died (§15).
+
+        Called after every burn: a module's hours crossed the hard-failure
+        threshold during it. The consequence is PHYSICAL, not a stat: the
+        cluster thrust and ue drop (the Ship properties derive from the
+        alive count), the survivors bank longer burns, the liftoff margin
+        shrinks. The pilot sees the event and the telemetry and decides
+        (§10.4/§16): refit the module or fly lamed.
+        """
+        thr = ship._module_fail_s()
+        for i, s in enumerate(ship.module_s):
+            if s >= thr and i not in ship.modules_announced:
+                ship.modules_announced.add(i)
+                self._emit(
+                    "ENGINE_MODULE_FAILED",
+                    ship_id=ship.id,
+                    module_idx=i,
+                    hours=round(s / 3600.0, 2),
+                    alive_left=ship.alive_module_count(),
+                    thrust_kn=round(ship.thrust_n / 1000.0, 1),
+                )
+
+    def _leak_kg(self, ship: Ship, priced_fuel_kg: float) -> float:
+        """Extra propellant a leaking seal passes during THIS burn (§15).
+
+        The leak is proportional to the priced burn (hot pressurized feed
+        past the closure); the seeped mass produces no thrust and vents
+        overboard -- tracked in ship.leaked_kg so the mass books close.
+        """
+        return ship.tank_leak_frac * max(0.0, priced_fuel_kg)
+
+    def _charge_leak(self, ship: Ship, priced_fuel_kg: float) -> float:
+        """Deduct the leak surcharge for a burn already priced at fuel_kg.
+
+        Returns the leaked mass. The caller has ALREADY checked the tank
+        covers priced + leak (the sufficiency checks include the surcharge).
+        """
+        leak = self._leak_kg(ship, priced_fuel_kg)
+        if leak > 0.0:
+            ship.fuel_kg = max(0.0, ship.fuel_kg - leak)
+            ship.leaked_kg += leak
+        return leak
+
+    # ---------------- PHYS stage 7: overhaul of a spent drive (§10.4) ----
+
+    def _refit_cost_kg(self, ship: Ship) -> float:
+        """Hold-mass price of the overhaul THIS craft currently needs.
+
+        PHYS stage 12: per-component pricing (§15 -- the failure hits a
+        specific module): every module at/past the SERVICE limit (1.0x rated,
+        §16 planned overhaul) or dead (1.5x) is replaced at ITS module mass;
+        a leaking tank adds the seal kit. All prices carry the §9.2
+        production loss -- the same ledger a child's build pays.
+        """
+        module_mass = _sim._engine_module_kg().get(ship.engine_name, 0.0)
+        rated = ship.engine.rated_burn_s
+        service = ENGINE_SERVICE_FRACTION * rated
+        k = sum(1 for s in ship.module_s if s >= service)
+        cost = k * module_mass * BUILD_LOSS_FACTOR
+        if ship.tank_leak_frac > 1e-12:
+            cost += self._tank_seal_kit_kg(ship) * BUILD_LOSS_FACTOR
+        return cost
+
+    def _tank_seal_kit_kg(self, ship: Ship) -> float:
+        """Mass of the tank seal kit: 10% of the hoop-stress tank shell."""
+        return _sim._tank_kg_per_prop() * ship.fuel_cap_kg * 0.10
+
+    def refit_drive(self, ship_id: str) -> bool:
+        """Overhaul the components that are due: dead/worn drive modules and
+        a leaking tank seal (§10.4, §15, §16).
+
+        The replicator bay machine-shops replacements from cargo stock; the
+        worn hardware is scrapped into the production waste (no mass is
+        conjured). Replaced modules pass the SAME bench acceptance fire
+        (stage 11; its propellant from this craft's own tank) -- a defect
+        found here seeds the new ledger, refit is honest, not a magic reset.
+        Healthy modules keep their hours. The BUS wear does NOT reset: hull/
+        power/computers age permanently, that is the mortality clock behind
+        every overhaul. Refusals: drive_serviceable (nothing due),
+        not_enough_mass. Works in orbit and on the surface.
+        """
+        ship = self.ships[ship_id]
+        if ship.state not in ("ORBITING", "LANDED"):
+            return self._fail(ship, "not_in_orbit")
+        rated = ship.engine.rated_burn_s
+        service_s = ENGINE_SERVICE_FRACTION * rated
+        replace = [i for i, s in enumerate(ship.module_s) if s >= service_s]
+        leaky = ship.tank_leak_frac > 1e-12
+        if not replace and not leaky:
+            return self._fail(ship, "drive_serviceable")
+        cost = self._refit_cost_kg(ship)
+        if ship.hold_kg < cost:
+            return self._fail(ship, "not_enough_mass")
+        ship.hold_kg -= cost
+        new_mass = cost / BUILD_LOSS_FACTOR
+        self.production_waste_kg += cost - new_mass
+        # The replacement batch passes the bench acceptance fire (§16): the
+        # batch burns at its own rated thrust -- the replaced module count
+        # times the family thrust (for the seed's 1-module craft this is
+        # exactly the old whole-cluster fire). Propellant from own tank.
+        bench_burn_kg = 0.0
+        bench_hours_s = 0.0
+        bench_complete = False
+        bench_defect = False
+        if replace:
+            bench, bench_hours_s = self._bench_new_drive(
+                stream=f"bench-refit:{ship_id}:{self.tick}",
+                thrust_n=ship.engine.thrust_n * len(replace),
+                engine_name=ship.engine_name,
+                novelty=0,
+                fuel_available_kg=ship.fuel_kg,
+            )
+            bench_burn_kg = bench["burn_kg"]
+            bench_complete = bench["complete"]
+            bench_defect = bench["defect"]
+            ship.fuel_kg = max(0.0, ship.fuel_kg - bench_burn_kg)
+            # The bench samples ONE unit of the batch: the defect hours go
+            # to the first replaced module, the rest start pristine.
+            for j, idx in enumerate(replace):
+                ship.module_s[idx] = bench_hours_s if j == 0 else 0.0
+                ship.modules_announced.discard(idx)
+        if leaky:
+            # The seal kit is pressure-tested as part of the kit's own
+            # acceptance (§16): a reseal is not a fresh defect source.
+            ship.tank_leak_frac = 0.0
+        self._emit(
+            "ENGINE_REFIT",
+            ship_id=ship_id,
+            engine=ship.engine_name,
+            cost_kg=round(cost, 1),
+            modules_replaced=len(replace),
+            resealed_tank=leaky,
+            bench_burn_kg=round(bench_burn_kg, 1),
+            bench_complete=bench_complete,
+            bench_defect=bench_defect,
+            bench_hours=round(bench_hours_s / 3600.0, 2),
+            bus_wear=round(ship.bus_wear, 4),
+        )
+        return True
+
+    def _check_fleet_mortality(self) -> None:
+        """PHYS stage 7 (spec §10.3 level 4, PLAN 4.8): bus death is terminal.
+
+        The burn-heat fatigue of the bus is irreparable; at D >= 1.0 the
+        probe is lost -- hard, irreversible, its fleet slot frees for the
+        next generation (this is the turnover that keeps the evolution
+        running under MAX_SHIPS). A derelict in deep space is unrecoverable
+        (class-C); rovers already on a surface keep working under their own
+        wear system and die their own deaths.
+        """
+        for ship in list(self.ships.values()):
+            if ship.bus_wear >= 1.0:
+                self._emit(
+                    "SHIP_LOST",
+                    ship_id=ship.id,
+                    cause="bus_wear_exhausted",
+                    state=ship.state,
+                    gen=ship.gen,
+                    hops=ship.hops,
+                    stars=len(ship.visited_stars),
+                    children=ship.children,
+                    engine_hours=round(ship.engine_hours, 2),
+                )
+                # The family tree remembers the dead (PLAN 4.8: death is
+                # terminal -- and visible in the viewer's genealogy).
+                self.deaths[ship.id] = {
+                    "tick": self.tick,
+                    "cause": "bus_wear_exhausted",
+                    "state": ship.state,
+                    "star_id": ship.star_id,
+                    "planet_id": ship.planet_id,
+                    "gen": ship.gen,
+                }
+                del self.ships[ship.id]
+
+    def _bench_new_drive(
+        self,
+        *,
+        stream: str,
+        thrust_n: float,
+        engine_name: str,
+        novelty: int,
+        fuel_available_kg: float,
+        tank_defect_p: float = 0.0,
+    ) -> tuple[dict[str, Any], float]:
+        """PHYS stage 11 (spec §16): bench acceptance fire of a fresh stack.
+
+        Real propellant (F/ue · BENCH_BURN_S) drawn from `fuel_available_kg`;
+        the verdict is deterministic through `stream`. Returns (report, the
+        worn hours the bench leaves in the new module's ledger). A defect is
+        MEASURED at the bench -- never invented mid-flight -- and the
+        controller decides (§16): refit the module or accept degraded ue.
+        PHYS stage 12: with tank_defect_p > 0 the bench also checks the
+        TANK seal (§16 герметичность); a found leak sets the craft's
+        tank_leak_frac -- the caller applies it from the report.
+        """
+        from vnp_sim.universe.bots import DeterministicRng
+
+        eng: Engine = ENGINE_ROSTER[engine_name]
+        rng = DeterministicRng(generator(stream_seed(self.seed, stream)))
+        report = bench_acceptance(
+            thrust_n=thrust_n,
+            ue_ms=eng.exhaust_velocity_ms,
+            rated_burn_s=eng.rated_burn_s,
+            fuel_available_kg=max(0.0, fuel_available_kg),
+            defect_p=bench_defect_p(novelty, tech_level(self)),
+            rng=rng,
+            tank_defect_p=tank_defect_p,
+        )
+        return report, report["wear_s"]
+
+    def _arrive(self, ship: Ship) -> None:
+        target = self.planet(ship.target_planet_id)
+        ship.state = "ORBITING"
+        ship.star_id = target.star_id
+        ship.planet_id = target.id
+        ship.target_planet_id = ""
+        ship.wait_ticks = 0
+        ship.hops += 1
+        if target.star_id not in ship.visited_stars:
+            ship.visited_stars = (*ship.visited_stars, target.star_id)
+        try:
+            inter = self.planet(ship.depart_planet_id).star_id != target.star_id
+        except KeyError:
+            inter = False
+        self._emit(
+            "SHIP_ARRIVED",
+            ship_id=ship.id,
+            planet_id=target.id,
+            star_id=target.star_id,
+            gen=ship.gen,
+            hops=ship.hops,
+            stars_visited=len(ship.visited_stars),
+            interstellar=inter,
+        )
+
+
+# --- late module binding (the namespace seam; see the module docstring) ------
+import vnp_sim.universe.sim as _sim  # noqa: E402  (bottom: breaks the cycle)
