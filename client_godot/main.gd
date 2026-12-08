@@ -3216,7 +3216,15 @@ func _ring_dist(key: String, cx: int, cy: int) -> int:
 ## smooth planet curve. Edge skirts hide the LOD seam.
 func _build_patch_mesh(p: Dictionary, root_pos: Vector3) -> ArrayMesh:
         var n := int(p.get("n", 96))
-        var sub_m := maxf(50.0, float(p.get("sub_km", 4.167))) * 1000.0
+        # «Озёра» — КОРНЕВАЯ ПРИЧИНА (владелец 2026-12-09): кламп писался
+        # как «минимум 50 МЕТРОВ на клетку», но применялся к sub_km (КМ):
+        # maxf(50.0, 1.42) = 50 КМ на клетку -> соседний LOD-меш
+        # растягивался в 96x50 = 4800 км и драпировался гигантской пологой
+        # плоскостью ПОВЕРХ честного центра (впадины читались как плоские
+        # «озёра», скриншоты von_diag_noterrain/nosky: плоскость живёт при
+        # скрытом центре). Верная форма -- кламп уже в метрах, как в
+        # _heights_bilinear (maxf(0.05, sub_km) км).
+        var sub_m := maxf(50.0, float(p.get("sub_km", 4.167)) * 1000.0)
         var half_m := float(n) * 0.5 * sub_m
         var hs: Array = p.get("heights", [])
         var terr: Array = p.get("terrain", [])
@@ -3395,7 +3403,9 @@ func _build_neighbor_rocks(p: Dictionary, root: Node3D) -> void:
         if _boulder_mesh == null:
                 _boulder_mesh = _make_boulder_mesh()
         var n := int(p.get("n", 96))
-        var sub_m := maxf(50.0, float(p.get("sub_km", 4.167))) * 1000.0
+        # Тот же кламп-опечатка, что и в _build_patch_mesh (озёра): камни
+        # соседа ставились с шагом 50 КМ (почти ни одного в кадре).
+        var sub_m := maxf(50.0, float(p.get("sub_km", 4.167)) * 1000.0)
         var half_m := float(n) * 0.5 * sub_m
         var terr: Array = p.get("terrain", [])
         var hs: Array = p.get("heights", [])
