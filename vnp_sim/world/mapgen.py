@@ -750,6 +750,46 @@ def region_patch(
     lon0 = (cx + 0.5) / width * 360.0 - 180.0
     cos_lat0 = max(0.12, float(np.cos(np.deg2rad(lat0))))
     transition_km = terrain_mod._COMPLEX_TRANSITION_KM_AT_MOON * 1.62 / params.gravity_ms2
+
+    # Ночной бенч 2026-12-09: полный патч стоил 578 мс — ~185 штампов
+    # кратеров, каждый строил полносеточные numpy-временники (~6 МБ на
+    # штамп на сетке 384x384). Поддержка Pike-штампа — r < 1.7 (гауссов
+    # вал умирает раньше), поэтому вне окна 1.7-радиусов старый код
+    # прибавлял ровный 0.0. Штамп теперь режет ТОЛЬКО свой bounding-box
+    # в индексном пространстве — payload бит-идентичен (см. скрипт
+    # night_patch_fixture), стоимость падает в ~40 раз.
+    def _stamp(
+        px: float,
+        py: float,
+        rx: float,
+        ry: float,
+        depth_km: float,
+        rim_km: float,
+        use_taper: bool,
+    ) -> None:
+        i_lo = max(0, int(np.ceil((px - 1.7 * rx) / sub_km + n * 0.5 - 0.5)))
+        i_hi = min(n, int(np.floor((px + 1.7 * rx) / sub_km + n * 0.5 - 0.5)) + 1)
+        # north_km decreases with j: index = n/2 - 0.5 - north_km/sub.
+        j_lo = max(0, int(np.ceil(n * 0.5 - 0.5 - (py + 1.7 * ry) / sub_km)))
+        j_hi = min(n, int(np.floor(n * 0.5 - 0.5 - (py - 1.7 * ry) / sub_km)) + 1)
+        if i_lo >= i_hi or j_lo >= j_hi:
+            return
+        ex = east_km[i_lo:i_hi]
+        ny = north_km[j_lo:j_hi]
+        r = np.sqrt(
+            ((ex[:, None] - px) / rx) ** 2 + ((ny[None, :] - py) / ry) ** 2
+        )
+        bowl = np.where(r < 1.0, depth_km * (r * r - 1.0), 0.0)
+        rim = np.where(
+            (r >= 1.0) & (r < 1.7),
+            rim_km * np.exp(-(((r - 1.0) / 0.22) ** 2)),
+            0.0,
+        )
+        add = bowl + rim
+        if use_taper:
+            add = add * taper[i_lo:i_hi, j_lo:j_hi]
+        heights[i_lo:i_hi, j_lo:j_hi] += add
+
     for lat_c, lon_c, d_km in surface.craters:
         dlon = lon_c - lon0
         dlon -= 360.0 * round(dlon / 360.0)
@@ -765,14 +805,7 @@ def region_patch(
             or abs(py) > half_km + 1.7 * ry
         ):
             continue
-        r = np.sqrt(
-            ((east_km[:, None] - px) / rx) ** 2
-            + ((north_km[None, :] - py) / ry) ** 2
-        )
-        heights += np.where(r < 1.0, depth_km * (r * r - 1.0), 0.0)
-        heights += np.where(
-            (r >= 1.0) & (r < 1.7), rim_km_c * np.exp(-(((r - 1.0) / 0.22) ** 2)), 0.0
-        )
+        _stamp(px, py, rx, ry, depth_km, rim_km_c, use_taper=False)
 
     # --- fine-crater population of the section (owner 2026-12-08b, "озёра"):
     #     the sim's crater list starts at 25 km (the 136 km sim grid cannot
@@ -797,17 +830,7 @@ def region_patch(
         fd = float(min(fd, fine_dmax_km))
         fdepth, frim = terrain_mod.crater_geometry(fd, transition_km)
         frx = max(sub_km, fd / 2.0)
-        rr = np.sqrt(
-            ((east_km[:, None] - fx_c) / frx) ** 2
-            + ((north_km[None, :] - fy_c) / frx) ** 2
-        )
-        bowl = np.where(rr < 1.0, fdepth * (rr * rr - 1.0), 0.0)
-        rim = np.where(
-            (rr >= 1.0) & (rr < 1.7),
-            frim * np.exp(-(((rr - 1.0) / 0.22) ** 2)),
-            0.0,
-        )
-        heights += (bowl + rim) * taper
+        _stamp(fx_c, fy_c, frx, frx, fdepth, frim, use_taper=True)
 
     # Tier 2 (full-res patches only): the power law continues DOWN — real
     # regolith is crater-saturated at small scales. D in [0.7, 1.5) km:
@@ -825,17 +848,7 @@ def region_patch(
             fd = float(min(fd, 1.5))
             fdepth, frim = terrain_mod.crater_geometry(fd, transition_km)
             frx = max(sub_km, fd / 2.0)
-            rr = np.sqrt(
-                ((east_km[:, None] - fx_c) / frx) ** 2
-                + ((north_km[None, :] - fy_c) / frx) ** 2
-            )
-            bowl = np.where(rr < 1.0, fdepth * (rr * rr - 1.0), 0.0)
-            rim = np.where(
-                (rr >= 1.0) & (rr < 1.7),
-                frim * np.exp(-(((rr - 1.0) / 0.22) ** 2)),
-                0.0,
-            )
-            heights += (bowl + rim) * taper
+            _stamp(fx_c, fy_c, frx, frx, fdepth, frim, use_taper=True)
 
     # --- per-subcell terrain codes (slope + the roughness class) ---
     gx_grad = np.gradient(heights, sub_km, axis=0)  # east gradient
@@ -877,7 +890,11 @@ def region_patch(
         # lod patches skip the horizon ring: the client draws it only around
         # the full-resolution centre patch (neighbours fill out to ~240 km).
         "far_ring": None if lod else region_far_ring(surface, seed, planet_id, cx, cy),
-        "heights": [[round(float(v), 3) for v in row] for row in heights],
+        # Ночной бенч 2026-12-09: питонов цикл round() по 147k значений
+        # стоил ~41 мс на патч. Векторизованное округление в float64 —
+        # тот же round-half-even, что и round(float(v), 3); фиксации
+        # night_patch_fixture подтверждают бит-идентичность JSON.
+        "heights": np.round(heights.astype(np.float64), 3).tolist(),
         "terrain": codes.tolist(),
         "ore": ore.tolist(),
         "landing_site": [int(surface.landing_site[0]), int(surface.landing_site[1])],
