@@ -124,6 +124,14 @@ class UnitView(_Frozen):
     energy_out_kwh: float
     parts_integrity: dict[str, float] = {}
 
+    # Viewer hop progress (owner 2026-12-08: smooth rover driving on the
+    # 3D section). Server truth from the unit's own path state; None/1.0
+    # when the machine is not mid-hop. Additive — old clients ignore it.
+    move_from: tuple[int, int] | None = None
+    move_to: tuple[int, int] | None = None
+    move_progress: float = 1.0
+    move_delay_total: int = 0
+
 
 class ObservationSnapshot(_Frozen):
     """What ONE unit's sensors see (spec 9.1) — never full world truth."""

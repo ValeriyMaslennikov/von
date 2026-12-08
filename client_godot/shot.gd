@@ -31,6 +31,18 @@ func _run() -> void:
         # System view screenshot.
         await _shot("von_space")
 
+        # Owner 2026-12-08: summary top-overlap evidence — open the summary
+        # menu full-screen and shoot it (its own refresh feeds once a second,
+        # so wait past the first tick). Taken right after the system view so
+        # a slow chart pick can never starve this evidence.
+        var bs: Button = main.get("btn_summary")
+        if bs != null:
+                main.call("_set_summary_open", true)
+                await _wait(2.0)
+                await _shot("von_summary_open")
+                main.call("_set_summary_open", false)
+                await _wait(0.5)
+
         main.set("view_level", "system")
         main.call("_fit_system_camera")
         await _wait(1.0)
@@ -275,24 +287,26 @@ func _run() -> void:
         main.set("evidence_noon", true)  # дневной свет для снимков
         await _wait(1.5)
         if main.get("mode") == "surface":
-                # (a) deposits from above: the ore subcell nearest the patch
-                # CENTRE (an edge cell looks past the mesh rim into the void;
-                # the curvature drop at the rim is ~1 km).
+                # (a) slope rocks from above: the rockiest subcell (terrain
+                # code 2+) nearest the patch CENTRE (an edge cell looks past
+                # the mesh rim into the void; the curvature drop at the rim
+                # is ~1 km). Owner 2026-12-08: rocks stay, ore markers do
+                # not — this shot is the rocks evidence (no ore tint exists).
                 var reg: Dictionary = main.get("region")
                 var n5: int = int(reg.get("n", 256))
-                var ore5: Array = main.get("region_ore")
                 var cell5 := Vector2i(-1, -1)
                 var best5 := 999999999
+                var code5 := 0
                 for i5 in range(n5 / 4, 3 * n5 / 4, 4):
                         for j5 in range(n5 / 4, 3 * n5 / 4, 4):
-                                if i5 >= ore5.size() or j5 >= ore5[i5].size():
-                                        continue
-                                if int(ore5[i5][j5]) < 0:
+                                var tc := int(main.call("_patch_terrain_code_at", i5, j5))
+                                if tc < 2:
                                         continue
                                 var dd := (i5 - n5 / 2) * (i5 - n5 / 2) + (j5 - n5 / 2) * (j5 - n5 / 2)
-                                if dd < best5:
+                                if dd < best5 or (dd == best5 and tc > code5):
                                         best5 = dd
                                         cell5 = Vector2i(i5, j5)
+                                        code5 = tc
                 var sub5: float = float(reg.get("sub_km", 0.417))
                 var e_km := 0.0
                 var n_km := 0.0
@@ -303,8 +317,8 @@ func _run() -> void:
                 main.set("cam_pitch", 1.25)
                 main.call("_set_camera", 500.0, Vector3(e_km * 1000.0, h5 * 1000.0, -n_km * 1000.0), false)
                 await _wait(0.6)
-                print("SHOT deposits_top: ore_cell=%s eye=%.0fm" % [str(cell5), main.get("cam").position.y - h5 * 1000.0])
-                await _shot("von_deposits_top")
+                print("SHOT rocks_top: cell=%s code=%d eye=%.0fm" % [str(cell5), code5, main.get("cam").position.y - h5 * 1000.0])
+                await _shot("von_rocks_top")
                 # (c) streaming: wait for the neighbour ring, then a shot with
                 # the camera pulled back to ~ceiling (neighbours on the edges).
                 await _wait(4.0)

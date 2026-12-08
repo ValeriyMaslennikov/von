@@ -310,18 +310,21 @@ func _t_map_flow(main: Node3D) -> void:
         # Early in the sim the planets cluster near the star: one pair of
         # clicks can straddle two bodies (first selects A, second switches
         # the selection to B — view_planet never fires). Retry the
-        # double-click on the host's refreshed screen position.
+        # double-click on the host's refreshed screen position. Waits are
+        # frame-paced: under llvmpipe one frame is ~0.5 s, so two clicks
+        # 0.2 s apart coalesced into one and the flow flaked (sandbox log
+        # 2026-12-08); 0.45 s keeps the clicks in distinct frames.
         var waited := 0.0
         var attempts := 0
-        while main.get("mode") != "planet_map" and waited < 20.0 and attempts < 8:
+        while main.get("mode") != "planet_map" and waited < 30.0 and attempts < 10:
                 scr = main.call("_screen_pos_of", main.get("planets")[host]["node"].position)
                 main.call("_pick_at", scr)
-                await _wait(0.2)
+                await _wait(0.45)
                 main.call("_pick_at", scr)
                 attempts += 1
-                waited += 0.2
+                waited += 0.45
                 var inner := 0.0
-                while main.get("mode") != "planet_map" and inner < 0.8:
+                while main.get("mode") != "planet_map" and inner < 1.5:
                         await _wait(0.2)
                         inner += 0.2
                         waited += 0.2
@@ -521,17 +524,26 @@ func _t_horizon_and_gates(main: Node3D) -> void:
         if main.get("mode") != "surface":
                 bad("gates: not in the section (mode=%s)" % str(main.get("mode")))
                 return
-        # 1) Animation gate predicates (rate-based, so any gateway tps).
+        # 1) Animation gate predicates — RATE-based, so force the measured
+        # rate instead of depending on the gateway's real speed (in a slow
+        # headless run the honest rate stays tiny and mult=150 never trips
+        # anything). Owner 2026-12-08: the old fraction inversion is dead —
+        # days/s = yps * 365; 0.01 y/s = 3.65 days/s > 1.4 -> day/night OFF.
         var m0: float = main.get("multiplier")
-        main.set("multiplier", 150.0)
+        var h0: float = main.get("_honest_yps")
+        main.set("_honest_yps", 0.01)
         var surf_off: bool = not main.call("_surface_anim_on")
-        main.set("multiplier", 150000.0)
+        main.set("_honest_yps", 0.0005)
+        var surf_on: bool = main.call("_surface_anim_on")
+        main.set("_honest_yps", 10.0)
         var orb_off: bool = not main.call("_orbit_anim_on")
+        main.set("_honest_yps", h0)
         main.set("multiplier", m0)
-        if surf_off and orb_off:
-                ok("gates: >1.4 сут/с останавливает сутки, >3.8 лет/с — орбиты")
+        if surf_off and surf_on and orb_off:
+                ok("gates: 0.01 л/с (3.65 сут/с) останавливает сутки, 0.0005 — нет; >3.8 л/с — орбиты")
         else:
-                bad("gates: предикаты порогов не сработали (surf=%s orb=%s)" % [surf_off, orb_off])
+                bad("gates: предикаты порогов не сработали (off=%s on=%s orb=%s)" % [
+                        surf_off, surf_on, orb_off])
         # 2) Far ring: payload + mesh + curvature drop at the outer edge.
         var region: Dictionary = main.get("region")
         var fr: Dictionary = region.get("far_ring", {})
@@ -611,18 +623,19 @@ func _t_horizon_and_gates(main: Node3D) -> void:
                                 str(main.get("focus_machine")), str(main.get("selected_region"))])
         else:
                 ok("marker: карта недоступна в этом прогоне, пропуск")
-        # 7) Owner 2026-12-05: валуны вместо кубов — ore multimesh несёт
-        #    фасеточный ArrayMesh с экземплярами.
-        var ommi: MultiMeshInstance3D = main.get("ore_mmi")
+        # 7) Owner 2026-12-08: валуны — только нейтральные скальные (по кодам
+        #    рельефа); рудных камней-маркеров больше нет («ископаемые — это
+        #    не дроп как в играх»). rock multimesh несёт фасеточный ArrayMesh.
+        var ommi: MultiMeshInstance3D = main.get("rock_mmi")
         if ommi != null and ommi.multimesh != null \
                         and ommi.multimesh.mesh is ArrayMesh:
                 var cnt: int = int(ommi.multimesh.instance_count)
                 if cnt > 0:
-                        ok("boulders: руда — фасеточные валуны (%d шт.), не BoxMesh" % cnt)
+                        ok("boulders: скальные валуны по кодам рельефа (%d шт.), без рудных маркеров" % cnt)
                 else:
-                        ok("boulders: меш валунов на месте (на этом участке залежей нет)")
+                        ok("boulders: меш валунов на месте (на этом участке склоны без камней)")
         else:
-                bad("boulders: ore_mmi не несёт ArrayMesh валунов")
+                bad("boulders: rock_mmi не несёт ArrayMesh валунов")
         # 8) Streaming ring: соседние патчи подгружаются вокруг секции.
         var waited8 := 0.0
         while waited8 < 10.0 and (main.get("_neighbor_nodes") as Dictionary).size() < 8:

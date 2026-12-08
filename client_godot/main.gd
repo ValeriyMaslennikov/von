@@ -109,13 +109,11 @@ var map_meta: Dictionary = {}
 var region: Dictionary = {}  # region_info payload: heights/terrain/ore
 var region_heights: Array = []
 var region_terrain: Array = []
-var region_ore: Array = []
 var region_sub_km := 1.0
 var last_sun_flux := 1.0  # live day-phase of the viewed surface (evidence/UX)
 var evidence_noon := false  # evidence harness pins noon for close-up shots
 var selected_region := Vector2i(-1, -1)
 var map_press_pos := Vector2.ZERO
-var deposit_colors: Dictionary = {}
 var landing_site := Vector2i(32, 32)
 var _last_units := []
 var _last_wrecks := []
@@ -158,7 +156,11 @@ var trails_mesh: MeshInstance3D
 var plans_mesh: MeshInstance3D
 var surface_root: Node3D
 var terrain_mesh: MeshInstance3D
-var ore_mmi: MultiMeshInstance3D
+## Нейтральные скальные валуны на склонах (owner 2026-12-08: камни остаются
+## там, где рельеф их задаёт — hills/rocks/cliff; рудных камней-маркеров
+## больше НЕТ: «ископаемые — это не дроп как в играх», руда видна только
+## на обзорной карте).
+var rock_mmi: MultiMeshInstance3D
 var base_marker: MeshInstance3D
 var unit_root: Node3D
 var units := {}
@@ -461,8 +463,17 @@ func _process(delta: float) -> void:
                         _navigate_keys(delta)
                         _update_cam_anim(delta)
                         _apply_camera_ceiling(delta)
+                        # Render clock advances here too: rover motion rides
+                        # the same interpolated timeline as the space view
+                        # (never snaps — that is what made motion jagged).
+                        var alpha_s := 0.0
+                        if _snap_interval > 0.001:
+                                var now_s := Time.get_ticks_msec() / 1000.0
+                                alpha_s = clampf((now_s - _snap_wall) / _snap_interval, 0.0, 1.0)
+                        render_tick = _tick_from + (_tick_to - _tick_from) * alpha_s
                         _maybe_recenter()
                         _update_surface_markers()
+                        _animate_surface_units()
                         _update_sun_disc()
                         # Прогрессивная сборка соседей: максимум один патч-меш
                         # за кадр (владелец 2026-12-06: рецентр и пачка lod-
@@ -559,11 +570,16 @@ func _measure_honest_rate(tick: float) -> void:
         if _rate_last_wall > 0.0 and _rate_last_tick >= 0.0 and not paused:
                 var dtw := now - _rate_last_wall
                 var dtick := tick - _rate_last_tick
-                if dtw > 0.01 and dtw < 2.0 and dtick > 0.0:
+                # dtw up to 4 s (was 2.0): exactly when the PC cannot keep up
+                # the snapshots arrive late and long gaps were silently
+                # discarded — the overload warning then never fired
+                # (owner 2026-12-08). The SERVER flag (real_tps vs requested)
+                # is the primary detector; this local measure is the backup.
+                if dtw > 0.01 and dtw < 4.0 and dtick > 0.0:
                         var yps := dtick / dtw / TICKS_PER_YEAR
                         _honest_yps = (
                                 yps if _honest_yps < 0.0
-                                else lerpf(_honest_yps, yps, 0.30)
+                                else lerpf(_honest_yps, yps, 0.40)
                         )
         _rate_last_wall = now
         _rate_last_tick = tick
@@ -577,8 +593,13 @@ func _days_per_sec() -> float:
 ## the strobe crosses a sol in under a second). The caps are RATE-based and
 ## honest: measured wall-rate, not the nominal formula (overload = slower
 ## sim = the strobe gate must open, not stay shut by a paper number).
+## Root cause 2026-12-08 (owner report: day/night kept strobing at high
+## warp): the old formula multiplied by 1440/TICKS_PER_YEAR — that is
+## yps/365, the INVERSE of days/s — so the gate could not close below
+## ~511 years/s, i.e. never. days/s = yps * 525600/1440 = yps * 365.
+## 1.4 days/s ≈ the x100 nominal warp at 20 tps (owner 2026-12-05 rule).
 func _surface_anim_on() -> bool:
-        return _honest_years_per_sec() * 1440.0 / TICKS_PER_YEAR <= 1.4
+        return _honest_years_per_sec() * TICKS_PER_YEAR / 1440.0 <= 1.4
 
 
 ## Orbit/trail/planet-motion gate (owner rule: OFF above 3.8 years/s for
@@ -714,9 +735,10 @@ func _build_scene() -> void:
         far_mesh = MeshInstance3D.new()
         far_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
         surface_root.add_child(far_mesh)
-        # Ore outcrops: sparse rock props on the ore-bearing subcells.
-        ore_mmi = MultiMeshInstance3D.new()
-        surface_root.add_child(ore_mmi)
+        # Slope rocks: neutral boulders on the rocky/hilly subcells (no ore
+        # semantics — owner 2026-12-08: rocks stay, ore markers do not).
+        rock_mmi = MultiMeshInstance3D.new()
+        surface_root.add_child(rock_mmi)
         base_marker = MeshInstance3D.new()
         var marker_mesh := CylinderMesh.new()
         marker_mesh.top_radius = 16.0
@@ -2197,16 +2219,22 @@ func _on_space_snapshot(d: Dictionary) -> void:
                 # research warp gate engages (the screenshot tangle).
                 for sid in ships:
                         ships[sid]["trail"] = PackedVector3Array()
-        if warping:
+        var ov_server := bool(d.get("overloaded", false))
+        if ov_server or _overloaded():
+                # Честное сообщение (владелец 2026-12-07): ПК не тянет запрошенный
+                # темп — показываем реальную скорость вместо номинальной.
+                # Первичный детектор — серверный флаг overloaded (real_tps против
+                # запрошенного, EMA в шлюзе); локальная честная мера — резерв.
+                # Владелец 2026-12-08: раньше предупреждение вылезало почти
+                # никогда — ветка дня/ночи выигрывала приоритет.
+                var real_yps := float(d.get("real_tps", tps)) * multiplier / TICKS_PER_YEAR
+                hud_warp.text = "⚠ ПК не тянет: реально %.2f лет/с из %.1f" % [
+                        real_yps, _rate_per_sec(),
+                ]
+        elif warping:
                 hud_warp.text = "⏩ варп · поверхности на паузе" + (
                         " · орбиты статичны" if not _orbit_anim_on() else ""
                 )
-        elif _overloaded():
-                # Честное сообщение (владелец 2026-12-07): ПК не тянет запрошенный
-                # темп — показываем реальную скорость вместо номинальной.
-                hud_warp.text = "⚠ ПК не тянет: реально %s (запрошено %.1f лет/с)" % [
-                        _rate_line(), _rate_per_sec(),
-                ]
         elif not _surface_anim_on():
                 hud_warp.text = "⏩ варп · сутки остановлены (презентация)"
         else:
@@ -2846,9 +2874,8 @@ func _on_world_info(d: Dictionary) -> void:
         world_h = int(d.get("height", 128))
         planet_info = d.get("planet", {})
         map_meta = d.get("map_meta", {})
-        deposit_colors.clear()
-        for f in d["deposit_fields"]:
-                deposit_colors[int(f["id"])] = Color(str(f["color"]))
+        # (deposit field colors live on the server-rendered Mercator chart —
+        # owner 2026-12-08: the 3D section carries no ore colors at all.)
         landing_site = Vector2i(int(d["landing_site"][0]), int(d["landing_site"][1]))
         selected_region = landing_site
         # The landing site is pre-selected: the button must be reachable
@@ -2860,7 +2887,6 @@ func _on_world_info(d: Dictionary) -> void:
         region = {}  # a new planet invalidates the old 3D section
         region_heights = []
         region_terrain = []
-        region_ore = []
         _clear_region()
         btn_open_region.text = "Открыть участок"
         _clear_units()
@@ -2952,7 +2978,6 @@ func _on_region_info(d: Dictionary) -> void:
         region = d
         region_heights = d["heights"]
         region_terrain = d["terrain"]
-        region_ore = d.get("ore", [])
         region_sub_km = maxf(0.05, float(d.get("sub_km", 1.0)))
         _reanchor_stream(old)
         _build_region()
@@ -3195,7 +3220,6 @@ func _build_patch_mesh(p: Dictionary, root_pos: Vector3) -> ArrayMesh:
         var half_m := float(n) * 0.5 * sub_m
         var hs: Array = p.get("heights", [])
         var terr: Array = p.get("terrain", [])
-        var ore: Array = p.get("ore", [])
         var landscape := str(p.get("landscape", "rocky"))
         var palette := _landscape_palette(landscape)
         var verts := PackedVector3Array()
@@ -3240,13 +3264,10 @@ func _build_patch_mesh(p: Dictionary, root_pos: Vector3) -> ArrayMesh:
                                 if cj < trow.size():
                                         code = int(trow[cj])
                         var col: Color = palette[2 + clampi(code, 0, 4)]
-                        var oid := -1
-                        if ci < ore.size():
-                                var orow: Array = ore[ci]
-                                if cj < orow.size():
-                                        oid = int(orow[cj])
-                        if oid >= 0 and deposit_colors.has(oid):
-                                col = col.lerp(deposit_colors[oid], 0.58)
+                        # Owner 2026-12-08: NO deposit tint on the terrain —
+                        # the ore must not glow like a game pickup (rovers
+                        # will not know where ore is either); it reads on the
+                        # survey chart only.
                         # Same baked hillshade as the centre patch: without it
                         # the LOD neighbours are flat-bright and read as a
                         # pale band at the horizon (owner 2026-12-05).
@@ -3347,32 +3368,37 @@ func _build_neighbor_node(key: String) -> void:
         # Соседний патч тоже не самозатеняется (квадратные блоки-тени).
         meshi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
         root.add_child(meshi)
-        _build_neighbor_boulders(d, root)
+        _build_neighbor_rocks(d, root)
         _neighbor_nodes[key] = {"root": root, "n": int(d.get("n", 96)), "sub_km": float(d.get("sub_km", 4.167))}
 
 
-## Boulder scatter for a neighbour payload (same rocks as the centre patch).
-func _build_neighbor_boulders(p: Dictionary, root: Node3D) -> void:
+## Boulder scatter for a neighbour payload: the SAME slope rocks as the
+## centre patch — terrain-code based, neutral grey. Owner 2026-12-08: the
+## ore-marker rocks are gone (fossils are not a game drop); the lod payload
+## carries the same per-cell terrain codes the centre patch uses.
+func _build_neighbor_rocks(p: Dictionary, root: Node3D) -> void:
         if _boulder_mesh == null:
                 _boulder_mesh = _make_boulder_mesh()
         var n := int(p.get("n", 96))
         var sub_m := maxf(50.0, float(p.get("sub_km", 4.167))) * 1000.0
         var half_m := float(n) * 0.5 * sub_m
-        var ore: Array = p.get("ore", [])
+        var terr: Array = p.get("terrain", [])
         var hs: Array = p.get("heights", [])
         var rocks := []
         for i in n:
                 for j in n:
-                        var oid := -1
-                        if i < ore.size():
-                                var orow: Array = ore[i]
-                                if j < orow.size():
-                                        oid = int(orow[j])
-                        if oid < 0:
+                        var tcode := 0
+                        if i < terr.size():
+                                var trow: Array = terr[i]
+                                if j < trow.size():
+                                        tcode = int(trow[j])
+                        # Same density ladder as the centre patch: rocks/cliff
+                        # 1/11, hills 1/23, plains 1/37, ice stays bare.
+                        var keep := 11 if tcode >= 2 else (
+                                23 if tcode == 1 else 37)
+                        if (i * 57 + j * 41) % keep != 0:
                                 continue
-                        if (i * 31 + j * 17) % 7 != 0:
-                                continue
-                        rocks.append([i, j, oid])
+                        rocks.append([i, j])
         if rocks.is_empty():
                 return
         var rmm := MultiMesh.new()
@@ -3392,10 +3418,11 @@ func _build_neighbor_boulders(p: Dictionary, root: Node3D) -> void:
                 var gyy := _height_at_payload(hs, n, int(c[0]), int(c[1])) * 1000.0
                 var basis := Basis(Vector3(0.0, 1.0, 0.0), ang)
                 basis = basis.rotated(Vector3(1.0, 0.0, 0.0), float(absi(seed_i >> 9) % 40 - 20) * 0.01745)
+                basis = basis.rotated(Vector3(0.0, 0.0, 1.0), float(absi(seed_i >> 12) % 40 - 20) * 0.01745)
                 basis = basis.scaled(Vector3(s, s * (0.6 + float(absi(seed_i >> 7) % 60) / 100.0), s))
                 rmm.set_instance_transform(k, Transform3D(basis, Vector3(gx, gyy + s * 0.18, gz)))
-                var ore_col: Color = deposit_colors.get(int(c[2]), Color(0.5, 0.5, 0.5))
-                rmm.set_instance_color(k, ore_col.lerp(Color(0.35, 0.33, 0.30), 0.5))
+                var g := 0.30 + float(absi(seed_i >> 16) % 40) / 400.0
+                rmm.set_instance_color(k, Color(g, g * 0.97, g * 0.92))
         var mmi := MultiMeshInstance3D.new()
         var rmat := StandardMaterial3D.new()
         rmat.vertex_color_use_as_albedo = true
@@ -3458,6 +3485,56 @@ func _update_surface_markers() -> void:
                 lbl.pixel_size = lpix
                 lbl.position.y = 2.2 + mscale * 1.4
 
+
+## Per-frame rover motion (owner 2026-12-08: «роверы телепортируются, а не
+## ездят»). The snapshot carries the sim's own hop progress (move_from/
+## move_to/move_progress/move_delay_total — server truth, no invented
+## physics); this animator rides the interpolated render clock between
+## snapshot ticks, turns the hull along the hop and spins the wheels by
+## the ground actually covered. Machines the camera cannot see are skipped
+## entirely (owner: не нужно визуализировать, когда пользователь не видит).
+func _animate_surface_units() -> void:
+        for uid in units:
+                var info: Dictionary = units[uid]
+                var node: Node3D = info.get("node")
+                if node == null or not node.visible:
+                        continue
+                var mo: Dictionary = info.get("motion", {})
+                if mo.is_empty():
+                        continue
+                var span: float = float(mo["span"])
+                var p_now := clampf(
+                        float(mo["p0"]) + (render_tick - float(mo["tick0"])) / span,
+                        0.0, 1.0,
+                )
+                var fo: Vector2 = mo["from"]
+                var to: Vector2 = mo["to"]
+                var off := fo.lerp(to, p_now)
+                var d_m := Vector2(off.x, off.y).length() * 1000.0
+                var h := _patch_height_bilinear_at(off.x, off.y)
+                node.position = Vector3(
+                        off.x * 1000.0,
+                        h * 1000.0 - _curv_drop_m(d_m) + 0.02,
+                        -off.y * 1000.0,
+                )
+                # Facing: the model drives along its local +Z (three axles
+                # spread along z). Offsets are km (+east, +north); world z is
+                # south, so the world-space direction is (dir.x, 0, -dir.y).
+                var dir := to - fo
+                if dir.length() > 0.01:
+                        node.rotation.y = atan2(dir.x, -dir.y)
+                # Wheels roll by the ground covered since the previous frame.
+                # Visual cap: at research warp one frame can span a whole hop —
+                # unclamped "spin" would just strobe (same reason day/night
+                # pins above its gate).
+                var dp := p_now - float(mo["p_last"])
+                mo["p_last"] = p_now
+                if dp > 0.0 and dir.length() > 0.01:
+                        var spin := clampf(
+                                dp * dir.length() * 1000.0 / 0.26, 0.0, 2.5)
+                        for w in info.get("wheels", []):
+                                w.rotate_object_local(Vector3(0, 1, 0), spin)
+
 func _clear_region() -> void:
         terrain_mesh.mesh = null
         far_mesh.mesh = null
@@ -3468,7 +3545,7 @@ func _clear_region() -> void:
         mm.transform_format = MultiMesh.TRANSFORM_3D
         mm.mesh = BoxMesh.new()
         mm.instance_count = 0
-        ore_mmi.multimesh = mm
+        rock_mmi.multimesh = mm
         base_marker.visible = false
         drone_model.visible = false
         # стриминг: новая планета/участок — узлы соседей и очередь запросов
@@ -3492,15 +3569,6 @@ func _patch_height_at(i: int, j: int) -> float:
         if cj >= row.size():
                 return 0.0
         return float(row[cj])
-
-
-func _patch_ore_at(i: int, j: int) -> int:
-        if region_ore.is_empty() or i < 0 or i >= region_ore.size():
-                return -1
-        var row: Array = region_ore[i]
-        if j < 0 or j >= row.size():
-                return -1
-        return int(row[j])
 
 
 ## Subcell index of a patch-local kilometre offset (+east, +north).
@@ -3556,14 +3624,9 @@ func _patch_box_color(i: int, j: int) -> Color:
         # 3D-правка (владелец 2026-12-07): контраст усилен (2.2/1.6, диапазон
         # 0.30..1.45) -- прежние 1.4/1.1 сливали склоны в плоскость.
         var shade := clampf(0.84 + 2.2 * (dx * 0.6 + dz * 0.5) - 1.6 * slope, 0.30, 1.45)
-        var out := Color(col.r * shade, col.g * shade, col.b * shade)
-        var ore := _patch_ore_at(i, j)
-        if ore >= 0 and deposit_colors.has(ore):
-                # 0.58 (было 0.42): залежи обязаны читаться сверху — с мягкого
-                # потолка камеры 700 м (замечание владельца 2026-12-05:
-                # «залежи не видны сверху»). Валуны дают рельеф вблизи.
-                out = out.lerp(deposit_colors[ore], 0.58)
-        return out
+        # Owner 2026-12-08: NO deposit tint here either — the 3D section must
+        # not glow like a game pickup; ore reads on the survey chart only.
+        return Color(col.r * shade, col.g * shade, col.b * shade)
 
 
 ## Shared per-landscape palettes: [0]=sky zenith, [1]=sky horizon,
@@ -3665,13 +3728,14 @@ func _make_terrain_material() -> StandardMaterial3D:
         var mat := StandardMaterial3D.new()
         mat.vertex_color_use_as_albedo = true
         mat.roughness = 1.0
-        # 3D-правка (владелец 2026-12-07: "отображение поверхности всё ещё
-        # ужасно"): плоский вид давали ±10% серого зерна БЕЗ нормал-карты и
-        # слабое солнце -- честные километровые октавы рельефа были незаметны.
-        # Тайл теперь собирается из ДВУХ октав шума с тёмными вкраплениями
-        # (реголитовые ямы) до ±18% контраста, а та же карта высот становится
-        # NORMAL MAP: направленное солнце ловит микрорельеф на любом
-        # расстоянии. World-anchored triplanar не даёт зерну плыть.
+        # Owner 2026-12-08 (вариант B): НОРМАЛ-КАРТА ОТКЛЮЧЕНА ПОЛНОСТЬЮ.
+        # Она ловила каждую ямку как чёрную точку («перестарался с тенями в
+        # каждой ямке — теперь вся поверхность в чёрных точках»), два
+        # ослабления (1.7 -> 1.25, 2026-12-07) проблему не закрыли. Рельеф
+        # теперь несут только геометрия меша (честные километровые октавы)
+        # и запечённый hillshade вершинных цветов. Зерно реголита (±18%
+        # серого, мягкие вкрапления) остаётся в albedo — без нормалей оно
+        # не чернит. World-anchored triplanar не даёт зерну плыть.
         var fn := FastNoiseLite.new()
         fn.seed = 7
         fn.frequency = 0.05
@@ -3681,18 +3745,14 @@ func _make_terrain_material() -> StandardMaterial3D:
         fn2.frequency = 0.22
         fn2.fractal_octaves = 2
         var img := Image.create(256, 256, false, Image.FORMAT_RGB8)
-        var himg := Image.create(256, 256, false, Image.FORMAT_R8)
         for py in 256:
                 for px in 256:
                         # Tileable: blend two phase-shifted samples on the seam.
                         var g1 := clampf(0.90 + 0.16 * fn.get_noise_2d(float(px), float(py)), 0.70, 1.08)
                         var g2 := clampf(0.92 + 0.13 * fn2.get_noise_2d(float(px), float(py)), 0.76, 1.10)
                         var v := g1 * g2
-                        # Реголитовые ямы (владелец 2026-12-07: «много чёрных
-                        # точек» — прежние одиночные пиксели ×0.74 без мипмапов
-                        # алиасили в чёрный шум на любом расстоянии). Теперь:
-                        # вдвое реже, контраст ×0.90 вместо ×0.74 (лёгкое
-                        # пятнышко, а не дыра), и mipmaps усредняют дальние
+                        # Мягкие вкрапления реголита: редкие, контраст небольшой
+                        # (лёгкое пятнышко, не дыра); mipmaps усредняют дальние
                         # тексели вместо мерцания одиночных пикселей.
                         var sp := fposmod(sin(float(px * 73 + py * 151)) * 43758.5453, 1.0)
                         if sp > 0.988:
@@ -3701,14 +3761,6 @@ func _make_terrain_material() -> StandardMaterial3D:
                                 v *= 1.06
                         var b := int(clampf(v, 0.0, 1.2) * 255.0 / 1.2)
                         img.set_pixel(px, py, Color8(b, b, b))
-                        # Height field for the normal map (same noises + speckle;
-                        # яма в высоте ослаблена: −0.4 давал чёрную точку от
-                        # нормали при любом свете).
-                        var h := 0.62 * fn.get_noise_2d(float(px), float(py)) \
-                                + 0.38 * fn2.get_noise_2d(float(px), float(py)) \
-                                + (0.5 if sp > 0.988 else (-0.12 if sp < 0.008 else 0.0))
-                        himg.set_pixel(px, py, Color(
-                                clampf(0.5 + 0.5 * h, 0.0, 1.0), 0.0, 0.0))
         img.generate_mipmaps()
         mat.albedo_texture = ImageTexture.create_from_image(img)
         # Godot 4 property names (SpatialMaterial remap warning meant the
@@ -3716,37 +3768,9 @@ func _make_terrain_material() -> StandardMaterial3D:
         mat.uv1_triplanar = true
         mat.uv1_world_triplanar = true  # world-anchored: grain does not swim
         mat.uv1_scale = Vector3(0.03, 0.03, 0.03)  # ~33 m tiles
-        # Normal map from the same height field: 1-pixel Sobel, tangent-space.
-        var nimg := Image.create(256, 256, false, Image.FORMAT_RGB8)
-        for py in 256:
-                for px in 256:
-                        var hl := _tile_h(himg, px - 1, py)
-                        var hr := _tile_h(himg, px + 1, py)
-                        var hu := _tile_h(himg, px, py - 1)
-                        var hd := _tile_h(himg, px, py + 1)
-                        var nx := (hl - hr) * 2.2
-                        var ny2 := (hu - hd) * 2.2
-                        var nz := 1.0
-                        var len := sqrt(nx * nx + ny2 * ny2 + nz * nz)
-                        nimg.set_pixel(px, py, Color(
-                                (nx / len + 1.0) * 0.5,
-                                (ny2 / len + 1.0) * 0.5,
-                                (nz / len + 1.0) * 0.5,
-                        ))
-        mat.normal_enabled = true
-        mat.normal_texture = ImageTexture.create_from_image(nimg)
-        # 1.7 ловил каждую ямку как чёрную точку (владелец 2026-12-07);
-        # 1.25 оставляет микрорельеф, но без точечного шума.
-        mat.normal_scale = 1.25
+        mat.normal_enabled = false  # вариант B (владелец 2026-12-08)
         _terrain_mat = mat
         return mat
-
-
-## Wrap-sample the R8 height tile (the normal map must stay tileable).
-func _tile_h(himg: Image, px: int, py: int) -> float:
-        var x := (px + 256) % 256
-        var y := (py + 256) % 256
-        return himg.get_pixel(x, y).r * 2.0 - 1.0
 
 
 ## Horizon ring from the sim's coarse far_ring payload (mapgen.region_far_ring):
@@ -3935,32 +3959,26 @@ func _build_region() -> void:
         _terrain_body = body
         _build_far_ring()
 
-        # Ore outcrops: faceted boulders on the ore-bearing subcells (owner
-        # 2026-12-05: the old 26×14×20 m BoxMesh read as "квадратики,
-        # разбросанные по пустоте"). Half-buried, randomly tilted, scaled
-        # 2-11 m, tinted with the deposit colour so the province reads both
-        # from the air (tint) and up close (relief).
-        # 3D-правка (владелец 2026-12-07): скальные склоны тоже несут валуны
-        # (нейтральный серый, реже) -- прежде рельеф вблизи существовал только
-        # над рудой, голые плато выглядели бетоном.
+        # Slope rocks (owner 2026-12-08): terrain-code boulders, neutral
+        # grey — «камни пусть будут (на тех планетах, где они есть вообще)».
+        # The ore-marker outcrops are REMOVED: fossils are not a game drop;
+        # ore reads on the survey chart and in the rover menus only.
         if _boulder_mesh == null:
                 _boulder_mesh = _make_boulder_mesh()
+        # Owner 2026-12-08: rocks come from the TERRAIN CODES only (hills/
+        # rocks/cliff — «камни пусть будут на тех планетах, где они есть»);
+        # the ore-marker branch is gone — fossils are not a game drop.
         var rocks := []
         for i in n:
                 for j in n:
-                        if _patch_ore_at(i, j) >= 0:
-                                if (i * 31 + j * 17) % 7 != 0:
-                                        continue
-                                rocks.append([i, j])
-                        else:
-                                var tcode := _patch_terrain_code_at(i, j)
-                                # Terrain codes mirror mapgen/terrain: 1 = hills,
-                                # 2+ = rocks/cliff (ice keeps the bare look).
-                                var keep := 11 if tcode >= 2 else (
-                                        23 if tcode == 1 else 37)
-                                if (i * 57 + j * 41) % keep != 0:
-                                        continue
-                                rocks.append([i, j])
+                        var tcode := _patch_terrain_code_at(i, j)
+                        # Terrain codes mirror mapgen/terrain: 1 = hills,
+                        # 2+ = rocks/cliff (ice keeps the bare look).
+                        var keep := 11 if tcode >= 2 else (
+                                23 if tcode == 1 else 37)
+                        if (i * 57 + j * 41) % keep != 0:
+                                continue
+                        rocks.append([i, j])
         var rmm := MultiMesh.new()
         rmm.transform_format = MultiMesh.TRANSFORM_3D
         rmm.use_colors = true
@@ -3993,15 +4011,13 @@ func _build_region() -> void:
                 ))
                 var pos := Vector3(gx, gyy + s * 0.18, gz)  # полузарыт в грунт
                 rmm.set_instance_transform(k, Transform3D(basis, pos))
-                var ore_col: Color = deposit_colors.get(
-                        _patch_ore_at(int(c[0]), int(c[1])), Color(0.5, 0.5, 0.5)
-                )
-                rmm.set_instance_color(k, ore_col.lerp(Color(0.35, 0.33, 0.30), 0.5))
+                var g := 0.30 + float(absi(seed_i >> 16) % 40) / 400.0
+                rmm.set_instance_color(k, Color(g, g * 0.97, g * 0.92))
         var rmat := StandardMaterial3D.new()
         rmat.vertex_color_use_as_albedo = true
         rmat.roughness = 0.95
-        ore_mmi.multimesh = rmm
-        ore_mmi.material_override = rmat
+        rock_mmi.multimesh = rmm
+        rock_mmi.material_override = rmat
 
         # The landing pad (and the landed probe standing on it) stands in the
         # section when the base is inside it.
@@ -4145,12 +4161,17 @@ func _on_snapshot(d: Dictionary) -> void:
                 str(d.get("star_name", "")), str(d.get("planet_name", "")),
                 "ПАУЗА" if paused else "идёт",
         ]
-        if not _surface_anim_on():
-                hud_warp.text = "⏩ варп · сутки остановлены (презентация)"
-        elif _overloaded():
-                hud_warp.text = "⚠ ПК не тянет: реально %s (запрошено %.1f лет/с)" % [
-                        _rate_line(), _rate_per_sec(),
+        var ov_server := bool(d.get("overloaded", false))
+        if ov_server or _overloaded():
+                # Первичный детектор — серверный флаг (владелец 2026-12-08:
+                # предупреждение вылезало почти никогда); приоритет над
+                # презентационными пинами, потому что это actionable.
+                var real_yps := float(d.get("real_tps", tps)) * multiplier / TICKS_PER_YEAR
+                hud_warp.text = "⚠ ПК не тянет: реально %.2f лет/с из %.1f" % [
+                        real_yps, _rate_per_sec(),
                 ]
+        elif not _surface_anim_on():
+                hud_warp.text = "⏩ варп · сутки остановлены (презентация)"
         elif not _orbit_anim_on():
                 hud_warp.text = "⏩ варп · орбиты статичны"
         else:
@@ -4193,6 +4214,36 @@ func _on_snapshot(d: Dictionary) -> void:
                                 h * 1000.0 - _curv_drop_m(d_m) + 0.02,
                                 -off.y * 1000.0
                         )
+                # Smooth driving (owner 2026-12-08: «роверы телепортируются,
+                # а не ездят»): the sim truth now carries move_from/move_to/
+                # move_progress/move_delay_total (server-side hop progress).
+                # The per-frame animator rides the interpolated render clock
+                # between snapshot ticks; when the hop leaves the central
+                # patch (or wraps the antimeridian) we snap instead of
+                # inventing a path.
+                var mf = u.get("move_from")
+                if mf != null and bool(u.get("alive", false)):
+                        var mto = u.get("move_to")
+                        var mprog := float(u.get("move_progress", 1.0))
+                        if mto != null and mprog < 1.0 and not region.is_empty():
+                                var fo := _cell_offset_km(int(mf[0]), int(mf[1]))
+                                var to := _cell_offset_km(int(mto[0]), int(mto[1]))
+                                var cell_km := float(region.get("cell_km", 136.0))
+                                if absf(fo.x) <= half_km and absf(fo.y) <= half_km \
+                                                and absf(to.x) <= half_km and absf(to.y) <= half_km \
+                                                and (to - fo).length() <= 2.5 * cell_km:
+                                        info["motion"] = {
+                                                "from": fo, "to": to, "p0": mprog,
+                                                "tick0": float(d["tick"]),
+                                                "span": maxf(1.0, float(u.get("move_delay_total", 1.0))),
+                                                "p_last": mprog,
+                                        }
+                                else:
+                                        info.erase("motion")
+                        else:
+                                info.erase("motion")
+                else:
+                        info.erase("motion")
                 var state := str(u["state"])
                 var col := Color(0.2, 0.75, 1.0)
                 if state == "mining":
@@ -4211,7 +4262,7 @@ func _on_snapshot(d: Dictionary) -> void:
                 info["marker_mat"].emission = col
                 var epct := int(round(100.0 * float(u["energy_kwh"]) / float(u["battery_kwh"])))
                 var fuel := int(float(u.get("fuel_kg", 0.0)))
-                info["label"].text = "%s E%d%% ⛽%d" % [uid, epct, fuel]
+                info["label"].text = "%s E%d%% топл%d" % [uid, epct, fuel]
         for uid in units.keys():
                 # Entries flagged "local" (evidence/demo machines parked by the
                 # verify or shot harness) are not server truth: keep them.
@@ -4240,13 +4291,14 @@ func _on_snapshot(d: Dictionary) -> void:
                 # Presentation illumination above x100 (=1.4 days/s): the
                 # day/night strobe crosses a sol in under a second, so light
                 # pins to a stable daytime fill (owner 2026-12-05). The
-                # rovers' state stays honest.
+                # rovers' state stays honest. NOTE: no hud_warp write here —
+                # the snapshot handler owns that line (owner 2026-12-08: this
+                # write used to stomp the overload warning).
                 sun.light_color = Color(1.0, 0.93, 0.82)
                 sun.light_energy = 1.0
                 sun.rotation = Vector3(-0.9, 0.6, 0)
                 env.ambient_light_energy = 0.5
                 env.ambient_light_color = Color(0.55, 0.52, 0.47)
-                hud_warp.text = "⏩ варп · сутки остановлены (презентация)"
         elif flux < 0.12:
                 # Night: a cool starlight fill from ABOVE (the old -1.0 rad
                 # pitched the light from UNDER the terrain: top faces got
@@ -4286,7 +4338,7 @@ func _on_snapshot(d: Dictionary) -> void:
         for u in d["units"]:
                 var epct := int(round(100.0 * float(u["energy_kwh"]) / float(u["battery_kwh"])))
                 var fpct := int(round(100.0 * float(u.get("fuel_kg", 0.0)) / maxf(1.0, float(u.get("fuel_cap_kg", 1.0)))))
-                txt += "%s · %-9s · E %d%% · ⛽ %d%% · груз %.0f/%.0f кг · добыто %.0f кг\n" % [
+                txt += "%s · %-9s · E %d%% · топл %d%% · груз %.0f/%.0f кг · добыто %.0f кг\n" % [
                         str(u["id"]), str(u["state"]), epct, fpct, float(u["cargo_kg"]),
                         float(u["cargo_cap_kg"]), float(u["mined_total_kg"]),
                 ]
@@ -4407,6 +4459,7 @@ func _mk_unit(uid: String) -> void:
         wheel_mesh.top_radius = 0.26
         wheel_mesh.bottom_radius = 0.26
         wheel_mesh.height = 0.18
+        var wheels := []  # refs for the roll animation (owner 2026-12-08)
         for wx in [-0.62, 0.62]:
                 for wz in [-0.52, 0.0, 0.52]:
                         var wheel := MeshInstance3D.new()
@@ -4415,6 +4468,7 @@ func _mk_unit(uid: String) -> void:
                         wheel.rotation = Vector3(0, 0, PI / 2.0)
                         wheel.position = Vector3(wx, 0.26, wz)
                         node.add_child(wheel)
+                        wheels.append(wheel)
                         # Rocker bar from the wheel top to the chassis side.
                         var bar := MeshInstance3D.new()
                         var bar_mesh := BoxMesh.new()
@@ -4516,7 +4570,7 @@ func _mk_unit(uid: String) -> void:
         unit_root.add_child(node)
         units[uid] = {
                 "node": node, "mat": beacon_mat, "marker_mat": marker_mat,
-                "label": label, "marker": marker,
+                "label": label, "marker": marker, "wheels": wheels,
         }
 
 
@@ -4565,15 +4619,18 @@ func _build_summary_menu() -> void:
         title.add_theme_font_size_override("font_size", 22)
         title.add_theme_color_override("font_color", COL_TEXT)
         head.add_child(title)
-        summary_year = Label.new()
-        summary_year.add_theme_font_size_override("font_size", 13)
-        summary_year.add_theme_color_override("font_color", COL_SEC)
-        summary_year.text = ""
-        head.add_child(summary_year)
         var spacer := Control.new()
         spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
         head.add_child(spacer)
         head.add_child(_mk_button("Закрыть (Esc)", _on_summary_close))
+        # Мета-строка ПОД заголовком (владелец 2026-12-08: зажатая inline-года
+        # строка читалась как наложение на шапку; своя строка — чистая
+        # иерархия и никакого смешивания).
+        summary_year = Label.new()
+        summary_year.add_theme_font_size_override("font_size", 13)
+        summary_year.add_theme_color_override("font_color", COL_SEC)
+        summary_year.text = ""
+        root.add_child(summary_year)
 
         var cols := HBoxContainer.new()
         cols.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -4597,7 +4654,7 @@ func _build_summary_menu() -> void:
         tree_box.add_child(summary_tree)
 
         # Колонка 3: карточка юнита + лента событий.
-        var card_box := _summary_column(cols, "ЮНИТ · СОБЫТИЯ", 380.0)
+        var card_box := _summary_column(cols, "КАРТОЧКА ЮНИТА", 380.0)
         summary_card = RichTextLabel.new()
         summary_card.bbcode_enabled = true
         summary_card.add_theme_font_size_override("normal_font_size", 12)
@@ -4805,7 +4862,7 @@ func _refresh_summary() -> void:
                         _lineage_route_text(e),
                 ]
                 if alive:
-                        line += "  [color=#4fc3f7]⛽%.1f т[/color] [color=#ffb74d]гр %.1f т[/color] панели %d%%" % [
+                        line += "  [color=#4fc3f7]топливо %.1f т[/color] [color=#ffb74d]гр %.1f т[/color] панели %d%%" % [
                                 float(e.get("fuel_kg", 0.0)) / 1000.0,
                                 float(e.get("hold_kg", 0.0)) / 1000.0,
                                 int(round(float(e.get("panel_health", 1.0)) * 100.0)),

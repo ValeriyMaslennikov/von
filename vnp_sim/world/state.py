@@ -354,12 +354,14 @@ class WorldState:
             self._stamp_and_extend(events, local, t)
             return wear
         unit.move_delay_left = self._move_delay_for(unit, unit.path[unit.path_pos])
+        unit.move_delay_total = max(1, int(unit.move_delay_left))
         t_next = t + int(unit.move_delay_left)
         if t_next <= end:
             heapq.heappush(heap, (t_next, 0, unit.id))
         else:
             # mid-delay at the window edge: leave the remaining ticks
             unit.move_delay_left = t_next - end
+            unit.move_delay_total = max(1, int(unit.move_delay_left))
         self._stamp_and_extend(events, local, t)
         return wear
 
@@ -564,6 +566,24 @@ class WorldState:
         return unit
 
     def _unit_view(self, unit: Unit) -> UnitView:
+        # Viewer hop progress (owner 2026-12-08: rovers must DRIVE on the
+        # 3D section, not teleport cell-to-cell). The sim's own path state
+        # is the truth; the bot state (to_state) already exposes the same
+        # fields, so this is no new leak (I-1).
+        move_from = None
+        move_to = None
+        move_progress = 1.0
+        move_total = 0
+        if (
+            unit.path is not None
+            and unit.state_label in ("moving", "returning")
+            and 0 < unit.path_pos < len(unit.path)
+        ):
+            move_from = (int(unit.path[unit.path_pos - 1][0]), int(unit.path[unit.path_pos - 1][1]))
+            move_to = (int(unit.path[unit.path_pos][0]), int(unit.path[unit.path_pos][1]))
+            move_total = int(unit.move_delay_total)
+            move_progress = min(1.0, max(
+                0.0, 1.0 - unit.move_delay_left / max(1, unit.move_delay_total)))
         return UnitView(
             id=unit.id,
             x=unit.x,
@@ -588,6 +608,10 @@ class WorldState:
             parts_integrity={
                 name: round(unit.part_integrity(name), 4) for name in unit.parts
             },
+            move_from=move_from,
+            move_to=move_to,
+            move_progress=round(move_progress, 4),
+            move_delay_total=move_total,
         )
 
     def snapshot_for(self, unit: Unit) -> ObservationSnapshot:
@@ -890,6 +914,7 @@ class WorldState:
         unit.path = [tuple(p) for p in path]
         unit.path_pos = 1
         unit.move_delay_left = self._move_delay_for(unit, path[1])
+        unit.move_delay_total = max(1, int(unit.move_delay_left))
         unit.state_label = label
         unit.action_ticks_left = len(path) - 1
         return True
@@ -1195,6 +1220,7 @@ class WorldState:
                     )
                     return
                 unit.move_delay_left += self._move_delay_for(unit, nxt)
+                unit.move_delay_total = max(1, int(unit.move_delay_left))
         elif isinstance(action, (Mine, Salvage)):
             if unit.action_ticks_left <= 0:
                 self._complete_action(unit, events)

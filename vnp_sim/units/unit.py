@@ -201,6 +201,9 @@ class Unit:
         self.path: list[tuple[int, int]] | None = None
         self.path_pos = 0
         self.move_delay_left = 0
+        # Total ticks of the CURRENT hop (set when the hop is scheduled;
+        # viewer telemetry derives move_progress from left/total — spec 9.4).
+        self.move_delay_total = 0
         self.state_label = "idle"
         self.last_result: str | None = None  # one-shot action feedback (spec 9.2)
 
@@ -321,6 +324,7 @@ class Unit:
             "path": self.path,
             "path_pos": self.path_pos,
             "move_delay_left": self.move_delay_left,
+            "move_delay_total": self.move_delay_total,
             "state_label": self.state_label,
             "last_result": self.last_result,
             "fuel_kg": self.fuel_kg,
@@ -356,6 +360,9 @@ class Unit:
         unit.path = [tuple(p) for p in data["path"]] if data["path"] else None
         unit.path_pos = data["path_pos"]
         unit.move_delay_left = data["move_delay_left"]
+        # Old pickles predate the field: 0 -> progress falls back to 1.0
+        # (snap placement, no interpolation) until the next hop starts.
+        unit.move_delay_total = int(data.get("move_delay_total", 0))
         unit.state_label = data["state_label"]
         unit.last_result = data["last_result"]
         unit.fuel_kg = float(data.get("fuel_kg", 0.0))
