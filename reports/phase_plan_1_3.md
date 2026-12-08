@@ -7,10 +7,18 @@ instructions v1.2). Статус: **УТВЕРЖДЕНО ВЛАДЕЛЬЦЕМ 20
 допусков + окно 3 года + окно 10 лет `reports/STAGE-PHASE2-BENCH.md`, переключение
 `ANALYTIC_WARP → True` отдельным owner-gated коммитом по подтверждению владельца на
 `bf40b9d`; полное 100-летнее окно — команда владельца `python
-scripts/bench_time_modes.py 100`, P2-T4 адаптивный шаг). PHASE 3: P3-T1 orbits
-(universe/orbits.py, бит-идентичность) и P3-T2 economy (universe/economy.py
-EconomyMixin, ~500 строк, бит-идентичность fingerprint) выполнены; следующая порция —
-P3-T3 reproduction.
+scripts/bench_time_modes.py 100`, P2-T4 адаптивный шаг). **PHASE 3 выполнена
+полностью (2026-12-08, порция ×3)**: P3-T1 orbits (universe/orbits.py,
+бит-идентичность), P3-T2 economy (universe/economy.py EconomyMixin, ~500 строк,
+бит-идентичность fingerprint), P3-T3 reproduction (universe/reproduction.py
+ReproductionMixin, 830a3f5, золотой срез 04c0e8f6… бит-идентичен), P3-T4 panels
+(universe/panels.py PanelsMixin, 63e76de, срез идентичен), P3-T5 fleet
+(universe/fleet.py FleetMixin, 5a6e0f0, срез идентичен). Итог PHASE 3:
+sim.py 3338 → 2192 строк, четыре подсистемных миксина + orbits.py, публичный API
+шлюза и PROTOCOL_VERSION не тронуты, золотой харнесс — scripts/golden_slice.py.
+Следующий шаг — решение по связке `units/unit.py → universe.propulsion` /
+`engineering/* → universe.propulsion` (кандидат на перенос propulsion-типов в
+engineering/, §3 таблицы PHASE 3) — согласовать с владельцем отдельно.
 Основания: заключение `reports/architecture_conclusion.md` (утверждено владельцем
 2026-12-08), аудит `reports/architecture_audit.md`, instructions §6.2–6.7, §39, §53,
 прямая сверка кода на `c20ca4e` (все адреса строк — по нему).

@@ -3,6 +3,73 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — PHASE 3 complete: P3-T3 reproduction + P3-T4 panels + P3-T5 fleet (2026-12-08)
+
+Continuation per the owner's "продолжай и выполняй следующие задачи по плану"
+(`bf40b9d` base, session resumed after an interruption). The three remaining
+PHASE 3 move-don't-rewrite extractions landed in one enlarged portion (the
+owner's ×3 directive), each behind the SimState facade with bit-identical
+behavior; the monolith decomposition of `reports/architecture_conclusion.md`
+§PHASE 3 is now COMPLETE: `universe/sim.py` is down from 3338 lines (audit
+baseline) to 2192 lines, and every extracted subsystem lives in its own
+module with the golden-slice gate.
+
+### Added
+
+- `scripts/golden_slice.py` — the deterministic golden-slice harness for the
+  PHASE 3 acceptance gate: three fixed-seed universes (fallback + analytic
+  30-sol warp strides + a lineage/build_child/evolution slice), one sha256
+  digest over the full fleet views, surface truth_fingerprints and drained
+  events. Double-run determinism verified on the pre-move tree
+  (04c0e8f6…), and the SAME digest reproduced after every extraction below.
+- `vnp_sim/universe/reproduction.py` (P3-T3, move-don't-rewrite, 297 lines,
+  830a3f5): spawn_ship (EVO-V1 genome→vehicle, PHYS-10 cluster clamp, PHYS-11
+  bench-seeded module hours, the births registry recorded BEFORE
+  SHIP_SPAWNED), spawn_bot_ship, lineage_view (I-8-safe genealogy) and
+  apply_design (the I-1 inheritance firewall) moved verbatim into a
+  ReproductionMixin. START_FUEL_KG + SHIP_COLORS moved with spawn (their only
+  consumer); sim.py re-imports START_FUEL_KG (DroneFlight default + tests
+  read it from sim); MAX_SHIPS stays patchable in sim.py and ENGINES stays
+  the historical roster copy — both read through the late module binding.
+- `vnp_sim/universe/panels.py` (P3-T4, move-don't-rewrite, 63e76de): the
+  PHYS stage 8 accrual policy (_age_ship_panels) moved verbatim into a
+  PanelsMixin — LANDED/ORBITING pay 1/a² by their planet's radius, TRANSIT
+  pays the 1-AU rate (class-C, documented), the dose is paid by sim time.
+  Ship fields panel_dose/panel_health stay on the vehicle schema; units/
+  unit.py keeps the BOL→EOL curve (sim re-exports panel_health_of_dose for
+  the historical test import surface).
+- `vnp_sim/universe/fleet.py` (P3-T5, move-don't-rewrite, 615 lines,
+  5a6e0f0): the ship lifecycle moved verbatim into a FleetMixin — deploy/
+  recall (PHYS-10 honest powered descent + Meshchersky ascent, DRONE-F rover
+  hardware ledger, pilot-chosen ore load), jettison (2026-12-03 cargo-lock
+  fix), _announce_module_failures/_leak_kg/_charge_leak (PHYS-12 failure
+  emission + seal-leak ledger), _refit_cost_kg/_tank_seal_kit_kg/refit_drive
+  (PHYS-7 per-module overhaul + PHYS-11 bench fire, bus wear never resets),
+  _check_fleet_mortality (terminal bus death, PLAN 4.8), _bench_new_drive
+  (deterministic registry-stream verdict, I-3), _arrive (orbit insertion).
+
+### Changed
+
+- `universe/sim.py` 2992 → 2192 lines (was 3338 before PHASE 3): the four
+  subsystem mixins (Economy, Reproduction, Panels, Fleet) + the orbits
+  module now carry the domain logic; SimState keeps the public API, the
+  gateway surface and PROTOCOL_VERSION untouched. The moved globals stay
+  reachable from sim.py or live where their consumers are; the namespace
+  seams (_sim.rover_unit_id, _sim._engine_module_kg, _sim._tank_kg_per_prop,
+  _sim.MAX_SHIPS, _sim.ENGINES, _sim.Ship) are documented in each module's
+  docstring. sim.py's own import list lost only the names whose sole
+  consumers moved.
+
+### Verified
+
+- Golden slice: 04c0e8f6… bit-identical pre/post for EACH of the three
+  extractions (fallback + analytic modes, fleet views, surface
+  fingerprints, event digests).
+- Full §53 loop: pytest 341 green; ruff touched files clean, baseline
+  unchanged (vnp_sim 21 + tests 10 = the documented 31, +66 in scripts/,
+  same as before this session); evo headless gen=3 tech=3 (builds 20
+  SHIP_BUILT, deaths 0, bot_errors empty); gateway e2e OK.
+
 ## [Unreleased] — P2-T3 closed (owner-gated ANALYTIC_WARP flip + 10-year window) + P3-T2 economy extraction (2026-12-08)
 
 Continuation per the owner's "продолжай по плану, я подтверждаю" (`bf40b9d`
