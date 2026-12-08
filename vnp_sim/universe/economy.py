@@ -1,0 +1,568 @@
+"""Fleet-side economy: feedstock, fabrication, ISRU, replication (P3-T2).
+
+phase_plan_1_3.md P3-T2 (approved 2026-12-08): the honest economy ledger of
+the replicator probe moved VERBATIM out of the sim.py monolith into this
+EconomyMixin that SimState inherits (~500 lines, move-don't-rewrite):
+
+- feedstock helpers: _take_stored (depot draw, ore-first order) and
+  _recover_wreck_mass (the replicator bay strips dead machines into "scrap",
+  EVO-V2 2026-12-05: dead hardware feeds the next generation);
+- _fabricate_rover + maintain_rovers: the rover fabrication path shared by
+  deploy() and the maintenance loop (hold -> depot -> wreck salvage, never
+  out of nothing; the 2026-12-08 refusal-leak fix is mode-independent);
+- refine_propellant + refine: onboard ISRU (the p-smelter 2026-12-06 paced
+  by the aged panels + the bus plant 2026-12-05) -- hold ore -> propellant
+  1:1, never created;
+- load_depot: landed housekeeping without the rocket attached;
+- build_child: EVO-V1 replication (bounded mutation capped by earned tech,
+  birth guarantee 2026-12-07: too_heavy_to_lift / child_stranded) with the
+  PHYS-11 bench acceptance and the PHYS-12 tank seal;
+- _fail: the one-shot rejection taxonomy of the bot API (spec 9.2).
+
+Move-don't-rewrite seams (the ONLY deviations from verbatim, each a
+count-checked rewrite): sim.py globals that STAY in sim.py because staying
+code uses them too and runtime patching must keep working
+(scripts/capture_scenarios.py patches ``simmod.MAX_SHIPS``) are read through
+the late module binding at the bottom of this file: _sim.MAX_SHIPS,
+_sim.SHIP_ISRU_KG_PER_TICK, _sim.rover_unit_id. Heavy engineering imports
+remain lazy exactly where they were (engineering.drone, engineering.probe,
+universe.bots.DeterministicRng).
+
+Pure fleet-side bookkeeping: no wall clocks (I-5); every random draw goes
+through registry streams (I-3); the historical import surface of sim.py is
+unchanged and there is no protocol change.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from vnp_sim.core.rng import generator, stream_seed
+from vnp_sim.units.unit import BODY_MASS_KG
+from vnp_sim.universe.genome import tech_level
+from vnp_sim.universe.orbits import low_orbit_speed_ms, surface_gravity_ms2
+from vnp_sim.universe.propulsion import (
+    BUILD_LOSS_FACTOR,
+    CHILD_FUEL_SHARE,
+    bench_tank_defect_p,
+    surface_burn_ticket,
+)
+
+if TYPE_CHECKING:  # hints only: a runtime sim import here would be a cycle
+    from vnp_sim.universe.catalog import Planet
+    from vnp_sim.universe.sim import Ship
+
+
+class EconomyMixin:
+    """Feedstock, fabrication, ISRU and replication methods of SimState."""
+
+
+    def _take_stored(self, surface, kg: float) -> None:
+        """Draw `kg` of stored mass from a planet depot (fab feedstock).
+
+        Order matters only for bookkeeping taste: metal ore first, then
+        salvaged scrap, then the rest. The depot is the base store the
+        landed bus is parked next to -- taking feedstock from it is the
+        same honest ledger as taking it from the hold.
+        """
+        remaining = float(kg)
+        for kind in ("metal_ore", "scrap", "silicates", "regolith"):
+            if remaining <= 1e-9:
+                break
+            have = float(surface.stored_kg.get(kind, 0.0))
+            take = min(have, remaining)
+            if take > 0.0:
+                surface.stored_kg[kind] = have - take
+                remaining -= take
+
+    def _recover_wreck_mass(self, surface, kg: float, ship_id: str, planet_id: str) -> float:
+        """Strip up to `kg` of body mass from wrecks into "scrap".
+
+        The replicator bay is a factory with manipulators: when the hold AND
+        the depot both fall short, it strips the heaviest dead machines on
+        this planet -- the very machines this bay once built -- for
+        feedstock (EVO-V2 2026-12-05: dead hardware feeds the next
+        generation). The recovered mass lands in the depot as "scrap"
+        (exactly what a rover salvage produces), so a partial recovery
+        never leaks: whatever was stripped stays on the planet's books.
+        Returns the mass actually recovered; an emptied wreck is cleared.
+        """
+        remaining = float(kg)
+        recovered = 0.0
+        for wid in sorted(
+            surface.wrecks.keys(), key=lambda w: (-float(surface.wrecks[w].mass_kg), w)
+        ):
+            if remaining <= 1e-9:
+                break
+            wr = surface.wrecks[wid]
+            take = min(float(wr.mass_kg), remaining)
+            if take <= 0.0:
+                continue
+            left = float(wr.mass_kg) - take
+            if left <= 1e-9:
+                del surface.wrecks[wid]
+            else:
+                surface.wrecks[wid] = wr._replace(mass_kg=left)
+            remaining -= take
+            recovered += take
+            self._emit(
+                "WRECK_RECOVERED",
+                ship_id=ship_id,
+                planet_id=planet_id,
+                wreck_id=int(wid),
+                unit_id=str(wr.unit_id),
+                mass_kg=round(take, 1),
+            )
+        if recovered > 0.0:
+            surface.stored_kg["scrap"] = surface.stored_kg.get("scrap", 0.0) + recovered
+        return recovered
+
+    def _fabricate_rover(self, ship: Ship, surface, planet: Planet) -> bool:
+        """Put a working rover on `surface` -- the replicator bay at work.
+
+        The honest ledger path shared by deploy() and maintain_rovers(): a
+        spare rolls off the hull budget; with no spares left the bay builds
+        one from hold stock at component sum x loss -- never out of nothing.
+        2026-12-05 (owner: "зонды всё же покидают планету"): when the hold
+        is short, the bay finishes the job from the PLANET DEPOT the bus is
+        parked on -- the mass the rovers hauled to the base, including
+        salvaged scrap of the machines this very bay replaces. Without this
+        a landed bus with an empty hold and a dead rover was a permanent
+        dead slot: mining income zero, no replacement ever possible, the
+        whole fleet frozen (diag 2026-12-05: 7 ships, holds 0-6 kg, depot
+        6 t of scrap 50 m away, refusals forever). Refusal only when the
+        whole base cannot pay either -- the honest dead end.
+        """
+        rid = _sim.rover_unit_id(ship.id)
+        if ship.rover_slots > 0:
+            ship.rover_slots -= 1
+            ship.dry_kg -= BODY_MASS_KG  # the hull budget carried it
+        else:
+            from vnp_sim.engineering.drone import DRONE_TOTAL_DRY_KG
+
+            fab_cost = DRONE_TOTAL_DRY_KG * BUILD_LOSS_FACTOR
+            from_hold = min(max(0.0, ship.hold_kg), fab_cost)
+            need = fab_cost - from_hold
+            from_depot = 0.0
+            from_wrecks = 0.0
+            if need > 1e-9:
+                # Second source: the PLANET DEPOT the bus is parked on -- the
+                # mass the rovers hauled to the base, including salvaged
+                # scrap of the machines this very bay replaces. 2026-12-05
+                # (owner: "зонды всё же покидают планету"). Without it a
+                # landed bus with an empty hold and a dead rover was a
+                # permanent dead slot.
+                depot_total = sum(float(v) for v in surface.stored_kg.values())
+                from_depot = min(depot_total, need)
+                need_wrecks = need - from_depot
+                # Last honest source: strip the dead machines lying on this
+                # very planet (the bus is a factory; a casualty is feedstock).
+                # The mass flows through "scrap" into the depot, so a partial
+                # recovery stays on the books and simply feeds the next try.
+                if need_wrecks > 1e-9:
+                    recovered = self._recover_wreck_mass(
+                        surface, need_wrecks, ship.id, ship.planet_id
+                    )
+                    if recovered + 1e-9 < need_wrecks:
+                        # Still short: NOTHING has been drawn (the fix
+                        # 2026-12-08: the depot draw used to happen before
+                        # this check, so a refused build vanished the drawn
+                        # depot mass off the books -- found by the P2-T2
+                        # analytic-warp harness, where dead rovers make
+                        # refused builds frequent). The recovered scrap
+                        # waits in the depot and feeds the next try.
+                        return False
+                    from_wrecks = need_wrecks
+                # All sources are now KNOWN sufficient: draw the depot once
+                # (the recovered scrap is already in it).
+                self._take_stored(surface, from_depot + from_wrecks)
+                need = 0.0
+            if from_hold > 0.0:
+                ship.hold_kg -= from_hold
+            if from_depot + from_wrecks > 0.0:
+                # The feedstock left the planet's books into the ship's bay:
+                # book it as an export, or the conservation residual drifts by
+                # the drawn mass (the rover's own body arrives as an import).
+                surface.export_mass(from_depot + from_wrecks)
+            self.production_waste_kg += fab_cost - DRONE_TOTAL_DRY_KG
+            self._emit(
+                "ROVER_FABRICATED",
+                ship_id=ship.id,
+                planet_id=ship.planet_id,
+                cost_kg=round(fab_cost, 1),
+                from_hold_kg=round(from_hold, 1),
+                from_depot_kg=round(from_depot, 1),
+                from_wrecks_kg=round(from_wrecks, 1),
+            )
+        surface.spawn_unit(unit_id=rid, source="fleet")
+        self._stamp_fresh_surface_event(surface)
+        # The bus tops the rover's tank up from its own before landing ops
+        # end (a fuel line, not magic): the rover must never be stranded
+        # with an empty tank, and the ship keeps its own ascent reserve.
+        # PHYS stage 10: the reserve is the honest ascent ticket of THIS
+        # stack (real cluster thrust, gravity losses); a stack that cannot
+        # lift at all keeps no reserve (it is grounded either way).
+        reserve_ticket = surface_burn_ticket(
+            ship.dry_kg + ship.hold_kg,
+            low_orbit_speed_ms(planet),
+            ship.thrust_n,
+            surface_gravity_ms2(planet),
+            ship.ue_ms,
+            ship.stages,
+            phase="ascent",
+        )
+        reserve = reserve_ticket[1] if reserve_ticket is not None else 0.0
+        grant = max(0.0, min(surface.units[rid].fuel_cap_kg, ship.fuel_kg - reserve))
+        ship.fuel_kg -= grant
+        surface.units[rid].fuel_kg = grant
+        self._emit(
+            "ROVER_DEPLOYED",
+            ship_id=ship.id,
+            unit_id=rid,
+            planet_id=ship.planet_id,
+            fuel_transferred_kg=round(grant, 1),
+        )
+        return True
+
+    def maintain_rovers(self) -> None:
+        """The replicator bay keeps a LANDED probe's rover working (2026-12-04).
+
+        Bug: a rover that died on the planet where its bus stood LANDED was
+        replaced only on the NEXT landing (deploy runs from orbit only). The
+        depot froze and the fleet's mining output went to zero while the
+        pilot sat there -- the owner's "drones mine nothing". Now the bus
+        fabricates a replacement on the spot, through the same ledger path
+        as deploy(): no mass out of nothing, refusal when the hold is short.
+
+        PHYS stage 7 follow-up (2026-12-06, frozen-fleet diagnosis): two
+        more holes starved the fleet to a 16-kyr standstill --
+        (1) a LANDED bus with an EMPTY rover pointer (fabrication failed at
+        landing, or the pointer was cleared elsewhere) was skipped forever;
+        (2) a stale pointer to a rover that DIED on its away planet was
+        never resolved, so the bus waited for a reunion that would never
+        happen and could not rebuild the local mining economy. The bay now
+        resolves the rover's fate honestly (ROVER_LOST for the dead one)
+        and fabricates a replacement on the surface it stands on.
+        """
+        for ship in self.ships.values():
+            if ship.state != "LANDED":
+                continue
+            rid = _sim.rover_unit_id(ship.id)
+            if rid in self.drone_flights:
+                continue
+            if ship.rover_planet_id not in ("", ship.planet_id):
+                # The bus believes its rover works on another planet. Verify:
+                # a dead or missing rover must not block the local economy.
+                away = self.get_surface(ship.rover_planet_id).units.get(rid)
+                if away is not None and away.alive:
+                    continue  # really working there -- the bus stays alone
+                self._emit(
+                    "ROVER_LOST", ship_id=ship.id, planet_id=ship.rover_planet_id
+                )
+                ship.rover_planet_id = ""
+            surface = self.get_surface(ship.planet_id)
+            rover = surface.units.get(rid)
+            if rover is not None and rover.alive:
+                ship.rover_planet_id = ship.planet_id  # repair a stale pointer
+                continue
+            if rover is not None and not rover.alive:
+                del surface.units[rid]
+            if self._fabricate_rover(ship, surface, self._ship_planet(ship)):
+                ship.rover_planet_id = ship.planet_id
+
+    def _fail(self, ship: Ship, reason: str) -> bool:
+        """Rejected proposal: event + one-shot feedback (spec 9.2)."""
+        self._emit("ACTION_FAILED", ship_id=ship.id, reason=reason)
+        ship.last_result = reason
+        return False
+
+    def refine_propellant(self, ship_id: str) -> bool:
+        """Onboard ISRU: hold ore -> propellant, 1:1 (the p-smelter at work).
+
+        The frozen-fleet diagnosis (2026-12-06) showed probes starving for
+        fuel WITH ore in the hold: the refinery lived only on the surface
+        (depot plant), so an orbiting bus could not convert its own cargo
+        and could not afford the landing that starts the mining loop. The
+        probe's own furnace (engineering/probe.py p-smelter) closes that
+        loop honestly: the same 1:1 conversion the depot plant performs,
+        paced by the solar power budget (SHIP_ISRU_KG_PER_TICK, continuous
+        between decisions). Mass is conserved: hold -= X, fuel += X -- both
+        fleet-level books, no planet ledger involved.
+        Refusals: tank_full, nothing_to_refine.
+        """
+        ship = self.ships[ship_id]
+        if ship.state not in ("ORBITING", "LANDED"):
+            return self._fail(ship, "not_in_orbit")
+        space = ship.fuel_cap_kg - ship.fuel_kg
+        if space <= 1e-9:
+            return self._fail(ship, "tank_full")
+        if ship.hold_kg <= 1e-9:
+            return self._fail(ship, "nothing_to_refine")
+        if ship.refine_tick < 0:
+            ship.refine_tick = self.tick
+        elapsed = max(0, self.tick - ship.refine_tick)
+        # PHYS stage 8 (§14): the p-smelter runs on the AGED panels -- an old
+        # probe refines slower (the honest consequence of photovoltaic EOL).
+        conv = min(
+            space,
+            ship.hold_kg,
+            _sim.SHIP_ISRU_KG_PER_TICK * ship.panel_health * elapsed,
+        )
+        if conv <= 1e-9:
+            return self._fail(ship, "nothing_to_refine")  # nothing accumulated yet
+        ship.hold_kg -= conv
+        ship.fuel_kg += conv
+        ship.refine_tick = self.tick
+        self._emit(
+            "SHIP_ISRU", ship_id=ship_id, kg=round(conv, 1), state=ship.state
+        )
+        return True
+
+    def build_child(self, ship_id: str, design: dict[str, Any] | None = None) -> bool:
+        """ORBITING + hold >= cost -> a child probe with a MUTATED genome.
+
+        EVO-V1: the child is not a photocopy. Its blueprint (drive family,
+        stage count, mass split) and its behaviour traits are a bounded
+        mutation of the parent's, capped by the technology the fleet has
+        actually earned (tech_level). Propellant is transferred, never created.
+        """
+        ship = self.ships[ship_id]
+        if ship.state != "ORBITING":
+            return self._fail(ship, "not_in_orbit")
+        if len(self.ships) >= _sim.MAX_SHIPS:
+            return self._fail(ship, "fleet_limit")
+        child_id = f"{ship.id}-c{ship.children + 1}"
+        from vnp_sim.universe.bots import DeterministicRng
+
+        # Every ATTEMPT draws a fresh mutation (build_attempts): a refused
+        # blueprint (an unbuildable mutation) must not lock the parent onto
+        # the same dead draw forever -- the next attempt redraws.
+        ship.build_attempts += 1
+        mut_rng = DeterministicRng(
+            generator(
+                stream_seed(self.seed, f"genome:{child_id}a{ship.build_attempts}")
+            )
+        )
+        # A pilot may steer the blueprint; replication noise is applied on top,
+        # so even a designed child is not an exact copy (that is the evolution).
+        base = self.apply_design(ship, design) if design else ship.genome
+        child_genome = base.mutate(mut_rng, tech_level(self))
+        # 2026-12-04: the price is the ACTUAL child's component sum (the
+        # assembly in engineering/probe.py; dry == sum of its components)
+        # times the §9.2 production loss — replacing the flat 240 kg that
+        # conjured a 500 kg bus + a free rover out of nothing. The blueprint
+        # must also be ASSEMBLABLE: a mutation whose budget does not close
+        # (hull <= 0) or whose power does not balance is honestly unbuildable
+        # (spec 20: mutations may make production impossible).
+        from vnp_sim.engineering.probe import build_vn_probe
+
+        design_build = build_vn_probe(
+            child_genome.dry_kg,
+            child_genome.engine_name,
+            child_genome.rover_count,
+            child_genome.fuel_cap_kg,
+            child_genome.stages,
+            child_genome.engines,
+        )
+        violations = design_build.validate()
+        if violations:
+            return self._fail(
+                ship,
+                "design_invalid:" + ",".join(v.code for v in violations),
+            )
+        cost = design_build.dry_mass_kg * BUILD_LOSS_FACTOR
+        if ship.hold_kg < cost:
+            return self._fail(ship, "not_enough_mass")
+        ship.hold_kg -= cost
+        self.production_waste_kg += cost - design_build.dry_mass_kg
+        ship.children += 1
+        # Fuel: the 40% endowment, then a viability top-up. A child that cannot
+        # even afford the deorbit burn is a permanently dead fleet slot (it can
+        # neither mine nor build from orbit), so the parent feeds it up to at
+        # least its own landing cost. Conservation holds: this is transferred,
+        # never created, and capped by the parent's remaining tank.
+        child_fuel = ship.fuel_kg * CHILD_FUEL_SHARE
+        child_stranded = False
+        try:
+            planet = self.planet(ship.planet_id)
+            v_orb = low_orbit_speed_ms(planet)
+            g_ms2 = surface_gravity_ms2(planet)
+            child_thrust = child_genome.thrust_kn * 1000.0
+            child_ue_ms = child_genome.ue_kms * 1000.0
+            # 2026-12-04: viability is LAND + ASCEND. A child that can land
+            # but never take off again (a heavy low-ue mutation) is a dead
+            # fleet slot that squats on the depot -- the top-up must cover the
+            # full round trip, not just the deorbit burn. PHYS stage 10: both
+            # tickets are the HONEST surface burns priced on the CHILD's own
+            # cluster thrust and local gravity, and the BIRTH GUARANTEE
+            # (owner decision 2026-12-07) refuses a blueprint that is
+            # physically unlaunchable here (too_heavy) or that the parent
+            # cannot feed up to a landable+ascendable tank (stranded).
+            land_ticket = surface_burn_ticket(
+                child_genome.dry_kg, v_orb, child_thrust, g_ms2,
+                child_ue_ms, child_genome.stages, phase="landing",
+            )
+            asc_ticket = surface_burn_ticket(
+                child_genome.dry_kg, v_orb, child_thrust, g_ms2,
+                child_ue_ms, child_genome.stages, phase="ascent",
+            )
+            if land_ticket is None or asc_ticket is None:
+                child_stranded = True  # physically dead here: refuse the print
+            else:
+                need_land = land_ticket[1] + asc_ticket[1]
+                # Reserve the parent's own landing fuel: the top-up may never
+                # strand the builder to feed the child.
+                parent_keep_ticket = surface_burn_ticket(
+                    ship.dry_kg + ship.hold_kg, v_orb, ship.thrust_n, g_ms2,
+                    ship.ue_ms, ship.stages, phase="landing",
+                )
+                parent_keep = (
+                    parent_keep_ticket[1] if parent_keep_ticket else 0.0
+                )
+                spare = max(0.0, ship.fuel_kg - child_fuel - parent_keep)
+                headroom = min(spare, child_genome.fuel_cap_kg - child_fuel, need_land - child_fuel)
+                if headroom > 0.0:
+                    child_fuel += headroom
+                if child_fuel + 1e-9 < need_land:
+                    child_stranded = True  # fed to the cap and still cannot land+ascend
+        except KeyError:
+            pass
+        if child_stranded:
+            ship.children -= 1  # the blueprint was refused: no slot consumed
+            ship.hold_kg += cost  # the ore is not spent on a stillborn build
+            self.production_waste_kg -= cost - design_build.dry_mass_kg
+            return self._fail(
+                ship,
+                "child_stranded" if asc_ticket is not None else "too_heavy_to_lift",
+            )
+        # PHYS stage 11 (§16): the fresh stack passes a bench acceptance fire
+        # BEFORE entering service. Propellant is the builder's spare tank
+        # (the child's endowment is already earmarked); a defect found here
+        # seeds the child's engine-hours ledger -- the pilot sees honest
+        # telemetry (engine_hours > 0 at birth) and decides: refit or accept.
+        _HW_FIELDS = (
+            "engine_name", "stages", "dry_kg", "engines",
+            "fuel_frac", "hold_frac", "rover_count",
+        )
+        base_d = base.as_dict()
+        novelty = sum(
+            1 for k in _HW_FIELDS if base_d.get(k) != child_genome.as_dict().get(k)
+        )
+        bench, bench_wear_s = self._bench_new_drive(
+            stream=f"bench:{child_id}a{ship.build_attempts}",
+            thrust_n=child_genome.thrust_kn * 1000.0,
+            engine_name=child_genome.engine_name,
+            novelty=novelty,
+            fuel_available_kg=ship.fuel_kg - child_fuel,
+            tank_defect_p=bench_tank_defect_p(novelty, tech_level(self)),
+        )
+        ship.fuel_kg = max(0.0, ship.fuel_kg - bench["burn_kg"])
+        ship.fuel_kg -= child_fuel
+        self.spawn_ship(
+            child_id,
+            ship.star_id,
+            ship.planet_id,
+            is_bot=ship.is_bot,
+            bot_class=ship.bot_class,
+            gen=ship.gen + 1,
+            fuel_kg=child_fuel,
+            genome=child_genome,
+            parent_id=ship.id,
+            engine_s=bench_wear_s,
+        )
+        # PHYS stage 12 (§16 герметичность): the bench's seal check decides
+        # the child's tank condition -- a found leak starts the craft's life
+        # with a measurable tank_leak_frac (the pilot sees it in telemetry
+        # and decides: refit the seal or fly with the surcharge).
+        child = self.ships[child_id]
+        child.tank_leak_frac = float(bench["leak_frac"])
+        self._emit(
+            "SHIP_BUILT",
+            parent_id=ship_id,
+            child_id=child_id,
+            cost_kg=round(cost, 1),
+            waste_kg=round(cost - design_build.dry_mass_kg, 1),
+            child_fuel_kg=round(child_fuel, 1),
+            child_gen=ship.gen + 1,
+            bench_burn_kg=round(bench["burn_kg"], 1),
+            bench_complete=bench["complete"],
+            bench_defect=bench["defect"],
+            bench_hours=round(bench_wear_s / 3600.0, 2),
+            bench_tank_defect=bench["tank_defect"],
+            bench_leak_frac=round(bench["leak_frac"], 4),
+            parent_genome=ship.genome.as_dict(),
+            child_genome=child_genome.as_dict(),
+            evolved=(child_genome.as_dict() != ship.genome.as_dict()),
+        )
+        return True
+
+    def refine(self, ship_id: str, kg: float | None = None) -> bool:
+        """Bus ISRU plant: HOLD ORE -> PROPellant, in orbit or on the ground.
+
+        The bus carries the same 1:1 refining plant its rovers use (it built
+        them; recall() has always converted depot ore into the tank at
+        ascent). Refining needs no planet -- the limiting resource is the
+        ore itself, not plumbing. 2026-12-05 (owner: fleet freeze diag):
+        without this a bus that ascended and then spent its tank (child
+        endowment, a hop) starved in orbit with a FULL hold -- unable to
+        land, unable to refuel, a dead slot forever (5/7 ships were
+        orbiting with 3-21 t fuel and 36-80 t holds, not_enough_fuel x773).
+
+        `kg` clamps to [0, min(hold, tank space)]; None = as much as fits.
+        Mass moves hold -> tank (one substance ledger, never created).
+        """
+        ship = self.ships[ship_id]
+        if ship.state not in ("ORBITING", "LANDED"):
+            return self._fail(ship, "not_in_orbit")
+        space = ship.fuel_cap_kg - ship.fuel_kg
+        want = ship.hold_kg if kg is None else min(float(kg), ship.hold_kg)
+        conv = max(0.0, min(want, space))
+        if conv <= 1e-9:
+            return self._fail(ship, "nothing_to_refine")
+        ship.hold_kg -= conv
+        ship.fuel_kg += conv
+        self._emit(
+            "ISRU_REFINED",
+            ship_id=ship_id,
+            planet_id=ship.planet_id,
+            kg=round(conv, 3),
+            fuel_kg=round(ship.fuel_kg, 1),
+        )
+        return True
+
+    def load_depot(self, ship_id: str, kg: float | None = None) -> bool:
+        """LANDED housekeeping: move depot stock into the hold.
+
+        The landed bus is parked AT the landing site -- the depot pile is
+        the base store. recall() has always loaded the hold from the depot
+        at ascent; but a mother that needs 125 t for a child while the
+        trickle-fed depot only ever held it in slices could never afford
+        the ascent that came bundled with the only loading path. This is
+        the same ledger without the rocket attached.
+        """
+        ship = self.ships[ship_id]
+        if ship.state != "LANDED":
+            return self._fail(ship, "not_landed")
+        surface = self.get_surface(ship.planet_id)
+        space = ship.hold_cap_kg - ship.hold_kg
+        depot_total = sum(surface.stored_kg.values())
+        want = depot_total if kg is None else min(float(kg), depot_total)
+        load = max(0.0, min(want, space))
+        if load <= 1e-9:
+            return self._fail(ship, "nothing_to_load")
+        got = surface.draw_depot(load)
+        if got <= 1e-9:
+            return self._fail(ship, "nothing_to_load")
+        ship.hold_kg += got
+        surface.export_mass(got)
+        self._emit(
+            "DEPOT_LOADED",
+            ship_id=ship_id,
+            planet_id=ship.planet_id,
+            kg=round(got, 3),
+            hold_kg=round(ship.hold_kg, 1),
+        )
+        return True
+
+# --- late module binding (the namespace seam; see the module docstring) ------
+import vnp_sim.universe.sim as _sim  # noqa: E402  (bottom: breaks the cycle)
