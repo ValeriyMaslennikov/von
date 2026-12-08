@@ -3277,9 +3277,24 @@ func _build_patch_mesh(p: Dictionary, root_pos: Vector3) -> ArrayMesh:
                                 - _height_at_payload(hs, n, ci, cj - 1)) * 0.5
                         var slope := sqrt(sh_dhdx * sh_dhdx + sh_dhdz * sh_dhdz) / maxf(
                                 0.05, float(p.get("sub_km", 4.167)))
+                        # «Озёра»-правка (владелец 2026-12-08b): LOD-соседи
+                        # несли СТАРЫЙ слабый hillshade (1.4/1.1) при
+                        # усиленном центральном патче (2.2/1.6, 2026-12-07)
+                        # -- кольцо выглядело площе центра. Формула и диапазон
+                        # теперь ОДНИ для всего мира. Окно вогнутости 8 клеток
+                        # (шире чаши -- иначе дельта нулевая, см. von_diag_*):
+                        # дно впадин темнеет, кромка подсвечивается.
+                        var sh_c := (
+                                _height_at_payload(hs, n, ci + 8, cj)
+                                + _height_at_payload(hs, n, ci - 8, cj)
+                                + _height_at_payload(hs, n, ci, cj + 8)
+                                + _height_at_payload(hs, n, ci, cj - 8)
+                        ) * 0.25 - _height_at_payload(hs, n, ci, cj)
                         var shade := clampf(
-                                0.88 + 1.4 * (sh_dhdx * 0.6 + sh_dhdz * 0.5) - 1.1 * slope,
-                                0.35, 1.35)
+                                0.84 + 2.2 * (sh_dhdx * 0.6 + sh_dhdz * 0.5)
+                                - 1.6 * slope - 3.0 * maxf(sh_c, 0.0)
+                                + 1.2 * maxf(-sh_c, 0.0),
+                                0.24, 1.45)
                         col = Color(col.r * shade, col.g * shade, col.b * shade)
                         cols.append(col)
         var indices := PackedInt32Array()
@@ -3623,7 +3638,18 @@ func _patch_box_color(i: int, j: int) -> Color:
         # real-material sun shading alone is too subtle on gentle slopes).
         # 3D-правка (владелец 2026-12-07): контраст усилен (2.2/1.6, диапазон
         # 0.30..1.45) -- прежние 1.4/1.1 сливали склоны в плоскость.
-        var shade := clampf(0.84 + 2.2 * (dx * 0.6 + dz * 0.5) - 1.6 * slope, 0.30, 1.45)
+        # «Озёра»-правка (владелец 2026-12-08b): затемнение вогнутостей --
+        # дно впадин темнеет, кромка подсвечивается. Окно 8 клеток (~2.8 км):
+        # оно ДОЛЖНО быть шире типичной чаши (0.7-12 км), иначе соседи сидят
+        # внутри той же чаши и вогнутость равна нулю (диагностика von_diag_*).
+        var conc := (
+                _patch_height_at(i + 8, j) + _patch_height_at(i - 8, j)
+                + _patch_height_at(i, j + 8) + _patch_height_at(i, j - 8)
+        ) * 0.25 - _patch_height_at(i, j)
+        var shade := clampf(
+                0.84 + 2.2 * (dx * 0.6 + dz * 0.5) - 1.6 * slope
+                - 3.0 * maxf(conc, 0.0) + 1.2 * maxf(-conc, 0.0),
+                0.24, 1.45)
         # Owner 2026-12-08: NO deposit tint here either — the 3D section must
         # not glow like a game pickup; ore reads on the survey chart only.
         return Color(col.r * shade, col.g * shade, col.b * shade)

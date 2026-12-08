@@ -3,6 +3,57 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — "lakes" fix: honest fine-crater population + unified concavity hillshade (owner 2026-12-08b, base 4c89c4c)
+
+Owner report: at zoomed-out 3D-surface views the terrain renders as flat
+"lakes" — depressions flatten into featureless planes. Screenshot forensics
+(von_lakes_*/von_diag_* harness runs) found the full causal chain, none of
+it was LOD cheating:
+
+1. The section's relief carried ~65% of its energy in 34-68 km swells;
+   the residual roughness at ~2 km scale was ±20-30 m — flat.
+2. The sim's crater population starts at D=25 km (the 136 km sim grid
+   cannot hold smaller impacts) and is sparse — a 136 km section usually
+   contains ZERO bowls.
+3. The baked hillshade differed between the centre patch (2.2/1.6) and the
+   LOD ring (old weak 1.4/1.1), and no shading cue marked concave floors:
+   bowls/valleys read exactly like plains.
+4. Probe diagnostics (von_diag_probe) PROVED vertex colors + the material
+   work; the flatness was the data and the shade formula, not the renderer.
+
+### Added
+
+- `mapgen.region_patch`: per-section fine-crater population, power-law
+  honest (pdf ~ D^-3, same Pike bowl+rim geometry as the sim's own list):
+  tier 1 — D 1.5-24 km, N ~ 24-44 per 136 km cell; tier 2 (full-res only,
+  lod patches skip it) — D 0.7-1.5 km, N ~ 120-180, the regolith
+  pockmark texture. Own rng stream `region:finecrat` (invariant I-3),
+  rim-tapered so streamed patches still tile. Viewer-grade truth: the sim
+  grid (rovers, trafficability) is untouched — same class as the detail
+  noise.
+- `_PATCH_OCTAVES` rebalance (owner 2026-12-08b): energy shifted into the
+  2-17 km waves (~55% vs ~26%); the single roughness-driven amplitude is
+  unchanged, height-range tests stay green, golden slice bit-identical
+  (04c0e8f6...).
+
+### Changed
+
+- `main.gd`: ONE hillshade formula for the whole world (centre + LOD ring):
+  2.2/1.6 with concavity shading — floors of bowls darken (window 8 cells
+  ~2.8 km, WIDER than a typical bowl: the old 2-cell window sat inside the
+  bowl and computed zero), convex rims highlight (+1.2), clamp 0.24..1.45.
+- Evidence harness `client_godot/lakes.gd/lakes.tscn`: staged screenshot
+  runs (descent aerial 3 km, settled ceiling 700 m, grazing 441 m eye —
+  the owner's real zoomed-out view, dist capped by 700/sin(pitch)),
+  diagnostics: mesh color range print, grain off, triplanar off, sky off,
+  terrain hidden, and a black->white vertex-color probe plane.
+- `instructions.md`: §56 NIGHT PROTOCOL (owner directive: night runs must
+  ask questions first, plan, work in 15-30 min portions, commit+bundle
+  every portion, keep a reports/night-<date>.md journal, never break the
+  golden slice, stop-crane on owner-needed decisions) and §57 PRE-TASK
+  PROTOCOL (before EVERY task: fetch/ff-only to origin/main, bundle
+  relative to the last owner commit, only then work).
+
 ## [Unreleased] — 3D presentation fixes (owner 2026-12-08b) + fleet ceiling removed (base 7091ddc)
 
 Owner directive on 7091ddc: continue per instructions, and fix the 3D

@@ -110,15 +110,23 @@ def atmosphere_for(radius_km: float, gravity_ms2: float, temp_c: float) -> str:
 # 3D-правка (владелец 2026-12-07, "отображение поверхности всё ещё ужасно"):
 # смещение доли энергии в СРЕДНИЕ октавы (4..16 ячеек на патч = 8-34 км
 # волны) -- именно они видны с рабочей высоты камеры и framing'а секции.
-# Сумма долей не меняется: общая амплитуда рельефа (честный масштаб по
-# roughness) та же, тест-пин диапазона высот не затронут.
+# «Озёра»-правка (владелец 2026-12-08b): даже средние октавы дали гладкий
+# купол (остаточная шероховатость на масштабе ~2 км — всего ±20-30 м,
+# скриншоты von_lakes_top: впадины читаются как плоские «озёра»). Энергия
+# сдвинута ещё ниже по спектру: волны 2-17 км теперь несут ~55% рельефа
+# вместо ~26%. Сумма долей выросла, но она делит ОДНУ амплитуду
+# (roughness-driven), общая высота рельефа не меняется; тесты диапазона
+# высот (±4 км к сетке симуляции) проходят.
 _PATCH_OCTAVES = (
-    (2, 0.50), (4, 0.60), (8, 0.50), (16, 0.40), (32, 0.20), (64, 0.14), (128, 0.10),
+    (2, 0.42), (4, 0.50), (8, 0.58), (16, 0.55), (32, 0.38), (64, 0.24), (128, 0.14),
 )
 # Sub-cell relief amplitude: the sim's roughness channel (broken-ground
 # units) times this factor, km. Highlands (~rough 1.0-2.5) get ~0.75-1.9 km
 # of relief; lava-smooth plains (~rough 0.2) stay gentle.
 _PATCH_AMP_KM = 0.75
+# Fine-crater cap: just under the sim population's own D_MIN (25 km), so the
+# section's small impacts never double-draw one the sim grid already holds.
+_FINE_CRATER_MAX_KM = 24.0
 
 # --- Survey-map palette (single source; the client displays, never computes) ---
 # Per landscape, 5 terrain classes: plains, hills, rocks, cliff, ice.
@@ -765,6 +773,69 @@ def region_patch(
         heights += np.where(
             (r >= 1.0) & (r < 1.7), rim_km_c * np.exp(-(((r - 1.0) / 0.22) ** 2)), 0.0
         )
+
+    # --- fine-crater population of the section (owner 2026-12-08b, "озёра"):
+    #     the sim's crater list starts at 25 km (the 136 km sim grid cannot
+    #     hold smaller impacts), so a 354 m section showed a smooth swell --
+    #     depressions read as flat "lakes" (screenshot von_lakes_top). Real
+    #     regolith carries the SAME power law (pdf ~ D^-3, terrain.py) down
+    #     to small scales: N(D >= 1.5 km) ~ 240 x (25/1.5)^2 x
+    #     (patch_area / planet_area) ~ 30 per 136 km cell. These bowls are
+    #     drawn PER SECTION from the section's own rng stream (invariant
+    #     I-3), in the section's local km frame, with the section's Pike
+    #     geometry (crater_geometry) and the rim taper (the patch edge stays
+    #     smooth for tiling). Viewer-grade truth: the sim grid (rovers,
+    #     trafficability) is untouched, exactly like the detail noise.
+    frng = rngs.get("region:finecrat")
+    fine_dmin_km = 1.5
+    fine_dmax_km = min(_FINE_CRATER_MAX_KM, patch_km * 0.2)
+    fine_n = 24 + int(frng.random() * 20)
+    for _ in range(fine_n):
+        fx_c = (frng.random() - 0.5) * patch_km
+        fy_c = (frng.random() - 0.5) * patch_km
+        fd = fine_dmin_km / np.sqrt(max(1e-6, 1.0 - 0.985 * frng.random()))
+        fd = float(min(fd, fine_dmax_km))
+        fdepth, frim = terrain_mod.crater_geometry(fd, transition_km)
+        frx = max(sub_km, fd / 2.0)
+        rr = np.sqrt(
+            ((east_km[:, None] - fx_c) / frx) ** 2
+            + ((north_km[None, :] - fy_c) / frx) ** 2
+        )
+        bowl = np.where(rr < 1.0, fdepth * (rr * rr - 1.0), 0.0)
+        rim = np.where(
+            (rr >= 1.0) & (rr < 1.7),
+            frim * np.exp(-(((rr - 1.0) / 0.22) ** 2)),
+            0.0,
+        )
+        heights += (bowl + rim) * taper
+
+    # Tier 2 (full-res patches only): the power law continues DOWN — real
+    # regolith is crater-saturated at small scales. D in [0.7, 1.5) km:
+    # N ~ 240 x (25/0.7)^2 x patch/planet area ~ 150 per 136 km cell. These
+    # are 2-4 subcells wide (354 m subcells) — the pockmark texture that
+    # reads from the ceiling and breaks the "flat lake" foreground at
+    # grazing angles. Lod patches (1.4 km subcells) skip the tier: a 1-km
+    # bowl is under one cell there and would only alias.
+    if not lod:
+        fine2_n = 120 + int(frng.random() * 60)
+        for _ in range(fine2_n):
+            fx_c = (frng.random() - 0.5) * patch_km
+            fy_c = (frng.random() - 0.5) * patch_km
+            fd = 0.7 / np.sqrt(max(1e-6, 1.0 - 0.985 * frng.random()))
+            fd = float(min(fd, 1.5))
+            fdepth, frim = terrain_mod.crater_geometry(fd, transition_km)
+            frx = max(sub_km, fd / 2.0)
+            rr = np.sqrt(
+                ((east_km[:, None] - fx_c) / frx) ** 2
+                + ((north_km[None, :] - fy_c) / frx) ** 2
+            )
+            bowl = np.where(rr < 1.0, fdepth * (rr * rr - 1.0), 0.0)
+            rim = np.where(
+                (rr >= 1.0) & (rr < 1.7),
+                frim * np.exp(-(((rr - 1.0) / 0.22) ** 2)),
+                0.0,
+            )
+            heights += (bowl + rim) * taper
 
     # --- per-subcell terrain codes (slope + the roughness class) ---
     gx_grad = np.gradient(heights, sub_km, axis=0)  # east gradient
