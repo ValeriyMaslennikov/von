@@ -506,6 +506,18 @@ func _process(delta: float) -> void:
                         # Пауза рендера (владелец 2026-12-06): 3D не рисуется и
                         # камера не двигается; меню обновляется живыми данными
                         # (~1 Гц) — сим в гейтвее продолжает тикать.
+                        # (владелец 2026-12-09) НО визуальные часы продолжают
+                        # скользить по снапшотам: раньше render_tick замирал,
+                        # а снапшоты продолжали переставлять _tick_to — на
+                        # закрытии сводки часы гнали весь пропуск за один
+                        # снапшот-интервал (рывок солнца/роверов — «промотка»).
+                        # Теперь на закрытии анимация просто ПРОДОЛЖАЕТСЯ.
+                        var alpha_sum := 0.0
+                        if _snap_interval > 0.001:
+                                var now_sum := Time.get_ticks_msec() / 1000.0
+                                alpha_sum = clampf(
+                                        (now_sum - _snap_wall) / _snap_interval, 0.0, 1.0)
+                        render_tick = _tick_from + (_tick_to - _tick_from) * alpha_sum
                         _summary_refresh_clock += delta
                         if _summary_refresh_clock >= 1.0:
                                 _summary_refresh_clock = 0.0
@@ -4763,6 +4775,11 @@ func _set_summary_open(open: bool) -> void:
                 hud_hint.visible = true
                 # Вид продолжается по таймлайну: сим не останавливался,
                 # поэтому снапшоты уже рисуют актуальное состояние.
+                # (владелец 2026-12-09) Промотки НЕТ: визуальные часы
+                # продолжали скользить по снапшотам и при открытой сводке
+                # (см. ветку summary_open в _process), поэтому закрытие
+                # просто ПРОДОЛЖАЕТ анимацию с текущего состояния — весь
+                # пропуск уже «за кадром», а не проигрывается рывком.
                 space_root.visible = mode == "space"
                 overlay.visible = mode == "space"
                 for uid in drones:
@@ -4876,8 +4893,10 @@ func _refresh_summary() -> void:
                 else:
                         dead_n += 1
                 max_gen = maxi(max_gen, int(e.get("gen", 1)))
-        summary_year.text = "год %s · живых %d · в полёте %d · погибло %d · поколений %d" % [
+        summary_year.text = "год %s · ×%s · %s · живых %d · в полёте %d · погибло %d · поколений %d" % [
                 fmt_years(_lineage_tick / TICKS_PER_YEAR),
+                _fmt_mult(multiplier),
+                _rate_line(),
                 alive_n, transit_n, dead_n, max_gen,
         ]
         var sorted := _lineage.duplicate()
