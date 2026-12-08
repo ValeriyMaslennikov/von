@@ -3,6 +3,56 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — Evolution check (1233 sim-years) + spec 17.4 inheritance tests + I-1 genome-aliasing fix (2026-12-08)
+
+Continuation per the owner's "продолжай по плану и проверь эволюцию"
+(`4ec1500` base). The evolution verdict: ALIVE and healthy inside the home
+system (engine swap to fusion, −24…−37 % dry-mass optimization, behavioral
+trait drift, 92.3 % reproduction success, 0 bot errors), but the fleet
+enters STASIS by y≈650–1233 — the population ceiling (MAX_SHIPS=24, owner
+directive 2026-12-03) plus depleted home-system mining cells freeze births,
+mining and burns; with burn-driven mortality (PHYS-7) nobody dies while
+nobody flies. Three owner decisions are queued in the report (population
+ceiling, interstellar cruise calibration, the intergenerational trait
+injection spec).
+
+### Added
+
+- `scripts/evo_metrics.py` — the standing §16.2/§16.3 evolution-metrics
+  instrument: reads a saved evo_headless state pickle and prints survival,
+  reproduction, selection/diversity (fitness by generation, trait stdev,
+  engine mix, dry-mass spread), exploration (transit ETAs) and the honest
+  economy ledger. Registry-sourced numbers only; ruff clean.
+- `tests/test_inheritance.py` — 9 tests for spec §17.4: exact genome
+  transfer at spawn, mutation bounds for EVERY mutable field (stages/
+  rovers/cluster/dry/fuel/hold/traits + the tech gate on engine tiers),
+  no mutation of the parent genome, per-seed determinism, clamp_to_tech
+  demotion, and the no-photocopy exploration guarantee.
+- `reports/EVO-CHECK-2026-12-08.md` — the full owner report: verdict,
+  §16.2/§16.3 metric tables, the stasis finding, owner decision queue.
+
+### Fixed
+
+- I-1 firewall hole found by the new tests: `Genome.clamp_to_tech`
+  returned `self` on the pass-through branch, aliasing the MUTABLE traits
+  dict between the caller's genome, the ship and the bot (spawn_ship hands
+  `genome=ship.genome` to the bot constructor) — a bot writing into its
+  own genome object silently rewrote the sim's truth. Now clamp always
+  returns a fresh instance with a fresh traits dict, a `Genome.copy()`
+  seam was added, and spawn_ship hands the bot its own copy. Values are
+  bit-identical (golden slice 04c0e8f6… reproduced); behavior unchanged.
+
+### Verified
+
+- Evolution run: 4 chunks, 1233 sim-years, bot_errors empty, 92.3 %
+  reproduction success, gen2 = 14/20 fusion drives, dry mass 160→101–123 t,
+  trait stdev up to 0.079 within gen2, interstellar ETAs 10.6–20.4 kyr
+  (honest cruise physics), stasis from y≈650 (population ceiling + depleted
+  cells).
+- Full §53 loop: pytest 350 green (341 + 9 inheritance), ruff touched files
+  clean with the 31-error baseline unchanged, evo headless 4 chunks OK,
+  gateway e2e OK.
+
 ## [Unreleased] — PHASE 3 complete: P3-T3 reproduction + P3-T4 panels + P3-T5 fleet (2026-12-08)
 
 Continuation per the owner's "продолжай и выполняй следующие задачи по плану"

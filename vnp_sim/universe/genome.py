@@ -215,16 +215,36 @@ class Genome:
                        rover_count=rover_count, fuel_frac=fuel, hold_frac=hold,
                        engines=engines, traits=traits)
 
+    def copy(self) -> Genome:
+        """A value-identical clone that OWNS its traits dict (17.4 #3).
+
+        The frozen dataclass protects the scalar fields, but the traits dict
+        is mutable and must not be shared with a bot or an external holder:
+        every hand-off of a genome across the truth boundary goes through
+        this (spawn_ship's bot constructor argument).
+        """
+        return replace(self, traits=dict(self.traits))
+
     def clamp_to_tech(self, tech: int) -> Genome:
-        """Never let a genome claim a drive the fleet cannot build yet."""
+        """Never let a genome claim a drive the fleet cannot build yet.
+
+        ALWAYS returns a fresh instance with a fresh traits dict (spec 17.4
+        "no random change of immutable components"): the historical
+        pass-through branch returned ``self``, which aliased the mutable
+        traits dict between the caller's object, the ship and the bot that
+        receives ``genome=ship.genome`` at construction -- a bot writing
+        into its own genome object would silently rewrite the sim's truth
+        (I-1 firewall). Values are bit-identical either way; only the
+        object identity and dict ownership change.
+        """
         if engine(self.engine_name).tier > tech:
             best = max(
                 (e for e in ENGINES.values() if e.tier <= tech),
                 key=lambda e: e.tier,
                 default=ENGINES[DEFAULT_ENGINE],
             )
-            return replace(self, engine_name=best.name)
-        return self
+            return replace(self, engine_name=best.name, traits=dict(self.traits))
+        return replace(self, traits=dict(self.traits))
 
     @staticmethod
     def _jitter(rng: Any, value: float, sigma: float, lo: float, hi: float) -> float:

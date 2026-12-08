@@ -116,7 +116,7 @@ class ReproductionMixin:
                     ship_id=ship_id,
                     intel=self._intel,
                     rng=DeterministicRng(gen_rng),
-                    genome=ship.genome,
+                    genome=ship.genome.copy(),
                 )
             except TypeError:
                 # Pre-EVO bot: still valid, it just cannot see its own genome.
