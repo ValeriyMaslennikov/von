@@ -140,6 +140,17 @@ var _boulder_mesh: ArrayMesh = null
 # ближний LOD имеет настоящую физическую поверхность; соседние LOD-патчи
 # остаются визуальными (их высоты всё равно аналитические).
 var _terrain_body: StaticBody3D = null
+# PHASE 4 night perf (owner "подумай над оптимизацией"): the centre patch
+# mesh + its trimesh collider are PURE functions of the region payload
+# (heights + terrain codes + cell size). Re-centring to a previously visited
+# region rebuilt ~150k vertices in GDScript plus a 295k-triangle collider
+# from scratch. Cache the built pair keyed by the payload hashes (LRU 3:
+# each entry holds ~9 MB of mesh arrays + ~3.5 MB of collider faces).
+# Boulders and the far ring still rebuild every time -- they are cheap and
+# their inputs change independently.
+var _region_build_cache := {}
+var _region_cache_order: Array = []
+const REGION_BUILD_CACHE_CAP := 3
 const CAM_CEIL_M := 700.0    # мягкий потолок камеры над грунтом (владелец)
 const SKIRT_M := 40.0        # юбка кромки патча: прячет шов LOD-соседей
 
@@ -3938,12 +3949,13 @@ func _build_far_ring() -> void:
         far_mesh.material_override = _make_terrain_material()
 
 
-func _build_region() -> void:
-        if region.is_empty() or region_heights.is_empty():
-                return
-        var n := int(region.get("n", 256))
-        var sub_m := region_sub_km * 1000.0  # metres per subcell (true aspect)
-        var half_m := float(n) * 0.5 * sub_m
+## The centre-patch mesh as a pure function of the region payload: verbatim
+## extraction of the historical build loop for the re-centre cache (see
+## _region_build_cache) -- same payload in, same ArrayMesh out, so revisiting
+## a region skips the ~150k-vertex GDScript rebuild. Cell-centre vertices +
+## boundary ring + planet-curvature drop + height-field normals + baked box
+## colors, exactly as before the extraction (owner 2026-12-06 frame fix).
+func _center_mesh_from_region(n: int, sub_m: float, half_m: float) -> ArrayMesh:
         # VERTEX FRAME FIX (owner 2026-12-06: "камера проваливается в
         # текстуры, ровер проваливается под землю"). The sim samples
         # heights[i][j] at the CELL CENTRE (mapgen: east_km = (i+0.5-n/2)*sub,
@@ -4015,8 +4027,44 @@ func _build_region() -> void:
         arrays[Mesh.ARRAY_INDEX] = indices
         var am := ArrayMesh.new()
         am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-        terrain_mesh.mesh = am
-        terrain_mesh.material_override = _make_terrain_material()
+        return am
+
+
+func _build_region() -> void:
+        if region.is_empty() or region_heights.is_empty():
+                return
+        var n := int(region.get("n", 256))
+        var sub_m := region_sub_km * 1000.0  # metres per subcell (true aspect)
+        var half_m := float(n) * 0.5 * sub_m
+        # PHASE 4 night perf (owner "подумай над оптимизацией"): the centre
+        # mesh + its trimesh collider are PURE functions of the payload
+        # (heights + terrain codes + cell size). Revisiting a region reused
+        # to re-derive ~150k vertices in GDScript plus a 295k-triangle
+        # collider; the LRU cache below returns the built pair instead.
+        # Boulders and the far ring below still rebuild every time.
+        var cache_key := "%d|%d|%d|%d" % [
+                region_heights.hash(), region_terrain.hash(),
+                n, int(round(region_sub_km * 1000000.0)),
+        ]
+        var am: ArrayMesh = null
+        var collider_shape: Shape3D = null
+        var cached: Variant = _region_build_cache.get(cache_key)
+        if cached != null:
+                am = cached["mesh"]
+                collider_shape = cached["shape"]
+                terrain_mesh.mesh = am
+                terrain_mesh.material_override = _make_terrain_material()
+        else:
+                am = _center_mesh_from_region(n, sub_m, half_m)
+                terrain_mesh.mesh = am
+                terrain_mesh.material_override = _make_terrain_material()
+                collider_shape = am.create_trimesh_shape()
+                _region_build_cache[cache_key] = {"mesh": am, "shape": collider_shape}
+                _region_cache_order.erase(cache_key)
+                _region_cache_order.push_back(cache_key)
+                while _region_cache_order.size() > REGION_BUILD_CACHE_CAP:
+                        var evict: String = str(_region_cache_order.pop_front())
+                        _region_build_cache.erase(evict)
         # Гибрид (выбор владельца 2026-12-06): честный snap машин по высоте
         # ПЛЮС настоящий трисмеш-коллайдер ближнего LOD. Машины ставит
         # аналитика (те же данные, что рисует меш), коллайдер -- страховка:
@@ -4028,7 +4076,7 @@ func _build_region() -> void:
         var body := StaticBody3D.new()
         body.name = "TerrainBody"
         var shape := CollisionShape3D.new()
-        shape.shape = am.create_trimesh_shape()
+        shape.shape = collider_shape
         body.add_child(shape)
         surface_root.add_child(body)
         _terrain_body = body

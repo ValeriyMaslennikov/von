@@ -383,6 +383,17 @@ func _run() -> void:
                         (lsx.x + 5) % ww, lsx.y + 6])
                 await _wait(3.5)
                 await _shot("von_goto_far")
+                # PHASE 4 night perf: revisit the home section -- the centre
+                # mesh + collider must come from the payload-hash LRU cache
+                # (no ~150k-vertex rebuild; boulders/far-ring still rebuild).
+                main.set("_last_units", lu9)
+                main.call("_on_goto_rover")
+                await _wait(2.0)
+                var regR: Dictionary = main.get("region")
+                print("SHOT revisit: region=%s,%s units=%d" % [
+                        int(regR.get("cx", -1)), int(regR.get("cy", -1)),
+                        (main.get("_last_units") as Array).size()])
+                await _shot("von_revisit_cache")
 
         print("done")
         await _wait(0.3)
