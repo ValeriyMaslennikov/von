@@ -73,6 +73,50 @@ class SimEventRecord:
 EventHandler = Callable[[SimEventRecord], None]
 
 
+def adaptive_step(
+    now: int,
+    target: int,
+    scheduled: int | None,
+    characteristic: tuple[int, ...] | list[int] = (),
+    stability: int | None = None,
+    min_step: int = 1,
+) -> int:
+    """The §6.5 step planner: one jump = min of every binding horizon.
+
+    Terms (§6.5, verbatim mapping):
+    - ``scheduled`` -- the next significant event's global time (the
+      EventScheduler's ``next_time()``); the walk LANDS exactly on it, so a
+      discontinuity (arrival, depletion, death) is never crossed -- the step
+      before a boundary shrinks automatically to ``boundary - now``;
+    - ``characteristic`` -- characteristic times of active processes (decision
+      grids, surface sub-cadence, sol phase boundaries);
+    - ``stability`` -- the numeric stability limit: the largest span the
+      integration may take in ONE step from ``now``;
+    - ``target`` -- the caller's requested end of time.
+
+    Non-future horizons (<= now) are ignored (an event due NOW must be
+    released, not used as a bound), and the result is floored at
+    ``now + min_step`` so a walk always progresses (no infinite loop on
+    degenerate inputs). Pure and deterministic (I-3/I-5): no clock, no RNG,
+    no iteration order.
+
+    Returns the next strictly-future global time to advance to.
+    """
+    now = int(now)
+    if int(target) <= now:
+        raise ValueError(f"target {target} must be > now {now}")
+    bounds = [int(target)]
+    if scheduled is not None and int(scheduled) > now:
+        bounds.append(int(scheduled))
+    bounds.extend(int(t) for t in characteristic if int(t) > now)
+    if stability is not None:
+        cap = max(1, int(stability))
+        bounds.append(now + cap)
+    jump = min(bounds)
+    floor = now + max(1, int(min_step))
+    return max(jump, floor)
+
+
 class EventScheduler:
     """Deterministic priority queue of future sim-time events.
 

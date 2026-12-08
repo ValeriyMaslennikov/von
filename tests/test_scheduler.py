@@ -14,7 +14,12 @@ from pathlib import Path
 import pytest
 
 from vnp_sim.core.events import EventBus
-from vnp_sim.core.scheduler import EventBusBridge, EventScheduler, SimEventRecord
+from vnp_sim.core.scheduler import (
+    EventBusBridge,
+    EventScheduler,
+    SimEventRecord,
+    adaptive_step,
+)
 
 MODULE_SRC = (
     Path(__file__).resolve().parents[1] / "vnp_sim" / "core" / "scheduler.py"
@@ -195,6 +200,112 @@ def test_bridge_publishes_released_records_as_sim_events() -> None:
 def test_scheduler_has_no_wall_clock() -> None:
     for banned in ("time.time", "time.monotonic", "datetime", "perf_counter"):
         assert banned not in MODULE_SRC, f"I-5 violation: {banned} in scheduler"
+
+
+# ---------------- adaptive step (§6.5; P2-T4) ----------------
+def test_adaptive_step_lands_exactly_on_scheduled_event() -> None:
+    assert adaptive_step(0, 10_000, 1_000) == 1_000
+    # walking lands ON the event tick (never past it), then moves on:
+    now, landings = 0, []
+    while now < 10_000:
+        h = adaptive_step(now, 10_000, 1_000)
+        landings.append(h)
+        now = h
+    assert now == 10_000
+    assert landings.count(1_000) == 1  # the event tick was a landing
+
+
+def test_adaptive_step_shrinks_near_a_boundary() -> None:
+    # a characteristic boundary (e.g. a sol phase change) sits 37 ticks away;
+    # the stability limit allows 100: the step shrinks to 37 and lands ON the
+    # discontinuity instead of crossing it (§6.5 "автоматически уменьшает").
+    assert adaptive_step(1000, 10_000, None, (1037,), stability=100) == 1037
+    # ...and after the boundary the walk returns to the capped stride:
+    assert adaptive_step(1037, 10_000, None, (), stability=100) == 1137
+
+
+def test_adaptive_step_respects_stability_cap() -> None:
+    now = 0
+    while now < 10_000:
+        h = adaptive_step(now, 10_000, 999_999, stability=500)
+        assert h - now <= 500  # never takes a numerically unstable leap
+        now = h
+    assert now == 10_000
+
+
+def test_adaptive_step_ignores_stale_horizons_and_always_progresses() -> None:
+    # horizons <= now are not bounds (an event due NOW must be RELEASED, not
+    # planned around); the floor guarantees progress on degenerate inputs:
+    assert adaptive_step(100, 10_000, 40) == 10_000  # scheduled stale -> target
+    assert adaptive_step(100, 10_000, 40, (99,), stability=1) == 101
+    assert adaptive_step(100, 10_000, None, (100, 90)) == 10_000
+    assert adaptive_step(100, 200, None, (), stability=0) == 101  # cap floored
+    with pytest.raises(ValueError):
+        adaptive_step(100, 100, None)  # empty window is a caller bug
+
+
+def test_walk_releases_every_event_at_its_own_tick() -> None:
+    """§6.6 simultaneity scan: no significant event is ever crossed."""
+    s = EventScheduler()
+    ticks = [17, 40, 250, 251, 999, 1_000, 1_733, 5_000, 9_999, 10_000]
+    for i, t in enumerate(ticks):
+        s.schedule(t, i % 3, "test", "kind", {"t": t})
+    now, landings = 0, []
+    while now < 10_000:
+        h = adaptive_step(now, 10_000, s.next_time(), stability=250)
+        released = s.advance_to(h)
+        for r in released:
+            assert r.t_min == h  # released exactly AT its tick, never crossed
+        landings.append(h)
+        now = h
+    assert now == 10_000
+    assert set(ticks) <= set(landings)  # every event tick was a landing
+    assert len(s) == 0
+
+
+def test_universe_transits_ride_the_scheduler_and_arrive_exactly() -> None:
+    """The analytic walk lands on a transit arrival exactly; no due events lag."""
+    import vnp_sim.universe.sim as simmod
+    from vnp_sim.universe.bots import load_bot_class
+    from vnp_sim.universe.sim import SimState
+
+    Bot = load_bot_class()
+    sim = SimState.create(seed=42)
+    sim.spawn_bot_ship(Bot)
+    ship = next(iter(sim.ships.values()))
+    sim.step(ticks=2400)  # bench-style setup: the probe lands with its rover
+    assert ship.state == "LANDED"
+    # launch an honest transit through the public API: ascend first
+    # (recall: depot load + ISRU top-off + the real ascent burn), then hop.
+    assert sim.recall(ship.id), "test setup: ascent refused"
+    launched = False
+    for planets in sim.planets_by_star.values():
+        for planet in planets:
+            if planet.id == ship.planet_id:
+                continue
+            if sim.travel_to_planet(ship.id, planet.id):
+                launched = True
+                break
+        if launched:
+            break
+    assert launched, "test setup: no affordable transit found"
+    assert ship.state == "TRANSIT"
+    assert len(sim.scheduler) == 1  # the launch registered its arrival
+    record = next(iter(sim.scheduler._records.values()))
+    assert record.t_min == ship.arrival_tick
+    assert record.cancellable is False  # physically fixed (§6.3)
+    # the fallback stride leaves the live record untouched:
+    sim.step(ticks=600)
+    assert ship.state == "TRANSIT" and len(sim.scheduler) == 1
+    # the analytic warp walks TO the arrival and resolves it exactly:
+    simmod.ANALYTIC_WARP = True
+    try:
+        sim.step(ticks=ship.arrival_tick - sim.tick)
+    finally:
+        simmod.ANALYTIC_WARP = False
+    assert ship.state != "TRANSIT"
+    # every live record is strictly future (§6.6: nothing due is unresolved):
+    assert sim.scheduler.next_time() is None or sim.scheduler.next_time() > sim.tick
 
 
 def test_scheduler_json_stable_for_equal_records() -> None:

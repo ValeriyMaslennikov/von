@@ -35,6 +35,11 @@ from typing import Any
 
 from vnp_sim.core.contract import SurfaceLease
 from vnp_sim.core.rng import RngRegistry, generator, stream_seed
+from vnp_sim.core.scheduler import (
+    EventScheduler,
+    SimEventRecord,
+    adaptive_step,
+)
 from vnp_sim.core.si import DECIDE_EVERY_TICKS
 from vnp_sim.units.unit import (
     BODY_MASS_KG,
@@ -54,7 +59,6 @@ from vnp_sim.units.unit import (
     panel_health_of_dose,
 )
 from vnp_sim.universe.catalog import (
-    AU_PER_LY,
     TICKS_PER_YEAR,
     Planet,
     Star,
@@ -68,6 +72,27 @@ from vnp_sim.universe.genome import (
     best_genome,
     fitness,
     tech_level,
+)
+from vnp_sim.universe.orbits import (
+    AU_M,
+    G_MS2,
+    fuel_for_dv,
+    hohmann,
+    hop_duration_s,
+    low_orbit_speed_ms,
+    planet_mass_kg,
+    speed_at,
+    star_mu,
+    surface_gravity_ms2,
+)
+from vnp_sim.universe.orbits import (
+    planet_angle as planet_angle_orbit,
+)
+from vnp_sim.universe.orbits import (
+    planet_pos_au as planet_pos_orbit,
+)
+from vnp_sim.universe.orbits import (
+    window_wait_ticks as window_ticks_orbit,
 )
 from vnp_sim.universe.propulsion import (
     BUILD_LOSS_FACTOR,
@@ -99,9 +124,9 @@ from vnp_sim.universe.propulsion import ENGINES as ENGINE_ROSTER
 from vnp_sim.world import terrain as terrain_mod
 
 # --- Physical constants (SI) ---
-G_MS2 = 6.674e-11
-SOLAR_MASS_KG = 1.989e30
-AU_M = 1.495978707e11
+# The celestial constants (G_MS2, SOLAR_MASS_KG, AU_M, ORBIT_ALT_M) moved to
+# universe/orbits.py (P3-T1, move-don't-rewrite) and are re-imported above:
+# orbits.py is their single home now. Time-frame constants stay here.
 LIGHT_YEAR_M = 9.4607e15
 YEAR_S = 3600.0 * 24.0 * 365.25
 TICK_SECONDS = 60.0  # 1 tick = 1 sim minute (PLAN.md 4.2)
@@ -118,7 +143,6 @@ TICK_SECONDS = 60.0  # 1 tick = 1 sim minute (PLAN.md 4.2)
 # legacy references for tests/telemetry comparisons.
 LOSS_LANDING = 1.0
 LOSS_ASCENT = 1.3
-ORBIT_ALT_M = 500_000.0  # low parking orbit altitude for deploy/recall burns
 
 
 def _engine_module_kg() -> dict[str, float]:
@@ -148,11 +172,6 @@ def _tank_kg_per_prop() -> float:
     return ref.mass_kg / PROBE_PROPELLANT_KG
 
 
-def star_mu(star: Star) -> float:
-    """Gravitational parameter of a star (SI, m^3/s^2)."""
-    return G_MS2 * star.mass_solar * SOLAR_MASS_KG
-
-
 def _explore_points_count(brain: Any) -> int:
     """How many ring waypoints the rover's brain can still walk (telemetry)."""
     from vnp_sim.units.brain import _explore_points
@@ -160,46 +179,9 @@ def _explore_points_count(brain: Any) -> int:
     return len(_explore_points(256, 128, (0, 0)))
 
 
-def planet_mass_kg(planet: Planet) -> float:
-    """Rocky-body mass from radius x the planet's own density (class-B)."""
-    r_m = planet.radius_km * 1000.0
-    return (4.0 / 3.0) * math.pi * r_m**3 * planet.density_kg_m3
-
-
-def low_orbit_speed_ms(planet: Planet) -> float:
-    """Circular speed of the ship's parking orbit around the planet."""
-    r_m = planet.radius_km * 1000.0 + ORBIT_ALT_M
-    return math.sqrt(G_MS2 * planet_mass_kg(planet) / r_m)
-
-
-def surface_gravity_ms2(planet: Planet) -> float:
-    """Surface gravity of the planet (PHYS stage 9: the ascent's gravity tax)."""
-    r_m = planet.radius_km * 1000.0
-    return G_MS2 * planet_mass_kg(planet) / (r_m * r_m)
-
-
-def hohmann(a1_au: float, a2_au: float, mu: float) -> tuple[float, float]:
-    """Classic Hohmann transfer between circular orbits (real mechanics).
-
-    Returns (total_dv_ms, transfer_time_s). dv = departure burn + capture burn;
-    time = half the period of the transfer ellipse.
-    """
-    r1 = a1_au * AU_M
-    r2 = a2_au * AU_M
-    # Both burns are absolute: inward transfers slow down at departure and
-    # speed... no — they slow down at ARRIVAL circularization; either way a
-    # retrograde burn costs propellant exactly like a prograde one.
-    v1 = math.sqrt(mu / r1)
-    v2 = math.sqrt(mu / r2)
-    dv1 = v1 * abs(1.0 - math.sqrt(2.0 * r2 / (r1 + r2)))
-    dv2 = v2 * abs(1.0 - math.sqrt(2.0 * r1 / (r1 + r2)))
-    t_s = math.pi * math.sqrt(((r1 + r2) / 2.0) ** 3 / mu)
-    return dv1 + dv2, t_s
-
-
-def mean_motion_rad_s(a_au: float, mu: float) -> float:
-    """Keplerian angular rate of a circular orbit (rad/s)."""
-    return math.sqrt(mu / (a_au * AU_M) ** 3)
+# star_mu / planet_mass_kg / low_orbit_speed_ms / surface_gravity_ms2 /
+# hohmann / mean_motion_rad_s moved to universe/orbits.py (P3-T1) and are
+# re-imported at the top -- the historical import surface is preserved.
 
 
 # PHYS-V2: EngineSpec is now a real alias of propulsion.Engine, so the roster
@@ -285,6 +267,13 @@ WARP_SURFACE_BUDGET_MAX = 30_000
 # the fallback budget source in both modes.
 ANALYTIC_WARP = False
 
+# P2-T4 (§6.3): scheduler event kinds owned by the universe. Priority 10
+# releases arrivals before default-priority work at the same tick. Both are
+# physically fixed at launch (cancellable=False, §6.3): a coasting ship
+# cannot recall itself, so the analytic walk lands on every arrival exactly.
+SHIP_TRANSIT_ARRIVAL = "SHIP_TRANSIT_ARRIVAL"
+DRONE_TRANSIT_ARRIVAL = "DRONE_TRANSIT_ARRIVAL"
+
 ROVER_BODY_MASS_KG = 300.0  # must equal units.unit.BODY_MASS_KG
 
 SHIP_COLORS = (
@@ -298,15 +287,8 @@ def rover_unit_id(ship_id: str) -> str:
 
 
 # ---------------- Мещерский / Циолковский (real formulas) ----------------
-def fuel_for_dv(final_mass_kg: float, dv_ms: float, ue_ms: float) -> float:
-    """Tsiolkovsky inverse: propellant to add Δv to a given final mass.
-
-    m0/m1 = e^(dv/ue)  =>  fuel = m1*(e^(dv/ue) - 1).  The final mass is the
-    ship dry mass + cargo (what remains when the tanks are empty).
-    """
-    return final_mass_kg * (math.expm1(dv_ms / ue_ms))
-
-
+# fuel_for_dv / hop_duration_s / speed_at moved to universe/orbits.py (P3-T1)
+# and are re-imported at the top -- bodies unchanged, callers unchanged.
 def hop_cruise_ms(dep_star_id: str, tgt_star_id: str, engine_name: str = "nuclear-pulse") -> float:
     """Cruise speed: slower inside a system, capped by the drive between stars.
 
@@ -316,25 +298,6 @@ def hop_cruise_ms(dep_star_id: str, tgt_star_id: str, engine_name: str = "nuclea
     if dep_star_id == tgt_star_id:
         return INTRA_CRUISE_MS
     return ENGINE_CRUISE_MS.get(engine_name, INTER_CRUISE_MS)
-
-
-def hop_duration_s(dist_m: float, v_ms: float, accel_ms2: float) -> float:
-    """Boost-cruise-brake calendar time (exact for the 3-phase profile)."""
-    d_boost = v_ms * v_ms / (2.0 * accel_ms2)
-    if dist_m <= 2.0 * d_boost:
-        # No cruise segment: symmetric brachistochrone at constant thrust.
-        return 2.0 * math.sqrt(dist_m / accel_ms2)
-    return 2.0 * (v_ms / accel_ms2) + (dist_m - 2.0 * d_boost) / v_ms
-
-
-def speed_at(t_since_dep_s: float, total_s: float, v_ms: float, a_ms2: float) -> float:
-    """Physical speed during the hop profile (for reporting)."""
-    t_boost = v_ms / a_ms2
-    if t_since_dep_s <= t_boost:
-        return a_ms2 * t_since_dep_s
-    if t_since_dep_s >= total_s - t_boost:
-        return max(0.0, v_ms - a_ms2 * (t_since_dep_s - (total_s - t_boost)))
-    return v_ms
 
 
 @dataclass(frozen=True)
@@ -813,6 +776,13 @@ class SimState:
         # against the derived one); it never alters construction (behavior
         # unchanged, phase_plan_1_3.md P1-T3).
         self.leases: dict[str, SurfaceLease] = {}
+        # P2-T4 (§6.5): the universe's future-event clock. Every transit
+        # launch registers its physically-fixed arrival; the analytic warp
+        # plans each jump with adaptive_step() from the scheduler's horizon
+        # so no significant event is ever crossed (§6.6). The fallback warp
+        # keeps the historical arrival scan (byte-identical, ANALYTIC_WARP
+        # stays False until the P2-T3 owner gate).
+        self.scheduler = EventScheduler(start_time=0)
         self.pending: list[dict[str, Any]] = []
         self._spawn_counter = 0
         self._drone_counter = 0  # DRONE-F: globally unique standalone drone ids
@@ -891,15 +861,16 @@ class SimState:
         raise KeyError(planet_id)
 
     def planet_angle(self, planet: Planet, tick: int | None = None) -> float:
-        t = self.tick if tick is None else tick
-        return planet.phase0_rad + 2.0 * math.pi * (t / (planet.period_years * TICKS_PER_YEAR))
+        """Keplerian phase (P3-T1: the math lives in universe.orbits)."""
+        return planet_angle_orbit(
+            planet, self.tick if tick is None else tick
+        )
 
     def planet_pos_au(self, planet: Planet, tick: int | None = None) -> tuple[float, float, float]:
         """Position in galactic AU coordinates (orbital plane = XY)."""
-        star = self.stars[planet.star_id]
-        sx, sy, sz = (c * AU_PER_LY for c in star.position_ly)
-        ang = self.planet_angle(planet, tick)
-        return (sx + planet.a_au * math.cos(ang), sy + planet.a_au * math.sin(ang), sz)
+        return planet_pos_orbit(
+            self.stars[planet.star_id], planet, self.tick if tick is None else tick
+        )
 
     def best_planet_of(self, star_id: str) -> Planet:
         return best_planet(self.planets_by_star[star_id])
@@ -1190,28 +1161,12 @@ class SimState:
     def _window_wait_ticks(self, dep: Planet, tgt: Planet) -> int | None:
         """Ticks until the Hohmann departure window opens (closed form).
 
-        The transfer burns at the departure planet's position and arrives
-        diametrically opposite (theta_dep + pi) after t_h; the target must sit
-        there at arrival, which fixes the required lead angle
-            lead_req = pi - n_tgt * t_h   (mod 2*pi).
-        The lead evolves at rate n_tgt - n_dep, so the wait is the first time
-        the current lead hits lead_req. Deterministic, O(1), no scanning.
-        Returns None when the orbits are near-degenerate (no window).
+        P3-T1: the O(1) phase solver lives in universe.orbits; this delegate
+        supplies the star, the two bodies and the current epoch.
         """
-        mu = star_mu(self.stars[dep.star_id])
-        _dv_ms, t_h_s = hohmann(dep.a_au, tgt.a_au, mu)
-        n_dep = mean_motion_rad_s(dep.a_au, mu)
-        n_tgt = mean_motion_rad_s(tgt.a_au, mu)
-        omega = n_tgt - n_dep
-        if abs(omega) < 1e-14:
-            return None
-        lead_req = (math.pi - n_tgt * t_h_s) % (2.0 * math.pi)
-        lead_now = (self.planet_angle(tgt) - self.planet_angle(dep)) % (2.0 * math.pi)
-        if omega > 0.0:
-            t_wait_s = ((lead_req - lead_now) % (2.0 * math.pi)) / omega
-        else:
-            t_wait_s = ((lead_now - lead_req) % (2.0 * math.pi)) / (-omega)
-        return max(0, int(t_wait_s / TICK_SECONDS))
+        return window_ticks_orbit(
+            self.stars[dep.star_id], dep, tgt, self.tick
+        )
 
     def travel_to_planet(self, ship_id: str, planet_id: str) -> bool:
         """A hop under real mechanics: Hohmann burn + capture (intra-system)
@@ -1285,6 +1240,17 @@ class SimState:
             ship.depart_tick = self.tick
             ship.wait_ticks = wait_ticks
             ship.arrival_tick = self.tick + duration_ticks
+            # P2-T4: the arrival is physically fixed once launched -- the
+            # scheduler holds it as a non-cancellable horizon the analytic
+            # walk lands on exactly (§6.6: never cross a significant event).
+            self.scheduler.schedule(
+                ship.arrival_tick,
+                priority=10,
+                source="universe:transit",
+                kind=SHIP_TRANSIT_ARRIVAL,
+                params={"ship_id": ship.id},
+                cancellable=False,
+            )
             self._emit(
                 "SHIP_DEPARTED",
                 ship_id=ship_id,
@@ -1330,6 +1296,15 @@ class SimState:
         ship.depart_tick = self.tick
         ship.wait_ticks = 0
         ship.arrival_tick = self.tick + duration_ticks
+        # P2-T4: same registration as the intra-system branch above.
+        self.scheduler.schedule(
+            ship.arrival_tick,
+            priority=10,
+            source="universe:transit",
+            kind=SHIP_TRANSIT_ARRIVAL,
+            params={"ship_id": ship.id},
+            cancellable=False,
+        )
         self._emit(
             "SHIP_DEPARTED",
             ship_id=ship_id,
@@ -1643,6 +1618,16 @@ class SimState:
             temp_landing_kg=plan.fuel_landing_kg,
             is_rover_of=ship_id if is_rover else "",
             shells_shed_kg=shed_kg,
+        )
+        # P2-T4: register the drone arrival the same way (physically fixed,
+        # non-cancellable; the analytic walk lands on it exactly).
+        self.scheduler.schedule(
+            self.drone_flights[unit_id].arrival_tick,
+            priority=10,
+            source="universe:transit",
+            kind=DRONE_TRANSIT_ARRIVAL,
+            params={"unit_id": unit_id},
+            cancellable=False,
         )
         self._emit(
             "DRONE_DEPARTED",
@@ -2593,7 +2578,7 @@ class SimState:
         # conjured a 500 kg bus + a free rover out of nothing. The blueprint
         # must also be ASSEMBLABLE: a mutation whose budget does not close
         # (hull <= 0) or whose power does not balance is honestly unbuildable
-        # (ТЗ §20: mutations may make production impossible).
+        # (spec 20: mutations may make production impossible).
         from vnp_sim.engineering.probe import build_vn_probe
 
         design_build = build_vn_probe(
@@ -3266,17 +3251,36 @@ class SimState:
         next_decide = ((self.tick // decide_every) + 1) * decide_every
         next_surface = self.tick + surface_every
         while self.tick < target:
-            arrivals = [
-                s.arrival_tick
-                for s in self.ships.values()
-                if s.state == "TRANSIT" and s.arrival_tick > self.tick
-            ]
-            arrivals += [
-                f.arrival_tick
-                for f in self.drone_flights.values()
-                if f.arrival_tick > self.tick
-            ]
-            jump = min(target, next_decide, next_surface, *(arrivals or [target]))
+            if analytic:
+                # P2-T4 (§6.5): the jump is planned by the adaptive step --
+                # the scheduler's next significant event (transit arrivals)
+                # plus the characteristic times (bot decision grid, surface
+                # sub-cadence). The walk LANDS exactly on every horizon, so
+                # nothing significant is ever crossed (§6.6); near a
+                # boundary the step shrinks to boundary - now automatically.
+                jump = adaptive_step(
+                    self.tick,
+                    target,
+                    scheduled=self.scheduler.next_time(),
+                    characteristic=(next_decide, next_surface),
+                )
+                released = self.scheduler.advance_to(jump)
+            else:
+                # Fallback (byte-identical): the historical arrival scan.
+                arrivals = [
+                    s.arrival_tick
+                    for s in self.ships.values()
+                    if s.state == "TRANSIT" and s.arrival_tick > self.tick
+                ]
+                arrivals += [
+                    f.arrival_tick
+                    for f in self.drone_flights.values()
+                    if f.arrival_tick > self.tick
+                ]
+                jump = min(
+                    target, next_decide, next_surface, *(arrivals or [target])
+                )
+                released = ()
             prev_tick = self.tick
             self.tick = jump
             # PHYS stage 8 (§14): panel ageing accrues ANALYTICALLY for the
@@ -3292,6 +3296,8 @@ class SimState:
             for flight in list(self.drone_flights.values()):
                 if self.tick >= flight.arrival_tick:
                     self._drone_arrive(flight)
+            if analytic and released:
+                self._assert_transits_released(released)
             if self.tick >= next_decide:
                 self._run_bot_decisions()
                 self.maintain_rovers()
@@ -3322,6 +3328,38 @@ class SimState:
                 active.add(extra_active_planet)
             for pid in sorted(active):
                 self._catch_up_surface_to(pid, target)
+        else:
+            # P2-T4: the fallback never consults the scheduler mid-stride;
+            # release whatever it holds up to the stride end so the live set
+            # stays exact (no handlers registered -- the scan was the jump
+            # authority on this path).
+            self.scheduler.advance_to(target)
+
+    def _assert_transits_released(self, released: list[SimEventRecord]) -> None:
+        """P2-T4 belt (§6.6): every scheduler-released arrival is resolved.
+
+        The scan and the scheduler are two independent sources of the same
+        truth; if they ever disagree, the corpus skipped or duplicated a
+        significant event -- fail loud instead of drifting silently.
+        """
+        for record in released:
+            if record.kind == SHIP_TRANSIT_ARRIVAL:
+                ship = self.ships.get(record.params.get("ship_id", ""))
+                if ship is not None and ship.state == "TRANSIT":
+                    raise AssertionError(
+                        f"§6.6: scheduler released {record.id} at "
+                        f"{record.t_min} but ship {ship.id} is still TRANSIT "
+                        f"(arrival {ship.arrival_tick})"
+                    )
+            elif record.kind == DRONE_TRANSIT_ARRIVAL:
+                unit_id = record.params.get("unit_id", "")
+                flight = self.drone_flights.get(unit_id)
+                if flight is not None and flight.arrival_tick <= self.tick:
+                    raise AssertionError(
+                        f"§6.6: scheduler released {record.id} at "
+                        f"{record.t_min} but drone flight {unit_id} is still "
+                        f"airborne (arrival {flight.arrival_tick})"
+                    )
 
     def _catch_up_surface_to(self, planet_id: str, end_tick: int) -> None:
         """Analytic resource catch-up of one surface to ``end_tick`` (P2-T2).
