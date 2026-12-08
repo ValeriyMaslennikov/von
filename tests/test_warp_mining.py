@@ -14,6 +14,9 @@ from __future__ import annotations
 
 import collections
 
+import pytest
+
+import vnp_sim.universe.sim as simmod
 from vnp_sim.universe.bots import load_bot_class
 from vnp_sim.universe.sim import (
     DECIDE_EVERY_TICKS,
@@ -133,31 +136,37 @@ def _warp_fingerprint(sim: SimState) -> str:
 
 def test_warp_fallback_path_is_deterministic_and_freezes_surfaces() -> None:
     """Golden baseline (P1-T3): the fallback warp path (ANALYTIC_WARP=False,
-    pinned in P2-T2) is the historical warp -- deterministic across runs, and
-    surfaces stay bounded-work frozen between windows (class-C #4 signature:
+    explicit since the P2-T3 flip made the analytic catch-up the default) is
+    the historical warp -- deterministic across runs, and surfaces stay
+    bounded-work frozen between windows (class-C #4 signature:
     surface.tick << sim.tick)."""
 
-    def run() -> str:
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(simmod, "ANALYTIC_WARP", False)  # explicit fallback path
+    try:
+        def run() -> str:
+            Bot = load_bot_class()
+            sim = SimState.create(seed=42)
+            sim.spawn_bot_ship(Bot)
+            for _ in range(6):
+                sim.step(ticks=100_000)
+            return _warp_fingerprint(sim)
+
+        fp1 = run()
+        fp2 = run()
+        assert fp1 == fp2, "warp fallback must be deterministic"
+
+        # The freeze signature: at least one active surface lags its universe.
         Bot = load_bot_class()
         sim = SimState.create(seed=42)
         sim.spawn_bot_ship(Bot)
         for _ in range(6):
             sim.step(ticks=100_000)
-        return _warp_fingerprint(sim)
-
-    fp1 = run()
-    fp2 = run()
-    assert fp1 == fp2, "warp fallback must be deterministic"
-
-    # The freeze signature: at least one active surface lags its universe.
-    Bot = load_bot_class()
-    sim = SimState.create(seed=42)
-    sim.spawn_bot_ship(Bot)
-    for _ in range(6):
-        sim.step(ticks=100_000)
-    lagging = [
-        (pid, s.tick)
-        for pid, s in sim.surfaces.items()
-        if s.units and s.tick < sim.tick
-    ]
-    assert lagging, "expected at least one frozen surface at warp (class-C #4)"
+        lagging = [
+            (pid, s.tick)
+            for pid, s in sim.surfaces.items()
+            if s.units and s.tick < sim.tick
+        ]
+        assert lagging, "expected at least one frozen surface at warp (class-C #4)"
+    finally:
+        monkey.undo()

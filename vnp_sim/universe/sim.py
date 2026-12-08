@@ -255,17 +255,18 @@ WARP_SURFACE_WINDOW = 720
 WARP_SURFACE_BUDGET = 720
 WARP_SURFACE_DUTY = 64
 WARP_SURFACE_BUDGET_MAX = 30_000
-# P2-T2 (§6.4; approved spec 2026-12-08): the analytic warp catch-up. While
-# False (the default until the P2-T3 benchmark report and the owner's
-# confirmation), _step_fast is bit-identical to the historical warp -- the
-# surfaces stay bounded-work frozen between windows (class-C #4, audit §3).
-# When True, every active surface additionally advances its RESOURCE layer
-# analytically over the complement of the stepwise windows: mining op
-# chains, panel doses, energy and thermal stress integrate in closed form
-# with exact-tick events (WorldState.catch_up); the rover state machine
-# keeps its stepwise windows (§6.4 fallback). WARP_SURFACE_* handles stay
-# the fallback budget source in both modes.
-ANALYTIC_WARP = False
+# P2-T2/P2-T3 (§6.4-6.7): the analytic warp catch-up. Owner-gated flip
+# (spec P2-T3: a separate commit after the owner's benchmark acceptance):
+# the owner confirmed 2026-12-08 on bf40b9d, so True is now the DEFAULT --
+# every active surface advances its RESOURCE layer analytically over the
+# complement of the stepwise windows: mining op chains, panel doses, energy
+# and thermal stress integrate in closed form with exact-tick events
+# (WorldState.catch_up); the rover state machine keeps its stepwise windows
+# (§6.4 fallback). With False, _step_fast is bit-identical to the historical
+# warp -- the surfaces stay bounded-work frozen between windows (the
+# fallback path, class-C #4). WARP_SURFACE_* handles stay the budget source
+# in both modes.
+ANALYTIC_WARP = True
 
 # P2-T4 (§6.3): scheduler event kinds owned by the universe. Priority 10
 # releases arrivals before default-priority work at the same tick. Both are

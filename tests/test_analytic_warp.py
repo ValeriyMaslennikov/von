@@ -6,9 +6,10 @@ Acceptance (phase_plan_1_3.md P2-T2):
 - the mass ledger closes through catch-up (spec 17.1);
 - determinism: double runs are identical;
 - event boundaries fire at exact sim-ticks (depletion, part failure, death);
-- ANALYTIC_WARP=False stays the historical warp (pinned by the golden
-  fingerprint test in test_warp_mining.py); WARP_MAX_* handles survive as the
-  fallback budget source.
+- ANALYTIC_WARP=False (set explicitly) stays the historical warp (pinned by
+  the golden fingerprint test in test_warp_mining.py); WARP_MAX_* handles
+  survive as the fallback budget source. Since the owner's acceptance
+  (P2-T3, 2026-12-08) the DEFAULT is True.
 """
 
 from __future__ import annotations
@@ -267,11 +268,25 @@ def test_warp_with_analytic_catch_up_freezes_nothing() -> None:
     assert surface.truth_fingerprint() == surface2.truth_fingerprint()
 
 
-def test_fallback_warp_stays_frozen_by_default() -> None:
+def test_analytic_warp_is_the_default_after_owner_acceptance() -> None:
+    """P2-T3 owner-gated flip: the DEFAULT is the analytic catch-up."""
     sim, ship = _landed_sim(42)
     surface = sim.get_surface(ship.planet_id)
-    assert simmod.ANALYTIC_WARP is False  # default until P2-T3 + owner's OK
+    assert simmod.ANALYTIC_WARP is True  # owner confirmation 2026-12-08
     sim.step(ticks=2_000_000)
+    # class-C #4 is gone by default: the surface clock runs with sim time
+    assert surface.tick == sim.tick
+
+
+def test_fallback_warp_stays_frozen_when_selected() -> None:
+    sim, ship = _landed_sim(42)
+    surface = sim.get_surface(ship.planet_id)
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(simmod, "ANALYTIC_WARP", False)  # explicit fallback path
+    try:
+        sim.step(ticks=2_000_000)
+    finally:
+        monkey.undo()
     # class-C #4 intact on the fallback path: the surface lags its universe
     assert surface.tick < sim.tick
 

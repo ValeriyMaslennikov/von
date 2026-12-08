@@ -52,9 +52,10 @@ CLASS_C_REGISTER: dict[str, str] = {
     ),
     "warp-freeze": (
         "warp strides bound surface work through WARP_SURFACE_* handles; "
-        "resource processes freeze between windows on the fallback path -- "
-        "lifted only by the ANALYTIC_WARP catch-up (PHASE 2, P2-T2) "
-        "(audit §3, item 4)"
+        "resource processes were frozen between windows (audit §3, item 4) -- "
+        "lifted by the ANALYTIC_WARP catch-up (PHASE 2, P2-T2), which is the "
+        "default since the owner's acceptance (P2-T3, 2026-12-08); the "
+        "frozen fallback survives behind ANALYTIC_WARP=False"
     ),
     "ship-stack-config": (
         "the drive stack is fixed per blueprint at construction; refit swaps "

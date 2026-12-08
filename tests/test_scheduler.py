@@ -295,14 +295,16 @@ def test_universe_transits_ride_the_scheduler_and_arrive_exactly() -> None:
     assert record.t_min == ship.arrival_tick
     assert record.cancellable is False  # physically fixed (§6.3)
     # the fallback stride leaves the live record untouched:
-    sim.step(ticks=600)
-    assert ship.state == "TRANSIT" and len(sim.scheduler) == 1
-    # the analytic warp walks TO the arrival and resolves it exactly:
-    simmod.ANALYTIC_WARP = True
+    simmod.ANALYTIC_WARP = False  # explicit fallback (default is analytic, P2-T3)
     try:
-        sim.step(ticks=ship.arrival_tick - sim.tick)
+        sim.step(ticks=600)
     finally:
-        simmod.ANALYTIC_WARP = False
+        simmod.ANALYTIC_WARP = True  # the flipped default (P2-T3)
+    assert ship.state == "TRANSIT" and len(sim.scheduler) == 1
+    # the analytic warp walks TO the arrival and resolves it exactly
+    # (True is the default since the flip; set explicitly for clarity):
+    simmod.ANALYTIC_WARP = True
+    sim.step(ticks=ship.arrival_tick - sim.tick)
     assert ship.state != "TRANSIT"
     # every live record is strictly future (§6.6: nothing due is unresolved):
     assert sim.scheduler.next_time() is None or sim.scheduler.next_time() > sim.tick
