@@ -38,7 +38,23 @@ a full work cycle. Headless batch mode + realtime watch mode.
 
 ## Status
 
-Phase 0 (foundation) complete — Gate 0 in owner review. Phases per PLAN.md §7.
+Per the master roadmap (`instructions.md` §26, the authoritative phase system):
+
+- **PHASE 0–3 complete** — architecture audit, physical foundation, global
+  time/event architecture, propulsion & energy (incl. the two-domain core
+  split: `universe/*` mixins, golden slice `04c0e8f6…` bit-identical).
+- **PHASE 4 (Orbital Mechanics) — in progress**: Hohmann transfers with real
+  windows and fuel pricing (long done), planned-trajectory rendering = the
+  actual arc the ship rides (2026-12-09), RK4 verification of the analytic
+  tickets (`universe/transfer_check.py`, worst residual 2.2e-10 of orbit
+  radius across the 48-pair catalog) + patched-conic flyby library
+  (`universe/orbits.py`) added 2026-12-09. Remaining: navigation
+  uncertainty, trajectory correction, gravity-assist route integration.
+- Fleet ceiling: the population limit is **resources, not policy** — sim
+  `MAX_SHIPS=None`, bot `FLEET_LIMIT=1000` (owner directive 2026-12-10).
+
+See `reports/phase_plan_1_3.md` (PHASE 1–3 acceptance) and
+`reports/night-2026-12-09*.md` for the evidence trail.
 
 ## Quickstart (Python ≥ 3.12; [uv](https://docs.astral.sh/uv/))
 
@@ -64,9 +80,11 @@ with real masses/luminosities/positions, seeded Kepler-orbit planets.
 
 - **LMB click a star** — select it (camera focuses; its planets and orbit rings
   appear, moving on real ephemerides);
-- **`Travel to …` button** — brachistochrone flight: 1 g boosts + 0.2 c cruise
-  (real physics, class-C, spec §2.2). The flight consumes real simulated
-  years (warp-strided so it takes ~30 s of wall time);
+- **`Travel to …` button** — interstellar flight: boost–cruise–brake class-C
+  profile computed from real physics (1 g-class boosts, cruise capped by the
+  drive class). The flight consumes real simulated years (warp-strided so it
+  takes ~30 s of wall time); intra-system hops are real Hohmann tickets with
+  launch windows and staged fuel pricing.
 - **`Deploy rover`** — land on the current planet: the surface sim opens
   (terrain, deposits, the rover mining); **`Recall`** returns to orbit, the
   rover boards with its cargo.

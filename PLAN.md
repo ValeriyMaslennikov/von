@@ -8,6 +8,19 @@
 > `RESEARCH.md` — read both. If this plan conflicts with the spec, **the spec wins** — open a
 > ticket to reconcile them.
 
+> **Иерархия документов (уточнение владельца 2026-12-10, «инструкции и ресерч в приоритете»).**
+> `instructions.md` — мастер-дорожная карта и рабочий протокол (ЧАСТЬ XX: правила §27–§57,
+> этапы §26 PHASE 0–12); `RESEARCH.md` — научная программа (ЗАЧЕМ). Данный PLAN.md —
+> исполнительный план (КАК), подчинён им обоим. При конфликте:
+> **instructions.md (этапы/протокол) + RESEARCH.md (наука/гипотезы) > spec_ru.md (домен) > PLAN.md**.
+> VON — **симуляция** (научный инструмент, view-only клиент I-8), не компьютерная игра:
+> формулировки «геймплей/игрок» в документации не используются. Соответствие систем этапов:
+> Phase 0 PLAN ≈ PHASE 0–1 instructions; Phase 1–2 PLAN (мир/события) ≈ PHASE 1–2;
+> Phase ASTRO/VIS/PHYS 1–12 ≈ PHASE 2–4 (космос, перелёты, надёжность); Phase 3–7 PLAN ≈
+> PHASE 5–7; Phase 4 PLAN (zoo/мозги) ≈ PHASE 8–9; P8-исследования ≈ PHASE 12.
+> Фактическая стадия на 2026-12-10: PHASE 0–3 закрыты, **PHASE 4 в работе** (срез
+> 2026-12-09: RK4-верификация билетов + библиотека гравманёвров; см. README «Status»).
+
 ---
 
 ## 0. Agent Protocol (how to work with this plan)

@@ -1,11 +1,16 @@
 # RESEARCH.md — Autonomous Von Neumann Probe Simulator: Scientific Program
 
-> **Agent reading guide.** Three documents define the project:
+> **Agent reading guide.** Four documents define the project:
 > - **RESEARCH.md** (this file) — the WHY: global goal, hypotheses, what counts as a result,
 >   what must never be claimed as novel, sources, and the science action plan.
-> - **PLAN.md** — the HOW: architecture, tickets, phases, stage gates.
+> - **instructions.md** — the master development roadmap (PHASE 0–12) and the working
+>   protocol for the AI agent (§27–§57: task protocol, night protocol, bundle delivery).
+> - **PLAN.md** — the HOW: architecture, tickets, phase mapping to instructions.md §26.
 > - `docs/spec_ru.md` — domain truth (the owner's 20-section technical project, v1.0).
->   On any conflict: **spec > RESEARCH.md > PLAN.md** (invariant I-10 of PLAN.md).
+>   On any conflict (owner 2026-12-10): **instructions.md + RESEARCH.md > spec > PLAN.md**.
+>
+> VON is a **simulation** (a research instrument; the client is view-only, I-8) —
+> not a computer game.
 >
 > An agent writing simulation code must understand §0–§5 of this file. An agent running
 > experiments (Phase 6+ of PLAN.md) must follow §5–§9 exactly.
