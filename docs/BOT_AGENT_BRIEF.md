@@ -128,7 +128,7 @@ class Bot:
 `obs["last_result"]` на следующем опросе. Возможные значения:
 `"not_in_orbit"`, `"not_landed"`, `"already_there"`, `"invalid_target"`,
 **`"not_enough_fuel"`**, `"not_enough_mass"` (для build: < 240 кг руды),
-`"fleet_limit"` (флот = 24), `"no_rover_aboard"`,
+`"fleet_limit"` (флот = `FLEET_LIMIT` пилота; директива владельца 2026-12-10: 1000), `"no_rover_aboard"`,
 **`"drone_refused"`** (v3.1: среда отклонила drone_send),
 `"rover_not_deployed"` (v3.1: ровер не развёрнут),
 `"nothing_to_jettison"` (v3.2: сбрасывать нечего).
@@ -204,7 +204,7 @@ rng.shuffle(lst)      # перемешать список на месте
 ```python
 DEPOT_TARGET_KG = 200.0
 BUILD_COST_KG = 240.0
-FLEET_LIMIT = 24
+FLEET_LIMIT = 1000  # owner 2026-12-10: ceiling is resources, not policy
 
 class Bot:
     def __init__(self, ship_id, intel, rng):

@@ -24,7 +24,7 @@ from typing import Any
 
 DEPOT_TARGET_KG = 300_000.0  # one ascent + ISRU margin on an Earth-class body
 BUILD_LOSS = 1.25  # published world rule: child = component sum x production loss
-FLEET_LIMIT = 24
+FLEET_LIMIT = 1000  # owner directive 2026-12-10: resource-bound ceiling, not policy
 DEFAULT_DRY_KG = 120_000.0  # published world rule: the >=100 t probe class
 HOLD_CAP_KG = 200_000.0
 
