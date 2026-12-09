@@ -3,6 +3,61 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — NIGHT 4 2026-12-10: PHASE 4 completed (gravity-assist routes), PHASE 5 slice (vehicle hierarchy), env-gated owner extensions (base 8f21411)
+
+Owner night shift 4 (decisions on the morning questions made autonomously
+per the night directive). Journal: reports/night-2026-12-10-2.md.
+
+### Added
+
+- **Gravity-assist routes (PHASE 4 completion, owner-gated `GRAV_ASSISTS`)**
+  (`universe/assists.py`): linked-conics planner — the ship departs onto an
+  intermediate ellipse E0 (aphelion bisected until the flyby's energy supply
+  `v·ΔV_pump` covers the gap to the direct ellipse), crosses the heaviest
+  body between the orbits OFF-apsis (v_inf > 0 by construction), turns the
+  asymptote by the honest patched-conic max at rp = 1.05 body radii, then
+  rides the direct ellipse's remaining arc (capture burn unchanged). Energy
+  closes at machine precision. The refused ross-128 outer hop flies at −40%
+  dv (`scripts/evidence_flyby.py`, `reports/phase4_flyby_route.png`).
+  Integration: `travel_to_planet` retries a refused OUTBOUND hop with the
+  assisted route; `SHIP_FLYBY` is a non-cancellable telemetry horizon wired
+  into both step paths and the §6.6 belt; 12 tests (`tests/test_assists.py`).
+- **Run-scoped owner gates** (`navigation.py`): `VON_NAV_UNCERTAINTY=1` /
+  `VON_GRAV_ASSISTS=1` open the PHASE 4 extensions for ONE RUN without a
+  code commit; shipped defaults stay OFF — the golden slice is untouched,
+  a permanent flip remains a dedicated owner decision.
+- **PHASE 5 slice: hierarchical construction** (`engineering/vehicle.py`):
+  Stage/Vehicle hierarchy, TWR ≥ 1.05 at every stage ignition, engine life
+  vs the fleet's own resource ledger (`rated_burn_s × ENGINE_FAIL_FRACTION`,
+  carried in `engine_component.extra` — one source of truth), series-system
+  reliability budget R(t) = Πe^(−λt) with documented per-kind rates and
+  floor R ≥ 0.85; nested staging inside one Assembly is a modeling error.
+  Reference two-stager validates clean; 12 tests (`tests/test_vehicle.py`).
+- **Feature-injection spec** (`docs/feature_injection_spec.md`): the ТЗ the
+  EVO-CHECK queue demanded before any code (what/who/sign, determinism,
+  owner gate, acceptance) — awaiting the owner's signature.
+- **Morning-question decisions** (autonomous per night directive):
+  Q1 gravity assists — model chosen (linked conics, outbound pump), shipped
+  owner-gated; Q2 NAV_UNCERTAINTY — stays OFF in the core (golden firewall),
+  enabled per run via env gate with paired evolution evidence; Q3 cruise
+  calibration — UNCHANGED (30 km/s is the honest drive capability; ETA of
+  thousands of years is the physics, not a bug); Q4 — spec written, no code
+  until signed; propulsion-type relocation (`units/unit.py` seam) — types
+  STAY in `universe.propulsion` (no cross-domain churn).
+
+### Fixed
+
+- **orbits.hohmann_burns**: departure/capture split extracted so the assist
+  planner prices only the departure replacement; `hohmann` derives from it
+  (same math, bit-identical).
+
+### Notes
+
+- §53 golden protocol finding: the digest is environment-sensitive (the
+  same 5fcc4d9 tree prints 04c0e8f6… in the night-3 sandbox, cb2a8ba0… in
+  this one — python 3.12.16, numpy 2.1.3). The invariant is pre/post
+  bit-identity WITHIN one sandbox; recorded in docs/PHYSICS_ROADMAP.md §3g.
+
 ## [Unreleased] — NIGHT 3 2026-12-10: fleet ceiling 1000, harness aiming, docs alignment, PHASE 4 nav uncertainty (base 5fcc4d9)
 
 Owner night shift 3 (blanket-confirmed, no questions per §56). Journal:

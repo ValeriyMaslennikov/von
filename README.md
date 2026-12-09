@@ -43,13 +43,23 @@ Per the master roadmap (`instructions.md` §26, the authoritative phase system):
 - **PHASE 0–3 complete** — architecture audit, physical foundation, global
   time/event architecture, propulsion & energy (incl. the two-domain core
   split: `universe/*` mixins, golden slice `04c0e8f6…` bit-identical).
-- **PHASE 4 (Orbital Mechanics) — in progress**: Hohmann transfers with real
-  windows and fuel pricing (long done), planned-trajectory rendering = the
-  actual arc the ship rides (2026-12-09), RK4 verification of the analytic
-  tickets (`universe/transfer_check.py`, worst residual 2.2e-10 of orbit
-  radius across the 48-pair catalog) + patched-conic flyby library
-  (`universe/orbits.py`) added 2026-12-09. Remaining: navigation
-  uncertainty, trajectory correction, gravity-assist route integration.
+- **PHASE 4 (Orbital Mechanics) — complete, owner-gated extensions pending a
+  flip**: Hohmann transfers with real windows and fuel pricing (long done),
+  planned-trajectory rendering = the actual arc the ship rides (2026-12-09),
+  RK4 verification of the analytic tickets (`universe/transfer_check.py`,
+  worst residual 2.2e-10), patched-conic flyby library (`universe/orbits.py`),
+  navigational uncertainty class-B (`universe/navigation.py`), and
+  gravity-assist ROUTES (`universe/assists.py`, linked conics — 2026-12-10:
+  the ross-128 outer hop that the direct ticket refuses books at −40% dv via
+  the flyby; evidence `scripts/evidence_flyby.py`,
+  `reports/phase4_flyby_route.png`). The two extensions ship owner-gated and
+  OFF (golden untouched); a run opens them with `VON_NAV_UNCERTAINTY=1` /
+  `VON_GRAV_ASSISTS=1` — a permanent flip stays an owner decision.
+- **PHASE 5 (Engineering Systems) — first slice landed (2026-12-10)**:
+  hierarchical construction (`engineering/vehicle.py`: Stage/Vehicle,
+  TWR at every ignition, engine life vs the fleet's resource ledger,
+  series-system reliability budget R(t) ≥ 0.85); reference two-stager
+  validates clean. Sim wiring is the next slice (owner decision).
 - Fleet ceiling: the population limit is **resources, not policy** — sim
   `MAX_SHIPS=None`, bot `FLEET_LIMIT=1000` (owner directive 2026-12-10).
 
