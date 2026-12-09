@@ -33,6 +33,16 @@ per the night directive). Journal: reports/night-2026-12-10-2.md.
   reliability budget R(t) = Πe^(−λt) with documented per-kind rates and
   floor R ≥ 0.85; nested staging inside one Assembly is a modeling error.
   Reference two-stager validates clean; 12 tests (`tests/test_vehicle.py`).
+- **PHASE 6 slice: partial observability** (`universe/observability.py`,
+  owner-gated `PLANET_FOG`, env `VON_PLANET_FOG=1`): the bots' intel stops
+  printing `resource_rich` from tick 0 — astrometry stays public (a telescope
+  measures it), deposit richness is fogged until a fleet ship ORBITS or LANDS
+  on the world (one low-orbit pass = a survey, class-B). The bots' readers
+  degrade honestly to the neutral prior 1.0; a child is constructed with the
+  intel of its birth (parents' surveys included). `PLANET_SURVEYED` event on
+  first survey, gate-conditional. 7 tests (`tests/test_observability.py`).
+  Fog+gates evo (240 s): 42 ships, 15 transits, 7 arrivals vs the base
+  43/12/4 — fleet behavior honestly changes (priors push exploration).
 - **Feature-injection spec** (`docs/feature_injection_spec.md`): the ТЗ the
   EVO-CHECK queue demanded before any code (what/who/sign, determinism,
   owner gate, acceptance) — awaiting the owner's signature.
