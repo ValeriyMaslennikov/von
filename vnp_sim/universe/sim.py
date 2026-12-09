@@ -61,6 +61,7 @@ from vnp_sim.units.unit import (
     # units/unit.py (single home).
     panel_health_of_dose,  # noqa: F401
 )
+from vnp_sim.universe import navigation
 from vnp_sim.universe.catalog import (
     TICKS_PER_YEAR,
     Planet,
@@ -466,6 +467,13 @@ class Ship:
     # the honest liftoff becomes a function of the genome, not a constant.
     engines: int = 1
     hops: int = 0
+    # PHASE 4 (navigation.py, owner-gated NAV_UNCERTAINTY=False): the drawn
+    # relative error of the last major burn and its executed dv. Zero unless
+    # the owner opens the gate; the correction burn is charged at arrival
+    # (fleet._arrive) and the fields reset there.
+    nav_eps: float = 0.0
+    nav_dv_ms: float = 0.0
+    nav_burn_no: int = 0
     # PHYS stage 12 (spec §15 "отказ затрагивает конкретный компонент"): the
     # drive is a CLUSTER of individual modules, each with its own thrust-hours
     # ledger. Every burn banks t into every ALIVE module (they fire together);
@@ -1033,6 +1041,14 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
             # PHYS stage 3: the departure burn runs on the ship's own drive.
             ship.burn_time_s(dv_ms, fuel_req)
+            # PHASE 4 (navigation.py): the burn EXECUTES with a class-B error
+            # (owner-gated; no draw while NAV_UNCERTAINTY is False). The
+            # ticket stays priced as planned -- the residual surfaces at
+            # arrival as a correction the ship pays from its own tank.
+            ship.nav_burn_no += 1
+            ship.nav_eps = navigation.draw_burn_error(self.seed, ship.id,
+                                                      ship.nav_burn_no)
+            ship.nav_dv_ms = dv_ms if ship.nav_eps else 0.0
             leak = self._charge_leak(ship, fuel_req)
             self._announce_module_failures(ship)
             ship.state = "TRANSIT"

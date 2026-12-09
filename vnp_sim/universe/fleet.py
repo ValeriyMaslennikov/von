@@ -40,7 +40,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from vnp_sim.core.rng import generator, stream_seed
+from vnp_sim.universe import navigation
 from vnp_sim.universe.genome import tech_level
+from vnp_sim.universe.navigation import correction_dv_ms, correction_fuel_kg
 from vnp_sim.universe.orbits import low_orbit_speed_ms, surface_gravity_ms2
 from vnp_sim.universe.propulsion import (
     BUILD_LOSS_FACTOR,
@@ -585,6 +587,56 @@ class FleetMixin:
         )
         return report, report["wear_s"]
 
+    def _nav_correction_burn(self, ship: Ship) -> None:
+        """PHASE 4: pay the arrival correction for the class-B burn error.
+
+        The departure burn executed with a relative error (navigation.py,
+        owner-gated): the residual dv is linearized as |eps| x dv and is
+        paid HERE, at the arrival apsis, from the ship's own tank -- priced
+        by the staged inverse (same as every burn) and charging drive hours.
+        An unaffordable correction stays UNPAID: the deficit is visible in
+        fuel_kg and in the NAV_CORRECTION_DEFICIT event, and the existing
+        honest reserve mechanics refuse the next priced action. Fields reset
+        in both branches (one correction per hop).
+        """
+        if (not navigation.NAV_UNCERTAINTY
+                or ship.nav_eps == 0.0 or ship.nav_dv_ms <= 0.0):
+            ship.nav_eps = 0.0
+            ship.nav_dv_ms = 0.0
+            return
+        corr_dv = correction_dv_ms(ship.nav_dv_ms, ship.nav_eps)
+        corr_fuel = correction_fuel_kg(
+            ship.dry_kg + ship.hold_kg, corr_dv, ship.ue_ms, ship.stages
+        )
+        leak = self._leak_kg(ship, corr_fuel) if corr_fuel > 0.0 else 0.0
+        if ship.fuel_kg + 1e-9 >= corr_fuel + leak:
+            ship.fuel_kg = max(0.0, ship.fuel_kg - corr_fuel)
+            ship.burn_time_s(corr_dv, corr_fuel)
+            leak = self._charge_leak(ship, corr_fuel)
+            self._emit(
+                "SHIP_CORRECTION_BURN",
+                ship_id=ship.id,
+                planet_id=ship.planet_id,
+                residual_dv_kms=round(corr_dv / 1000.0, 4),
+                fuel_kg=round(corr_fuel, 1),
+                leaked_kg=round(leak, 1),
+                eps=round(ship.nav_eps, 6),
+                burn_no=ship.nav_burn_no,
+            )
+        else:
+            self._emit(
+                "NAV_CORRECTION_DEFICIT",
+                ship_id=ship.id,
+                planet_id=ship.planet_id,
+                residual_dv_kms=round(corr_dv / 1000.0, 4),
+                needed_kg=round(corr_fuel + leak, 1),
+                have_kg=round(ship.fuel_kg, 1),
+                eps=round(ship.nav_eps, 6),
+                burn_no=ship.nav_burn_no,
+            )
+        ship.nav_eps = 0.0
+        ship.nav_dv_ms = 0.0
+
     def _arrive(self, ship: Ship) -> None:
         target = self.planet(ship.target_planet_id)
         ship.state = "ORBITING"
@@ -593,6 +645,7 @@ class FleetMixin:
         ship.target_planet_id = ""
         ship.wait_ticks = 0
         ship.hops += 1
+        self._nav_correction_burn(ship)
         if target.star_id not in ship.visited_stars:
             ship.visited_stars = (*ship.visited_stars, target.star_id)
         try:
