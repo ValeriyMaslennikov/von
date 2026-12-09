@@ -115,7 +115,8 @@ hops are the damaging ones.
 ```
 vnp_sim/            simulator core (config, core: clock/events/rng/engine, world, …)
 tests/              unit + property + determinism tests
-docs/               spec_ru.md (domain truth), survey, adr/, prereg/ (P6+)
+docs/               spec_ru.md (domain truth), survey, adr/
+                    (prereg/ appears at P6 per PLAN.md §7)
 reports/            stage reports (STAGE-P<N>.md)
 scripts/            dev utilities
 runs/               git-ignored: JSONL event archives + manifests

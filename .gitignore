@@ -31,3 +31,6 @@ Thumbs.db
 # --- godot export artifacts ---
 dist/
 von.bundle
+
+# --- hypothesis property-test cache ---
+.hypothesis/
