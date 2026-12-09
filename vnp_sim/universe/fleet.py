@@ -664,6 +664,10 @@ class FleetMixin:
         ship.target_planet_id = ""
         ship.wait_ticks = 0
         ship.hops += 1
+        # PHASE 6 (observability.py): a probe in low orbit maps the deposits
+        # (class-B survey assumption -- one pass is enough at this
+        # resolution). Gate-closed this is bookkeeping only.
+        self._mark_surveyed(target.id)
         # PHASE 4 completion: the assist is behind the ship now -- the fields
         # reset with the hop. (A flyby released in the same work unit as the
         # arrival was resolved BEFORE this call: the belt only checks ships

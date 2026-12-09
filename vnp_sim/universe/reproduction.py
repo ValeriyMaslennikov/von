@@ -114,7 +114,7 @@ class ReproductionMixin:
             try:
                 ship.bot = bot_class(
                     ship_id=ship_id,
-                    intel=self._intel,
+                    intel=self.intel,
                     rng=DeterministicRng(gen_rng),
                     genome=ship.genome.copy(),
                 )
@@ -122,10 +122,14 @@ class ReproductionMixin:
                 # Pre-EVO bot: still valid, it just cannot see its own genome.
                 ship.bot = bot_class(
                     ship_id=ship_id,
-                    intel=self._intel,
+                    intel=self.intel,
                     rng=DeterministicRng(gen_rng),
                 )
         self.ships[ship_id] = ship
+        # PHASE 6 (observability.py): a probe spawned ON a planet has mapped
+        # its home world's deposits (fog-conditional event; gate-closed this
+        # is bookkeeping only).
+        self._mark_surveyed(planet_id)
         # Lineage registry (viewer genealogy): record the birth BEFORE the
         # SHIP_SPAWNED event so the tree is never missing a shipped id.
         self.births[ship_id] = {

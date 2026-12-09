@@ -79,6 +79,7 @@ from vnp_sim.universe.genome import (
     fitness,
     tech_level,
 )
+from vnp_sim.universe.observability import PLANET_FOG
 from vnp_sim.universe.orbits import (
     AU_M,
     G_MS2,
@@ -820,6 +821,11 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         self.births: dict[str, dict[str, Any]] = {}
         self.deaths: dict[str, dict[str, Any]] = {}
         self._intel = self._build_intel()
+        # PHASE 6 (observability.py, owner-gated PLANET_FOG): planets whose
+        # deposit richness a fleet ship has measured (a visit = a survey,
+        # class-B). Grows forever; with the gate closed it stays empty and
+        # nothing reads it.
+        self._surveyed: set[str] = set()
 
     @classmethod
     def create(cls, seed: int, size: int = terrain_mod.DEFAULT_WIDTH) -> SimState:
@@ -865,8 +871,37 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
 
     @property
     def intel(self) -> dict[str, Any]:
-        """The 'minimal scouting data' every bot receives at construction."""
-        return self._intel
+        """The 'minimal scouting data' every bot receives at construction.
+
+        PHASE 6 (observability.py, owner-gated PLANET_FOG): with the gate
+        open, ``resource_rich`` is visible ONLY for surveyed planets (a
+        fleet ship has orbited/landed there); unsurveyed worlds drop the
+        key and the bots' readers fall back to the neutral prior 1.0.
+        Astrometric facts stay public -- a telescope measures them.
+        """
+        if not PLANET_FOG:
+            return self._intel
+        planets = []
+        for row in self._intel["planets"]:
+            if row["id"] in self._surveyed:
+                planets.append(row)
+                continue
+            planets.append(
+                {k: v for k, v in row.items() if k != "resource_rich"}
+            )
+        return {"stars": self._intel["stars"], "planets": planets}
+
+    def _mark_surveyed(self, planet_id: str) -> None:
+        """PHASE 6: a ship reached the planet -- its deposits are mapped.
+
+        First survey emits PLANET_SURVEYED (telemetry only, gate-conditional
+        so the closed-gate event stream stays byte-identical).
+        """
+        if planet_id in self._surveyed:
+            return
+        self._surveyed.add(planet_id)
+        if PLANET_FOG:
+            self._emit("PLANET_SURVEYED", planet_id=planet_id)
 
     @property
     def years(self) -> float:

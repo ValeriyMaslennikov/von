@@ -34,3 +34,7 @@ von.bundle
 
 # --- hypothesis property-test cache ---
 .hypothesis/
+
+# night-delivery artifacts and owner-pasted material (not repo content)
+von.bundle
+upload/
