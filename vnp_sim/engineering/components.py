@@ -74,7 +74,10 @@ def engine_component(cid: str, engine_name: str, mass_kg: float) -> ComponentSpe
         temp_max_c=900.0,  # hot section; the bus stays far cooler
         thrust_n=eng.thrust_n,
         exhaust_velocity_ms=eng.exhaust_velocity_ms,
-        extra={"engine_name": eng.name},
+        # PHASE 5 (vehicle.py): the drive's design life rides with the
+        # component -- ONE source of truth (the propulsion roster's
+        # rated_burn_s); the hierarchy's life check consumes it.
+        extra={"engine_name": eng.name, "rated_burn_s": eng.rated_burn_s},
     )
 
 
