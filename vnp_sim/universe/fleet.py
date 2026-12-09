@@ -637,6 +637,25 @@ class FleetMixin:
         ship.nav_eps = 0.0
         ship.nav_dv_ms = 0.0
 
+    def _resolve_flyby(self, ship: Ship) -> None:
+        """PHASE 4 completion: the scheduled gravity-assist crossing.
+
+        Gravity does the work, so the books change by NOTHING here (no fuel,
+        no drive hours -- the pump gain is baked into the ticket priced at
+        launch). This is honest telemetry: the fleet's history shows WHERE
+        and HOW BIG the assist was. One-shot (flyby_done guards, §6.3); the
+        fields reset at arrival.
+        """
+        if ship.state != "TRANSIT" or ship.flyby_done:
+            return
+        ship.flyby_done = True
+        self._emit(
+            "SHIP_FLYBY",
+            ship_id=ship.id,
+            assist_id=ship.flyby_assist_id,
+            pump_dv_kms=round(ship.flyby_pump_dv_ms / 1000.0, 3),
+        )
+
     def _arrive(self, ship: Ship) -> None:
         target = self.planet(ship.target_planet_id)
         ship.state = "ORBITING"
@@ -645,6 +664,14 @@ class FleetMixin:
         ship.target_planet_id = ""
         ship.wait_ticks = 0
         ship.hops += 1
+        # PHASE 4 completion: the assist is behind the ship now -- the fields
+        # reset with the hop. (A flyby released in the same work unit as the
+        # arrival was resolved BEFORE this call: the belt only checks ships
+        # still in TRANSIT, so the cleared flyby_done here is safe.)
+        ship.flyby_tick = 0
+        ship.flyby_assist_id = ""
+        ship.flyby_pump_dv_ms = 0.0
+        ship.flyby_done = False
         self._nav_correction_burn(ship)
         if target.star_id not in ship.visited_stars:
             ship.visited_stars = (*ship.visited_stars, target.star_id)

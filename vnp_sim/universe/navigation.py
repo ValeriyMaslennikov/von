@@ -34,17 +34,32 @@ per-ship burn counter; no wall clock, no global RNG.
 
 NAV_UNCERTAINTY = False by default: zero draws, zero behavior change; the
 golden slice stays bit-identical (04c0e8f6...) until the owner flips the
-flag in a dedicated decision.
+flag in a dedicated decision (the run-scoped override is VON_NAV_UNCERTAINTY=1).
+The same gating home also carries GRAV_ASSISTS (VON_GRAV_ASSISTS=1) -- the
+gravity-assist route fallback of universe/assists.py.
 """
 
 from __future__ import annotations
 
+import os
+
 from vnp_sim.core.rng import generator, stream_seed
 from vnp_sim.universe.propulsion import staged_fuel_for_dv
 
-# Owner gate: flip ONLY in a dedicated owner decision (the journal's morning
-# question 3 proposal; default stays OFF so the golden slice is untouched).
-NAV_UNCERTAINTY = False
+
+# Owner gates (PHASE 4). Both default OFF so the shipped physics and the
+# golden slice are untouched. The environment override lets the owner open a
+# gate for ONE RUN (evidence, evolution experiments) without a code commit;
+# a permanent default flip remains a dedicated owner decision (the golden
+# digest 04c0e8f6... is the approved baseline until re-baselined).
+#   VON_NAV_UNCERTAINTY=1  -> class-B burn execution error + arrival correction
+#   VON_GRAV_ASSISTS=1     -> gravity-assist fallback for refused outbound hops
+def _env_gate(name: str) -> bool:
+    return os.environ.get(name, "0") == "1"
+
+
+NAV_UNCERTAINTY: bool = _env_gate("VON_NAV_UNCERTAINTY")
+GRAV_ASSISTS: bool = _env_gate("VON_GRAV_ASSISTS")
 
 # Class-B burn execution accuracy: sigma of the relative dv error.
 NAV_BURN_SIGMA = 0.002

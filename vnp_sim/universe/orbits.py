@@ -53,22 +53,31 @@ def surface_gravity_ms2(planet: Planet) -> float:
     return G_MS2 * planet_mass_kg(planet) / (r_m * r_m)
 
 
+def hohmann_burns(a1_au: float, a2_au: float, mu: float) -> tuple[float, float, float]:
+    """Split Hohmann ticket: (departure_dv_ms, capture_dv_ms, time_s).
+
+    Same real mechanics as :func:`hohmann` -- the split exists because the
+    gravity-assist planner (universe/assists.py) replaces only the DEPARTURE
+    burn with a cheaper one onto an intermediate ellipse; the capture burn at
+    the target is untouched by the assist, so it must be priced separately.
+    """
+    r1 = a1_au * AU_M
+    r2 = a2_au * AU_M
+    v1 = math.sqrt(mu / r1)
+    v2 = math.sqrt(mu / r2)
+    dv1 = v1 * abs(1.0 - math.sqrt(2.0 * r2 / (r1 + r2)))
+    dv2 = v2 * abs(1.0 - math.sqrt(2.0 * r1 / (r1 + r2)))
+    t_s = math.pi * math.sqrt(((r1 + r2) / 2.0) ** 3 / mu)
+    return dv1, dv2, t_s
+
+
 def hohmann(a1_au: float, a2_au: float, mu: float) -> tuple[float, float]:
     """Classic Hohmann transfer between circular orbits (real mechanics).
 
     Returns (total_dv_ms, transfer_time_s). dv = departure burn + capture burn;
     time = half the period of the transfer ellipse.
     """
-    r1 = a1_au * AU_M
-    r2 = a2_au * AU_M
-    # Both burns are absolute: inward transfers slow down at departure and
-    # speed... no — they slow down at ARRIVAL circularization; either way a
-    # retrograde burn costs propellant exactly like a prograde one.
-    v1 = math.sqrt(mu / r1)
-    v2 = math.sqrt(mu / r2)
-    dv1 = v1 * abs(1.0 - math.sqrt(2.0 * r2 / (r1 + r2)))
-    dv2 = v2 * abs(1.0 - math.sqrt(2.0 * r1 / (r1 + r2)))
-    t_s = math.pi * math.sqrt(((r1 + r2) / 2.0) ** 3 / mu)
+    dv1, dv2, t_s = hohmann_burns(a1_au, a2_au, mu)
     return dv1 + dv2, t_s
 
 

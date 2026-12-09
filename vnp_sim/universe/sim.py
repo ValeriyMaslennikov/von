@@ -62,6 +62,7 @@ from vnp_sim.units.unit import (
     panel_health_of_dose,  # noqa: F401
 )
 from vnp_sim.universe import navigation
+from vnp_sim.universe.assists import FlybyRoute, plan_flyby_route
 from vnp_sim.universe.catalog import (
     TICKS_PER_YEAR,
     Planet,
@@ -274,6 +275,11 @@ ANALYTIC_WARP = True
 # cannot recall itself, so the analytic walk lands on every arrival exactly.
 SHIP_TRANSIT_ARRIVAL = "SHIP_TRANSIT_ARRIVAL"
 DRONE_TRANSIT_ARRIVAL = "DRONE_TRANSIT_ARRIVAL"
+# PHASE 4 completion (universe/assists.py, owner-gated GRAV_ASSISTS): the
+# scheduled telemetry point of a gravity-assist transit -- the tick the ship
+# crosses the assist body's orbit and the flyby pump happens. Physically
+# fixed at launch (cancellable=False), exactly like the arrival horizon.
+SHIP_FLYBY = "SHIP_FLYBY"
 
 ROVER_BODY_MASS_KG = 300.0  # must equal units.unit.BODY_MASS_KG
 
@@ -474,6 +480,15 @@ class Ship:
     nav_eps: float = 0.0
     nav_dv_ms: float = 0.0
     nav_burn_no: int = 0
+    # PHASE 4 completion (universe/assists.py, owner-gated GRAV_ASSISTS): a
+    # transit booked on a gravity-assist route carries the scheduled flyby
+    # tick (0 = no flyby), the assist body and the pump gain for the
+    # SHIP_FLYBY telemetry event. flyby_done guards the one-shot resolution;
+    # all fields reset at arrival (fleet._arrive).
+    flyby_tick: int = 0
+    flyby_assist_id: str = ""
+    flyby_pump_dv_ms: float = 0.0
+    flyby_done: bool = False
     # PHYS stage 12 (spec §15 "отказ затрагивает конкретный компонент"): the
     # drive is a CLUSTER of individual modules, each with its own thrust-hours
     # ledger. Every burn banks t into every ALIVE module (they fire together);
@@ -1035,6 +1050,26 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             leak_dep = self._leak_kg(ship, fuel_req)
             leak_land = self._leak_kg(ship, landing_fuel)
             if ship.fuel_kg + 1e-9 < fuel_req + leak_dep + landing_fuel + leak_land:
+                # PHASE 4 completion (universe/assists.py, owner-gated
+                # GRAV_ASSISTS): a refused OUTBOUND hop gets one honest
+                # second chance -- a gravity-assist route whose departure
+                # burn is cheaper (the flyby pump supplies the energy gap at
+                # a close pass of the heaviest body between the orbits). No
+                # feasible route -> the original refusal stands.
+                if navigation.GRAV_ASSISTS and target.a_au > dep.a_au:
+                    route = self._plan_assist_route(dep, target)
+                    if route is not None:
+                        fuel_fb = staged_fuel_for_dv(
+                            final_mass, route.dv_total_ms, ship.ue_ms,
+                            ship.stages,
+                        )
+                        leak_fb = self._leak_kg(ship, fuel_fb)
+                        if (ship.fuel_kg + 1e-9 >= fuel_fb + leak_fb
+                                + landing_fuel + leak_land):
+                            return self._book_assist_transit(
+                                ship, dep, target, route, wait_ticks,
+                                fuel_fb, leak_fb, landing_fuel, leak_land,
+                            )
                 return self._fail(ship, "not_enough_fuel")
             total_s = wait_ticks * TICK_SECONDS + t_h_s
             duration_ticks = max(1, int(total_s / TICK_SECONDS))
@@ -1134,6 +1169,114 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             leaked_kg=round(leak, 1),
             cruise_kms=round(v / 1000.0, 1),
             transfer="boost-cruise-brake",
+        )
+        return True
+
+    def _plan_assist_route(self, dep: Planet, target: Planet) -> FlybyRoute | None:
+        """PHASE 4 completion: the assist body is the heaviest planet strictly
+        between the two orbits (deterministic: descending mass). Pure orbital
+        geometry -- no draws, no wall clock (I-3/I-5)."""
+        mu = star_mu(self.stars[dep.star_id])
+        candidates = [
+            p for p in self.planets_by_star[dep.star_id]
+            if dep.a_au < p.a_au < target.a_au
+        ]
+        for p in sorted(candidates, key=lambda q: -planet_mass_kg(q)):
+            route = plan_flyby_route(
+                dep.a_au,
+                target.a_au,
+                p.a_au,
+                p.id,
+                p.radius_km * 1000.0,
+                mu,
+                G_MS2 * planet_mass_kg(p),
+            )
+            if route is not None:
+                return route  # heaviest feasible assist wins
+        return None
+
+    def _book_assist_transit(
+        self,
+        ship: Ship,
+        dep: Planet,
+        target: Planet,
+        route: FlybyRoute,
+        wait_ticks: int,
+        fuel_req: float,
+        leak_dep: float,
+        landing_fuel: float,
+        leak_land: float,
+    ) -> bool:
+        """Book the gravity-assist hop (PHASE 4 completion, owner-gated).
+
+        Same honest books as the direct ticket: the staged inverse prices the
+        WHOLE ticket dv (the pump gain is gravity's work -- the ship burns
+        only its own departure dv onto E0 plus the unchanged capture burn),
+        the leak surcharge rides with the ticket, the landing reserve stays
+        in the tank, the drive banks its motoseconds. The class-B burn-error
+        draw (NAV_UNCERTAINTY) applies to the executed burn exactly like the
+        direct ticket's, and the arrival correction still happens at the
+        arrival apsis (fleet._arrive). The flyby is scheduled as a
+        non-cancellable telemetry horizon (SHIP_FLYBY, §6.3) -- gravity
+        cannot be cancelled.
+        """
+        total_s = wait_ticks * TICK_SECONDS + route.t_leg1_s + route.t_leg2_s
+        duration_ticks = max(2, int(total_s / TICK_SECONDS))
+        flyby_tick = self.tick + wait_ticks + max(
+            1, int(route.t_leg1_s / TICK_SECONDS)
+        )
+        flyby_tick = min(flyby_tick, self.tick + duration_ticks - 1)
+        ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
+        # PHYS stage 3: the departure burn onto E0 runs on the ship's drive.
+        ship.burn_time_s(route.dv_total_ms, fuel_req)
+        ship.nav_burn_no += 1
+        ship.nav_eps = navigation.draw_burn_error(
+            self.seed, ship.id, ship.nav_burn_no
+        )
+        ship.nav_dv_ms = route.dv_total_ms if ship.nav_eps else 0.0
+        leak = self._charge_leak(ship, fuel_req)
+        self._announce_module_failures(ship)
+        ship.state = "TRANSIT"
+        ship.depart_planet_id = dep.id
+        ship.target_planet_id = target.id
+        ship.depart_tick = self.tick
+        ship.wait_ticks = wait_ticks
+        ship.arrival_tick = self.tick + duration_ticks
+        ship.flyby_tick = flyby_tick
+        ship.flyby_assist_id = route.assist_id
+        ship.flyby_pump_dv_ms = route.pump_dv_ms
+        ship.flyby_done = False
+        self.scheduler.schedule(
+            flyby_tick,
+            priority=10,
+            source="universe:transit",
+            kind=SHIP_FLYBY,
+            params={"ship_id": ship.id},
+            cancellable=False,
+        )
+        self.scheduler.schedule(
+            ship.arrival_tick,
+            priority=10,
+            source="universe:transit",
+            kind=SHIP_TRANSIT_ARRIVAL,
+            params={"ship_id": ship.id},
+            cancellable=False,
+        )
+        self._emit(
+            "SHIP_DEPARTED",
+            ship_id=ship.id,
+            from_planet=dep.id,
+            to_planet=target.id,
+            duration_years=round(total_s / YEAR_S, 4),
+            duration_days=round(total_s / 86400.0, 2),
+            window_wait_days=round(wait_ticks * TICK_SECONDS / 86400.0, 1),
+            dv_kms=round(route.dv_total_ms / 1000.0, 2),
+            fuel_spent_kg=round(fuel_req, 1),
+            leaked_kg=round(leak, 1),
+            transfer="hohmann+flyby",
+            assist_id=route.assist_id,
+            assist_saving_kms=round(route.saving_ms / 1000.0, 2),
+            assist_v_inf_kms=round(route.v_inf_ms / 1000.0, 2),
         )
         return True
 
@@ -1901,6 +2044,10 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             self.tick += 1
             for ship in self.ships.values():
                 self._age_ship_panels(ship, 1)
+                if (ship.state == "TRANSIT" and ship.flyby_tick
+                        and not ship.flyby_done
+                        and self.tick >= ship.flyby_tick):
+                    self._resolve_flyby(ship)
                 if ship.state == "TRANSIT" and self.tick >= ship.arrival_tick:
                     self._arrive(ship)
             for flight in list(self.drone_flights.values()):
@@ -2009,6 +2156,14 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     for s in self.ships.values()
                     if s.state == "TRANSIT" and s.arrival_tick > self.tick
                 ]
+                # PHASE 4 completion: a flyby is a physically fixed horizon
+                # too -- the fallback walk must land on it exactly (§6.6).
+                arrivals += [
+                    s.flyby_tick
+                    for s in self.ships.values()
+                    if s.state == "TRANSIT" and s.flyby_tick
+                    and not s.flyby_done and s.flyby_tick > self.tick
+                ]
                 arrivals += [
                     f.arrival_tick
                     for f in self.drone_flights.values()
@@ -2028,6 +2183,10 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 for ship in self.ships.values():
                     self._age_ship_panels(ship, span)
             for ship in self.ships.values():
+                if (ship.state == "TRANSIT" and ship.flyby_tick
+                        and not ship.flyby_done
+                        and self.tick >= ship.flyby_tick):
+                    self._resolve_flyby(ship)
                 if ship.state == "TRANSIT" and self.tick >= ship.arrival_tick:
                     self._arrive(ship)
             for flight in list(self.drone_flights.values()):
@@ -2087,6 +2246,15 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                         f"§6.6: scheduler released {record.id} at "
                         f"{record.t_min} but ship {ship.id} is still TRANSIT "
                         f"(arrival {ship.arrival_tick})"
+                    )
+            elif record.kind == SHIP_FLYBY:
+                ship = self.ships.get(record.params.get("ship_id", ""))
+                if (ship is not None and ship.state == "TRANSIT"
+                        and not ship.flyby_done):
+                    raise AssertionError(
+                        f"§6.6: scheduler released {record.id} at "
+                        f"{record.t_min} but ship {ship.id} has not flown "
+                        f"its assist (flyby {ship.flyby_tick})"
                     )
             elif record.kind == DRONE_TRANSIT_ARRIVAL:
                 unit_id = record.params.get("unit_id", "")
