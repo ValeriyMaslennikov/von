@@ -3,6 +3,54 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — NIGHT 3 2026-12-10: fleet ceiling 1000, harness aiming, docs alignment, PHASE 4 nav uncertainty (base 5fcc4d9)
+
+Owner night shift 3 (blanket-confirmed, no questions per §56). Journal:
+reports/night-2026-12-10.md.
+
+### Fixed
+
+- **Fleet ceiling raised to 1000** (owner directive): the stasis at
+  ships=24 lived in the BOT POLICIES (`my_bot.FLEET_LIMIT`,
+  `demo_bot.FLEET_LIMIT`), not in the sim (`MAX_SHIPS` already None).
+  evo_headless 300 s: 46 alive at y=452 (was frozen at 24), gen3 alive,
+  fusion 34/41 in gen2, 8 interstellar transits to 5 stars;
+  reports/EVO-CHECK-FLEET1000-2026-12-10.md.
+- **traj harness aiming** (owner: «чинить прицеливание нужно»): the close
+  camera set cam.position directly, which the per-frame drive
+  (`cam_target + _cam_dir()*cam_dist`) silently overwrote — the "close"
+  shot came out at the system-fit framing. Now `_set_camera(…, false)`
+  writes the same state the drive consumes; the close shot targets the
+  transit ship with a frame sized to the remaining arc. Harness got a
+  deterministic intra-system transit (spawn_bot + honest travel_to_planet
+  at x1, then x6000 ≈ 42 d/s below the 3.8 y/s orbit gate); evidence:
+  von_traj_arcs.png (full plan arc) + von_traj_arcs_close.png
+  (ship-centred, curved trail).
+
+### Added
+
+- **PHASE 4 slice — navigational uncertainty (class-B), owner-gated**:
+  universe/navigation.py draws a relative burn-execution error
+  eps ~ N(0, 0.2%) per major burn (deterministic per-ship stream,
+  I-3/I-5); the departure ticket stays priced as planned, the residual
+  |eps|·dv is paid at the arrival apsis from the ship's own tank (staged
+  inverse pricing + honest drive hours); unaffordable correction stays
+  UNPAID as NAV_CORRECTION_DEFICIT (existing reserve mechanics bite — no
+  stranding path). NAV_UNCERTAINTY=False default: zero draws, golden slice
+  04c0e8f6… bit-identical. 8 new tests.
+
+### Docs
+
+- Documentation aligned with instructions.md (owner: «instructions.md и
+  ресерч в приоритете… не игру, а симуляцию»): README Status = the real
+  stage per instructions.md §26 (PHASE 0–3 closed, PHASE 4 in progress);
+  PLAN.md hierarchy block (instructions + RESEARCH > spec > PLAN) with the
+  phase-system mapping; RESEARCH.md guide updated; PHYSICS_ROADMAP.md §3f
+  documents the 2026-12-09 PHASE 4 slice; BOT_AGENT_BRIEF fleet limit.
+- Repo cleanup: 21 one-off stage diagnostics moved to scripts/archive/
+  (with a per-investigation map); .hypothesis/ ignored; README layout
+  matches reality (prereg/ appears at P6).
+
 ## [Unreleased] — NIGHT 2 2026-12-09: plan = Hohmann arc, PHASE 4 slice, revisit cache (base 7669082)
 
 Owner night shift 2 (blanket-confirmed, no questions per §56). Journal:
