@@ -5,12 +5,26 @@ through the file queue.
 One decision cycle:
   1. the sim advances `--stride` ticks (default: one sim-hour);
   2. `ai.runtime.step` builds the §58.3.1 observation and the ManualBackend
-     writes runs/ai/<ship_id>/observation.json, then waits up to
-     --wait-seconds for runs/ai/<ship_id>/decision.json (§58.3.2 envelope);
-  3. no decision in the window = the honest skip (a reflect thought, the
-     ship keeps its course -- §58.5, never a kernel error);
+     writes runs/ai/<ship_id>/prompt.txt (the PASTE-READY package: the
+     §58.3.4 prompt + the observation -- the night-7 copy-paste bridge)
+     and observation.json, then waits up to --wait-seconds for
+     decision.json (exact envelope) OR answer.txt (the RAW external-chat
+     reply: markdown fences and prose are tolerated, the envelope is
+     extracted automatically);
+  3. no decision in the window (-1 = wait forever) = the honest skip (a
+     reflect thought, the ship keeps its course -- §58.5, never a kernel
+     error);
   4. the returned action runs through sim.dispatch_bot_action -- the SAME
      public execution path the fleet pilots use (no second physics, I-1).
+
+THE OWNER'S COPY-PASTE LOOP (no API tokens):
+  1. start this server;
+  2. open runs/ai/<ship_id>/prompt.txt, copy ALL of it into the chat with
+     the external neural network;
+  3. copy its reply WHOLE (fences and prose are fine) into
+     runs/ai/<ship_id>/answer.txt -- the server picks it up within a
+     second and executes the action;
+  4. the next cycle refreshes prompt.txt with the new observation.
 
 The session log (runs/ai/<ship_id>/session.log) records every cycle: tick,
 state, action, the sim's verdict -- the acceptance evidence for the report.
@@ -18,6 +32,7 @@ state, action, the sim's verdict -- the acceptance evidence for the report.
 Client commands (second terminal):
     PYTHONPATH=. python scripts/ai_manual_loop.py connect --print
     PYTHONPATH=. python scripts/ai_manual_loop.py connect --action '{...}'
+    PYTHONPATH=. python scripts/ai_manual_loop.py connect --answer-file answer.txt
 
     PYTHONPATH=. python scripts/ai_manual_server.py --cycles 8
 """
@@ -52,13 +67,17 @@ def main() -> int:
     ap.add_argument("--stride", type=int, default=DECIDE_STRIDE, help="sim ticks per cycle")
     ap.add_argument(
         "--wait-seconds", type=float, default=300.0,
-        help="how long each decision window stays open (a real LLM answers "
-        "in seconds; the file queue stays open longer for a human)",
+        help="how long each decision window stays open (-1 = wait forever; "
+        "a real LLM answers in seconds; the file queue stays open longer "
+        "for a human doing the copy-paste loop)",
     )
     args = ap.parse_args()
     _warp_budget()
-    # The wait window lives in the backend module; widen it for humans.
-    ai_backend.MANUAL_TIMEOUT_S = float(args.wait_seconds)
+    # The wait window lives in the backend module; widen it for humans
+    # (-1 = unlimited: the copy-paste loop may take as long as it takes).
+    ai_backend.MANUAL_TIMEOUT_S = (
+        float("inf") if args.wait_seconds < 0 else float(args.wait_seconds)
+    )
 
     sim = SimState.create(seed=args.seed)
     sol = [p["id"] for p in sim.intel["planets"] if p["star_id"] == "sol"]
@@ -72,7 +91,15 @@ def main() -> int:
         f"MANUAL server live: seed={args.seed} ship={ship.id} "
         f"stride={args.stride}t wait={args.wait_seconds:.0f}s cycles={args.cycles}\n"
         f"queue: {log_path.parent.absolute()}\n"
-        f"deliver decisions: runs/ai/{ship.id}/decision.json",
+        "--- РУЧНОЙ ЦИКЛ (копипаст, без токенов) ---\n"
+        f"1. открой {log_path.parent.absolute()}/prompt.txt\n"
+        "   и скопируй ВСЁ содержимое в чат с внешней нейросетью;\n"
+        f"2. её ответ ЦЕЛИКОМ (можно с markdown) вставь в\n"
+        f"   {log_path.parent.absolute()}/answer.txt --\n"
+        "   сервер подхватит в течение секунды и исполнит команду;\n"
+        "3. следующий цикл обновит prompt.txt новым наблюдением.\n"
+        "(решение можно передать и точным JSON: decision.json или\n"
+        " ai_manual_loop.py connect --action / --answer-file)",
         flush=True,
     )
     for i in range(1, args.cycles + 1):

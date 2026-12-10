@@ -21,3 +21,9 @@ known-first-party = ["vnp_sim"]
 # The external agent's bot carries Russian docstrings (their deliverable —
 # logic untouchable); RUF002/RUF003 flag Cyrillic as "ambiguous unicode".
 "vnp_sim/units/my_bot.py" = ["RUF002", "RUF003", "E501", "B905"]
+# The AI layer speaks Russian ON PURPOSE: the thoughts, the skip markers
+# and the copy-paste diagnostics are rendered for the owner (night 7).
+"vnp_sim/ai/*" = ["RUF001", "RUF002", "RUF003"]
+"scripts/ai_manual_server.py" = ["RUF001", "RUF002", "RUF003"]
+"scripts/ai_manual_loop.py" = ["RUF001", "RUF002", "RUF003"]
+"tests/test_ai_manual.py" = ["RUF001", "RUF002", "RUF003"]

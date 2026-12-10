@@ -5,7 +5,10 @@
   but now the summary panel shows WHAT it does and WHY (the numbers come
   from the same observation the pilot decided on).
 - ManualBackend: the file-queue loop. The runtime writes
-  runs/ai/<ship_id>/observation.json and waits for decision.json; a
+  runs/ai/<ship_id>/observation.json PLUS the paste-ready prompt.txt
+  (the §58.3.4 prompt + the observation -- night-7 copy-paste bridge) and
+  waits for decision.json OR answer.txt (the RAW external-chat text; the
+  envelope is extracted from markdown fences/prose automatically); a
   timeout is an honest skip (a reflect thought: "решение не поступило").
   This is the "ИИ -- сам агент-разработчик" mode: the developer-agent (or
   the owner, by hand) plays the probe's AI without an API key.
@@ -139,38 +142,67 @@ def rule_thoughts(
 
 
 class ManualBackend(PolicyBackend):
-    """The file-queue loop (§58.5): observation.json out, decision.json in.
+    """The file-queue loop (§58.5): prompt.txt + observation.json out,
+    decision.json / answer.txt in.
+
+    The NIGHT-7 copy-paste workflow (owner directive): every cycle writes
+    the PASTE-READY package (runs/ai/<ship_id>/prompt.txt = the §58.3.4
+    prompt + the current observation) next to observation.json -- the
+    owner copies that ONE file into a chat with an external LLM. The
+    reply goes back as decision.json (exact JSON) OR answer.txt
+    (the RAW chat text: markdown fences, prose, anything -- the envelope
+    is extracted by ai.manual.extract_envelope). A timeout is an honest
+    skip (a reflect thought: "решение не поступило").
 
     `poller` (optional) overrides the blocking wait for tests/CLIs: it gets
     the queue path and returns an envelope dict or None. The default
-    implementation polls decision.json for MANUAL_TIMEOUT_S.
+    implementation polls the decision files for MANUAL_TIMEOUT_S.
     """
 
+    ANSWER_FILENAMES = ("decision.json", "answer.txt", "decision.txt")
+
     def __init__(
-        self, queue_dir: str | Path, poller: Callable[[Path], dict | None] | None = None
+        self,
+        queue_dir: str | Path,
+        poller: Callable[[Path], dict | None] | None = None,
+        prompt_path: str | Path | None = None,
+        with_package: bool = True,
     ) -> None:
         self.queue_dir = Path(queue_dir)
         self.poller = poller
+        self.prompt_path = prompt_path
+        self.with_package = with_package
 
     def decide(self, observation: dict[str, Any]) -> dict[str, Any]:
         ship_id = observation["ship"]["id"]
         d = self.queue_dir / ship_id
         d.mkdir(parents=True, exist_ok=True)
         obs_path = d / "observation.json"
-        dec_path = d / "decision.json"
-        obs_path.write_text(json.dumps(observation, ensure_ascii=False, indent=1), encoding="utf-8")
+        obs_path.write_text(
+            json.dumps(observation, ensure_ascii=False, indent=1), encoding="utf-8"
+        )
+        if self.with_package:
+            # The copy-paste bridge: ONE file the owner copies whole into
+            # the external chat. A broken prompt file is an honest skip,
+            # never a kernel crash (the AI layer is outside the firewall).
+            from vnp_sim.ai.manual import build_prompt_package, load_system_prompt
+
+            try:
+                package = build_prompt_package(
+                    load_system_prompt(self.prompt_path), observation
+                )
+                (d / "prompt.txt").write_text(package, encoding="utf-8")
+            except ValueError:
+                pass
         envelope = None
         if self.poller is not None:
             envelope = self.poller(d)
         else:
             deadline = time.monotonic() + MANUAL_TIMEOUT_S
             while time.monotonic() < deadline:
-                if dec_path.exists():
-                    try:
-                        envelope = json.loads(dec_path.read_text(encoding="utf-8"))
-                        break
-                    except json.JSONDecodeError:
-                        envelope = None
+                envelope = self._read_decision(d)
+                if envelope is not None:
+                    break
                 time.sleep(0.2)
         if envelope is None:
             # The honest skip: the loop reports it, the ship keeps its
@@ -187,10 +219,36 @@ class ManualBackend(PolicyBackend):
                 "action": None,
                 "rationale": "manual timeout",
             }
-        # The decision file is consumed: the next cycle needs a fresh one.
-        dec_path.unlink(missing_ok=True)
+        # The decision files are consumed: the next cycle needs a fresh one.
+        for name in self.ANSWER_FILENAMES:
+            (d / name).unlink(missing_ok=True)
         parse_envelope(envelope, ship_id=ship_id)
         return envelope
+
+    def _read_decision(self, d: Path) -> dict | None:
+        """Poll the answer files: decision.json (exact JSON) first, then
+        the RAW paste files (answer.txt / decision.txt) through
+        extract_envelope. A malformed paste is NOT an error -- the window
+        stays open for the owner to fix the file."""
+        from vnp_sim.ai.manual import extract_envelope
+
+        raw_json = d / "decision.json"
+        if raw_json.exists():
+            try:
+                obj = json.loads(raw_json.read_text(encoding="utf-8"))
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                pass
+        for name in ("answer.txt", "decision.txt"):
+            p = d / name
+            if not p.exists():
+                continue
+            try:
+                return extract_envelope(p.read_text(encoding="utf-8"))
+            except ValueError:
+                continue  # half-pasted file: keep the window open
+        return None
 
 
 class ApiBackend(PolicyBackend):

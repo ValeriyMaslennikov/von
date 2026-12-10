@@ -27,6 +27,7 @@ from pathlib import Path
 
 import vnp_sim.universe.sim as simmod
 from vnp_sim.ai.backend import RuleBackend
+from vnp_sim.ai.manual import build_prompt_package, extract_envelope, load_system_prompt
 from vnp_sim.ai.protocol import (
     build_observation,
     make_thought,
@@ -60,6 +61,17 @@ def cmd_observe(args: argparse.Namespace) -> int:
     (d / "observation.json").write_text(
         json.dumps(obs, ensure_ascii=False, indent=1), encoding="utf-8"
     )
+    if args.package:
+        # The night-7 copy-paste bridge: print the PASTE-READY package
+        # (the §58.3.4 prompt + the observation) and keep prompt.txt next
+        # to observation.json -- one file, one copy, one chat paste.
+        package = build_prompt_package(load_system_prompt(), obs)
+        (d / "prompt.txt").write_text(package, encoding="utf-8")
+        print(package)
+        print(
+            f"\n# paste-ready package: {d / 'prompt.txt'}", file=sys.stderr
+        )
+        return 0
     if args.strip:
         obs = {
             k: v for k, v in obs.items() if k in (
@@ -118,7 +130,8 @@ def cmd_decide(args: argparse.Namespace) -> int:
 def cmd_connect(args: argparse.Namespace) -> int:
     """Talk to the LIVE manual server (scripts/ai_manual_server.py) through
     runs/ai/<ship_id>/: print the current observation packet (--print) or
-    deliver one decision envelope (--action, pre-validated client-side).
+    deliver one decision envelope (--action JSON, --answer-file raw
+    external-chat text, or runs/ai/<id>/decision.json).
     """
     ship_id = args.ship_id
     d = QUEUE / ship_id
@@ -145,9 +158,19 @@ def cmd_connect(args: argparse.Namespace) -> int:
                 indent=1,
             )
         )
+        package = d / "prompt.txt"
+        print(
+            f"\n# copy-paste package (if the server is live): {package}",
+            file=sys.stderr,
+        )
         return 0
     if args.action:
         envelope = json.loads(args.action)
+    elif args.answer_file:
+        # The RAW external-chat reply (markdown fences, prose -- anything);
+        # the envelope is extracted exactly like the server side does.
+        raw = Path(args.answer_file).read_text(encoding="utf-8")
+        envelope = extract_envelope(raw)
     else:
         dec = d / "decision.json"
         if not dec.exists():
@@ -189,6 +212,11 @@ def main() -> int:
     p_obs = sub.add_parser("observe", help="advance + dump the observation packet")
     p_obs.add_argument("--stride", type=int, default=DECIDE_STRIDE)
     p_obs.add_argument("--strip", action="store_true", help="short packet")
+    p_obs.add_argument(
+        "--package", action="store_true",
+        help="print the PASTE-READY package (prompt + observation) and keep "
+        "prompt.txt next to observation.json",
+    )
     p_dec = sub.add_parser("decide", help="execute one decision envelope")
     p_dec.add_argument("--action", default=None)
     p_dec.add_argument("--stride", type=int, default=DECIDE_STRIDE)
@@ -198,6 +226,11 @@ def main() -> int:
     p_con = sub.add_parser("connect", help="talk to the LIVE manual server")
     p_con.add_argument("--ship-id", default="ai-1")
     p_con.add_argument("--action", default=None, help="one §58.3.2 envelope JSON")
+    p_con.add_argument(
+        "--answer-file", default=None,
+        help="a RAW external-chat reply file (fences/prose tolerated; the "
+        "envelope is extracted the same way the server side does)",
+    )
     p_con.add_argument("--print", action="store_true", help="print the current observation")
     args = ap.parse_args()
     return {
