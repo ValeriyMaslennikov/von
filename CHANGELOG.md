@@ -3,6 +3,65 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — NIGHT 7 2026-12-11: PHASE 8 acceptance completed (RULE e2e + live MANUAL server), protocol fixes, PHASE 9 slice 1 (memory evolution, ТЗ §59) (base 7c40dda)
+
+Owner night shift 7 (autonomous decisions per the night directive; the
+developer-agent played the probe's AI in live sessions). Journals:
+reports/night-2026-12-11-2.md, reports/AI-LIVE-SESSION-2026-12-11.md.
+
+### Added
+
+- **RULE acceptance §58.8.2** (`scripts/ai_rule_e2e.py`): a LIVE SimSession
+  fleet (4 my_bot ships) × 25 sim-years with the AI runtime gate open —
+  0 BOT_ERROR, 444/444 decision cycles carried thoughts (a hook wrapper
+  proves the tail advances even with a full ring), the fleet reproduced
+  (probe-03-c1's thoughts led too); the REAL gateway `space_snapshot`
+  captured with the `agents` block as evidence
+  (reports/AI-AGENTS-SNAPSHOT-2026-12-11.json, now with `ai_fitness`).
+- **Persistent MANUAL server** (`scripts/ai_manual_server.py` +
+  `ai_manual_loop.py connect`): a live sim process drives the file queue
+  runs/ai/<id>/observation.json -> decision.json (timeout = the honest
+  reflect skip, §58.5); the client prints the observation / delivers one
+  pre-validated envelope; session.log + session_summary.json per run.
+  Two live sessions (realtime 1 sim-hour/step; warp 60 days/step): deploy,
+  first ore 849.6 kg, load_depot executed, the nothing_to_load refusal
+  worked through a reflect thought on the next cycle
+  (reports/AI-LIVE-SESSION-2026-12-11.md).
+- **PHASE 9 slice 1 ТЗ** (instructions.md v1.4, ЧАСТЬ XXVII/§59) and its
+  implementation, all under `VON_AI_RUNTIME`:
+  - `ai/memory.inherit_memory(parent, child)` hooked into `build_child`:
+    the child starts with a PRUNED copy of what the parent SAW (visited
+    worlds, the top-16 refusal ledger, the last 16 notes; goals empty);
+    the gate closed leaves the empty default (golden untouched);
+  - `ai/memory.ai_fitness(ship)`: the deterministic effectiveness verdict
+    (100×children + 10×visits − 2×refusals − 50×degraded −
+    100×refusal_share), additive `ai_fitness` field in the `agents` block;
+  - degradation: the rolling 3-verdict window in ai_counters.verdicts (a
+    helper table, the decisions total stays clean) — 3 refusals in a row
+    flag `ai_memory.degraded` and write a reflect thought; any accepted
+    action clears the streak. The fleet path is never touched (I-1).
+
+### Fixed
+
+- **One public execution path**: the bot dispatcher moved out of
+  `_run_bot_decisions` into the public `SimState.dispatch_bot_action`
+  (RULE and MANUAL share it; no second physics). Fleet path byte-identical
+  (golden cb2a8ba0… re-verified after every kernel edit).
+- **The AI action vocabulary matches the REAL bot contract**: the
+  fictitious `dispatch_drone`/`drone_action` names are gone (an envelope
+  with them always got BOT_ERROR), the real `drone_send` is legal, and
+  `skim_belt` + `refine_propellant` became REACHABLE (the inline
+  dispatcher had a dead `refine` branch shadowing refine_propellant).
+  `docs/ai_system_prompt.md` synchronized.
+
+### Tests
+
+- 496 passed, 1 skipped (ai runtime 19; ai evolution 8: pruned
+  inheritance, the fitness monotonicity + formula, degradation streaks,
+  the dispatcher vocabulary coverage, the persistent server cycle).
+- ruff 115 (the 7c40dda baseline is 116 — cleaner than the base);
+  golden cb2a8ba0… byte-identical.
+
 ## [Unreleased] — NIGHT 6 2026-12-11: PHASE 7 deepened (staged ISRU chain), PHASE 8 slice (AI Runtime + protocol + agents panel), PHASE 8 ТЗ committed (base 460afa8)
 
 Owner night shift 6 (autonomous decisions per the night directive; the

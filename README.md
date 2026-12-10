@@ -91,12 +91,29 @@ Per the master roadmap (`instructions.md` §26, the authoritative phase system):
   counters on every ship, the additive `agents` gateway block, and the
   «АГЕНТЫ ИИ» column of the summary menu — all under owner-gated
   `VON_AI_RUNTIME` (closed = byte-identical).
+- **PHASE 8 acceptance completed (2026-12-11, night 7)**: the RULE
+  e2e over a LIVE 4-ship fleet × 25 sim-years (0 BOT_ERROR; 444/444
+  decision cycles carried thoughts; evidence snapshot in reports/) and
+  the persistent MANUAL server (`scripts/ai_manual_server.py` +
+  `ai_manual_loop.py connect`) — two live sessions, 20 decision cycles,
+  a refusal worked through a reflect thought; one public execution path
+  (`SimState.dispatch_bot_action`), the action vocabulary matches the
+  REAL bot contract (`drone_send`, `skim_belt`, `refine_propellant`).
+- **PHASE 9 (AI Evolution) — slice 1 (2026-12-11)**: the ТЗ is
+  instructions.md §59 (v1.4); the pruned memory inheritance at
+  `build_child` (the child starts with what the parent SAW), the
+  deterministic `ai_fitness` verdict (100×children + 10×visits −
+  2×refusals − 50×degraded − 100×refusal-share, additive `ai_fitness`
+  field in the `agents` block) and the 3-refusal degradation flag with
+  its reflect thought — all owner-gated, the fleet path untouched.
 - Fleet ceiling: the population limit is **resources, not policy** — sim
   `MAX_SHIPS=None`, bot `FLEET_LIMIT=1000` (owner directive 2026-12-10).
 
 See `reports/phase_plan_1_3.md` (PHASE 1–3 acceptance),
-`reports/night-2026-12-1*.md` and
-`reports/AI-MANUAL-SESSION-2026-12-11.md` for the evidence trail.
+`reports/night-2026-12-1*.md`,
+`reports/AI-MANUAL-SESSION-2026-12-11.md`,
+`reports/AI-LIVE-SESSION-2026-12-11.md` and
+`reports/AI-AGENTS-SNAPSHOT-2026-12-11.json` for the evidence trail.
 
 ## Quickstart (Python ≥ 3.12; [uv](https://docs.astral.sh/uv/))
 
