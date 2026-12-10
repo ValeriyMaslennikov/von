@@ -199,9 +199,15 @@ var summary_flights: RichTextLabel
 var summary_tree: Tree
 var summary_card: RichTextLabel
 var summary_events: RichTextLabel
+var summary_agents: Tree
+var agent_thoughts: RichTextLabel
 var btn_summary: Button
 var summary_open := false
 var _summary_refresh_clock := 0.0
+# PHASE 8 (§58.6): the AI agents' thought rings from the snapshot's additive
+# "agents" block; view-only (I-8) -- the client renders them verbatim.
+var _ai_agents: Array = []
+var _selected_agent_id := ""
 var _lineage: Array = []                # lineage_info.ships (все юниты эпохи)
 var _lineage_tick := 0                  # тик среза lineage_info
 var _lineage_by_id := {}
@@ -2215,6 +2221,10 @@ func _on_space_snapshot(d: Dictionary) -> void:
         if dt_ok:
                 _snap_interval = lerpf(_snap_interval, dt_wall, 0.25)
         _snap_wall = now
+        # PHASE 8 (§58.6): the agents' thought rings ride the additive key.
+        var agents_arr: Array = d.get("agents", [])
+        if not agents_arr.is_empty():
+                _ai_agents = agents_arr
         var new_tick := float(int(d["tick"]))
         var step := new_tick - _tick_to
         if step > 0.0:
@@ -4274,6 +4284,12 @@ func _on_snapshot(d: Dictionary) -> void:
         paused = bool(d.get("paused", false))
         tps = float(d.get("tps", 20.0))
         multiplier = float(d.get("multiplier", 60.0))
+        # PHASE 8: the AI agents' thoughts ride the snapshot (additive key).
+        var agents_arr: Array = d.get("agents", [])
+        if not agents_arr.is_empty():
+                _ai_agents = agents_arr
+        elif _ai_agents_expected():
+                _ai_agents = []
         btn_pause.text = "Продолжить" if paused else "Пауза"
         hud_time.text = "Год %s" % fmt_years(float(d["tick"]) / TICKS_PER_YEAR)
         slider_label.text = "×%s · %s" % [_fmt_mult(multiplier), _rate_line()]
@@ -4792,6 +4808,23 @@ func _build_summary_menu() -> void:
         summary_events.size_flags_stretch_ratio = 2.0
         card_box.add_child(summary_events)
 
+        # Колонка 4 (PHASE 8 §58.6): мысли агентов ИИ — что каждый зонд
+        # «думает» и что делает. Данные — снимок шлюза (view-only).
+        var agents_box := _summary_column(cols, "АГЕНТЫ ИИ", 330.0)
+        summary_agents = Tree.new()
+        summary_agents.size_flags_vertical = Control.SIZE_EXPAND_FILL
+        summary_agents.size_flags_stretch_ratio = 1.0
+        summary_agents.add_theme_font_size_override("font_size", 12)
+        summary_agents.item_selected.connect(_on_agent_selected)
+        agents_box.add_child(summary_agents)
+        _mk_label(agents_box, "МЫСЛИ (выберите агента)", 12, COL_SEC)
+        agent_thoughts = RichTextLabel.new()
+        agent_thoughts.bbcode_enabled = true
+        agent_thoughts.add_theme_font_size_override("normal_font_size", 12)
+        agent_thoughts.size_flags_vertical = Control.SIZE_EXPAND_FILL
+        agent_thoughts.size_flags_stretch_ratio = 2.0
+        agents_box.add_child(agent_thoughts)
+
 
 func _summary_column(parent: Control, title: String, min_w: float) -> VBoxContainer:
         var panel := PanelContainer.new()
@@ -4955,6 +4988,90 @@ func _fmt_event_line(ev: Dictionary) -> String:
         return out
 
 
+func _ai_agents_expected() -> bool:
+        # The runtime is on when the server ever sent a non-empty agents block
+        # this session; an empty block then means the fleet died out.
+        return false
+
+
+func _refresh_summary_agents() -> void:
+        if summary_agents == null:
+                return
+        summary_agents.clear()
+        var root := summary_agents.create_item()
+        summary_agents.set_column_title(0, "агент")
+        if _ai_agents.is_empty():
+                var it := root.create_child()
+                it.set_text(0, "(runtime ИИ выключен — VON_AI_RUNTIME=0)")
+                agent_thoughts.text = "[color=#9fb0d0]Режим ИИ не активен: мысли агентов не пишутся. Откройте шлюз с VON_AI_RUNTIME=1.[/color]"
+                return
+        var selected_present := false
+        for a in _ai_agents:
+                var id := str(a.get("ship_id", ""))
+                if id == _selected_agent_id:
+                        selected_present = true
+                var cur := root.create_child()
+                var role := str(a.get("role", ""))
+                var state := str(a.get("state", ""))
+                var last_v: Variant = a.get("current_thought", {})
+                var last_txt := ""
+                if last_v is Dictionary:
+                        last_txt = str(Dictionary(last_v).get("text", ""))
+                if last_txt.length() > 44:
+                        last_txt = last_txt.substr(0, 44) + "…"
+                cur.set_text(0, "%s · %s · %s" % [id, role, state])
+                cur.set_tooltip(0, last_txt)
+                cur.set_metadata(0, id)
+        if not selected_present:
+                # Keep the first agent visible by default.
+                if not _ai_agents.is_empty():
+                        _selected_agent_id = str(_ai_agents[0].get("ship_id", ""))
+        _render_agent_thoughts()
+
+
+func _on_agent_selected() -> void:
+        var it := summary_agents.get_selected()
+        if it == null:
+                return
+        _selected_agent_id = str(it.get_metadata(0))
+        _render_agent_thoughts()
+
+
+func _render_agent_thoughts() -> void:
+        if agent_thoughts == null:
+                return
+        var a := {}
+        for x in _ai_agents:
+                if str(x.get("ship_id", "")) == _selected_agent_id:
+                        a = x
+                        break
+        if a.is_empty():
+                agent_thoughts.text = "[color=#9fb0d0]Агент не найден.[/color]"
+                return
+        var lines := []
+        var counters: Dictionary = a.get("counters", {})
+        var decisions: Dictionary = counters.get("decisions", {})
+        if not decisions.is_empty():
+                lines.append("[color=#6b7688]решений: %s[/color]" % str(counters.get("total", 0)))
+        var thoughts: Array = a.get("thoughts", [])
+        for i in range(thoughts.size() - 1, -1, -1):
+                var t: Dictionary = thoughts[i]
+                var kind := str(t.get("kind", ""))
+                var col := "#4fc3f7"
+                if kind == "plan":
+                        col = "#81c784"
+                elif kind == "act":
+                        col = "#ffb74d"
+                elif kind == "reflect":
+                        col = "#f06292"
+                var tick := int(t.get("tick", 0))
+                var txt := str(t.get("text", ""))
+                lines.append("[color=#6b7688]%.2f г[/color] [color=%s][%s][/color] %s" % [
+                        float(tick) / TICKS_PER_YEAR, col, kind, txt,
+                ])
+        agent_thoughts.text = "\n".join(lines) if not lines.is_empty() else "[color=#9fb0d0]Мыслей ещё нет.[/color]"
+
+
 func _refresh_summary() -> void:
         var alive_n := 0
         var transit_n := 0
@@ -5002,6 +5119,7 @@ func _refresh_summary() -> void:
         _rebuild_summary_tree()
         _refresh_summary_events()
         _refresh_summary_card()
+        _refresh_summary_agents()
 
 
 func _lineage_item_text(e: Dictionary) -> String:

@@ -548,6 +548,13 @@ class Ship:
     # production capacity is itself a production act). Starts with the one
     # onboard replicator line.
     chain_rigs: int = 1
+    # PHASE 8 (vnp_sim/ai, owner gate VON_AI_RUNTIME): the agent's thought
+    # ring (64 records), long-term memory and effectiveness counters.
+    # Written ONLY by the AI runtime under the gate; the kernel never reads
+    # them -- with the gate closed these stay empty (golden byte-identical).
+    thoughts: list[dict[str, Any]] = field(default_factory=list)
+    ai_memory: dict[str, Any] = field(default_factory=dict)
+    ai_counters: dict[str, Any] = field(default_factory=dict)
     visited_stars: tuple[str, ...] = ()
     bot: Any = None
     bot_class: Any = None
@@ -2156,6 +2163,15 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             except Exception as exc:
                 self._emit("BOT_ERROR", ship_id=ship.id, error=str(exc))
                 continue
+            # PHASE 8 (vnp_sim/ai, gate AI_RUNTIME): the deterministic
+            # pilot's decision is TEMPLATED into the agent's thought ring
+            # and the effectiveness counters. The action itself is not
+            # touched -- the fleet path stays byte-identical.
+            from vnp_sim.ai import AI_RUNTIME
+            from vnp_sim.ai.runtime import record_decision
+
+            if AI_RUNTIME:
+                record_decision(self, ship, obs, action)
             if not action:
                 continue
             if not isinstance(action, dict) or "type" not in action:

@@ -24,6 +24,15 @@ Scans every module of the vnp_sim package for `from vnp_sim.<pkg> ...` /
 - gateway     — composition root, may import everything; conversely NOTHING
                 inside vnp_sim except __main__.py may import gateway: the truth
                 firewall (I-1) has exactly one front door.
+- ai          — PHASE 8 (instructions.md §58, the owner's ТЗ): the agent
+                runtime ABOVE the domains. universe and gateway may import it
+                (the sim polls the runtime hook; the gateway serves the agents
+                block); ai may import engineering/protocol/config/core and —
+                for the observation builder only — universe (documented
+                exception: build_observation reuses the Bot-contract public
+                facts; the KERNEL never imports back beyond the one hook).
+                The firewall holds: ai WRITES only thoughts/counters, never
+                sim state.
 
 TRANSITIONAL edges (burned down during PHASE 1, task ids in the value):
 - (burned 2026-12-08, P1-T1+P1-T4): world/state.py -> universe.catalog
@@ -45,7 +54,12 @@ ALLOWED: dict[str, set[str]] = {
     "world": {"core", "config", "world", "units", "engineering", "protocol"},
     "units": {"core", "config", "units", "world", "engineering", "universe"},
     "engineering": {"core", "config", "engineering", "universe"},
-    "universe": {"core", "config", "world", "units", "engineering", "universe"},
+    "universe": {
+        "core", "config", "world", "units", "engineering", "universe", "ai"
+    },
+    "ai": {
+        "core", "config", "engineering", "protocol", "ai", "universe"
+    },
     "gateway": {
         "core",
         "config",
@@ -56,6 +70,7 @@ ALLOWED: dict[str, set[str]] = {
         "lineage",
         "protocol",
         "gateway",
+        "ai",
     },
 }
 

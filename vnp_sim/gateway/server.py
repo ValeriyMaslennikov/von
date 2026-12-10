@@ -185,6 +185,18 @@ class SimSession:
             }
         )
 
+    def _agents_block(self) -> list[dict]:
+        """PHASE 8 (§58.6): the AI agents' thought rings for the summary
+        panel. View-only (I-8): the gateway reads Ship.thoughts; the client
+        renders them verbatim. Additive key -- PROTOCOL_VERSION unchanged.
+        """
+        from vnp_sim.ai import AI_RUNTIME
+        from vnp_sim.ai.protocol import agent_view
+
+        if not AI_RUNTIME:
+            return []
+        return [agent_view(s) for s in self.sim.ships.values()]
+
     def snapshot_msg(self) -> str:
         sim = self.sim
         if self.view_planet is not None:
@@ -214,6 +226,7 @@ class SimSession:
                     "planet_name": planet.name,
                     "planet_id": planet.id,
                     "hop_menus": hop_menus,
+                    "agents": self._agents_block(),
                 }
             )
             return json.dumps(data)
@@ -231,6 +244,7 @@ class SimSession:
                 "multiplier": self.multiplier,
                 "ships": ships,
                 "drones_in_transit": sim.drones_in_transit(),
+                "agents": self._agents_block(),
             }
         )
 

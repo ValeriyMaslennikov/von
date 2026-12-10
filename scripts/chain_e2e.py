@@ -12,7 +12,6 @@ install), not just unit-passes.
 
 from __future__ import annotations
 
-import collections
 import sys
 
 import vnp_sim.engineering.production as prod
@@ -32,6 +31,11 @@ def main() -> None:
     simmod.WARP_MAX_SURFACE_STEPS = 20
     simmod.WARP_MAX_SURFACE_TICKS = 10_000
     simmod.WARP_MAX_DECIDE_ROUNDS = 4
+    # PHASE 8 acceptance (§58.8.2): the AI runtime templates the demo
+    # pilots' decisions into the thought ring on EVERY decision cycle.
+    import vnp_sim.ai as ai_pkg
+
+    ai_pkg.AI_RUNTIME = True
     sim = SimState.create(seed=20261210)
     # One ship per planet: a shared depot would let the first mover win
     # every load race (an honest behavior, but a poor smoke).
@@ -46,7 +50,6 @@ def main() -> None:
         ship.hold_kg = 60_000.0
     ticks = int(years * 525_600)
     stride = 500_000
-    counts: collections.Counter[str] = collections.Counter()
     while sim.tick < ticks:
         sim.step(min(stride, ticks - sim.tick))
     # The event stream is drained per step; re-count from the live fleet
@@ -69,7 +72,8 @@ def main() -> None:
             f"mats={ {k: round(v) for k, v in st.get('materials', {}).items()} } "
             f"spares={ {k: round(v) for k, v in st.get('spares', {}).items()} } "
             f"q={ {k: round(v, 2) for k, v in s.chain_spare_q.items()} } "
-            f"hold={s.hold_kg:9.0f} drift={drift}"
+            f"hold={s.hold_kg:9.0f} drift={drift} "
+            f"thoughts={len(s.thoughts)} decisions={s.ai_counters.get('total', 0)}"
         )
     print(f"ships with consistent partitions: {total_ok}/{len(sim.ships)}")
     print(f"ticks={sim.tick} years={sim.years:.1f}")

@@ -1,0 +1,187 @@
+"""The sim<->AI wire protocol (VON_AI_PROTOCOL = 1; instructions.md §58.3).
+
+THREE message shapes, one source of truth:
+
+1. OBSERVATION (sim -> AI, §58.3.1): only the observer's public facts --
+   the same blocks the gateway shows the viewer (ship telemetry, genome,
+   the travel menu, the fleet views, the PHASE 7 chain stock), plus the
+   agent's own recent thoughts and long-term memory. No kernel privacy.
+2. ACTION ENVELOPE (AI -> sim, §58.3.2): 1-4 thoughts (Russian, <= 200
+   chars) + ONE action dict in the EXACT Bot-contract vocabulary. The sim
+   validates like any bot decision; a refusal comes back as last_result.
+3. THOUGHT RECORD (AI -> viewers, §58.3.3): the ring-buffer entry the
+   summary panel renders (tick, kind, text, the optional action string).
+
+Determinism (I-3/I-5): the runtime WRITES thoughts and counters under the
+gate only; the sim kernel never reads them.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+# Protocol version of the three schemas below (bump on a breaking change).
+VON_AI_PROTOCOL = 1
+
+# The thought ring capacity on every ship (§58.3.3: the panel stays
+# readable; older entries fall off).
+THOUGHT_LIMIT = 64
+
+# The observation packet carries at most this many recent thoughts.
+RECENT_THOUGHTS = 10
+
+THOUGHT_KINDS = ("perceive", "plan", "act", "reflect")
+
+# The exact action vocabulary the envelope may use (the Bot contract; the
+# dispatcher refuses anything else with BOT_ERROR unknown action type).
+ACTION_TYPES = (
+    "deploy",
+    "recall",
+    "travel_to_planet",
+    "build",
+    "refine",
+    "refine_propellant",
+    "load_depot",
+    "jettison",
+    "refit",
+    "skim_belt",
+    "overhaul_plant",
+    "refine_ore",
+    "smelt_materials",
+    "fabricate_part",
+    "repair_panels",
+    "reseal_tank",
+    "dispatch_drone",
+    "drone_action",
+)
+
+# The specialized-agent roles (§58.2: roles of ONE backend, not processes).
+ROLES = ("engineer", "explorer", "quartermaster")
+
+
+def ship_role(ship: Any) -> str:
+    """Deterministic role selection from genome + telemetry (§58.2).
+
+    engineer: the craft is industry-side (landed, or carrying chain stock);
+    quartermaster: the tank is the binding constraint (< 30% fuel);
+    explorer: everything else (cruising between worlds).
+    """
+    state = getattr(ship, "state", "")
+    fuel = float(getattr(ship, "fuel_kg", 0.0))
+    cap = float(getattr(ship, "fuel_cap_kg", 1.0)) or 1.0
+    if fuel / cap < 0.30:
+        return "quartermaster"
+    if state == "LANDED" or getattr(ship, "chain_stocks", None):
+        return "engineer"
+    return "explorer"
+
+
+def make_thought(
+    tick: int,
+    ship_id: str,
+    kind: str,
+    text: str,
+    action_type: str | None = None,
+) -> dict[str, Any]:
+    """One thought record (§58.3.3). The panel renders these verbatim."""
+    if kind not in THOUGHT_KINDS:
+        raise ValueError(f"thought kind must be one of {THOUGHT_KINDS}: {kind!r}")
+    text = str(text).strip()[:200]
+    rec: dict[str, Any] = {
+        "tick": int(tick),
+        "ship_id": str(ship_id),
+        "kind": kind,
+        "text": text,
+    }
+    if action_type:
+        rec["action_type"] = str(action_type)
+    return rec
+
+
+def push_thought(ship: Any, record: dict[str, Any]) -> None:
+    """Append to the ship's ring buffer (oldest entries fall off)."""
+    ring = getattr(ship, "thoughts", None)
+    if ring is None:
+        return
+    ring.append(record)
+    if len(ring) > THOUGHT_LIMIT:
+        del ring[: len(ring) - THOUGHT_LIMIT]
+
+
+def build_observation(sim: Any, ship: Any) -> dict[str, Any]:
+    """The §58.3.1 packet: the bot observation + the AI-only blocks.
+
+    Reuses sim._bot_observation (the SAME public facts the bot contract
+    gets -- nothing private leaks) and adds role / recent thoughts /
+    memory. Under PLANET_FOG the intel stays the CURRENT estimate: the AI
+    sees the survey error, not the truth.
+    """
+    obs = sim._bot_observation(ship)
+    ring = list(getattr(ship, "thoughts", ()))[-RECENT_THOUGHTS:]
+    obs["protocol"] = VON_AI_PROTOCOL
+    obs["role"] = ship_role(ship)
+    obs["thoughts_recent"] = ring
+    obs["memory"] = dict(getattr(ship, "ai_memory", {}) or {})
+    return obs
+
+
+def parse_envelope(envelope: dict[str, Any], ship_id: str | None = None) -> dict[str, Any]:
+    """Validate one §58.3.2 envelope -> (thoughts, action).
+
+    Raises ValueError on a protocol breach (wrong protocol, unknown ship,
+    missing/foreign action type, bad thought kind) -- the caller converts
+    that into a reflect thought, never into a sim crash.
+    """
+    if not isinstance(envelope, dict):
+        raise ValueError("envelope must be a JSON object")
+    if int(envelope.get("protocol", -1)) != VON_AI_PROTOCOL:
+        raise ValueError(f"protocol must be {VON_AI_PROTOCOL}")
+    if ship_id is not None and str(envelope.get("ship_id", "")) != str(ship_id):
+        raise ValueError(f"envelope.ship_id {envelope.get('ship_id')!r} != {ship_id!r}")
+    thoughts = envelope.get("thoughts", [])
+    if not isinstance(thoughts, list) or not (1 <= len(thoughts) <= 4):
+        raise ValueError("envelope.thoughts must be 1..4 records")
+    clean: list[dict[str, Any]] = []
+    for t in thoughts:
+        if not isinstance(t, dict) or t.get("kind") not in THOUGHT_KINDS:
+            raise ValueError(f"thought kind must be one of {THOUGHT_KINDS}")
+        clean.append(make_thought(0, "", t.get("kind"), t.get("text", "")))
+    action = envelope.get("action")
+    if action is None:
+        # The explicit "hold course" marker: legal and honest (§58.3.2 --
+        # the Bot contract's "no decision this cycle").
+        return {"thoughts": clean, "action": None}
+    if not isinstance(action, dict) or action.get("type") not in ACTION_TYPES:
+        raise ValueError(f"action.type must be one of {ACTION_TYPES}")
+    return {"thoughts": clean, "action": action}
+
+
+def agent_view(ship: Any) -> dict[str, Any]:
+    """The `agents` block of the gateway snapshot (§58.6): view-only."""
+    ring = list(getattr(ship, "thoughts", ()))
+    counters = dict(getattr(ship, "ai_counters", {}) or {})
+    last = ring[-1] if ring else None
+    return {
+        "ship_id": ship.id,
+        "role": ship_role(ship),
+        "state": ship.state,
+        "current_thought": last,
+        "thoughts": ring[-THOUGHT_LIMIT:],
+        "counters": counters,
+    }
+
+
+__all__ = [
+    "ACTION_TYPES",
+    "RECENT_THOUGHTS",
+    "ROLES",
+    "THOUGHT_KINDS",
+    "THOUGHT_LIMIT",
+    "VON_AI_PROTOCOL",
+    "agent_view",
+    "build_observation",
+    "make_thought",
+    "parse_envelope",
+    "push_thought",
+    "ship_role",
+]
