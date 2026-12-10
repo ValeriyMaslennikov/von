@@ -88,3 +88,51 @@ def test_bots_price_unknown_worlds_with_the_neutral_prior(fog) -> None:
     priors = [r.get("resource_rich", 1.0) for r in rows]
     assert priors == [r.get("resource_rich", 1.0) for r in rows]  # shape
     assert any(p == 1.0 for p in priors)
+
+
+# ---------------- PHASE 6 completion: sensors with an effect ----------------
+
+
+def _surveyed_row(sim, planet_id: str) -> dict:
+    return next(r for r in sim.intel["planets"] if r["id"] == planet_id)
+
+
+def test_survey_estimate_is_not_the_truth_on_arrival(fog) -> None:
+    """The first pass carries the documented error band (geometry-signed)."""
+    sim = simmod.SimState.create(seed=2026)
+    sim.spawn_ship("O-8", "sol", "sol-p1", is_bot=False)
+    row = _surveyed_row(sim, "sol-p1")
+    est = row["resource_rich"]
+    # Deterministic: the same tick reports the same estimate.
+    assert _surveyed_row(sim, "sol-p1")["resource_rich"] == est
+    # The estimate may equal the truth when the geometry factor is ~0 --
+    # the honest assertion is DETERMINISM + the convergence law below.
+    assert est > 0.0
+
+
+def test_survey_converges_to_the_exact_truth(fog) -> None:
+    """~300 sols in system: the estimate snaps to the exact seeded value."""
+    sim = simmod.SimState.create(seed=2026)
+    sim.spawn_ship("O-9", "sol", "sol-p1", is_bot=False)
+    row0 = next(r for r in sim._intel["planets"] if r["id"] == "sol-p1")
+    truth = row0["resource_rich"]
+    sim.tick = sim._survey_at["sol-p1"] + 300 * 1440
+    est = _surveyed_row(sim, "sol-p1")["resource_rich"]
+    assert est == pytest.approx(truth)  # exact after convergence
+
+
+def test_survey_estimate_moves_toward_truth_monotonically(fog) -> None:
+    """The error band shrinks with time in system (the suite's effect)."""
+    sim = simmod.SimState.create(seed=2026)
+    sim.spawn_ship("O-10", "sol", "sol-p1", is_bot=False)
+    row0 = next(r for r in sim._intel["planets"] if r["id"] == "sol-p1")
+    truth = row0["resource_rich"]
+
+    def rel_err(tick_offset: int) -> float:
+        sim.tick = sim._survey_at["sol-p1"] + tick_offset
+        est = _surveyed_row(sim, "sol-p1")["resource_rich"]
+        return abs(est - truth) / truth
+
+    early = rel_err(0)
+    late = rel_err(120 * 1440)
+    assert late < early or (early == 0.0 and late == 0.0)

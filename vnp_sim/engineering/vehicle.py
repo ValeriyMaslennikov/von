@@ -367,7 +367,7 @@ def build_two_stage_survey_vehicle() -> Vehicle:
         mission_dv_kms=6.0,
         propellant_kg=2_500.0,
         stages=1,
-        extra_checks={"comms": True, "interstellar": True},
+        extra_checks={"comms": True, "interstellar": True, "survey": True},
     )
     return Vehicle(
         name="survey-two-stage",

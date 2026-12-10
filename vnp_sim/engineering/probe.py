@@ -207,7 +207,8 @@ def build_vn_probe(
         propellant_kg=propellant_kg,
         payload_kg=0.0,  # rovers ride as components; cargo rides in the hold
         stages=max(1, int(stages)),
-        extra_checks={"landing": True, "comms": True, "interstellar": True},
+        extra_checks={"landing": True, "comms": True, "interstellar": True,
+                      "survey": True},
     )
 
 

@@ -31,3 +31,16 @@ import os
 
 # Owner gate (PHASE 6): flip per run via VON_PLANET_FOG=1.
 PLANET_FOG: bool = os.environ.get("VON_PLANET_FOG", "0") == "1"
+
+# --- PHASE 6 completion: sensors with an effect (survey convergence) ------
+# A survey is a MEASUREMENT, not a snapshot. The onboard sensor suite maps
+# the deposits over time in system: the first low-orbit pass carries a
+# ~30% relative error that decays with the days spent in the system (the
+# suite revisits terrain, tracks extraction plumes, crosses calibration
+# passes). The signed error factor is DETERMINISTIC -- it derives from the
+# planet's own seeded ephemeris geometry (survey illumination/geometry),
+# never from an RNG stream (I-3). After the band shrinks under 2% the
+# exact seeded value is reported.
+SURVEY_ERR0 = 0.30  # first-pass relative error
+SURVEY_TAU_DAYS = 20.0  # convergence time constant, sols
+SURVEY_EXACT_FRAC = 0.02  # below this the estimate snaps to the truth

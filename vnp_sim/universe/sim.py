@@ -79,7 +79,13 @@ from vnp_sim.universe.genome import (
     fitness,
     tech_level,
 )
-from vnp_sim.universe.observability import PLANET_FOG
+from vnp_sim.universe.minor import MinorBody, generate_minor_bodies
+from vnp_sim.universe.observability import (
+    PLANET_FOG,
+    SURVEY_ERR0,
+    SURVEY_EXACT_FRAC,
+    SURVEY_TAU_DAYS,
+)
 from vnp_sim.universe.orbits import (
     AU_M,
     G_MS2,
@@ -820,12 +826,31 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # nothing in the physics reads it (firewall I-1 stays intact).
         self.births: dict[str, dict[str, Any]] = {}
         self.deaths: dict[str, dict[str, Any]] = {}
+        # PHASE 6 completion (universe/minor.py): asteroid belts per star.
+        # Astrometry is public; the ledger below is the MUTABLE mass budget
+        # the gated skim draws down (mass conservation: the belt loses what
+        # the ship gains). Generated BEFORE _build_intel, which publishes
+        # the belt astrometry.
+        self.minor_bodies: dict[str, tuple[MinorBody, ...]] = (
+            generate_minor_bodies(
+                RngRegistry(stream_seed(self.seed, "universe")),
+                self.planets_by_star,
+            )
+        )
+        self.belt_mass_left: dict[str, float] = {
+            b.id: b.mass_kg
+            for belts in self.minor_bodies.values()
+            for b in belts
+        }
         self._intel = self._build_intel()
         # PHASE 6 (observability.py, owner-gated PLANET_FOG): planets whose
         # deposit richness a fleet ship has measured (a visit = a survey,
         # class-B). Grows forever; with the gate closed it stays empty and
-        # nothing reads it.
+        # nothing reads it. _survey_at is the survey EPOCH of each visited
+        # world (the sensor suite converges its estimate over time in
+        # system -- the sensors' effect, PHASE 6 completion).
         self._surveyed: set[str] = set()
+        self._survey_at: dict[str, int] = {}
 
     @classmethod
     def create(cls, seed: int, size: int = terrain_mod.DEFAULT_WIDTH) -> SimState:
@@ -863,11 +888,34 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 # blueprint -- firewall I-1).
                 "gravity_ms2": round(surface_gravity_ms2(p), 3),
                 "v_orb_ms": round(low_orbit_speed_ms(p), 1),
+                # PHASE 6 completion: derived planetology, PUBLIC facts.
+                # Atmosphere: transit spectroscopy reads it from afar (the
+                # SAME retention model the surface renderer paints skies
+                # with -- one source of truth). Geology: crater-statistics
+                # age class of the seeded world. Neither changes bot
+                # behavior (readers are explicit); both feed PHASE 8
+                # percepts and the gateway views.
+                "atmosphere": p.atmosphere,
+                "geology": p.geology,
             }
             for planets in self.planets_by_star.values()
             for p in planets
         ]
-        return {"stars": stars, "planets": planets}
+        # PHASE 6 completion (universe/minor.py): belt ASTROMETRY is public
+        # (a telescope resolves the band); the skimming interaction itself
+        # is owner-gated (SMALL_BODIES).
+        belts = [
+            {
+                "id": b.id,
+                "star_id": b.star_id,
+                "inner_au": b.inner_au,
+                "outer_au": b.outer_au,
+                "mass_kg": b.mass_kg,
+            }
+            for belts_ in self.minor_bodies.values()
+            for b in belts_
+        ]
+        return {"stars": stars, "planets": planets, "belts": belts}
 
     @property
     def intel(self) -> dict[str, Any]:
@@ -878,28 +926,70 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         fleet ship has orbited/landed there); unsurveyed worlds drop the
         key and the bots' readers fall back to the neutral prior 1.0.
         Astrometric facts stay public -- a telescope measures them.
+
+        PHASE 6 completion (sensors with an effect): a survey is not a
+        snapshot. The onboard suite maps deposits over TIME in system: the
+        reported richness carries a relative error that decays with the
+        days since the first survey (deterministic: the error's sign comes
+        from the planet's own seeded ephemeris geometry, no draws -- I-3).
+        Below SURVEY_EXACT_FRAC the estimate is the exact truth.
         """
         if not PLANET_FOG:
             return self._intel
         planets = []
         for row in self._intel["planets"]:
             if row["id"] in self._surveyed:
-                planets.append(row)
+                planets.append(self._survey_estimate(row))
                 continue
             planets.append(
                 {k: v for k, v in row.items() if k != "resource_rich"}
             )
-        return {"stars": self._intel["stars"], "planets": planets}
+        return {
+            "stars": self._intel["stars"],
+            "planets": planets,
+            "belts": self._intel["belts"],
+        }
+
+    def _survey_estimate(self, row: dict[str, Any]) -> dict[str, Any]:
+        """The sensor suite's CURRENT richness estimate for one world.
+
+        err(d) = ERR0 x s / (1 + d / TAU); s is a signed geometry factor
+        from the planet's own seeded phase and radius (no RNG streams),
+        TAU the convergence time constant, ERR0 the first-pass error. When
+        the band falls under SURVEY_EXACT_FRAC the exact value is shown.
+        """
+        true_rich = row["resource_rich"]
+        surveyed_tick = self._survey_at.get(row["id"], self.tick)
+        days = max(0.0, (self.tick - surveyed_tick) / 1440.0)
+        geom = (
+            math.sin(row["phase0_rad"] * 7.0 + row["radius_km"] * 0.0001)
+            if row.get("phase0_rad") is not None
+            else 0.0
+        )
+        err = (
+            SURVEY_ERR0
+            * geom
+            / (1.0 + days / SURVEY_TAU_DAYS)
+        )
+        if abs(err) < SURVEY_EXACT_FRAC:
+            return row
+        out = dict(row)
+        out["resource_rich"] = round(max(0.05, true_rich * (1.0 + err)), 3)
+        return out
 
     def _mark_surveyed(self, planet_id: str) -> None:
         """PHASE 6: a ship reached the planet -- its deposits are mapped.
 
         First survey emits PLANET_SURVEYED (telemetry only, gate-conditional
-        so the closed-gate event stream stays byte-identical).
+        so the closed-gate event stream stays byte-identical). The survey
+        EPOCH starts the sensor suite's convergence clock (PHASE 6
+        completion): the reported richness is an estimate that sharpens
+        with time in system.
         """
         if planet_id in self._surveyed:
             return
         self._surveyed.add(planet_id)
+        self._survey_at.setdefault(planet_id, self.tick)
         if PLANET_FOG:
             self._emit("PLANET_SURVEYED", planet_id=planet_id)
 

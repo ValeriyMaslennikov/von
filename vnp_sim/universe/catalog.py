@@ -85,6 +85,37 @@ class Planet:
     gravity_ms2: float  # g = (4/3) pi G rho R (uniform-density sphere)
     landscape: str  # "hot" | "rocky" | "icy" from the equilibrium temperature
 
+    # ---------------- PHASE 6 completion: derived planetology ----------------
+    # Both are DERIVED (no stored field, no draw): the fingerprint and every
+    # replay stay byte-identical, the facts compute from the seeded data.
+    @property
+    def atmosphere(self) -> str:
+        """Retained-atmosphere class: "" | "thin" | "thick".
+
+        ONE source of truth: the same physical retention model the surface
+        renderer paints skies with (mapgen.atmosphere_for; calibration
+        block there). REMOTELY OBSERVABLE (transit spectroscopy) -- this is
+        a public intel fact, unlike deposit richness.
+        """
+        from vnp_sim.world.mapgen import atmosphere_for
+
+        return atmosphere_for(self.radius_km, self.gravity_ms2, self.temp_c)
+
+    @property
+    def geology(self) -> str:
+        """Surface-age class from the seeded geological age (crater count).
+
+        Class-B crater-retention bands: < 2 Gyr resurfaced/active crust
+        ("young"), < 3.5 Gyr the mature regime, beyond that the ancient
+        heavily-cratered provinces where old metal sits deep. Reads from
+        orbit (crater statistics) once a probe arrives.
+        """
+        if self.age_gyr < 2.0:
+            return "young"
+        if self.age_gyr < 3.5:
+            return "mature"
+        return "ancient"
+
 
 # Real nearby stars (masses/luminosities/distances rounded; RA/Dec approximate).
 STARS: tuple[Star, ...] = (

@@ -40,6 +40,7 @@ MISSION_REQUIREMENTS: dict[str, Kind] = {
     "landing": "heatshield",  # the mission ends on a surface
     "comms": "antenna",  # the craft talks to its bus/fleet
     "interstellar": "sensor",  # the mission leaves the home system
+    "survey": "sensor",  # PHASE 6: deposit mapping needs an instrument
 }
 
 

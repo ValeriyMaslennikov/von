@@ -45,6 +45,7 @@ from vnp_sim.universe.propulsion import (
     BUILD_LOSS_FACTOR,
     CHILD_FUEL_SHARE,
     bench_tank_defect_p,
+    fuel_for_dv,
     surface_burn_ticket,
 )
 
@@ -275,6 +276,57 @@ class EconomyMixin:
         self._emit("ACTION_FAILED", ship_id=ship.id, reason=reason)
         ship.last_result = reason
         return False
+
+    def skim_belt(self, ship_id: str) -> bool:
+        """PHASE 6 completion (universe/minor.py, owner-gated SMALL_BODIES):
+        one pass of belt skimming -- rendezvous with the rubble, collect,
+        return.
+
+        The low delta-v ticket: a belt costs SKIM_DV_KMS per operation
+        against the ship's OWN exhaust velocity (no gravity well), and the
+        collector brings SKIM_KG_PER_OP x panel_health of rock aboard.
+        Mass is CONSERVED twice: the belt ledger (belt_mass_left) drops by
+        exactly what the hold gains, and the fuel the maneuver burns is
+        gone from the tank. Refusals: belt_mining_off (gate), not_in_orbit,
+        no_belt_here, hold_full, not_enough_fuel.
+        """
+        from vnp_sim.universe.minor import SKIM_DV_KMS, SKIM_KG_PER_OP, SMALL_BODIES
+
+        ship = self.ships[ship_id]
+        if not SMALL_BODIES:
+            return self._fail(ship, "belt_mining_off")
+        if ship.state != "ORBITING":
+            return self._fail(ship, "not_in_orbit")
+        belt = next(
+            (
+                b
+                for b in self.minor_bodies.get(ship.star_id, ())
+                if self.belt_mass_left.get(b.id, 0.0) > 1.0
+            ),
+            None,
+        )
+        if belt is None:
+            return self._fail(ship, "no_belt_here")
+        space = ship.hold_cap_kg - ship.hold_kg
+        if space <= 1e-9:
+            return self._fail(ship, "hold_full")
+        dv_ms = SKIM_DV_KMS * 1000.0
+        burn_kg = fuel_for_dv(ship.dry_kg + ship.hold_kg, dv_ms, ship.ue_ms)
+        if ship.fuel_kg < burn_kg:
+            return self._fail(ship, "not_enough_fuel")
+        kg = min(space, SKIM_KG_PER_OP * ship.panel_health)
+        ship.fuel_kg -= burn_kg
+        ship.hold_kg += kg
+        taken = min(kg, self.belt_mass_left[belt.id])
+        self.belt_mass_left[belt.id] = max(0.0, self.belt_mass_left[belt.id] - taken)
+        self._emit(
+            "BELT_SKIMMED",
+            ship_id=ship_id,
+            belt_id=belt.id,
+            kg=round(kg, 1),
+            fuel_kg=round(burn_kg, 1),
+        )
+        return True
 
     def refine_propellant(self, ship_id: str) -> bool:
         """Onboard ISRU: hold ore -> propellant, 1:1 (the p-smelter at work).
