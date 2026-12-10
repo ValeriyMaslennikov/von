@@ -3,6 +3,81 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — NIGHT 5 2026-12-10: PHASE 5 + PHASE 6 completed, PHASE 7 slice (plant QC), three owner-gated extensions (base f4dec8e)
+
+Owner night shift 5 (decisions autonomous per the night directive).
+Journal: reports/night-2026-12-10-3.md.
+
+### Added
+
+- **Nodal thermal network (PHASE 5 completion)** (`engineering/thermal.py`):
+  steady-state one-bus model — mounted nodes with conductance links (the
+  heat-pipe rule: no component runs >60 K above the bus, required pipe mass
+  priced at 2000 W/kg), SELF-RADIATING solar arrays (absorption (1-eta)x
+  flux rejected from their own two faces), engines on the open cycle (the
+  PHYS 2 rule), thermostatic survival heaters priced against the bus's own
+  power surplus at the LOCAL flux — a big radiator on a cold small bus
+  honestly needs heaters and a deficit is refused. 8 tests
+  (`tests/test_thermal.py`).
+- **Maintainability (PHASE 5 completion)** (`engineering/vehicle.py`):
+  `spares_fraction` with the maintenance factor on the series lambda
+  (full coverage at 15% of dry mass, 2% floor, missions > 2 yr without a
+  parts room are refused `no_spares`); reference builder carries a 5%
+  parts room and a heater-affordable radiator.
+- **Genome -> Vehicle verdict (PHASE 5 completion, owner-gated
+  `VEHICLE_CHECKS`, env `VON_VEHICLE_CHECKS=1`)**
+  (`engineering/fleet_design.py` + `economy.build_child`): the live fleet
+  blueprint passes the hierarchy firewall the assembly cannot run —
+  engine life against the drive resource, the reliability budget with the
+  parts room, the thermal network at the LOCAL flux (1361 x L / a^2) at
+  the child's OWN birth gravity. Gate closed = byte-identical fleet path.
+  6 tests (`tests/test_fleet_design.py`).
+- **Derived planetology (PHASE 6 completion)** (`universe/catalog.py`):
+  `Planet.atmosphere` (ONE source of truth — the surface renderer's
+  retention model; transit spectroscopy = public intel fact) and
+  `Planet.geology` (crater-age class young/mature/ancient from the seeded
+  age). Derived properties: no stored fields, no draws — replays and
+  fingerprints byte-identical.
+- **Minor bodies / asteroid belts (PHASE 6 completion)**
+  (`universe/minor.py`): 0..1 belts per star seeded in REAL planetary gaps
+  (stream `belts:<star>`, independent of the planet streams), public
+  astrometry in `intel["belts"]`; owner-gated `VON_SMALL_BODIES=1`
+  interaction: `skim_belt` — rendezvous priced with the ship's OWN exhaust
+  velocity, the belt ledger decrements by exactly what the hold gains
+  (double mass conservation, `BELT_SKIMMED`). Bots do not call it yet.
+  9 tests (`tests/test_minor.py`).
+- **Sensors with an effect (PHASE 6 completion)**: the survey flag is a
+  design requirement (`MISSION_REQUIREMENTS["survey"] = "sensor"`); under
+  `PLANET_FOG` the intel reports the sensor suite's CURRENT richness
+  estimate — a deterministic geometry-signed error decaying with days in
+  system (SURVEY_ERR0 0.30, TAU 20 sols), exact below 2%.
+  `tests/test_observability.py` +3.
+- **Plant quality control (PHASE 7 slice, owner-gated `PLANT_QC`, env
+  `VON_PLANT_QC=1`)** (`engineering/quality.py`): the replicator plant
+  WEARS — every smelted tonne and every printed child accrues
+  `Ship.plant_wear`; a child INHERITS a fraction of the parent's wear
+  (worn builds worn); lot quality = crust purity (the PHASE 6 geology
+  classes) x machine condition; a worn plant pays MORE production waste
+  and its lots carry lambda/q in the reliability budget; `overhaul_plant`
+  action (5% of dry mass as feedstock, wear x0.2 — never factory-new) +
+  the demo bot's maintenance loop (a QC-refused pilot overhauls before
+  retrying). The wear ledger accrues ungated; all consumers are gated
+  (golden safe). Gated evo (60 s): 30 ships, 0 bot_errors, overhauls in
+  the event stream. 9 tests (`tests/test_quality.py`).
+
+### Fixed
+
+- **The QC bridge was dead**: `Vehicle.validate()` priced the reliability
+  budget WITHOUT the lot quality (the `quality` parameter never reached
+  the check). `Vehicle.quality` is a real field now — the verdict
+  honestly penalizes worn-plant lots.
+- **Fleet policy retune (autonomous)**: the parts room 6% -> 10% — with
+  the seed lambda 0.0615 a plant below lot quality 0.45 lost R(4) under
+  the floor even FRESH (the gate would sterilize the fleet); now a fresh
+  plant builds on any crust and a FULLY worn one honestly refuses the
+  HEAVY lots (lean mutations still clear — selection pressure toward
+  reliability under QC).
+
 ## [Unreleased] — NIGHT 4 2026-12-10: PHASE 4 completed (gravity-assist routes), PHASE 5 slice (vehicle hierarchy), env-gated owner extensions (base 8f21411)
 
 Owner night shift 4 (decisions on the morning questions made autonomously

@@ -55,11 +55,31 @@ Per the master roadmap (`instructions.md` §26, the authoritative phase system):
   `reports/phase4_flyby_route.png`). The two extensions ship owner-gated and
   OFF (golden untouched); a run opens them with `VON_NAV_UNCERTAINTY=1` /
   `VON_GRAV_ASSISTS=1` — a permanent flip stays an owner decision.
-- **PHASE 5 (Engineering Systems) — first slice landed (2026-12-10)**:
-  hierarchical construction (`engineering/vehicle.py`: Stage/Vehicle,
-  TWR at every ignition, engine life vs the fleet's resource ledger,
-  series-system reliability budget R(t) ≥ 0.85); reference two-stager
-  validates clean. Sim wiring is the next slice (owner decision).
+- **PHASE 5 (Engineering Systems) — complete (2026-12-10)**: hierarchical
+  construction (`engineering/vehicle.py`: Stage/Vehicle, TWR at every
+  ignition, engine life vs the fleet's resource ledger, series-system
+  reliability budget R(t) ≥ 0.85), the nodal thermal network
+  (`engineering/thermal.py`: self-radiating arrays, heat-pipe rule,
+  survival heaters priced at the LOCAL flux), maintainability (spares
+  room + maintenance factor, `no_spares` floor), and the live design
+  verdict (`engineering/fleet_design.py`: genome -> Vehicle -> build_child
+  under owner-gated `VON_VEHICLE_CHECKS` — a heavy world refuses a
+  mutation the constructor cannot lift). Reference two-stager validates
+  clean at its birth world.
+- **PHASE 6 (Planetology and Exploration) — complete (2026-12-10)**:
+  derived planetology on the seeded Planet (`atmosphere` — one retention
+  model shared with the surface renderer; `geology` — crater-age class),
+  partial observability of deposits (owner-gated `PLANET_FOG`) with
+  SENSORS THAT DO SOMETHING (the survey estimate converges with days in
+  system), asteroid belts (`universe/minor.py`, public astrometry; skim
+  interaction under `VON_SMALL_BODIES`), and the `survey` mission flag
+  demanding a sensor component.
+- **PHASE 7 (Mining & Manufacturing) — opened (2026-12-10)**: plant
+  quality control under owner-gated `PLANT_QC` — the replicator plant
+  wears with work, children inherit the wear, lot quality = crust purity
+  x machine condition feeds the constructor's reliability budget, the
+  overhaul action restores most of it, and the pilot bot runs the
+  maintenance loop.
 - Fleet ceiling: the population limit is **resources, not policy** — sim
   `MAX_SHIPS=None`, bot `FLEET_LIMIT=1000` (owner directive 2026-12-10).
 
