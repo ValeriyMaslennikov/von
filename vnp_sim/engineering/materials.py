@@ -49,6 +49,10 @@ LIBRARY: dict[str, Material] = {
             "busbars, windings, heat spreaders",
         ),
         Material(
+            "Si-monocrystal", 2330.0, 165.0, 180.0, 130.0, 150.0, 700.0, 1687.0, 0.0,
+            "semiconductor-grade silicon: PV cells, wafer electronics; brittle",
+        ),
+        Material(
             "SiC-ceramic", 3200.0, 450.0, 470.0, 410.0, 120.0, 670.0, 2730.0, 0.0,
             "refractory parts, engine hot section, wear surfaces",
         ),

@@ -531,6 +531,23 @@ class Ship:
     # consumer (build waste, QC verdict, overhaul) reads it only under the
     # owner gate PLANT_QC (VON_PLANT_QC=1).
     plant_wear: float = 0.0
+    # PHASE 7 deeper (engineering/production.py, owner gate VON_PROD_CHAIN):
+    # the staged ISRU chain's cargo partitions -- which portion of the ONE
+    # hold ledger is ore / refined feedstock / separated materials /
+    # fabricated spares. Empty dict = legacy all-ore hold (the gate-closed
+    # and historical paths never create it; burns still price hold_kg).
+    chain_stocks: dict[str, Any] = field(default_factory=dict)
+    # Lot quality (REFINED_PURITY) of the LAST fabricated unit of
+    # each spare kind -- the quality the bench verdict of a spare-first refit
+    # honestly inherits (quality.py failure_rate_factor).
+    chain_spare_q: dict[str, float] = field(default_factory=dict)
+    # Last sim-tick the industrial line did ANY chain work (the power-paced
+    # budget accrues from it; see production.chain_budget_kg). -1 = idle.
+    chain_tick: int = -1
+    # Parallel industrial lines (rigs are fabricated goods: reproducing the
+    # production capacity is itself a production act). Starts with the one
+    # onboard replicator line.
+    chain_rigs: int = 1
     visited_stars: tuple[str, ...] = ()
     bot: Any = None
     bot_class: Any = None
@@ -2021,7 +2038,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             can_ascend = (
                 ascent_ticket is not None and ship.fuel_kg + 1e-9 >= ascent_fuel
             )
-        return {
+        obs: dict[str, Any] = {
             "tick": self.tick,
             "years": self.years,
             "ship": {
@@ -2098,6 +2115,34 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             "ships_total": len(self.ships),
             "last_result": last_result,
         }
+        # PHASE 7 deeper (production.py, owner gate PROD_CHAIN): the pilot
+        # sees its own industrial stock. Gated: the closed-gate observation
+        # is byte-identical (the golden slice digests it).
+        from vnp_sim.engineering.production import PROD_CHAIN
+
+        if PROD_CHAIN:
+            # No split yet = the legacy all-ore hold (production.py
+            # ensure_stocks semantics): the pilot must SEE its real stock.
+            _st = ship.chain_stocks
+            _has_split = bool(_st)
+            obs["chain"] = {
+                "ore_kg": round(
+                    _st.get("ore", ship.hold_kg if not _has_split else 0.0), 1
+                ),
+                "feedstock_kg": round(_st.get("feedstock", 0.0), 1),
+                "materials_kg": {
+                    k: round(v, 1)
+                    for k, v in sorted(ship.chain_stocks.get("materials", {}).items())
+                },
+                "spares_kg": {
+                    k: round(v, 1)
+                    for k, v in sorted(ship.chain_stocks.get("spares", {}).items())
+                },
+                "rigs": ship.chain_rigs,
+                "plant_wear": round(ship.plant_wear, 4),
+                "panel_health": round(ship.panel_health, 4),
+            }
+        return obs
 
     def _run_bot_decisions(self) -> None:
         for ship in list(self.ships.values()):
@@ -2165,6 +2210,21 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 # PHASE 7 slice: QC maintenance -- rebuild the replicator
                 # plant when its lot quality no longer clears the R floor.
                 self.overhaul_plant(ship.id)
+            elif atype == "refine_ore":
+                # PHASE 7 deeper (production.py): ore -> refined feedstock.
+                self.refine_ore(ship.id, action.get("kg"))
+            elif atype == "smelt_materials":
+                # PHASE 7 deeper: one selective extraction pass.
+                self.smelt_materials(ship.id, str(action.get("material", "")), action.get("kg"))
+            elif atype == "fabricate_part":
+                # PHASE 7 deeper: machine a named spare part / rig.
+                self.fabricate_part(ship.id, str(action.get("kind", "")))
+            elif atype == "repair_panels":
+                # PHASE 7 deeper (ремонт): new panels from fabricated spares.
+                self.repair_panels(ship.id)
+            elif atype == "reseal_tank":
+                # PHASE 7 deeper (ремонт): fabricated tank seal kit.
+                self.reseal_tank(ship.id)
             else:
                 self._emit("BOT_ERROR", ship_id=ship.id, error=f"unknown action type: {atype}")
 

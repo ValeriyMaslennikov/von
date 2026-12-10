@@ -180,6 +180,11 @@ class EconomyMixin:
                 need = 0.0
             if from_hold > 0.0:
                 ship.hold_kg -= from_hold
+                # PHASE 7 deeper: drain the chain's cargo partitions the same
+                # way (ore-first; no-op unless the split exists -- PROD_CHAIN).
+                from vnp_sim.engineering.production import rebalance_after_take
+
+                rebalance_after_take(ship, from_hold)
             if from_depot + from_wrecks > 0.0:
                 # The feedstock left the planet's books into the ship's bay:
                 # book it as an export, or the conservation residual drifts by
@@ -317,6 +322,10 @@ class EconomyMixin:
         kg = min(space, SKIM_KG_PER_OP * ship.panel_health)
         ship.fuel_kg -= burn_kg
         ship.hold_kg += kg
+        # PHASE 7 deeper: belt mass enters the ONE hold as raw ore.
+        from vnp_sim.engineering.production import add_ore
+
+        add_ore(ship, kg)
         taken = min(kg, self.belt_mass_left[belt.id])
         self.belt_mass_left[belt.id] = max(0.0, self.belt_mass_left[belt.id] - taken)
         self._emit(
@@ -356,6 +365,10 @@ class EconomyMixin:
         if ship.hold_kg < ore_kg:
             return self._fail(ship, "not_enough_mass")
         ship.hold_kg -= ore_kg
+        # PHASE 7 deeper: the overhaul feeds on the partitions ore-first.
+        from vnp_sim.engineering.production import rebalance_after_take
+
+        rebalance_after_take(ship, ore_kg)
         self.production_waste_kg += ore_kg  # parts eaten by the rebuild
         ship.plant_wear = ship.plant_wear * OVERHAUL_RESET
         self._emit(
@@ -364,6 +377,323 @@ class EconomyMixin:
             ore_kg=round(ore_kg, 1),
             wear_before=round(ship.plant_wear / OVERHAUL_RESET, 3),
             wear_after=round(ship.plant_wear, 3),
+        )
+        return True
+
+    # --- PHASE 7 deeper: the staged production chain (production.py) -------
+    # Five plant actions: refine_ore, smelt_materials, fabricate_part,
+    # repair_panels, reseal_tank. All owner-gated (VON_PROD_CHAIN); all
+    # mass-conserving; the rate is power-paced at the LOCAL flux; the wear
+    # lands on the ONE plant ledger (quality.py).
+
+    def _chain_flux(self, ship: Ship) -> float:
+        """Local solar flux of the craft's current station (1361 x L / a^2)."""
+        from vnp_sim.engineering.fleet_design import local_flux_w_m2
+
+        planet = self.planet(ship.planet_id)
+        star = self.stars.get(planet.star_id)
+        return local_flux_w_m2(
+            star.luminosity_solar if star else 1.0, planet.a_au
+        )
+
+    def refine_ore(self, ship_id: str, kg: float | None = None) -> bool:
+        """PHASE 7 deeper (production.py, owner-gated PROD_CHAIN): HOLD ORE
+        -> REFINED FEEDSTOCK at the crust's purity; the slag goes overboard.
+
+        One power-paced batch per call (the furnace budget that accrued
+        since the last chain work -- the p-smelter and this line share the
+        plant's wear ledger but run on separate time budgets). Refusals:
+        prod_chain_off, not_in_orbit, nothing_to_refine, plant_busy.
+        """
+        ship = self.ships[ship_id]
+        from vnp_sim.engineering.production import (
+            PROD_CHAIN,
+            REFINE_J_PER_KG,
+            REFINED_PURITY,
+            chain_budget_kg,
+            ensure_stocks,
+            refine_split,
+        )
+        from vnp_sim.engineering.quality import SMELTER_WEAR_PER_KG
+
+        if not PROD_CHAIN:
+            return self._fail(ship, "prod_chain_off")
+        if ship.state not in ("ORBITING", "LANDED"):
+            return self._fail(ship, "not_in_orbit")
+        stocks = ensure_stocks(ship)
+        ore = float(stocks.get("ore", 0.0))
+        if ore <= 1e-9:
+            return self._fail(ship, "nothing_to_refine")
+        budget = chain_budget_kg(ship, self.tick, REFINE_J_PER_KG, self._chain_flux(ship))
+        if budget <= 1e-9:
+            return self._fail(ship, "plant_busy")
+        want = budget if kg is None else min(float(kg), budget)
+        batch = min(want, ore)
+        if batch <= 1e-9:
+            return self._fail(ship, "nothing_to_refine")
+        try:
+            from vnp_sim.engineering.quality import geology_purity
+
+            crust = geology_purity(self.planet(ship.planet_id).geology)
+        except Exception:
+            crust = 1.0
+        # Yield = the crust's own usable fraction (a young crust refines
+        # richer); the FEED itself comes out at REFINED_PURITY -- that is
+        # what the yield loss physically bought.
+        yield_frac = crust
+        feed, slag = refine_split(batch, yield_frac)
+        stocks["ore"] = ore - batch
+        stocks["feedstock"] = float(stocks.get("feedstock", 0.0)) + feed
+        ship.hold_kg = max(0.0, ship.hold_kg - slag)
+        ship.plant_wear = min(1.0, ship.plant_wear + batch * SMELTER_WEAR_PER_KG)
+        ship.chain_tick = self.tick
+        self._emit(
+            "ORE_REFINED",
+            ship_id=ship_id,
+            planet_id=ship.planet_id,
+            ore_kg=round(batch, 1),
+            feed_kg=round(feed, 1),
+            slag_kg=round(slag, 1),
+            purity=round(REFINED_PURITY, 3),
+            wear=round(ship.plant_wear, 4),
+        )
+        return True
+
+    def smelt_materials(self, ship_id: str, material: str, kg: float | None = None) -> bool:
+        """PHASE 7 deeper: one SELECTIVE extraction pass over the feedstock.
+
+        Produces the target material at its crustal fraction; the tailings
+        (the other refined oxides) RETURN to the feedstock stock, only the
+        fused slag (2% of the pass) leaves the ship. Refusals: prod_chain_off,
+        not_in_orbit, unknown_material, non_producible (polymers), no_feeds­tock,
+        plant_busy.
+        """
+        ship = self.ships[ship_id]
+        from vnp_sim.engineering.production import (
+            CRUST_FRACTION,
+            NON_PRODUCIBLE,
+            PROD_CHAIN,
+            SMELT_E_J_PER_KG,
+            chain_budget_kg,
+            ensure_stocks,
+            smelt_pass,
+        )
+        from vnp_sim.engineering.quality import SMELTER_WEAR_PER_KG
+
+        if not PROD_CHAIN:
+            return self._fail(ship, "prod_chain_off")
+        if ship.state not in ("ORBITING", "LANDED"):
+            return self._fail(ship, "not_in_orbit")
+        if material in NON_PRODUCIBLE or material not in SMELT_E_J_PER_KG:
+            return self._fail(ship, "unknown_material")
+        stocks = ensure_stocks(ship)
+        feed = float(stocks.get("feedstock", 0.0))
+        if feed <= 1e-9:
+            return self._fail(ship, "no_feedstock")
+        budget = chain_budget_kg(
+            ship, self.tick, SMELT_E_J_PER_KG[material], self._chain_flux(ship)
+        )
+        if budget <= 1e-9:
+            return self._fail(ship, "plant_busy")
+        want = budget if kg is None else min(float(kg), budget)
+        produced, slag, tailings = smelt_pass(feed, material, want)
+        if produced <= 1e-9:
+            return self._fail(ship, "no_feedstock")
+        feed_used = produced / CRUST_FRACTION[material]
+        stocks["feedstock"] = feed - feed_used + tailings
+        stocks.setdefault("materials", {})[material] = (
+            float(stocks["materials"].get(material, 0.0)) + produced
+        )
+        ship.hold_kg = max(0.0, ship.hold_kg - slag)
+        ship.plant_wear = min(1.0, ship.plant_wear + feed_used * SMELTER_WEAR_PER_KG)
+        ship.chain_tick = self.tick
+        self._emit(
+            "MATERIALS_SMELTED",
+            ship_id=ship_id,
+            planet_id=ship.planet_id,
+            material=material,
+            produced_kg=round(produced, 1),
+            feed_used_kg=round(feed_used, 1),
+            tailings_kg=round(tailings, 1),
+            slag_kg=round(slag, 1),
+            wear=round(ship.plant_wear, 4),
+        )
+        return True
+
+    def fabricate_part(self, ship_id: str, kind: str) -> bool:
+        """PHASE 7 deeper: machine ONE named spare part (or an industrial
+        rig) out of the separated materials.
+
+        The materials mix is priced at the CURRENT production waste factor;
+        the waste leaves the ship overboard. Energy of the whole print must
+        fit the furnace budget accrued since the last chain work -- a big
+        part needs the line to itself for a while (or more rigs). Kinds:
+        drive_module (engine-family module), panel_set, seal_kit,
+        electronics, smelter_rig (INSTALLS a parallel line, RIGS_MAX cap).
+        Refusals: prod_chain_off, not_in_orbit, unknown_part, short_materials,
+        plant_busy, rigs_max.
+        """
+        ship = self.ships[ship_id]
+        from vnp_sim.engineering.production import (
+            FAB_SPECS,
+            PROD_CHAIN,
+            REFINED_PURITY,
+            RIGS_MAX,
+            chain_budget_kg,
+            consume_materials,
+            ensure_stocks,
+            fab_energy_j,
+            fab_needs,
+            part_mass,
+        )
+        from vnp_sim.engineering.quality import SMELTER_WEAR_PER_KG
+
+        if not PROD_CHAIN:
+            return self._fail(ship, "prod_chain_off")
+        if ship.state not in ("ORBITING", "LANDED"):
+            return self._fail(ship, "not_in_orbit")
+        if kind not in FAB_SPECS:
+            return self._fail(ship, "unknown_part")
+        if kind == "smelter_rig" and ship.chain_rigs >= RIGS_MAX:
+            return self._fail(ship, "rigs_max")
+        stocks = ensure_stocks(ship)
+        from vnp_sim.engineering.probe import ENGINE_MODULE_KG
+
+        mass = part_mass(
+            kind,
+            ship.dry_kg,
+            engine_module_kg=ENGINE_MODULE_KG.get(ship.engine_name, 18_000.0),
+            tank_kit_kg=self._tank_seal_kit_kg(ship),
+        )
+        if mass <= 1e-9:
+            return self._fail(ship, "unknown_part")
+        # Materials FIRST: a shortage is a definitive verdict (the bot can
+        # go mine); the energy budget refusal (plant_busy) only means WAIT.
+        mix, electronics, waste, wear_delta = fab_needs(kind, mass, ship.plant_wear)
+        if not consume_materials(stocks, mix):
+            return self._fail(ship, "short_materials")
+        spares_tbl = stocks.setdefault("spares", {})
+        if electronics > 1e-9:
+            # Packaged electronics is a FABRICATED GOOD: consumed as-is from
+            # the spares stock (the wafer line already paid its losses).
+            if float(spares_tbl.get("electronics", 0.0)) + 1e-9 < electronics:
+                return self._fail(ship, "short_electronics")
+            spares_tbl["electronics"] = float(spares_tbl.get("electronics", 0.0)) - electronics
+        budget = chain_budget_kg(
+            ship, self.tick, fab_energy_j(kind, mass) / max(mass, 1e-9), self._chain_flux(ship)
+        )
+        if budget + 1e-9 < mass:
+            return self._fail(ship, "plant_busy")
+        ship.hold_kg = max(0.0, ship.hold_kg - waste)
+        ship.plant_wear = min(1.0, ship.plant_wear + wear_delta + mass * SMELTER_WEAR_PER_KG)
+        ship.chain_tick = self.tick
+        ship.chain_spare_q[kind] = REFINED_PURITY
+        if kind == "smelter_rig":
+            ship.chain_rigs += 1
+            self._emit(
+                "RIG_INSTALLED",
+                ship_id=ship_id,
+                rig_no=ship.chain_rigs,
+                mass_kg=round(mass, 1),
+                waste_kg=round(waste, 1),
+                wear=round(ship.plant_wear, 4),
+            )
+            return True
+        spares_tbl[kind] = float(spares_tbl.get(kind, 0.0)) + mass
+        self._emit(
+            "PART_FABRICATED",
+            ship_id=ship_id,
+            planet_id=ship.planet_id,
+            kind=kind,
+            mass_kg=round(mass, 1),
+            waste_kg=round(waste, 1),
+            wear=round(ship.plant_wear, 4),
+        )
+        return True
+
+    def repair_panels(self, ship_id: str) -> bool:
+        """PHASE 7 deeper (ремонт): replace the aged photovoltaic farm with
+        the fabricated panel set + an electronics lot.
+
+        The PHYS 8 dose ledger resets (new cells), the honest way panel
+        replacement works. Consumes spares["panel_set"] and
+        spares["electronics"] (0.3 kg per kg of panels). Refusals:
+        prod_chain_off, not_in_orbit, panels_healthy, no_spare_panel,
+        no_spare_electronics.
+        """
+        ship = self.ships[ship_id]
+        from vnp_sim.engineering.production import (
+            PANEL_PART_MASS_KG,
+            PROD_CHAIN,
+            SHIP_DRY_REF_KG,
+            ensure_stocks,
+        )
+
+        if not PROD_CHAIN:
+            return self._fail(ship, "prod_chain_off")
+        if ship.state not in ("ORBITING", "LANDED"):
+            return self._fail(ship, "not_in_orbit")
+        if ship.panel_health >= 0.999:
+            return self._fail(ship, "panels_healthy")
+        stocks = ensure_stocks(ship)
+        scale = max(0.1, ship.dry_kg / SHIP_DRY_REF_KG)
+        panel_kg = PANEL_PART_MASS_KG * scale
+        # The fabricated panel set EMBEDS its electronics share: one stock
+        # entry covers the whole replacement.
+        if float(stocks.get("spares", {}).get("panel_set", 0.0)) + 1e-9 < panel_kg:
+            return self._fail(ship, "no_spare_panel")
+        spares = stocks.setdefault("spares", {})
+        spares["panel_set"] = float(spares.get("panel_set", 0.0)) - panel_kg
+        from vnp_sim.engineering.production import _sanitize
+
+        _sanitize(stocks)
+        ship.hold_kg = max(0.0, ship.hold_kg - panel_kg)
+        ship.panel_health = 1.0
+        ship.panel_dose = 0.0
+        self._emit(
+            "PANELS_REPAIRED",
+            ship_id=ship_id,
+            panel_kg=round(panel_kg, 1),
+            hold_kg=round(ship.hold_kg, 1),
+        )
+        return True
+
+    def reseal_tank(self, ship_id: str) -> bool:
+        """PHASE 7 deeper (ремонт): install the fabricated tank seal kit.
+
+        The kit's own acceptance is part of its fabrication (the §16 bench
+        fire a refit performs stays the integrated path); a reseal here is
+        not a fresh defect source. Refusals: prod_chain_off, not_in_orbit,
+        tank_sealed, no_spare_seal_kit.
+        """
+        ship = self.ships[ship_id]
+        from vnp_sim.engineering.production import (
+            PROD_CHAIN,
+            ensure_stocks,
+        )
+
+        if not PROD_CHAIN:
+            return self._fail(ship, "prod_chain_off")
+        if ship.state not in ("ORBITING", "LANDED"):
+            return self._fail(ship, "not_in_orbit")
+        if ship.tank_leak_frac <= 1e-12:
+            return self._fail(ship, "tank_sealed")
+        stocks = ensure_stocks(ship)
+        kit_kg = self._tank_seal_kit_kg(ship)
+        if float(stocks.get("spares", {}).get("seal_kit", 0.0)) + 1e-9 < kit_kg:
+            return self._fail(ship, "no_spare_seal_kit")
+        spares = stocks.setdefault("spares", {})
+        spares["seal_kit"] = float(spares.get("seal_kit", 0.0)) - kit_kg
+        from vnp_sim.engineering.production import _sanitize
+
+        _sanitize(stocks)
+        ship.hold_kg = max(0.0, ship.hold_kg - kit_kg)
+        ship.tank_leak_frac = 0.0
+        self._emit(
+            "TANK_RESEALED",
+            ship_id=ship_id,
+            kit_kg=round(kit_kg, 1),
+            leak_before=round(ship.tank_leak_frac, 4),
         )
         return True
 
@@ -522,6 +852,11 @@ class EconomyMixin:
         if ship.hold_kg < cost:
             return self._fail(ship, "not_enough_mass")
         ship.hold_kg -= cost
+        # PHASE 7 deeper: the build draws the hold's chain partitions too
+        # (ore-first; a no-op unless the split exists).
+        from vnp_sim.engineering.production import rebalance_after_take
+
+        rebalance_after_take(ship, cost)
         self.production_waste_kg += cost - design_build.dry_mass_kg
         ship.children += 1
         # Fuel: the 40% endowment, then a viability top-up. A child that cannot
@@ -681,6 +1016,11 @@ class EconomyMixin:
             return self._fail(ship, "nothing_to_refine")
         ship.hold_kg -= conv
         ship.fuel_kg += conv
+        # PHASE 7 deeper: the p-smelter draws the partitions ore-first too
+        # (the honest feed order; a no-op unless the split exists).
+        from vnp_sim.engineering.production import rebalance_after_take
+
+        rebalance_after_take(ship, conv)
         # PHASE 7 slice: the same smelter WEARS here too (one plant, one
         # ledger; accrual ungated, consumers gated).
         from vnp_sim.engineering.quality import SMELTER_WEAR_PER_KG
@@ -719,6 +1059,10 @@ class EconomyMixin:
         if got <= 1e-9:
             return self._fail(ship, "nothing_to_load")
         ship.hold_kg += got
+        # PHASE 7 deeper: depot mass enters the ONE hold as raw ore.
+        from vnp_sim.engineering.production import add_ore
+
+        add_ore(ship, got)
         surface.export_mass(got)
         self._emit(
             "DEPOT_LOADED",

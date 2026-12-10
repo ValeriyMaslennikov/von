@@ -268,6 +268,10 @@ class FleetMixin:
         want_hold = hold_space if hold_kg is None else max(0.0, min(float(hold_kg), hold_space))
         hold_load = self._take_from_depot(surface, want_hold)
         ship.hold_kg += hold_load
+        # PHASE 7 deeper: depot mass enters the ONE hold as raw ore.
+        from vnp_sim.engineering.production import add_ore
+
+        add_ore(ship, hold_load)
         # 2) ISRU: depot ore -> propellant, pumped into the tanks BEFORE
         #    ignition (you fill up on the surface, then launch). PHYS stage 10:
         #    the FUEL LINE tops the tank only to the fill the stack can still
@@ -367,6 +371,10 @@ class FleetMixin:
         if want <= 1e-9:
             return self._fail(ship, "nothing_to_jettison")
         ship.hold_kg -= want
+        # PHASE 7 deeper: the vented cargo leaves the partitions ore-first.
+        from vnp_sim.engineering.production import rebalance_after_take
+
+        rebalance_after_take(ship, want)
         self._emit(
             "CARGO_JETTISONED", ship_id=ship_id, kg=round(want, 3),
             state=ship.state,
@@ -469,13 +477,72 @@ class FleetMixin:
         cost = self._refit_cost_kg(ship)
         if ship.hold_kg < cost:
             return self._fail(ship, "not_enough_mass")
-        ship.hold_kg -= cost
-        new_mass = cost / BUILD_LOSS_FACTOR
-        self.production_waste_kg += cost - new_mass
+        # PHASE 7 deeper (engineering/production.py, owner gate PROD_CHAIN):
+        # the bay prefers a FABRICATED spare over emergency machining from
+        # raw ore. A fabricated part is a FINISHED GOOD (no BUILD_LOSS swarf;
+        # its lot quality is the refined feedstock's REFINED_PURITY, paid at
+        # fabrication time); the emergency path is the historical raw-ore
+        # machine shop and inherits the crust's own purity x plant condition.
+        # Gate closed: source stays "emergency", lot_q 1.0 -- byte-identical.
+        from vnp_sim.engineering.production import (
+            PROD_CHAIN,
+            REFINED_PURITY,
+            _sanitize,
+            ensure_stocks,
+            rebalance_after_take,
+        )
+
+        source = "emergency"
+        lot_q = 1.0
+        spare_take: dict[str, float] = {}
+        stocks: dict[str, Any] | None = None
+        if PROD_CHAIN:
+            from vnp_sim.engineering.quality import geology_purity
+
+            stocks = ensure_stocks(ship)
+            spares_tbl = stocks.get("spares", {})
+            module_mass = _sim._engine_module_kg().get(ship.engine_name, 0.0)
+            kit_kg = self._tank_seal_kit_kg(ship)
+            need_modules = len(replace) * module_mass
+            has_drive = (not replace) or float(
+                spares_tbl.get("drive_module", 0.0)
+            ) + 1e-9 >= need_modules
+            has_kit = (not leaky) or (
+                float(spares_tbl.get("seal_kit", 0.0)) + 1e-9 >= kit_kg
+            )
+            if has_drive and has_kit and (replace or leaky):
+                source = "spare"
+                if replace:
+                    spare_take["drive_module"] = need_modules
+                    lot_q = ship.chain_spare_q.get("drive_module", REFINED_PURITY)
+                if leaky:
+                    spare_take["seal_kit"] = kit_kg
+                    if not replace:
+                        lot_q = ship.chain_spare_q.get("seal_kit", REFINED_PURITY)
+            else:
+                planet = self.planet(ship.planet_id)
+                lot_q = geology_purity(planet.geology) * (1.0 - 0.5 * ship.plant_wear)
+        if source == "spare" and stocks is not None:
+            # Finished goods leave the hold at their stocked mass: no swarf,
+            # no loss multiplier -- the production loss was paid upstream.
+            for kind, kg in spare_take.items():
+                stocks.setdefault("spares", {})[kind] = (
+                    float(stocks["spares"].get(kind, 0.0)) - kg
+                )
+                ship.hold_kg = max(0.0, ship.hold_kg - kg)
+            _sanitize(stocks)
+            new_mass = sum(spare_take.values())
+        else:
+            ship.hold_kg -= cost
+            rebalance_after_take(ship, cost)
+            new_mass = cost / BUILD_LOSS_FACTOR
+            self.production_waste_kg += cost - new_mass
         # The replacement batch passes the bench acceptance fire (§16): the
         # batch burns at its own rated thrust -- the replaced module count
         # times the family thrust (for the seed's 1-module craft this is
-        # exactly the old whole-cluster fire). Propellant from own tank.
+        # exactly the old whole-cluster fire). Propellant from own tank. The
+        # lot quality scales the defect odds (failure_rate_factor): a scrap
+        # emergency lot doubles them, a refined spare keeps the baseline.
         bench_burn_kg = 0.0
         bench_hours_s = 0.0
         bench_complete = False
@@ -487,6 +554,7 @@ class FleetMixin:
                 engine_name=ship.engine_name,
                 novelty=0,
                 fuel_available_kg=ship.fuel_kg,
+                quality=lot_q,
             )
             bench_burn_kg = bench["burn_kg"]
             bench_complete = bench["complete"]
@@ -501,6 +569,13 @@ class FleetMixin:
             # The seal kit is pressure-tested as part of the kit's own
             # acceptance (§16): a reseal is not a fresh defect source.
             ship.tank_leak_frac = 0.0
+        # PHASE 7 deeper: WHERE the hardware came from and the lot quality
+        # the bench honestly priced (spare = refined lot, emergency =
+        # raw-ore machine shop). Fields only under the gate: the closed-gate
+        # event payload stays byte-identical (the golden slice reads it).
+        refit_extra: dict[str, Any] = (
+            {"source": source, "lot_q": round(lot_q, 3)} if PROD_CHAIN else {}
+        )
         self._emit(
             "ENGINE_REFIT",
             ship_id=ship_id,
@@ -513,6 +588,7 @@ class FleetMixin:
             bench_defect=bench_defect,
             bench_hours=round(bench_hours_s / 3600.0, 2),
             bus_wear=round(ship.bus_wear, 4),
+            **refit_extra,
         )
         return True
 
@@ -560,6 +636,7 @@ class FleetMixin:
         novelty: int,
         fuel_available_kg: float,
         tank_defect_p: float = 0.0,
+        quality: float = 1.0,
     ) -> tuple[dict[str, Any], float]:
         """PHYS stage 11 (spec §16): bench acceptance fire of a fresh stack.
 
@@ -571,17 +648,24 @@ class FleetMixin:
         PHYS stage 12: with tank_defect_p > 0 the bench also checks the
         TANK seal (§16 герметичность); a found leak sets the craft's
         tank_leak_frac -- the caller applies it from the report.
+        PHASE 7 deeper: `quality` is the LOT quality of the batch (the QC
+        bridge, quality.py failure_rate_factor: a scrap emergency lot doubles
+        the odds, a refined spare keeps the baseline). 1.0 is the historical
+        behavior -- the same stream, the same draw, bit-identical.
         """
         from vnp_sim.universe.bots import DeterministicRng
 
         eng: Engine = ENGINE_ROSTER[engine_name]
         rng = DeterministicRng(generator(stream_seed(self.seed, stream)))
+        from vnp_sim.engineering.quality import failure_rate_factor
+
+        defect_p = bench_defect_p(novelty, tech_level(self)) * failure_rate_factor(quality)
         report = bench_acceptance(
             thrust_n=thrust_n,
             ue_ms=eng.exhaust_velocity_ms,
             rated_burn_s=eng.rated_burn_s,
             fuel_available_kg=max(0.0, fuel_available_kg),
-            defect_p=bench_defect_p(novelty, tech_level(self)),
+            defect_p=defect_p,
             rng=rng,
             tank_defect_p=tank_defect_p,
         )

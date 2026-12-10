@@ -39,6 +39,32 @@ UE_MS = 40_000.0  # nuclear-pulse exhaust velocity
 LOSS_LANDING = 1.0
 LOSS_ASCENT = 1.3
 
+# Published fabrication tables (engineering/production.py FAB_SPECS): the
+# metals mix per part + the packaged-electronics share. The bot estimates
+# from these; the sim re-validates against the same tables.
+MIX_FRACTIONS = {
+    "drive_module": {
+        "Ti-6Al-4V": 0.45, "SiC-ceramic": 0.20,
+        "Al-6061-T6": 0.30, "Steel-304": 0.05,
+    },
+    "panel_set": {
+        "Si-monocrystal": 0.385, "Al-6061-T6": 0.175,
+        "Glass-borosilicate": 0.105, "Copper-C110": 0.035,
+    },
+    "seal_kit": {
+        "Al-6061-T6": 0.55, "Glass-borosilicate": 0.25, "Steel-304": 0.20,
+    },
+    "electronics": {
+        "Si-monocrystal": 0.35, "Copper-C110": 0.30,
+        "Al-6061-T6": 0.20, "Glass-borosilicate": 0.15,
+    },
+    "smelter_rig": {
+        "Steel-304": 0.54, "SiC-ceramic": 0.225,
+        "Copper-C110": 0.09, "Al-6061-T6": 0.045,
+    },
+}
+ELEC_FRACTION = {"panel_set": 0.30, "smelter_rig": 0.10}
+
 
 def _fuel_for(dry_kg: float, dv_ms: float, stages: int = 1) -> float:
     """Tsiolkovsky fuel for the ship AS DESIGNED (published world rule).
@@ -148,6 +174,123 @@ class Bot:
                 return p
         return None
 
+    # -- PHASE 7 deeper: the industrial policy (owner-gated PROD_CHAIN) ------
+    # Deterministic, telemetry-driven, and DEFENSIVE: the chain works only
+    # while the plant's wear stays below CHAIN_WEAR_GUARD (the reproduction
+    # floor needs a healthy plant). The bot mirrors the PUBLISHED world rules
+    # (the QC waste slope and the fabrication tables are class-B facts of the
+    # engineering library, same as the rocket-equation constants above); the
+    # sim still re-validates and refuses every wrong estimate.
+    CHAIN_WEAR_GUARD = 0.55
+    QC_WASTE_SLOPE = 0.35  # quality.py: full wear -> +35% swarf
+    SHIP_DRY_REF_KG = 120_000.0
+    SPARE_TARGETS = (
+        "seal_kit", "electronics", "panel_set", "drive_module", "smelter_rig",
+    )
+    FEED_CAP_KG = 25_000.0  # banked refined feedstock before smelting starts
+
+    def _part_mass_kg(self, obs: dict, kind: str) -> float:
+        """Published design facts -> mass of ONE fabricated unit (class-B)."""
+        ship = obs["ship"]
+        g = obs.get("genome", {})
+        scale = max(0.1, float(g.get("dry_kg", DEFAULT_DRY_KG)) / self.SHIP_DRY_REF_KG)
+        if kind == "drive_module":
+            modules = obs.get("design_limits", {}).get("engine_module_kg", {})
+            return float(modules.get(ship.get("engine", ""), 18_000.0))
+        if kind == "panel_set":
+            return 300.0 * scale
+        if kind == "seal_kit":
+            tank_per_prop = float(
+                obs.get("design_limits", {}).get("cluster_ref", {})
+                .get("tank_kg_per_prop_kg", 0.075)
+            )
+            return tank_per_prop * float(ship["fuel_cap_kg"]) * 0.10
+        if kind == "electronics":
+            return 40.0 * scale
+        if kind == "smelter_rig":
+            return 4_000.0 * scale
+        return 0.0
+
+    def _can_fab(self, obs: dict, chain: dict, kind: str) -> bool:
+        """True when the CURRENT materials stock covers the plant's mix."""
+        mass = self._part_mass_kg(obs, kind)
+        if mass <= 0.0:
+            return False
+        waste_mult = 1.0 + self.QC_WASTE_SLOPE * float(chain.get("plant_wear", 0.0))
+        materials = chain.get("materials_kg", {})
+        for mat, frac in MIX_FRACTIONS[kind].items():
+            if frac * mass * waste_mult > materials.get(mat, 0.0) + 1e-6:
+                return False
+        elec = ELEC_FRACTION.get(kind, 0.0) * mass
+        if elec > 1e-6 and elec > chain.get("spares_kg", {}).get("electronics", 0.0) + 1e-6:
+            return False
+        return True
+
+    def _chain_step(self, obs: dict, chain: dict) -> dict | None:
+        """One industrial action, or None (the plant rests, mining continues).
+
+        The plan is deficit-driven: the first spare kind short of its target
+        names the goal; the plant either prints it (materials suffice) or
+        smelts its SCARCEST input; the feedstock bank refills between passes.
+        """
+        ship = obs["ship"]
+        if float(chain.get("plant_wear", 0.0)) > self.CHAIN_WEAR_GUARD:
+            return None
+        spares = chain.get("spares_kg", {})
+        materials = chain.get("materials_kg", {})
+        # 1) Repairs outrank stockpiling (a bad seal grows the leak price of
+        #    every burn; a dying array slows the plant itself).
+        if ship.get("tank_leak_pct", 0.0) > 0.0 and spares.get("seal_kit", 0.0) > 0.0:
+            return {"type": "reseal_tank"}
+        if float(chain.get("panel_health", 1.0)) < 0.7 and spares.get("panel_set", 0.0) > 0.0:
+            return {"type": "repair_panels"}
+        # 2) The first spare kind short of its target drives the plan.
+        kind = None
+        for k in self.SPARE_TARGETS:
+            target = 1.0 if k != "electronics" else 40.0
+            if spares.get(k, 0.0) + 1e-6 < target:
+                kind = k
+                break
+        ore = float(chain.get("ore_kg", 0.0))
+        feed = float(chain.get("feedstock_kg", 0.0))
+        if kind is not None and self._can_fab(obs, chain, kind):
+            return {"type": "fabricate_part", "kind": kind}
+        # 3) Bank refined feedstock (the extraction passes eat it): the depot
+        #    surplus ABOVE the recall margin is fair game, the survival gate
+        #    (DEPOT_TARGET_KG) stays.
+        if feed < self.FEED_CAP_KG:
+            if ore > 1_000.0:
+                return {"type": "refine_ore"}
+            depot = float(ship.get("depot_kg", 0.0))
+            surplus = depot - DEPOT_TARGET_KG
+            if surplus > 20_000.0:
+                return {"type": "load_depot", "kg": min(surplus, 50_000.0)}
+        # 4) Smelt the scarcest input of the pending kind (titanium gates the
+        #    drive module, copper the electronics -- the deficits choose, not
+        #    a fixed menu). The tailings return to the feedstock, so the feed
+        #    oscillates around the cap while the line runs.
+        if kind is not None and feed > 1_000.0:
+            mass = self._part_mass_kg(obs, kind)
+            if mass > 0.0:
+                wm = 1.0 + self.QC_WASTE_SLOPE * float(chain.get("plant_wear", 0.0))
+                best_mat, best_gap = None, 1e-9
+                for mat, frac in MIX_FRACTIONS[kind].items():
+                    gap = frac * mass * wm - materials.get(mat, 0.0)
+                    if gap > best_gap:
+                        best_mat, best_gap = mat, gap
+                elec = ELEC_FRACTION.get(kind, 0.0) * mass
+                if elec > spares.get("electronics", 0.0):
+                    # The packaged-electronics lot is the binding input:
+                    # its own mix (Si/Cu/Al/Glass) competes for the furnace.
+                    elec_mass = self._part_mass_kg(obs, "electronics")
+                    for mat, frac in MIX_FRACTIONS["electronics"].items():
+                        gap = frac * elec_mass - materials.get(mat, 0.0)
+                        if gap > best_gap:
+                            best_mat, best_gap = mat, gap
+                if best_mat is not None:
+                    return {"type": "smelt_materials", "material": best_mat}
+        return None
+
     # -- the decision --------------------------------------------------------
     def decide(self, obs: dict) -> dict | None:
         ship = obs["ship"]
@@ -163,6 +306,24 @@ class Bot:
         dry = float(g.get("dry_kg", DEFAULT_DRY_KG)) + ship["hold_kg"]
         land_here = self.landing_fuel(here, dry) if here else 1e9
         ascend_here = self.ascent_fuel(here, dry) if here else 1e9
+
+        # PHASE 7 deeper (engineering/production.py, owner-gated PROD_CHAIN):
+        # the industrial loop. One chain action per decision, ONLY when the
+        # plant is not needed for survival: landed (the plant is idle while
+        # the rover digs) and the plant's lot quality is still safely above
+        # the reproduction floor. Priority: repairs first (a leaking tank or
+        # a dying array outranks stockpiling), then keep one spare of each
+        # kind, then a rig (throughput), and only then feedstock banking.
+        chain = obs.get("chain")
+        if chain is not None and state == "LANDED":
+            # A big print occupies the line for many decision cycles: while
+            # the plant reports plant_busy the honest pilot lets it work
+            # (the mining loop below continues untouched).
+            if obs.get("last_result") == "plant_busy":
+                return None
+            step = self._chain_step(obs, chain)
+            if step is not None:
+                return step
 
         if state == "LANDED":
             # Mine until the depot can BOTH refill the hold AND FILL THE TANK

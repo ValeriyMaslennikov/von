@@ -1,0 +1,434 @@
+"""PHASE 7 deeper: the staged ISRU production chain (owner-gated VON_PROD_CHAIN).
+
+instructions.md §26 PHASE 7 items this module closes: "переработка",
+"производство материалов", "компоненты", "электроника", "оборудование",
+"ремонт" and "воспроизводство производственных мощностей".
+
+The honest industrial chain inside the replicator bay (ONE plant, ONE wear
+ledger -- engineering/quality.py):
+
+    ore --refine--> feedstock --smelt (per-material extraction)--> materials
+        --fabricate--> spare parts / industrial rigs
+
+Physical model (class-B values, conservative mid-range):
+
+- REFINING: raw ore -> refined feedstock. Yield = the crust's geology purity
+  (the PHASE 6 age classes): the mass the yield removes IS the slag --
+  refining IS purification, one fact feeding two ledgers. Slag is jettisoned
+  overboard immediately (hold_kg drops by exactly the slag; the bay never
+  stores inert bulk).
+- SMELTING: one TARGET material per pass. Real primary extraction is
+  selective (magnetic/electrostatic separation, ilmenite reduction,
+  carbothermic/electrolytic cells), not bulk alchemy: the pass consumes
+  feedstock at the element's crustal mass fraction, yields the metal, and
+  RETURNS THE TAILINGS to the feedstock stock (the other refined oxides are
+  still feed -- only the fused slag ~2% of the pass leaves the ship).
+- FABRICATION: named spare parts from a materials mix at the production
+  waste factor of the CURRENT plant wear (quality.py); plant wear accrues
+  per printed kg exactly as it does per printed child.
+- ELECTRONICS: a wafer line (Si-monocrystal + Copper). Copper is SCARCE in
+  regolith (1.5 g/kg) -- packaged electronics is the scarce industrial
+  resource, which is what makes panel/board repair a real economy.
+- POWER PACING: the chain rate is the array power at the LOCAL flux
+  (700 m2 x eta 0.32 x 1361 W/m2 x L / a^2, scaled with the ship's dry
+  mass, degraded by panel_health -- the same honest pacing the p-smelter
+  uses) divided by the stage's specific energy. Farther from the star =
+  slower industry; an aged array refines slower; more rigs = more parallel
+  lines.
+- CAPACITY REPRODUCTION: an industrial rig (kind "smelter_rig") multiplies
+  the chain throughput. Rigs are fabricated goods -- reproducing the
+  production capacity is itself a production act (PHASE 7 "воспроизводство
+  производственных мощностей").
+
+CARGO PARTITIONS: the hold stays ONE mass ledger (burns price hold_kg; that
+frozen contract is untouched). The chain tracks which portion of the hold is
+ore / feedstock / materials / spares in ``Ship.chain_stocks``. Every hold
+consumer drains the partitions ORE-FIRST through ``rebalance_after_take``
+(a strict no-op unless the ship actually carries chain stock -- with the
+owner gate closed the split is never created, so the golden slice and every
+historical test path are byte-identical).
+
+Determinism: pure arithmetic; no draws, no wall clocks (I-3/I-5); the only
+randomness in the chain's reach is the pre-existing bench acceptance fire.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Any
+
+# Owner gate (PHASE 7 deeper): flip per run via VON_PROD_CHAIN=1.
+from vnp_sim.core.si import DECIDE_EVERY_TICKS, TICK_SECONDS
+from vnp_sim.engineering.quality import (
+    BUILD_WEAR_PER_CHILD,
+    production_waste_factor,
+)
+
+PROD_CHAIN: bool = os.environ.get("VON_PROD_CHAIN", "0") == "1"
+
+# --- refining: ore -> feedstock ---------------------------------------------
+# The refined feedstock is CLEAN (the refinement removed the impurities --
+# that is what the yield loss physically is), so chain-fabricated parts carry
+# this lot purity; emergency parts machined straight from raw ore keep the
+# crust's own geology purity (quality.geology_purity).
+REFINED_PURITY = 0.95
+REFINE_J_PER_KG = 2.5e6  # beneficiation + melt, class-B conservative
+
+# --- smelting: feedstock -> ONE target material per pass ---------------------
+SMELT_SLAG_FRACTION = 0.02  # fused losses of one extraction pass
+# Specific energy of PRIMARY extraction per kg of product (electrolytic/
+# carbothermic; class-B handbook order: Fe < Al < Cu << Si < Ti < SiC).
+SMELT_E_J_PER_KG = {
+    "Steel-304": 9.0e6,
+    "Al-6061-T6": 20.0e6,
+    "Copper-C110": 12.0e6,
+    "Si-monocrystal": 55.0e6,
+    "Ti-6Al-4V": 60.0e6,
+    "SiC-ceramic": 120.0e6,
+    "Glass-borosilicate": 6.0e6,
+}
+# Crustal mass fraction available as THAT material from refined feedstock
+# (lunar-regolith analog; meteoritic carbon limits SiC, copper is trace).
+CRUST_FRACTION = {
+    "Steel-304": 0.12,
+    "Al-6061-T6": 0.07,
+    "Copper-C110": 0.0015,
+    "Si-monocrystal": 0.16,
+    "Ti-6Al-4V": 0.012,
+    "SiC-ceramic": 0.003,
+    "Glass-borosilicate": 0.05,
+}
+# Regolith carries no organics: polymers are NOT producible from rock (an
+# honest gap -- parts specs below avoid PEEK on purpose).
+NON_PRODUCIBLE = ("PEEK-polymer",)
+
+# --- fabrication: materials -> spare parts -----------------------------------
+FAB_E_J_PER_KG = 1.5e6  # machining/printing
+WAFER_E_J_PER_KG = 100.0e6  # electronics: crystal pulling + lithography
+
+# Reference array facts (engineering/probe.py _REF_BUS_KG["solar"]): the
+# fleet's solar farm is 700 m2 at eta 0.32 (~305 kW at 1 AU), scaled with
+# the ship's dry mass and degraded by panel_health (PHYS 8).
+ARRAY_AREA_REF_M2 = 700.0
+ARRAY_ETA = 0.32
+SHIP_DRY_REF_KG = 120_000.0
+
+RIGS_MAX = 4  # hard bay limit on parallel industrial lines
+
+# Spare-part specs: the METALS mix (fractions of part mass, sums to
+# 1 - electronics) + the packaged-electronics share (fraction of part mass;
+# consumed from the fabricated "electronics" stock as-is -- the wafer line
+# already paid its losses). A part with mass None is sized from design facts
+# the caller supplies (drive modules by engine family, the tank seal kit
+# from the actual tank shell).
+FAB_SPECS: dict[str, dict[str, Any]] = {
+    "drive_module": {
+        "mix": {
+            "Ti-6Al-4V": 0.45,
+            "SiC-ceramic": 0.20,
+            "Al-6061-T6": 0.30,
+            "Steel-304": 0.05,
+        },
+        "electronics": 0.0,
+    },
+    "panel_set": {
+        "mix": {
+            "Si-monocrystal": 0.385,
+            "Al-6061-T6": 0.175,
+            "Glass-borosilicate": 0.105,
+            "Copper-C110": 0.035,
+        },
+        "electronics": 0.30,
+    },
+    "seal_kit": {
+        "mix": {"Al-6061-T6": 0.55, "Glass-borosilicate": 0.25, "Steel-304": 0.20},
+        "electronics": 0.0,
+    },
+    "electronics": {
+        "mix": {
+            "Si-monocrystal": 0.35,
+            "Copper-C110": 0.30,
+            "Al-6061-T6": 0.20,
+            "Glass-borosilicate": 0.15,
+        },
+        "electronics": 0.0,  # this IS the electronics line
+    },
+    "smelter_rig": {
+        "mix": {
+            "Steel-304": 0.54,
+            "SiC-ceramic": 0.225,
+            "Copper-C110": 0.09,
+            "Al-6061-T6": 0.045,
+        },
+        "electronics": 0.10,
+    },
+}
+RIG_PART_MASS_KG = 4_000.0  # per unit dry mass of the ship
+PANEL_PART_MASS_KG = 300.0  # maintenance lot of panels per unit dry mass
+ELECTRONICS_PART_MASS_KG = 40.0  # one packaged avionics lot per unit dry mass
+
+
+# --- cargo partitions (the hold_split helpers) -------------------------------
+
+def ensure_stocks(ship: Any) -> dict[str, Any]:
+    """Lazy-init the partition view of the hold.
+
+    All mass the ship already carries is declared ORE (honest default: mass
+    that entered the hold before the chain existed is raw feedstock). The
+    invariant ``ore + feedstock + materials + spares == hold_kg`` is
+    maintained by rebalance_after_take/add_ore around every hold mutation.
+    """
+    stocks = getattr(ship, "chain_stocks", None)
+    if not stocks:
+        stocks = {
+            "ore": max(0.0, float(ship.hold_kg)),
+            "feedstock": 0.0,
+            "materials": {},
+            "spares": {},
+        }
+        ship.chain_stocks = stocks
+    return stocks
+
+
+def partitions_total(stocks: dict[str, Any]) -> float:
+    return (
+        float(stocks.get("ore", 0.0))
+        + float(stocks.get("feedstock", 0.0))
+        + sum(float(v) for v in stocks.get("materials", {}).values())
+        + sum(float(v) for v in stocks.get("spares", {}).values())
+    )
+
+
+def rebalance_after_take(ship: Any, taken_kg: float) -> None:
+    """Drain the partitions ORE-FIRST after any hold_kg decrease.
+
+    Gate closed (or the ship carries no split): a strict no-op -- the
+    historical paths never create the split, the golden slice is untouched.
+    Gate open: the split materializes on the FIRST hold change (everything
+    aboard at that moment is declared ore) and the draw drains it honestly.
+    The fresh split is seeded with the PRE-draw hold (hold + taken), so the
+    invariant ``partitions == hold`` holds immediately.
+    """
+    stocks = getattr(ship, "chain_stocks", None)
+    if not stocks:
+        if not PROD_CHAIN:
+            return
+        taken = max(0.0, float(taken_kg))
+        stocks = {
+            "ore": max(0.0, float(ship.hold_kg) + taken),
+            "feedstock": 0.0,
+            "materials": {},
+            "spares": {},
+        }
+        ship.chain_stocks = stocks
+    left = max(0.0, float(taken_kg))
+    for key in ("ore", "feedstock"):
+        have = float(stocks.get(key, 0.0))
+        take = min(have, left)
+        stocks[key] = have - take
+        left -= take
+    for table in ("materials", "spares"):
+        if left <= 1e-12:
+            break
+        tbl = stocks.setdefault(table, {})
+        for name in sorted(tbl):
+            if left <= 1e-12:
+                break
+            have = float(tbl[name])
+            take = min(have, left)
+            tbl[name] = have - take
+            left -= take
+    _sanitize(stocks)
+
+
+def add_ore(ship: Any, kg: float) -> None:
+    """Book NEW hold mass (depot load, belt ore, refunds) as raw ore.
+
+    Gate open: the split materializes on the first addition (the pre-add
+    hold is declared ore; the new mass joins it). Gate closed: no-op.
+    """
+    stocks = getattr(ship, "chain_stocks", None)
+    if not stocks:
+        if not PROD_CHAIN:
+            return
+        added = max(0.0, float(kg))
+        stocks = {
+            "ore": max(0.0, float(ship.hold_kg) - added),
+            "feedstock": 0.0,
+            "materials": {},
+            "spares": {},
+        }
+        ship.chain_stocks = stocks
+    stocks["ore"] = max(0.0, float(stocks.get("ore", 0.0)) + max(0.0, float(kg)))
+    _sanitize(stocks)
+
+
+def _sanitize(stocks: dict[str, Any]) -> None:
+    """Drop zero entries; keep the dict JSON-stable for the observation."""
+    for key in ("ore", "feedstock"):
+        if float(stocks.get(key, 0.0)) < 1e-9:
+            stocks[key] = 0.0
+    for table in ("materials", "spares"):
+        tbl = stocks.setdefault(table, {})
+        for name in [n for n, v in tbl.items() if float(v) < 1e-9]:
+            del tbl[name]
+
+
+# --- power pacing -------------------------------------------------------------
+
+def chain_power_w(ship: Any, flux_w_m2: float) -> float:
+    """Array power available to the industrial line at the LOCAL flux."""
+    scale = max(0.1, float(ship.dry_kg) / SHIP_DRY_REF_KG)
+    return ARRAY_AREA_REF_M2 * scale * ARRAY_ETA * max(0.0, flux_w_m2) * float(
+        getattr(ship, "panel_health", 1.0)
+    )
+
+
+def chain_budget_kg(ship: Any, tick: int, j_per_kg: float, flux_w_m2: float) -> float:
+    """Kg the chain can process THIS decision for a stage of j_per_kg J/kg.
+
+    Budget = elapsed sim time since the last chain work x the power-paced
+    rate x the rig count. The FIRST call of a fresh ship sees one decision
+    period of accumulation (the rig was idle while the ship flew). Consumes
+    nothing: the action stamps ship.chain_tick = tick itself.
+    """
+    prev = int(getattr(ship, "chain_tick", -1))
+    elapsed_ticks = DECIDE_EVERY_TICKS if prev < 0 else max(0, int(tick) - prev)
+    rigs = max(1, int(getattr(ship, "chain_rigs", 1)))
+    power = chain_power_w(ship, flux_w_m2)
+    if power <= 0.0 or j_per_kg <= 0.0:
+        return 0.0
+    rate_kg_s = power / float(j_per_kg)
+    return rate_kg_s * elapsed_ticks * TICK_SECONDS * rigs
+
+
+# --- stage models (pure functions) --------------------------------------------
+
+def refine_split(ore_kg: float, purity: float) -> tuple[float, float]:
+    """Ore -> (feedstock, slag); the slag IS the removed impurity."""
+    ore = max(0.0, float(ore_kg))
+    p = min(1.0, max(0.0, float(purity)))
+    return ore * p, ore * (1.0 - p)
+
+
+def smelt_pass(feedstock_kg: float, material: str, want_kg: float) -> tuple[float, float, float]:
+    """One selective extraction pass -> (produced, slag, tailings).
+
+    The tailings (the other refined oxides) RETURN to the feedstock stock;
+    only the fused slag leaves the ship. Production is capped by what the
+    available feedstock physically contains of the target element.
+    """
+    frac = CRUST_FRACTION[material]
+    available = max(0.0, float(feedstock_kg)) * frac
+    produced = max(0.0, min(float(want_kg), available))
+    if produced <= 1e-12:
+        return 0.0, 0.0, 0.0
+    feed_used = produced / frac
+    slag = feed_used * SMELT_SLAG_FRACTION
+    tailings = feed_used - produced - slag
+    return produced, slag, max(0.0, tailings)
+
+
+def fab_needs(
+    kind: str,
+    part_mass_kg: float,
+    wear: float,
+) -> tuple[dict[str, float], float, float, float]:
+    """Materials demand of one part -> (mix_kg, electronics_kg, waste_kg, wear).
+
+    The METALS side of the mix is priced at the CURRENT production waste
+    factor (a worn plant loses more to swarf/failed prints -- quality.py,
+    the same ledger a child's build pays); the packaged-electronics share
+    is a finished good consumed as-is. The waste leaves the ship
+    (overboard). Plant wear accrues per printed kg exactly as per printed
+    child.
+    """
+    spec = FAB_SPECS[kind]
+    mass = max(0.0, float(part_mass_kg))
+    waste_mult = production_waste_factor(wear)
+    mix = {
+        mat: need * mass * waste_mult
+        for mat, need in spec["mix"].items()
+    }
+    electronics = float(spec["electronics"]) * mass
+    waste = (mass - electronics) * (waste_mult - 1.0)
+    wear_delta = BUILD_WEAR_PER_CHILD * (mass / SHIP_DRY_REF_KG)
+    return mix, electronics, waste, wear_delta
+
+
+def part_mass(
+    kind: str,
+    dry_kg: float,
+    engine_module_kg: float | None = None,
+    tank_kit_kg: float | None = None,
+) -> float:
+    """Mass of ONE fabricated unit of `kind` for THIS craft."""
+    scale = max(0.1, float(dry_kg) / SHIP_DRY_REF_KG)
+    if kind == "drive_module":
+        return float(engine_module_kg or 0.0)
+    if kind == "panel_set":
+        return PANEL_PART_MASS_KG * scale
+    if kind == "seal_kit":
+        return float(tank_kit_kg or 0.0)
+    if kind == "electronics":
+        return ELECTRONICS_PART_MASS_KG * scale
+    if kind == "smelter_rig":
+        return RIG_PART_MASS_KG * scale
+    raise KeyError(f"unknown fabricated part kind: {kind}")
+
+
+def fab_energy_j(kind: str, part_mass_kg: float) -> float:
+    """Machine energy of one part (machining + the electronics line share)."""
+    spec = FAB_SPECS[kind]
+    mass = max(0.0, float(part_mass_kg))
+    return mass * FAB_E_J_PER_KG + float(spec["electronics"]) * mass * WAFER_E_J_PER_KG
+
+
+def smelt_energy_j(material: str, produced_kg: float) -> float:
+    return SMELT_E_J_PER_KG[material] * max(0.0, float(produced_kg))
+
+
+def consume_materials(stocks: dict[str, Any], mix: dict[str, float]) -> bool:
+    """Take the mix out of the materials stock (all-or-nothing)."""
+    for mat, need in mix.items():
+        if need > 1e-9 and float(stocks.get("materials", {}).get(mat, 0.0)) < need:
+            return False
+    for mat, need in mix.items():
+        have = float(stocks["materials"].get(mat, 0.0))
+        stocks["materials"][mat] = have - need
+    _sanitize(stocks)
+    return True
+
+
+__all__ = [
+    "ARRAY_AREA_REF_M2",
+    "ARRAY_ETA",
+    "CRUST_FRACTION",
+    "ELECTRONICS_PART_MASS_KG",
+    "FAB_E_J_PER_KG",
+    "FAB_SPECS",
+    "NON_PRODUCIBLE",
+    "PANEL_PART_MASS_KG",
+    "PROD_CHAIN",
+    "REFINED_PURITY",
+    "REFINE_J_PER_KG",
+    "RIGS_MAX",
+    "RIG_PART_MASS_KG",
+    "SHIP_DRY_REF_KG",
+    "SMELT_E_J_PER_KG",
+    "SMELT_SLAG_FRACTION",
+    "WAFER_E_J_PER_KG",
+    "add_ore",
+    "chain_budget_kg",
+    "chain_power_w",
+    "consume_materials",
+    "ensure_stocks",
+    "fab_energy_j",
+    "fab_needs",
+    "part_mass",
+    "partitions_total",
+    "rebalance_after_take",
+    "refine_split",
+    "smelt_energy_j",
+    "smelt_pass",
+]
