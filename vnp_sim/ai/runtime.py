@@ -32,14 +32,20 @@ from vnp_sim.ai.protocol import (
 )
 
 
-def _bump_counters(ship: Any, kind: str, key: str) -> None:
+def _bump_counters(
+    ship: Any, kind: str, key: str, bump_total: bool = True
+) -> dict[str, Any]:
     counters = getattr(ship, "ai_counters", None)
     if counters is None:
         counters = {}
         ship.ai_counters = counters
     table = counters.setdefault(kind, {})
     table[key] = int(table.get(key, 0)) + 1
-    counters["total"] = int(counters.get("total", 0)) + 1
+    if bump_total:
+        # `total` counts DECISIONS (§58.7); auxiliary tables (the verdict
+        # window) must not inflate it.
+        counters["total"] = int(counters.get("total", 0)) + 1
+    return counters
 
 
 def record_decision(
@@ -63,6 +69,24 @@ def record_decision(
     for t in thoughts:
         push_thought(ship, make_thought(tick, ship.id, t["kind"], t["text"], atype))
     _bump_counters(ship, "decisions", atype or "none")
+    # PHASE 9 (§59.4): the rolling verdict window + the degradation flag.
+    # A refused streak is honest data for the panel and the future policy;
+    # the fleet path itself is never touched (I-1).
+    counters = _bump_counters(ship, "verdicts", str(last) if last else "accepted", bump_total=False)
+    window = counters.setdefault("recent", [])
+    window.append(str(last) if last else None)
+    del window[: max(0, len(window) - mem.DEGRADATION_STREAK)]
+    if mem.check_degradation(ship, window):
+        push_thought(
+            ship,
+            make_thought(
+                tick,
+                ship.id,
+                "reflect",
+                f"Деградация: {mem.DEGRADATION_STREAK} отказа подряд — "
+                "пересматриваю план, топливо/завод в приоритете.",
+            ),
+        )
 
 
 def step(sim: Any, ship: Any, backend: Any) -> dict[str, Any] | None:
@@ -110,4 +134,4 @@ def step(sim: Any, ship: Any, backend: Any) -> dict[str, Any] | None:
     return parsed["action"]
 
 
-__all__ = ["record_decision", "step", "ship_role"]
+__all__ = ["record_decision", "ship_role", "step"]

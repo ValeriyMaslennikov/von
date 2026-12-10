@@ -971,6 +971,16 @@ class EconomyMixin:
 
         ship.plant_wear = min(1.0, ship.plant_wear + BUILD_WEAR_PER_CHILD)
         child.plant_wear = ship.plant_wear * QC_INHERITED_FRACTION
+        # PHASE 9 slice (§59.1, owner gate VON_AI_RUNTIME): the child's AI
+        # memory is a PRUNED INHERITANCE of the parent's -- the learned
+        # refusals, visited worlds and recent notes transfer (only what the
+        # parent actually SAW), goals start empty. Gate closed = no
+        # ai_memory at all: the fleet path stays byte-identical.
+        from vnp_sim.ai import AI_RUNTIME
+        from vnp_sim.ai.memory import inherit_memory
+
+        if AI_RUNTIME:
+            inherit_memory(ship, child)
         self._emit(
             "SHIP_BUILT",
             parent_id=ship_id,
