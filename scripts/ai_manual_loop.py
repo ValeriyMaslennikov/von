@@ -115,6 +115,53 @@ def cmd_decide(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_connect(args: argparse.Namespace) -> int:
+    """Talk to the LIVE manual server (scripts/ai_manual_server.py) through
+    runs/ai/<ship_id>/: print the current observation packet (--print) or
+    deliver one decision envelope (--action, pre-validated client-side).
+    """
+    ship_id = args.ship_id
+    d = QUEUE / ship_id
+    obs_path = d / "observation.json"
+    if args.print:
+        if not obs_path.exists():
+            print("no observation yet: is the server running?", file=sys.stderr)
+            return 2
+        obs = json.loads(obs_path.read_text(encoding="utf-8"))
+        print(
+            json.dumps(
+                {
+                    "tick": obs.get("tick"),
+                    "years": obs.get("years"),
+                    "role": obs.get("role"),
+                    "ship": obs.get("ship"),
+                    "targets": obs.get("targets"),
+                    "chain": obs.get("chain"),
+                    "last_result": obs.get("last_result"),
+                    "thoughts_recent": obs.get("thoughts_recent"),
+                    "memory": obs.get("memory"),
+                },
+                ensure_ascii=False,
+                indent=1,
+            )
+        )
+        return 0
+    if args.action:
+        envelope = json.loads(args.action)
+    else:
+        dec = d / "decision.json"
+        if not dec.exists():
+            print(f"no decision yet at {dec}", file=sys.stderr)
+            return 2
+        envelope = json.loads(dec.read_text(encoding="utf-8"))
+    parse_envelope(envelope, ship_id=ship_id)  # client-side pre-flight
+    (d / "decision.json").write_text(
+        json.dumps(envelope, ensure_ascii=False), encoding="utf-8"
+    )
+    print(f"delivered: {d / 'decision.json'}")
+    return 0
+
+
 def cmd_auto(args: argparse.Namespace) -> int:
     """The RULE smoke: N decision cycles of the demo pilot with thoughts."""
     _warp_budget()
@@ -148,8 +195,17 @@ def main() -> int:
     p_auto = sub.add_parser("auto", help="N cycles of RuleBackend with thoughts")
     p_auto.add_argument("--cycles", type=int, default=12)
     p_auto.add_argument("--stride", type=int, default=DECIDE_STRIDE)
+    p_con = sub.add_parser("connect", help="talk to the LIVE manual server")
+    p_con.add_argument("--ship-id", default="ai-1")
+    p_con.add_argument("--action", default=None, help="one §58.3.2 envelope JSON")
+    p_con.add_argument("--print", action="store_true", help="print the current observation")
     args = ap.parse_args()
-    return {"observe": cmd_observe, "decide": cmd_decide, "auto": cmd_auto}[args.cmd](args)
+    return {
+        "observe": cmd_observe,
+        "decide": cmd_decide,
+        "auto": cmd_auto,
+        "connect": cmd_connect,
+    }[args.cmd](args)
 
 
 if __name__ == "__main__":

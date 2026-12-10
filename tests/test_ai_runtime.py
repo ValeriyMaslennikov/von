@@ -8,6 +8,8 @@ view-only for the AI: no test lets an envelope write state directly.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 import vnp_sim.ai as ai_pkg
@@ -257,3 +259,89 @@ def test_gateway_agents_block_additive(ai_sim) -> None:
         ai_pkg.AI_RUNTIME = monkey_off
     # ...but the GATEWAY suppresses the block when closed (server test):
     # _agents_block returns [] without reading anything.
+
+
+# ---------------- night-2: one public execution path (§58) ----------------
+
+
+def test_dispatcher_covers_the_full_action_vocabulary() -> None:
+    """Every ACTION_TYPES entry resolves through dispatch_bot_action with no
+    BOT_ERROR 'unknown action type' -- the AI protocol's vocabulary is the
+    REAL Bot contract (drone_send, skim_belt, refine_propellant included;
+    the earlier dispatch_drone/drone_action names are gone)."""
+    sim = sim_mod.SimState.create(seed=20261211)
+    ship = sim.spawn_ship("ai-1", "sol", "sol-p1", is_bot=False)
+    ship.state = "LANDED"  # refit/repair paths want a landed craft
+    for atype in proto.ACTION_TYPES:
+        sim.dispatch_bot_action(ship.id, {"type": atype})
+    errors = [e for e in sim.drain_events() if e.get("event") == "BOT_ERROR"]
+    assert not errors, f"dispatcher refused protocol actions: {errors}"
+
+
+def test_dispatcher_refuses_bad_and_unknown() -> None:
+    sim = sim_mod.SimState.create(seed=20261211)
+    ship = sim.spawn_ship("ai-1", "sol", "sol-p1", is_bot=False)
+    sim.dispatch_bot_action(ship.id, {"type": "hold_my_beer"})
+    sim.dispatch_bot_action(ship.id, "not a dict")
+    errors = [e for e in sim.drain_events() if e.get("event") == "BOT_ERROR"]
+    assert len(errors) == 2
+    assert "unknown action type" in errors[0]["error"]
+    assert "bad action" in errors[1]["error"]
+
+
+def test_drone_send_is_protocol_legal_and_executable() -> None:
+    """my_bot's rover dispatch used to be ILLEGAL for the AI (the old
+    vocabulary named dispatch_drone/drone_action). Now the envelope passes
+    and the dispatcher runs the rover path."""
+    envelope = {
+        "protocol": 1,
+        "ship_id": "ai-1",
+        "thoughts": [{"kind": "act", "text": "ровер идёт сам"}],
+        "action": {"type": "drone_send", "planet_id": "sol-p2"},
+    }
+    parsed = proto.parse_envelope(envelope, ship_id="ai-1")
+    assert parsed["action"]["type"] == "drone_send"
+    with pytest.raises(ValueError):
+        proto.parse_envelope(
+            {**envelope, "action": {"type": "dispatch_drone", "planet_id": "x"}},
+            ship_id="ai-1",
+        )
+
+
+def test_manual_server_cycle_persistent_sim() -> None:
+    """The LIVE manual loop (§58.5, night-2): the sim persists across
+    cycles; the decision file is consumed per cycle; the action goes
+    through dispatch_bot_action; a timeout cycle is an honest skip."""
+    sim = sim_mod.SimState.create(seed=20261211)
+    ship = sim.spawn_ship("ai-1", "sol", "sol-p1", is_bot=False)
+    delivered: list[dict] = [
+        {
+            "protocol": 1,
+            "ship_id": "ai-1",
+            "thoughts": [
+                {"kind": "perceive", "text": "Орбита: топливо полное."},
+                {"kind": "plan", "text": "Сажусь добывать."},
+                {"kind": "act", "text": "deploy"},
+            ],
+            "action": {"type": "deploy"},
+            "rationale": "посадка",
+        },
+        # Cycle 2: no decision file -> the timeout reflect skip.
+    ]
+
+    def poller(queue_dir) -> dict | None:
+        return delivered.pop(0) if delivered else None
+
+    backend = ai_backend.ManualBackend(Path("/tmp/ai_server_test"), poller=poller)
+    state_before = ship.state
+    sim.step(600)
+    action = ai_runtime.step(sim, ship, backend)
+    assert action == {"type": "deploy"}
+    sim.dispatch_bot_action(ship.id, action)
+    assert ship.state == "LANDED" and state_before == "ORBITING"
+    sim.step(600)
+    action2 = ai_runtime.step(sim, ship, backend)
+    assert action2 is None
+    kinds = [t["kind"] for t in ship.thoughts]
+    assert "reflect" in kinds  # the timeout skip is visible on the panel
+    assert not delivered  # the queue was drained exactly once

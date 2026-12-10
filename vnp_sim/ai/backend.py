@@ -18,8 +18,9 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from vnp_sim.ai.protocol import VON_AI_PROTOCOL, parse_envelope
 
@@ -111,8 +112,7 @@ def rule_thoughts(
         "fabricate_part": f"Печатаю запчасть {(action or {}).get('kind', '')} из материалов.",
         "repair_panels": "Меняю фотоферму: новая панель = здоровье массива 100%.",
         "reseal_tank": "Ставлю fabricated seal-kit: течь бака устранена.",
-        "dispatch_drone": "Отправляю ровер в самостоятельный рейс.",
-        "drone_action": "Команда борту ровера.",
+        "drone_send": "Отправляю ровер в самостоятельный рейс.",
     }.get(atype)
     if text is None and action is None:
         text = {

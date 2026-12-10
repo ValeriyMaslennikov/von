@@ -63,7 +63,7 @@
 - action.type — ТОЛЬКО из словаря: deploy, recall, travel_to_planet,
   build, refine, refine_propellant, load_depot, jettison, refit, skim_belt,
   overhaul_plant, refine_ore, smelt_materials, fabricate_part,
-  repair_panels, reseal_tank, dispatch_drone, drone_action.
+  repair_panels, reseal_tank, drone_send.
   Не выдумывай действий и полей. Пустое действие = action: null (держать
   курс) — допустимо и честно.
 - Отказ (`observation.last_result`) — это ИНФОРМАЦИЯ: объясни в мысли

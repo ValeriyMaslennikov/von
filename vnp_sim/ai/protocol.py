@@ -32,8 +32,12 @@ RECENT_THOUGHTS = 10
 
 THOUGHT_KINDS = ("perceive", "plan", "act", "reflect")
 
-# The exact action vocabulary the envelope may use (the Bot contract; the
-# dispatcher refuses anything else with BOT_ERROR unknown action type).
+# The exact action vocabulary the envelope may use -- EXACTLY the Bot
+# contract's dispatcher (§58.3.2: the full list lives in the dispatcher
+# code); anything else is refused (unknown action type). Night-2 fix: the
+# vocabulary now names the REAL actions (drone_send, skim_belt,
+# refine_propellant) -- the earlier dispatch_drone/drone_action names
+# never existed in the Bot contract.
 ACTION_TYPES = (
     "deploy",
     "recall",
@@ -51,8 +55,7 @@ ACTION_TYPES = (
     "fabricate_part",
     "repair_panels",
     "reseal_tank",
-    "dispatch_drone",
-    "drone_action",
+    "drone_send",
 )
 
 # The specialized-agent roles (§58.2: roles of ONE backend, not processes).
@@ -157,10 +160,12 @@ def parse_envelope(envelope: dict[str, Any], ship_id: str | None = None) -> dict
 
 
 def agent_view(ship: Any) -> dict[str, Any]:
-    """The `agents` block of the gateway snapshot (§58.6): view-only."""
+    """The `agents` block of the gateway snapshot (§58.6; §59.3): view-only."""
     ring = list(getattr(ship, "thoughts", ()))
     counters = dict(getattr(ship, "ai_counters", {}) or {})
     last = ring[-1] if ring else None
+    from vnp_sim.ai.memory import ai_fitness
+
     return {
         "ship_id": ship.id,
         "role": ship_role(ship),
@@ -168,6 +173,9 @@ def agent_view(ship: Any) -> dict[str, Any]:
         "current_thought": last,
         "thoughts": ring[-THOUGHT_LIMIT:],
         "counters": counters,
+        # PHASE 9 (§59.3): the deterministic effectiveness verdict -- the
+        # panel's health column and the future evolution's selection input.
+        "ai_fitness": ai_fitness(ship),
     }
 
 

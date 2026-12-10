@@ -2151,6 +2151,95 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             }
         return obs
 
+    def dispatch_bot_action(self, ship_id: str, action: Any) -> None:
+        """The PUBLIC one execution path for bot/AI actions (§58: RULE and
+        MANUAL share it -- no second physics).
+
+        `action` is the Bot-contract dict: every vocabulary entry resolves
+        to the SAME public method the fleet pilots always used; refusals
+        come back as the sim's own verdicts (last_result / ACTION_FAILED),
+        never as kernel errors. PHASE 8 night-2 fix: `refine_propellant`
+        and `skim_belt` are now reachable (they were shadowed/missing in
+        the inline dispatcher), and the AI protocol's action vocabulary
+        matches the REAL Bot contract (`drone_send`).
+        """
+        ship = self.ships.get(ship_id) if isinstance(ship_id, str) else None
+        if not isinstance(action, dict) or "type" not in action:
+            self._emit("BOT_ERROR", ship_id=ship_id, error=f"bad action: {action!r}")
+            return
+        if ship is None:
+            self._emit("BOT_ERROR", ship_id=ship_id, error="no such ship")
+            return
+        atype = action["type"]
+        if atype == "travel_to_planet":
+            self.travel_to_planet(ship.id, str(action.get("planet_id", "")))
+        elif atype == "deploy":
+            self.deploy(ship.id)
+        elif atype == "recall":
+            self.recall(ship.id, action.get("hold_kg"))
+        elif atype == "drone_send":
+            # DRONE-F: dispatch THIS ship's rover on an intra-system hop.
+            # The environment validates fuel/window; refusals come back as
+            # ACTION_FAILED with one-shot feedback like every other action.
+            target_pid = str(action.get("planet_id", ""))
+            if not ship.rover_planet_id:
+                self._emit(
+                    "ACTION_FAILED", ship_id=ship.id, reason="rover_not_deployed"
+                )
+                ship.last_result = "rover_not_deployed"
+            else:
+                ok = self.drone_travel_to_planet(
+                    ship.rover_planet_id, rover_unit_id(ship.id), target_pid
+                )
+                if not ok:
+                    # The pilot must learn the refusal too (its own
+                    # one-shot feedback), not just the drone.
+                    ship.last_result = "drone_refused"
+        elif atype == "build":
+            # EVO-V1: the pilot may propose the child's blueprint. The sim
+            # validates every field and clamps it to the earned technology
+            # level (firewall I-1: bots propose, the world decides).
+            design = action.get("design")
+            self.build_child(ship.id, design=design if isinstance(design, dict) else None)
+        elif atype == "refine":
+            self.refine(ship.id, action.get("kg"))
+        elif atype == "refine_propellant":
+            # Onboard ISRU: hold ore -> propellant (p-smelter, 2026-12-06).
+            self.refine_propellant(ship.id)
+        elif atype == "load_depot":
+            self.load_depot(ship.id, action.get("kg"))
+        elif atype == "jettison":
+            # Owner bug 2026-12-03: vent cargo that strands the probe.
+            # The sim clamps the amount and keeps the ledger honest.
+            self.jettison(ship.id, action.get("kg"))
+        elif atype == "refit":
+            # PHYS stage 7 (§10.4): overhaul a spent drive from hold stock.
+            self.refit_drive(ship.id)
+        elif atype == "skim_belt":
+            # VON_SMALL_BODIES: rendezvous priced with the ship's OWN exhaust.
+            self.skim_belt(ship.id)
+        elif atype == "overhaul_plant":
+            # PHASE 7 slice: QC maintenance -- rebuild the replicator
+            # plant when its lot quality no longer clears the R floor.
+            self.overhaul_plant(ship.id)
+        elif atype == "refine_ore":
+            # PHASE 7 deeper (production.py): ore -> refined feedstock.
+            self.refine_ore(ship.id, action.get("kg"))
+        elif atype == "smelt_materials":
+            # PHASE 7 deeper: one selective extraction pass.
+            self.smelt_materials(ship.id, str(action.get("material", "")), action.get("kg"))
+        elif atype == "fabricate_part":
+            # PHASE 7 deeper: machine a named spare part / rig.
+            self.fabricate_part(ship.id, str(action.get("kind", "")))
+        elif atype == "repair_panels":
+            # PHASE 7 deeper (ремонт): new panels from fabricated spares.
+            self.repair_panels(ship.id)
+        elif atype == "reseal_tank":
+            # PHASE 7 deeper (ремонт): fabricated tank seal kit.
+            self.reseal_tank(ship.id)
+        else:
+            self._emit("BOT_ERROR", ship_id=ship.id, error=f"unknown action type: {atype}")
+
     def _run_bot_decisions(self) -> None:
         for ship in list(self.ships.values()):
             if not ship.is_bot or ship.bot is None:
@@ -2174,75 +2263,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 record_decision(self, ship, obs, action)
             if not action:
                 continue
-            if not isinstance(action, dict) or "type" not in action:
-                self._emit("BOT_ERROR", ship_id=ship.id, error=f"bad action: {action!r}")
-                continue
-            atype = action["type"]
-            if atype == "travel_to_planet":
-                self.travel_to_planet(ship.id, str(action.get("planet_id", "")))
-            elif atype == "deploy":
-                self.deploy(ship.id)
-            elif atype == "recall":
-                self.recall(ship.id, action.get("hold_kg"))
-            elif atype == "drone_send":
-                # DRONE-F: dispatch THIS ship's rover on an intra-system hop.
-                # The environment validates fuel/window; refusals come back as
-                # ACTION_FAILED with one-shot feedback like every other action.
-                target_pid = str(action.get("planet_id", ""))
-                if not ship.rover_planet_id:
-                    self._emit(
-                        "ACTION_FAILED", ship_id=ship.id, reason="rover_not_deployed"
-                    )
-                    ship.last_result = "rover_not_deployed"
-                else:
-                    ok = self.drone_travel_to_planet(
-                        ship.rover_planet_id, rover_unit_id(ship.id), target_pid
-                    )
-                    if not ok:
-                        # The pilot must learn the refusal too (its own
-                        # one-shot feedback), not just the drone.
-                        ship.last_result = "drone_refused"
-            elif atype == "build":
-                # EVO-V1: the pilot may propose the child's blueprint. The sim
-                # validates every field and clamps it to the earned technology
-                # level (firewall I-1: bots propose, the world decides).
-                design = action.get("design")
-                self.build_child(ship.id, design=design if isinstance(design, dict) else None)
-            elif atype == "refine":
-                self.refine(ship.id, action.get("kg"))
-            elif atype == "load_depot":
-                self.load_depot(ship.id, action.get("kg"))
-            elif atype == "jettison":
-                # Owner bug 2026-12-03: vent cargo that strands the probe.
-                # The sim clamps the amount and keeps the ledger honest.
-                self.jettison(ship.id, action.get("kg"))
-            elif atype == "refit":
-                # PHYS stage 7 (§10.4): overhaul a spent drive from hold stock.
-                self.refit_drive(ship.id)
-            elif atype == "refine":
-                # Onboard ISRU: hold ore -> propellant (p-smelter, 2026-12-06).
-                self.refine_propellant(ship.id)
-            elif atype == "overhaul_plant":
-                # PHASE 7 slice: QC maintenance -- rebuild the replicator
-                # plant when its lot quality no longer clears the R floor.
-                self.overhaul_plant(ship.id)
-            elif atype == "refine_ore":
-                # PHASE 7 deeper (production.py): ore -> refined feedstock.
-                self.refine_ore(ship.id, action.get("kg"))
-            elif atype == "smelt_materials":
-                # PHASE 7 deeper: one selective extraction pass.
-                self.smelt_materials(ship.id, str(action.get("material", "")), action.get("kg"))
-            elif atype == "fabricate_part":
-                # PHASE 7 deeper: machine a named spare part / rig.
-                self.fabricate_part(ship.id, str(action.get("kind", "")))
-            elif atype == "repair_panels":
-                # PHASE 7 deeper (ремонт): new panels from fabricated spares.
-                self.repair_panels(ship.id)
-            elif atype == "reseal_tank":
-                # PHASE 7 deeper (ремонт): fabricated tank seal kit.
-                self.reseal_tank(ship.id)
-            else:
-                self._emit("BOT_ERROR", ship_id=ship.id, error=f"unknown action type: {atype}")
+            self.dispatch_bot_action(ship.id, action)
 
     # apply_design (the inheritance firewall) moved to universe/
     # reproduction.py (P3-T3): it arrives with the ReproductionMixin.
