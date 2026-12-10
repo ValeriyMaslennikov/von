@@ -186,6 +186,18 @@ class Bot:
                 return {"type": "deploy"}
             return None  # stranded in orbit: no fuel even to land (a real end)
 
+        # PHASE 7 slice (engineering/quality.py, owner-gated PLANT_QC): the
+        # maintenance loop. A build refused with reliability_low means the
+        # plant's lot quality no longer clears the R floor -- the honest
+        # pilot OVERHAULS the plant (feedstock from the hold) before it
+        # retries anything else (a broken plant blocks reproduction, so
+        # this outranks even the harvest claim). Gate closed: never fires.
+        from vnp_sim.engineering.quality import PLANT_QC
+
+        last = obs.get("last_result") or ""
+        if PLANT_QC and "reliability_low" in last:
+            return {"type": "overhaul_plant"}
+
         # Claim an unharvested planet first (resources before travel).
         planet_id = ship["planet_id"]
         if planet_id not in self.harvested and ship["rover_available"]:

@@ -328,6 +328,45 @@ class EconomyMixin:
         )
         return True
 
+    def overhaul_plant(self, ship_id: str) -> bool:
+        """PHASE 7 slice (quality.py, owner-gated PLANT_QC): a plant
+        OVERHAUL -- fresh wear surfaces, recalibrated metrology.
+
+        Costs feedstock: OVERHAUL_ORE_FRACTION of the dry mass out of the
+        HOLD (real mass, conserved into the production-waste books), and
+        leaves OVERHAUL_RESET of the wear in place -- a plant never returns
+        to factory zero. Refusals: plant_qc_off (gate), not_in_orbit
+        (ORBITING/LANDED accepted like the refinery), plant_fresh (nothing
+        to overhaul), not_enough_mass.
+        """
+        ship = self.ships[ship_id]
+        from vnp_sim.engineering.quality import (
+            OVERHAUL_ORE_FRACTION,
+            OVERHAUL_RESET,
+            PLANT_QC,
+        )
+
+        if not PLANT_QC:
+            return self._fail(ship, "plant_qc_off")
+        if ship.state not in ("ORBITING", "LANDED"):
+            return self._fail(ship, "not_in_orbit")
+        if ship.plant_wear <= 1e-6:
+            return self._fail(ship, "plant_fresh")
+        ore_kg = ship.dry_kg * OVERHAUL_ORE_FRACTION
+        if ship.hold_kg < ore_kg:
+            return self._fail(ship, "not_enough_mass")
+        ship.hold_kg -= ore_kg
+        self.production_waste_kg += ore_kg  # parts eaten by the rebuild
+        ship.plant_wear = ship.plant_wear * OVERHAUL_RESET
+        self._emit(
+            "PLANT_OVERHAULED",
+            ship_id=ship_id,
+            ore_kg=round(ore_kg, 1),
+            wear_before=round(ship.plant_wear / OVERHAUL_RESET, 3),
+            wear_after=round(ship.plant_wear, 3),
+        )
+        return True
+
     def refine_propellant(self, ship_id: str) -> bool:
         """Onboard ISRU: hold ore -> propellant, 1:1 (the p-smelter at work).
 
@@ -365,6 +404,11 @@ class EconomyMixin:
         ship.hold_kg -= conv
         ship.fuel_kg += conv
         ship.refine_tick = self.tick
+        # PHASE 7 slice (engineering/quality.py): the smelter WEARS with the
+        # tonnes it refines (ungated ledger accrual; consumers are gated).
+        from vnp_sim.engineering.quality import SMELTER_WEAR_PER_KG
+
+        ship.plant_wear = min(1.0, ship.plant_wear + conv * SMELTER_WEAR_PER_KG)
         self._emit(
             "SHIP_ISRU", ship_id=ship_id, kg=round(conv, 1), state=ship.state
         )
@@ -423,14 +467,19 @@ class EconomyMixin:
                 "design_invalid:" + ",".join(v.code for v in violations),
             )
         # PHASE 5 completion (engineering/fleet_design.py, owner-gated
-        # VEHICLE_CHECKS): with the gate open the blueprint ALSO passes the
-        # hierarchy-level firewall the assembly cannot run -- engine life
-        # against the drive resource, the reliability budget (spares), and
-        # the thermal network at the LOCAL flux where this child will work.
-        # Gate closed (default): nothing here runs or changes (golden).
+        # VEHICLE_CHECKS) + PHASE 7 slice (quality.py, owner-gated PLANT_QC):
+        # with a gate open the blueprint ALSO passes the hierarchy-level
+        # firewall the assembly cannot run -- engine life against the drive
+        # resource, the reliability budget (spares), the thermal network at
+        # the LOCAL flux where this child will work. Under PLANT_QC the
+        # reliability budget is priced with the PARENT PLANT'S lot quality
+        # (material purity of the crust x machine wear) -- a worn plant on
+        # an ancient crust prints children the constructor honestly refuses.
+        # Gates closed (default): nothing here runs or changes (golden).
         from vnp_sim.engineering.fleet_design import VEHICLE_CHECKS
+        from vnp_sim.engineering.quality import PLANT_QC
 
-        if VEHICLE_CHECKS:
+        if VEHICLE_CHECKS or PLANT_QC:
             from vnp_sim.engineering.fleet_design import (
                 fleet_design_verdict,
                 local_flux_w_m2,
@@ -441,17 +490,35 @@ class EconomyMixin:
             flux = local_flux_w_m2(
                 star.luminosity_solar if star else 1.0, planet.a_au
             )
+            quality = 1.0
+            if PLANT_QC:
+                from vnp_sim.engineering.quality import (
+                    geology_purity,
+                    lot_quality,
+                )
+
+                quality = lot_quality(
+                    geology_purity(planet.geology), ship.plant_wear
+                )
             verdict = fleet_design_verdict(
                 child_genome,
                 surface_gravity_ms2(planet),
                 flux,
+                quality=quality,
             )
             if verdict:
                 return self._fail(
                     ship,
                     "design_invalid:" + ",".join(v.code for v in verdict),
                 )
+        # PHASE 7 slice: a worn plant loses more to swarf/slag/failed prints
+        # (production_waste_factor) -- gated, so the closed-gate price is
+        # the historical BUILD_LOSS x dry to the last gram.
         cost = design_build.dry_mass_kg * BUILD_LOSS_FACTOR
+        if PLANT_QC:
+            from vnp_sim.engineering.quality import production_waste_factor
+
+            cost *= production_waste_factor(ship.plant_wear)
         if ship.hold_kg < cost:
             return self._fail(ship, "not_enough_mass")
         ship.hold_kg -= cost
@@ -557,6 +624,18 @@ class EconomyMixin:
         # and decides: refit the seal or fly with the surcharge).
         child = self.ships[child_id]
         child.tank_leak_frac = float(bench["leak_frac"])
+        # PHASE 7 slice: the print WEARS the parent's plant; the child
+        # INHERITS a fraction of that wear (a worn plant builds a worn
+        # plant). Reproduction of production capacity is now an honest
+        # quality loop: refine wears, print wears, child starts pre-worn,
+        # the overhaul action restores (all consumers gated).
+        from vnp_sim.engineering.quality import (
+            BUILD_WEAR_PER_CHILD,
+            QC_INHERITED_FRACTION,
+        )
+
+        ship.plant_wear = min(1.0, ship.plant_wear + BUILD_WEAR_PER_CHILD)
+        child.plant_wear = ship.plant_wear * QC_INHERITED_FRACTION
         self._emit(
             "SHIP_BUILT",
             parent_id=ship_id,
@@ -602,6 +681,11 @@ class EconomyMixin:
             return self._fail(ship, "nothing_to_refine")
         ship.hold_kg -= conv
         ship.fuel_kg += conv
+        # PHASE 7 slice: the same smelter WEARS here too (one plant, one
+        # ledger; accrual ungated, consumers gated).
+        from vnp_sim.engineering.quality import SMELTER_WEAR_PER_KG
+
+        ship.plant_wear = min(1.0, ship.plant_wear + conv * SMELTER_WEAR_PER_KG)
         self._emit(
             "ISRU_REFINED",
             ship_id=ship_id,

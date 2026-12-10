@@ -524,6 +524,13 @@ class Ship:
     # of accumulated flux; health saturates toward the EOL output.
     panel_dose: float = 0.0
     panel_health: float = 1.0
+    # PHASE 7 slice (engineering/quality.py): the replicator plant's wear
+    # ledger in [0, 1]. Accrues with every smelted tonne and every printed
+    # child; a child INHERITS a fraction of the parent's wear (a worn plant
+    # builds a worn plant). The ledger accrues ungated; every BEHAVIORAL
+    # consumer (build waste, QC verdict, overhaul) reads it only under the
+    # owner gate PLANT_QC (VON_PLANT_QC=1).
+    plant_wear: float = 0.0
     visited_stars: tuple[str, ...] = ()
     bot: Any = None
     bot_class: Any = None
@@ -2154,6 +2161,10 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             elif atype == "refine":
                 # Onboard ISRU: hold ore -> propellant (p-smelter, 2026-12-06).
                 self.refine_propellant(ship.id)
+            elif atype == "overhaul_plant":
+                # PHASE 7 slice: QC maintenance -- rebuild the replicator
+                # plant when its lot quality no longer clears the R floor.
+                self.overhaul_plant(ship.id)
             else:
                 self._emit("BOT_ERROR", ship_id=ship.id, error=f"unknown action type: {atype}")
 

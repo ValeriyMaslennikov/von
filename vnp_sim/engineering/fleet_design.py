@@ -41,11 +41,12 @@ from vnp_sim.universe.genome import Genome
 
 # Fleet design policy (class-B, stated): replicated probes carry a parts
 # room of SPARES_FLEET_FRACTION of dry mass and a MISSION_YEARS design life
-# -- the same numbers the fleet's mortality statistics live on. 6% is the
-# floor plus the margin that keeps the seed blueprint above R_MIN over 4
-# years with its own component family (the parts room is the fleet's
-# maintenance budget, not a decoration).
-SPARES_FLEET_FRACTION = max(SPARES_MIN_FRACTION, 0.06)
+# -- the same numbers the fleet's mortality statistics live on. 10% is the
+# maintenance budget that keeps the seed blueprint above R_MIN over 4
+# years AND leaves headroom for the PHASE 7 quality penalty (a worn plant
+# prints lots the constructor still accepts; only the worn+ancient worst
+# case trips the floor -- then the plant overhauls first).
+SPARES_FLEET_FRACTION = max(SPARES_MIN_FRACTION, 0.10)
 MISSION_YEARS = 4.0
 
 # Solar constant at 1 AU (W/m2) -- the same reference solar_power_w uses.
@@ -111,6 +112,8 @@ def fleet_design_verdict(
     (PHASE 7 bridge; 1.0 = handbook-ideal production).
     """
     vehicle = fleet_vehicle(genome, mission_years, spares_fraction)
+    # PHASE 7 bridge: the lot's QC score prices the reliability budget.
+    vehicle.quality = float(quality)
     return vehicle.validate(
         gravity_ms2=max(0.01, float(gravity_ms2)),
         flux_w_m2=max(1.0, float(flux_w_m2)),

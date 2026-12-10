@@ -119,6 +119,10 @@ class Vehicle:
     # PHASE 5 completion (maintainability): spares mass as a fraction of the
     # DRY bus. Covers the failure-rate family; see SPARES_* constants.
     spares_fraction: float = 0.0
+    # PHASE 7 bridge: the manufacturing QC score of the lot this design is
+    # printed from (1.0 = handbook-ideal). validate() prices the reliability
+    # budget with it (lambda / q); see engineering/quality.py.
+    quality: float = 1.0
     extra_checks: dict = field(default_factory=dict)
 
     # ---------------- hierarchy physics ----------------
@@ -176,17 +180,19 @@ class Vehicle:
         return max(0.2, 1.0 - min(1.0, coverage))
 
     def reliability_at(
-        self, years: float, quality: float = 1.0
+        self, years: float, quality: float | None = None
     ) -> float:
         """Series-system reliability over ``years`` (all components).
 
         `quality` is the manufacturing QC score in (0, 1] (PHASE 7 bridge:
         a printed lot with quality q carries lambda / q -- worse QC, more
         failures; clamped at 0.3 so a scrap lot is pessimistic, not
-        infinite). The maintainability factor then converts the covered
-        share of that rate into repairs.
+        infinite). None = the design's OWN lot quality (the `quality`
+        field, which validate() prices). The maintainability factor then
+        converts the covered share of that rate into repairs.
         """
-        q = min(1.0, max(0.3, float(quality)))
+        q = self.quality if quality is None else quality
+        q = min(1.0, max(0.3, float(q)))
         lam = 0.0
         for c in self.components():
             lam += (
