@@ -370,6 +370,35 @@ class EconomyMixin:
                 ship,
                 "design_invalid:" + ",".join(v.code for v in violations),
             )
+        # PHASE 5 completion (engineering/fleet_design.py, owner-gated
+        # VEHICLE_CHECKS): with the gate open the blueprint ALSO passes the
+        # hierarchy-level firewall the assembly cannot run -- engine life
+        # against the drive resource, the reliability budget (spares), and
+        # the thermal network at the LOCAL flux where this child will work.
+        # Gate closed (default): nothing here runs or changes (golden).
+        from vnp_sim.engineering.fleet_design import VEHICLE_CHECKS
+
+        if VEHICLE_CHECKS:
+            from vnp_sim.engineering.fleet_design import (
+                fleet_design_verdict,
+                local_flux_w_m2,
+            )
+
+            planet = self.planet(ship.planet_id)
+            star = self.stars.get(planet.star_id)
+            flux = local_flux_w_m2(
+                star.luminosity_solar if star else 1.0, planet.a_au
+            )
+            verdict = fleet_design_verdict(
+                child_genome,
+                surface_gravity_ms2(planet),
+                flux,
+            )
+            if verdict:
+                return self._fail(
+                    ship,
+                    "design_invalid:" + ",".join(v.code for v in verdict),
+                )
         cost = design_build.dry_mass_kg * BUILD_LOSS_FACTOR
         if ship.hold_kg < cost:
             return self._fail(ship, "not_enough_mass")

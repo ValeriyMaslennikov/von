@@ -25,6 +25,7 @@ from vnp_sim.engineering.materials import material
 from vnp_sim.engineering.vehicle import (
     R_MIN,
     RELIABILITY_LAMBDA_PER_YEAR,
+    SPARES_FULL_COVERAGE,
     Stage,
     Vehicle,
     build_two_stage_survey_vehicle,
@@ -66,12 +67,18 @@ def test_twr_is_physical(vehicle: Vehicle) -> None:
 
 
 def test_reliability_is_a_series_system(vehicle: Vehicle) -> None:
-    """R(t) = exp(-lambda t) with lambda = sum of component rates."""
+    """R(t) = exp(-lambda_eff t); lambda_eff = sum rates / QC x maint. factor.
+
+    PHASE 5 completion: the spares room CONVERTS part of the failure rate
+    into on-site repairs (maintenance_factor), so the series rate drops by
+    that factor. No spares -> factor 1.0, the textbook series system.
+    """
     lam = sum(
         RELIABILITY_LAMBDA_PER_YEAR.get(c.kind, 0.01)
         for c in vehicle.components()
     )
-    expected = math.exp(-lam * vehicle.mission_years)
+    lam_eff = lam * vehicle.maintenance_factor()
+    expected = math.exp(-lam_eff * vehicle.mission_years)
     assert vehicle.reliability_at(vehicle.mission_years) == pytest.approx(
         expected, rel=1e-12
     )
@@ -79,6 +86,30 @@ def test_reliability_is_a_series_system(vehicle: Vehicle) -> None:
     # Monotone decay, and a longer horizon is a worse bet.
     assert vehicle.reliability_at(0.0) == pytest.approx(1.0)
     assert vehicle.reliability_at(100.0) < expected
+
+
+def test_spares_improve_the_budget_and_scrap_lots_worsen_it(vehicle: Vehicle) -> None:
+    """Maintainability and manufacturing QC act on the same lambda (PHASE 7 bridge)."""
+    bare = math.exp(
+        -sum(RELIABILITY_LAMBDA_PER_YEAR.get(c.kind, 0.01) for c in vehicle.components())
+        * vehicle.mission_years
+    )
+    # Full spares coverage (15% of dry) converts 80% of the rate.
+    vehicle.spares_fraction = SPARES_FULL_COVERAGE
+    assert vehicle.maintenance_factor() == pytest.approx(0.2)
+    assert vehicle.reliability_at(vehicle.mission_years) > bare
+    # A scrap-quality lot (q clamped at 0.3) multiplies the rate back up.
+    vehicle.spares_fraction = 0.0
+    assert vehicle.reliability_at(1.0, quality=0.3) < vehicle.reliability_at(1.0)
+
+
+def test_long_mission_without_spares_is_refused(vehicle: Vehicle) -> None:
+    """A 4-year machine with an empty parts room is unmaintainable."""
+    vehicle.spares_fraction = 0.0
+    codes = [v.code for v in vehicle.validate()]
+    assert "no_spares" in codes
+    vehicle.spares_fraction = 0.03
+    assert "no_spares" not in [v.code for v in vehicle.validate()]
 
 
 # ---------------- the firewall bites ----------------
@@ -183,7 +214,9 @@ def test_trust_but_verify_single_stage_min_vehicle() -> None:
                 tank_component("m-tank", 1_000.0, 2.5, material("Ti-6Al-4V")),
                 battery_component("m-bat", 5.0, 60.0),
                 solar_component("m-sol", 3.0, 0.22, 45.0),
-                radiator_component("m-rad", 2.0, 40.0),
+                # 1.5 m2: the 98 W bus must keep its survival heaters
+                # affordable from its own surplus (thermal.py).
+                radiator_component("m-rad", 1.5, 30.0),
                 ComponentSpec(
                     cid="m-comp", kind="computer", label="bus brain",
                     material=material("Copper-C110"),
@@ -195,5 +228,5 @@ def test_trust_but_verify_single_stage_min_vehicle() -> None:
             stages=1,
         ),
     )
-    v = Vehicle("mono", [st], payload_kg=0.0)
+    v = Vehicle("mono", [st], payload_kg=0.0, spares_fraction=0.05)
     assert v.validate() == [], f"mono must be clean: {v.validate()}"

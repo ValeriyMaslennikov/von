@@ -45,6 +45,7 @@ from vnp_sim.engineering.components import (
     tank_component,
 )
 from vnp_sim.engineering.materials import material
+from vnp_sim.engineering.thermal import thermal_violations
 from vnp_sim.universe.propulsion import ENGINE_FAIL_FRACTION
 
 # Thrust-to-mass margin at ignition: 5% net acceleration is the minimum a
@@ -56,6 +57,16 @@ MIN_TWR = 1.05
 # ~1-in-10 within its DESIGN LIFE is not a reproducible machine, it is a
 # lottery ticket. The reference builder states a 4-year design life.
 R_MIN = 0.85
+
+# --- Maintainability (PHASE 5 completion: "ремонтопригодность") -----------
+# A design that must live `mission_years` carries SPARE PARTS. Class-B
+# handbook practice: consumable/wear-out spares are a mass fraction of the
+# dry bus; ~15% of dry mass is full on-board repair coverage of the failure
+# rate family, ~2% is the floor below which a long mission is unmaintainable
+# (one spare of everything critical and nothing more).
+SPARES_FULL_COVERAGE = 0.15
+SPARES_MIN_FRACTION = 0.02
+MAINT_MISSION_YEARS = 2.0
 
 # Handbook-scale failure rates per component kind (failures per year,
 # class-B engineering approximation from space-qualified hardware practice:
@@ -105,6 +116,9 @@ class Vehicle:
     stages: list[Stage]
     payload_kg: float = 0.0
     mission_years: float = 4.0
+    # PHASE 5 completion (maintainability): spares mass as a fraction of the
+    # DRY bus. Covers the failure-rate family; see SPARES_* constants.
+    spares_fraction: float = 0.0
     extra_checks: dict = field(default_factory=dict)
 
     # ---------------- hierarchy physics ----------------
@@ -143,17 +157,51 @@ class Vehicle:
             out.extend(s.assembly.components)
         return out
 
-    def reliability_at(self, years: float) -> float:
-        """Series-system reliability over ``years`` (all components)."""
+    # ---------------- maintainability (PHASE 5 completion) ----------------
+    def spares_kg(self) -> float:
+        """Spares mass the design carries (a fraction of the DRY bus)."""
+        dry = sum(s.assembly.dry_mass_kg for s in self.stages)
+        return dry * max(0.0, self.spares_fraction)
+
+    def maintenance_factor(self) -> float:
+        """Effective failure-rate multiplier from on-board spares (class-B).
+
+        Spares do not stop wear-out, they CONVERT failures into repairs: the
+        covered share of the failure-rate family is fixed on site instead of
+        ending the mission. Linear coverage, floored at 20% (some failures
+        -- gimbals, optics alignment -- are not field-repairable even with
+        a full parts room).
+        """
+        coverage = max(0.0, self.spares_fraction) / SPARES_FULL_COVERAGE
+        return max(0.2, 1.0 - min(1.0, coverage))
+
+    def reliability_at(
+        self, years: float, quality: float = 1.0
+    ) -> float:
+        """Series-system reliability over ``years`` (all components).
+
+        `quality` is the manufacturing QC score in (0, 1] (PHASE 7 bridge:
+        a printed lot with quality q carries lambda / q -- worse QC, more
+        failures; clamped at 0.3 so a scrap lot is pessimistic, not
+        infinite). The maintainability factor then converts the covered
+        share of that rate into repairs.
+        """
+        q = min(1.0, max(0.3, float(quality)))
         lam = 0.0
         for c in self.components():
-            lam += RELIABILITY_LAMBDA_PER_YEAR.get(
-                c.kind, DEFAULT_LAMBDA_PER_YEAR
+            lam += (
+                RELIABILITY_LAMBDA_PER_YEAR.get(c.kind, DEFAULT_LAMBDA_PER_YEAR)
+                / q
             )
+        lam *= self.maintenance_factor()
         return math.exp(-lam * max(0.0, years))
 
     # ---------------- the constructor's firewall, hierarchy level ----------------
-    def validate(self, gravity_ms2: float = 9.81) -> list[Violation]:
+    def validate(
+        self,
+        gravity_ms2: float = 9.81,
+        flux_w_m2: float = 1361.0,
+    ) -> list[Violation]:
         out: list[Violation] = []
         if not self.stages:
             return [Violation("empty_vehicle", "no stages")]
@@ -162,7 +210,14 @@ class Vehicle:
                 out.append(Violation(f"s{i}:{v.code}", f"{st.label}: {v.detail}"))
             out += self._check_twr(i, st, gravity_ms2)
             out += self._check_engine_life(i, st)
+            # PHASE 5 completion: every stage flies as an independent craft
+            # after it separates -- its own bus network at the LOCAL flux.
+            for code, detail in thermal_violations(
+                st.assembly.components, flux_w_m2
+            ):
+                out.append(Violation(f"s{i}:{code}", f"{st.label}: {detail}"))
         out += self._check_reliability()
+        out += self._check_spares()
         return out
 
     def _check_twr(
@@ -226,6 +281,23 @@ class Vehicle:
             ]
         return []
 
+    def _check_spares(self) -> list[Violation]:
+        """A long mission without a parts room is unmaintainable (class-B)."""
+        if self.mission_years <= MAINT_MISSION_YEARS:
+            return []
+        if self.spares_fraction + 1e-12 < SPARES_MIN_FRACTION:
+            return [
+                Violation(
+                    "no_spares",
+                    f"{self.mission_years:g}-yr mission carries "
+                    f"{self.spares_fraction * 100:.1f}% spares < "
+                    f"{SPARES_MIN_FRACTION * 100:.0f}% floor "
+                    f"({self.spares_kg():.0f} kg of "
+                    f"{sum(s.assembly.dry_mass_kg for s in self.stages):.0f} kg dry)",
+                )
+            ]
+        return []
+
 
 # ---------------- reference builder ----------------
 
@@ -250,7 +322,10 @@ def build_two_stage_survey_vehicle() -> Vehicle:
             tank_component("b-tank", 60_000.0, 2.5, material("Ti-6Al-4V")),
             battery_component("b-bat", 8.0, 120.0),
             solar_component("b-sol", 4.0, 0.22, 60.0),
-            radiator_component("b-rad", 3.0, 60.0),
+            # 2 m2 (not 3): the booster's tiny 158 W bus runs COLD on big
+            # panels -- the survival heaters must stay affordable from its
+            # own array surplus (thermal.py checks the heater budget).
+            radiator_component("b-rad", 2.0, 60.0),
             ComponentSpec(
                 cid="b-comp", kind="computer", label="stage controller",
                 material=material("Copper-C110"),
@@ -302,4 +377,6 @@ def build_two_stage_survey_vehicle() -> Vehicle:
         ],
         payload_kg=300.0,
         mission_years=4.0,
+        # PHASE 5 completion: a 4-year mission carries a parts room.
+        spares_fraction=0.05,
     )
