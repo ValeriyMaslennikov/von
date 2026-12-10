@@ -5019,7 +5019,13 @@ func _refresh_summary_agents() -> void:
                         last_txt = str(Dictionary(last_v).get("text", ""))
                 if last_txt.length() > 44:
                         last_txt = last_txt.substr(0, 44) + "…"
-                cur.set_text(0, "%s · %s · %s" % [id, role, state])
+                # PHASE 9 (§59.2): the server's ai_fitness verdict rides the
+                # same additive block; the client only renders it (I-8).
+                var fit := str(a.get("ai_fitness", ""))
+                var state_txt := "%s · %s · %s" % [id, role, state]
+                if fit != "":
+                        state_txt += " · эффект %s" % fit
+                cur.set_text(0, state_txt)
                 cur.set_tooltip(0, last_txt)
                 cur.set_metadata(0, id)
         if not selected_present:
