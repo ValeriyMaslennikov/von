@@ -1,0 +1,10 @@
+CYCLE 001 t=    3600 LANDED    fuel=   309.4t hold=      0.0t action=deploy           verdict=None | deploy
+CYCLE 002 t=    7200 LANDED    fuel=   309.4t hold=      0.0t action=hold-course      verdict=None | Держу курс: действие без руды — трата бака и износа завода впуст
+CYCLE 003 t=   10800 LANDED    fuel=   309.4t hold=      0.0t action=hold-course      verdict=None | Час сима за цикл — рейс ровера занимает десятки часов: ожидаю, п
+CYCLE 004 t=   14400 LANDED    fuel=   309.4t hold=      0.0t action=hold-course      verdict=None | Заполняю память: sol-p1 — месторождение далеко, первый рейс > 7 
+CYCLE 005 t=   18000 LANDED    fuel=   309.4t hold=      0.0t action=hold-course      verdict=None | Нечего исполнять: руда придёт складом. Память: sol-p1 в visited,
+CYCLE 006 t=   21600 LANDED    fuel=   309.4t hold=      0.0t action=hold-course      verdict=None | План на будущие циклы: склад > 0 → refine руды в топливо; трюм ≥
+CYCLE 007 t=   25200 LANDED    fuel=   309.4t hold=      0.0t action=hold-course      verdict=None | Проверка бюджета сессии: 10 циклов × 1 sim-час — рейс не уложитс
+CYCLE 008 t=   28800 LANDED    fuel=   309.4t hold=      0.0t action=hold-course      verdict=None | Пока ровер на трассе, мой борт-ИИ не расходует ничего: вердикт —
+CYCLE 009 t=   32400 LANDED    fuel=   309.4t hold=      0.0t action=hold-course      verdict=None | Последний цикл этой сессии: итого 7 живых решений, 1 посадка исп
+CYCLE 010 t=   36000 LANDED    fuel=   309.4t hold=      0.0t action=hold-course      verdict=None | Решение не поступило в окно такта: держу текущий курс.

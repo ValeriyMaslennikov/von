@@ -1,0 +1,10 @@
+CYCLE 001 t=   86400 LANDED    fuel=   309.4t hold=      0.0t action=deploy           verdict=None | deploy
+CYCLE 002 t=  172800 LANDED    fuel=   309.4t hold=      0.0t action=hold-course      verdict=None | Один warp-шаг = 60 дней; следующий цикл должен принести первую р
+CYCLE 003 t=  259200 LANDED    fuel=   309.4t hold=      0.0t action=hold-course      verdict=None | Продолжаю ожидание; интервал «календарный день/шаг поверхности» 
+CYCLE 004 t=  345600 LANDED    fuel=   309.4t hold=      0.0t action=hold-course      verdict=None | Первые тонны — поворотный пункт сессии: протокол ISRU замкнулся 
+CYCLE 005 t=  432000 LANDED    fuel=   309.4t hold=      0.0t action=hold-course      verdict=None | Ровер копит груз за несколько подходов к жиле за один рейс — раз
+CYCLE 006 t=  518400 LANDED    fuel=   309.4t hold=      0.0t action=hold-course      verdict=None | Стратегия my_bot (доказана RULE-прогоном): копить склад, трюм де
+CYCLE 007 t=  604800 LANDED    fuel=   309.4t hold=      1.9t action=load_depot       verdict=None | load_depot
+CYCLE 008 t=  691200 LANDED    fuel=   309.4t hold=      1.9t action=hold-course      verdict=None | Дальше по жизни: склад пополнится → повторить load_depot; когда 
+CYCLE 009 t=  777600 LANDED    fuel=   309.4t hold=      1.9t action=load_depot       verdict=nothing_to_load | load_depot
+CYCLE 010 t=  864000 LANDED    fuel=   309.4t hold=      1.9t action=hold-course      verdict=None | Итог сессии 2: deploy, добыча живая (3.3 т суммарно), 2×load_dep
