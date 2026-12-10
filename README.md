@@ -99,6 +99,13 @@ Per the master roadmap (`instructions.md` §26, the authoritative phase system):
   a refusal worked through a reflect thought; one public execution path
   (`SimState.dispatch_bot_action`), the action vocabulary matches the
   REAL bot contract (`drone_send`, `skim_belt`, `refine_propellant`).
+- **MANUAL copy-paste bridge + system prompt v2 (2026-12-11, night 7
+  continuation, owner directive)**: drive the probe through a chat with
+  ANY external neural network WITHOUT API tokens — copy
+  `runs/ai/<id>/prompt.txt` (the §58.3.4 prompt + the observation, one
+  self-contained block) into the chat, paste its reply as
+  `answer.txt` (markdown fences/prose tolerated, the envelope is
+  extracted automatically). The HOWTO: `docs/ai_manual_howto.md`.
 - **PHASE 9 (AI Evolution) — slice 1 (2026-12-11)**: the ТЗ is
   instructions.md §59 (v1.4); the pruned memory inheritance at
   `build_child` (the child starts with what the parent SAW), the

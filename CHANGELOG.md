@@ -3,14 +3,38 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
-## [Unreleased] — NIGHT 7 2026-12-11: PHASE 8 acceptance completed (RULE e2e + live MANUAL server), protocol fixes, PHASE 9 slice 1 (memory evolution, ТЗ §59) (base 7c40dda)
+## [Unreleased] — NIGHT 7 2026-12-11: PHASE 8 acceptance completed (RULE e2e + live MANUAL server), protocol fixes, PHASE 9 slice 1 (memory evolution, ТЗ §59), the MANUAL copy-paste bridge + system prompt v2 (owner's deferred directive) (base 7c40dda)
 
 Owner night shift 7 (autonomous decisions per the night directive; the
 developer-agent played the probe's AI in live sessions). Journals:
-reports/night-2026-12-11-2.md, reports/AI-LIVE-SESSION-2026-12-11.md.
+reports/night-2026-12-11-2.md, reports/AI-LIVE-SESSION-2026-12-11.md,
+reports/AI-MANUAL-COPYPASTE-2026-12-11.md.
 
 ### Added
 
+- **MANUAL copy-paste bridge (night-7 continuation, owner directive):
+  drive the probe through an external chat WITHOUT API tokens** —
+  `vnp_sim/ai/manual.py` (`load_system_prompt` — only the text below the
+  file's marker reaches the network; `build_prompt_package` — the
+  paste-ready prompt+observation block; `extract_envelope` — the
+  forgiving parser of a RAW chat reply: markdown fences, prose, stray
+  objects, braces inside strings); `ManualBackend` writes
+  `runs/ai/<id>/prompt.txt` EVERY cycle and accepts decision.json OR
+  answer.txt/decision.txt (a malformed paste keeps the window open);
+  the server banner prints the owner's step-by-step, `--wait-seconds -1`
+  waits forever; `ai_manual_loop.py observe --package` and
+  `connect --answer-file`; the HOWTO for the owner:
+  docs/ai_manual_howto.md; the LIVE copy-paste session (the
+  developer-agent as the external network, 3 cycles: deploy executed
+  from a fenced reply, hold accepted, the honest timeout skip) —
+  reports/AI-MANUAL-COPYPASTE-2026-12-11.md.
+- **System prompt v2 (docs/ai_system_prompt.md, §58.3.4)**: the previous
+  text was «абсолютно не понятен для внешней нейросети» (owner) — the v2
+  is a self-contained operational contract: the observation schema field
+  by field with units, the action dictionary with REAL arguments and
+  refusal names, world rules, survival priorities, the hard output
+  format (ONE JSON envelope, Russian thoughts ≤ 200 chars), a full
+  example including a refusal breakdown, a self-check list.
 - **RULE acceptance §58.8.2** (`scripts/ai_rule_e2e.py`): a LIVE SimSession
   fleet (4 my_bot ships) × 25 sim-years with the AI runtime gate open —
   0 BOT_ERROR, 444/444 decision cycles carried thoughts (a hook wrapper
