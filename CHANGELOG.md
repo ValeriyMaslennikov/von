@@ -3,6 +3,83 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — NIGHT 6 2026-12-11: PHASE 7 deepened (staged ISRU chain), PHASE 8 slice (AI Runtime + protocol + agents panel), PHASE 8 ТЗ committed (base 460afa8)
+
+Owner night shift 6 (autonomous decisions per the night directive; the
+owner authorized using the developer-agent itself as the probe's AI for
+testing). Journals: reports/night-2026-12-11.md,
+reports/AI-MANUAL-SESSION-2026-12-11.md.
+
+### Added
+
+- **PHASE 8 ТЗ (owner-mandated)** (instructions.md v1.3, ЧАСТЬ XXVI/§58):
+  the full technical specification for the AI architecture — runtime
+  modules, the exact sim<->AI protocol (observation packet / action
+  envelope / thought records), the LLM system prompt structure
+  (`docs/ai_system_prompt.md` as the single source), backend modes
+  RULE/MANUAL/API, the summary-menu agents panel spec, effectiveness
+  counters, acceptance criteria. Committed BEFORE the implementation
+  ("четкое тз нужно сделать обязательно").
+- **Staged ISRU production chain (PHASE 7 deeper, owner-gated
+  `VON_PROD_CHAIN`, env `VON_PROD_CHAIN=1`)**
+  (`engineering/production.py`): ore -> refined feedstock (yield = the
+  crust's geology purity; the slag IS the removed impurity) -> selective
+  per-material extraction (titanium 1.2% of the crust, copper 0.15% --
+  electronics is the scarce resource; polymers honestly NOT producible
+  from regolith) -> fabricated spare parts (drive_module / panel_set /
+  seal_kit / electronics) and industrial rigs (a rig INSTALLS a parallel
+  line; RIGS_MAX=4 -- capacity reproduction is itself a production act).
+  Mass-conserving at every stage (tailings RETURN to the feedstock, only
+  fused slag leaves), power-paced at the LOCAL flux x panel_health (the
+  p-smelter's honest pacing), wearing the ONE plant ledger. 17 tests
+  (`tests/test_production.py`) + `scripts/chain_e2e.py` (4 planets x 25
+  years: refine -> smelt -> fabricate, partitions consistent 4/4).
+- **Cargo partitions** (`Ship.chain_stocks`): the hold stays ONE mass
+  ledger (burns price it); the chain's ore/feedstock/materials/spares
+  view is drained ORE-FIRST by every hold consumer (build, refit,
+  refine, jettison, overhaul) -- a strict no-op while the gate is closed.
+- **QC bridge to repairs**: fabricated spares carry lot quality
+  REFINED_PURITY 0.95; `refit_drive` prefers a fabricated spare (a
+  finished good, no swarf) over the raw-ore emergency machine shop, and
+  the bench defect odds scale with the lot quality
+  (`failure_rate_factor`) -- a scrap emergency lot doubles them.
+- **PHASE 8 slice (owner-gated `VON_AI_RUNTIME`, env
+  `VON_AI_RUNTIME=1`)** (`vnp_sim/ai/`): the sim<->AI protocol
+  `VON_AI_PROTOCOL=1` -- observation packets (public facts + role +
+  recent thoughts + memory), action envelopes (1-4 Russian thoughts <=
+  200 chars + ONE action from the exact Bot-contract vocabulary), thought
+  records (a 64-entry ring on every ship); RuleBackend (the fleet pilots
+  fly byte-identically, their decisions are TEMPLATED into thoughts with
+  the observed numbers), ManualBackend (the file-queue loop
+  `runs/ai/<id>/observation.json -> decision.json` -- the
+  developer-agent-as-AI mode), ApiBackend (the fixed request shape;
+  fails loudly until the owner supplies an endpoint -- no keys in the
+  repo); agent memory (goals/visited/refusals/notes) and effectiveness
+  counters (decisions/refusals/actions) as the PHASE 9 fitness input.
+  15 tests (`tests/test_ai_runtime.py`).
+- **Agents panel (§58.6)**: the summary menu's 4th column «АГЕНТЫ ИИ» --
+  the agent list (id/role/state/last thought) and the thought feed with
+  colored kinds; data from the additive `agents` gateway block on both
+  snapshot types (view-only, I-8; PROTOCOL_VERSION unchanged).
+- **`scripts/ai_manual_loop.py`**: observe/decide/auto modes for the
+  MANUAL acceptance; the session journal
+  `reports/AI-MANUAL-SESSION-2026-12-11.md` (6 decisions, 2 honest
+  refusals worked through reflect thoughts).
+- **`docs/ai_system_prompt.md`**: the single-source LLM system prompt
+  (world rules, the exchange contract, survival priorities, the
+  canonical example).
+- **`scripts/chain_e2e.py`**: the chain's end-to-end smoke (also runs the
+  AI-runtime acceptance §58.8.2: thoughts on EVERY decision cycle).
+
+### Fixed
+
+- **`_bot_observation` returned an inline dict** -- it now builds `obs`
+  first and appends the gated `chain` block (the golden obs is
+  byte-identical when the gates are closed).
+- Layer contracts (tests/test_layer_contracts.py): universe/gateway ->
+  ai is now an ALLOWED direction (the documented ТЗ exception); ai may
+  not import gateway.
+
 ## [Unreleased] — NIGHT 5 2026-12-10: PHASE 5 + PHASE 6 completed, PHASE 7 slice (plant QC), three owner-gated extensions (base f4dec8e)
 
 Owner night shift 5 (decisions autonomous per the night directive).

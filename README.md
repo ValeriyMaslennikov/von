@@ -74,17 +74,29 @@ Per the master roadmap (`instructions.md` §26, the authoritative phase system):
   system), asteroid belts (`universe/minor.py`, public astrometry; skim
   interaction under `VON_SMALL_BODIES`), and the `survey` mission flag
   demanding a sensor component.
-- **PHASE 7 (Mining & Manufacturing) — opened (2026-12-10)**: plant
-  quality control under owner-gated `PLANT_QC` — the replicator plant
-  wears with work, children inherit the wear, lot quality = crust purity
-  x machine condition feeds the constructor's reliability budget, the
-  overhaul action restores most of it, and the pilot bot runs the
-  maintenance loop.
+- **PHASE 7 (Mining & Manufacturing) — deepened (2026-12-11)**: plant QC
+  under owner-gated `PLANT_QC` PLUS the staged ISRU production chain
+  under `PROD_CHAIN` (`VON_PROD_CHAIN=1`): ore -> refined feedstock ->
+  (selective per-material extraction) -> materials -> fabricated spare
+  parts / industrial rigs — mass-conserving at every stage, power-paced
+  at the LOCAL flux, wearing the ONE plant ledger; fabricated spares
+  carry lot quality 0.95 and the refit prefers them over the raw-ore
+  emergency machine shop; electronics is the scarce resource (crustal
+  copper 1.5 g/kg).
+- **PHASE 8 (AI Architecture) — slice (2026-12-11)**: the ТЗ is
+  instructions.md §58 (v1.3); `vnp_sim/ai` implements the sim<->AI
+  protocol `VON_AI_PROTOCOL=1` (observation packet / action envelope /
+  thought records), RULE + MANUAL backends (developer-agent-as-AI; API
+  stub for the future LLM key), the thought ring (64) + effectiveness
+  counters on every ship, the additive `agents` gateway block, and the
+  «АГЕНТЫ ИИ» column of the summary menu — all under owner-gated
+  `VON_AI_RUNTIME` (closed = byte-identical).
 - Fleet ceiling: the population limit is **resources, not policy** — sim
   `MAX_SHIPS=None`, bot `FLEET_LIMIT=1000` (owner directive 2026-12-10).
 
-See `reports/phase_plan_1_3.md` (PHASE 1–3 acceptance) and
-`reports/night-2026-12-09*.md` for the evidence trail.
+See `reports/phase_plan_1_3.md` (PHASE 1–3 acceptance),
+`reports/night-2026-12-1*.md` and
+`reports/AI-MANUAL-SESSION-2026-12-11.md` for the evidence trail.
 
 ## Quickstart (Python ≥ 3.12; [uv](https://docs.astral.sh/uv/))
 
