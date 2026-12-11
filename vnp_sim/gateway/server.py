@@ -289,13 +289,21 @@ class SimSession:
                     "runtime ИИ выключен — запустите шлюз с VON_AI_RUNTIME=1",
                 )
             )
-            return json.dumps({"type": "ai_prompt", "ship_id": ship_id, "package": ""})
+            return json.dumps(
+                {"type": "ai_prompt", "ship_id": ship_id, "package": "",
+                 "reason": "runtime ИИ выключен — запустите шлюз с VON_AI_RUNTIME=1"},
+                ensure_ascii=False,
+            )
         ship = self.sim.ships.get(ship_id)
         if ship is None:
             st["log"].append(
                 self._chat_entry("system", f"агент {ship_id} не найден во флоте")
             )
-            return json.dumps({"type": "ai_prompt", "ship_id": ship_id, "package": ""})
+            return json.dumps(
+                {"type": "ai_prompt", "ship_id": ship_id, "package": "",
+                 "reason": f"агент {ship_id} не найден во флоте"},
+                ensure_ascii=False,
+            )
         from vnp_sim.ai.manual import build_prompt_package, load_system_prompt
         from vnp_sim.ai.protocol import build_observation
 
@@ -304,7 +312,11 @@ class SimSession:
             package = build_prompt_package(load_system_prompt(), obs)
         except ValueError as exc:
             st["log"].append(self._chat_entry("system", f"промпт недоступен: {exc}"))
-            return json.dumps({"type": "ai_prompt", "ship_id": ship_id, "package": ""})
+            return json.dumps(
+                {"type": "ai_prompt", "ship_id": ship_id, "package": "",
+                 "reason": f"промпт недоступен: {exc}"},
+                ensure_ascii=False,
+            )
         st["log"].append(
             self._chat_entry(
                 "system",

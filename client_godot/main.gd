@@ -207,18 +207,24 @@ var _summary_refresh_clock := 0.0
 # PHASE 8 (§58.6): the AI agents' thought rings from the snapshot's additive
 # "agents" block; view-only (I-8) -- the client renders them verbatim.
 var _ai_agents: Array = []
+var _agents_refreshed_at := 0            # e2e sentinel: agents tree rebuilt OK
 var _selected_agent_id := ""
 # §58.9: the AI chat overlay -- the owner chats with an external LLM right
 # in the summary (no answer FILES). View-only I-8 holds: the pasted text
 # leaves as a Command and returns as a VALIDATED envelope the sim executes.
 var ai_chat_panel: PanelContainer
-var ai_chat_log_label: RichTextLabel
+var ai_chat_scroll: ScrollContainer      # the bubble feed (modern chat look)
+var ai_chat_log_v: VBoxContainer         # bubble containers live here
+var ai_chat_dot: Label                   # "●" state dot (green = mode on)
 var ai_chat_input: TextEdit
 var ai_chat_title: Label
 var ai_chat_mode_btn: Button
 var ai_chat_ship := ""
 var _ai_chat_blocks: Array = []          # snapshot "ai_chat" additive block
 var _ai_chat_mode := false               # the open agent's chat-mode flag
+var _chat_local_tail: Array = []         # instant client lines (expire 30 s,
+                                         # survive feed rebuilds, dedup vs log)
+var ai_chat_last_prompt_len := -1        # e2e sentinel: last ai_prompt package size
 var _lineage: Array = []                # lineage_info.ships (все юниты эпохи)
 var _lineage_tick := 0                  # тик среза lineage_info
 var _lineage_by_id := {}
@@ -4845,13 +4851,20 @@ func _build_summary_menu() -> void:
         agents_box.add_child(agent_thoughts)
         # §58.9: the CHAT bridge — чат с внешней нейросетью прямо здесь,
         # без файлов: промпт копируется в буфер, ответ вставляется в поле.
+        # Владелец 2026-12-11: кнопка обязана называться plainly и работать
+        # без предварительного выбора агента.
         agents_box.add_child(
-                _mk_button("ЧАТ С АГЕНТОМ (ИИ)", _on_ai_chat_btn))
+                _mk_button("РУЧНОЕ УПРАВЛЕНИЕ ИИ (ЧАТ)", _on_ai_chat_btn))
 
-        # Оверлей чата §58.9 поверх сводки: лента (сим/владелец/система),
-        # копирование промпта в буфер ОС, поле вставки ответа.
+        # Оверлей чата §58.9 поверх сводки — современный LLM-чат (владелец
+        # 2026-12-11: «как у современных нейросетей»): тёмная скруглённая
+        # панель, шапка со статус-точкой, ПУЗЫРИ сообщений с цветным
+        # ролевым кантом, акцентная кнопка отправки, скролл-лента.
         ai_chat_panel = PanelContainer.new()
-        ai_chat_panel.add_theme_stylebox_override("panel", _panel_style())
+        ai_chat_panel.add_theme_stylebox_override(
+                "panel",
+                _chat_style(Color(0.055, 0.062, 0.10, 0.985),
+                        Color(0.34, 0.42, 0.62, 0.5), 14, 12))
         ai_chat_panel.anchor_left = 0.08
         ai_chat_panel.anchor_right = 0.92
         ai_chat_panel.anchor_top = 0.06
@@ -4860,39 +4873,74 @@ func _build_summary_menu() -> void:
         ai_chat_panel.mouse_filter = Control.MOUSE_FILTER_STOP
         summary_panel.add_child(ai_chat_panel)
         var chat_v := VBoxContainer.new()
-        chat_v.add_theme_constant_override("separation", 6)
+        chat_v.add_theme_constant_override("separation", 8)
         ai_chat_panel.add_child(chat_v)
+        # -- шапка: статус-точка + заголовок + закрыть
+        var chat_head := HBoxContainer.new()
+        chat_head.add_theme_constant_override("separation", 8)
+        chat_v.add_child(chat_head)
+        ai_chat_dot = Label.new()
+        ai_chat_dot.text = "●"
+        ai_chat_dot.add_theme_font_size_override("font_size", 14)
+        ai_chat_dot.add_theme_color_override("font_color", Color(0.36, 0.72, 0.48))
+        chat_head.add_child(ai_chat_dot)
         ai_chat_title = Label.new()
         ai_chat_title.add_theme_font_size_override("font_size", 16)
         ai_chat_title.add_theme_color_override("font_color", COL_TEXT)
         ai_chat_title.text = "ЧАТ С АГЕНТОМ"
-        chat_v.add_child(ai_chat_title)
-        ai_chat_log_label = RichTextLabel.new()
-        ai_chat_log_label.bbcode_enabled = true
-        ai_chat_log_label.scroll_following = true
-        ai_chat_log_label.add_theme_font_size_override("normal_font_size", 12)
-        ai_chat_log_label.size_flags_vertical = Control.SIZE_EXPAND_FILL
-        chat_v.add_child(ai_chat_log_label)
+        ai_chat_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+        chat_head.add_child(ai_chat_title)
+        chat_head.add_child(_mk_button("✕", _on_ai_chat_close))
+        _mk_label(chat_v, "Промпт → буфер обмена → внешняя нейросеть → ответ ниже",
+                11, COL_SEC)
+        # -- лента пузырей
+        ai_chat_scroll = ScrollContainer.new()
+        ai_chat_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+        ai_chat_scroll.size_flags_stretch_ratio = 1.0
+        ai_chat_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+        ai_chat_scroll.add_theme_stylebox_override(
+                "panel", _chat_style(Color(0.035, 0.042, 0.07, 1.0),
+                        Color(0.24, 0.30, 0.44, 0.4), 10, 6))
+        var log_holder := VBoxContainer.new()
+        log_holder.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+        ai_chat_scroll.add_child(log_holder)
+        ai_chat_log_v = VBoxContainer.new()
+        ai_chat_log_v.add_theme_constant_override("separation", 6)
+        ai_chat_log_v.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+        log_holder.add_child(ai_chat_log_v)
+        chat_v.add_child(ai_chat_scroll)
+        # -- поле ввода ответа
+        _mk_label(chat_v, "Ответ внешней нейросети (можно целиком, с markdown):",
+                11, COL_SEC)
+        ai_chat_input = TextEdit.new()
+        ai_chat_input.custom_minimum_size = Vector2(0, 104)
+        ai_chat_input.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY
+        ai_chat_input.add_theme_font_size_override("font_size", 13)
+        ai_chat_input.placeholder_text = "Вставьте ответ нейросети (Ctrl+V)…"
+        ai_chat_input.add_theme_stylebox_override(
+                "normal", _chat_style(Color(0.07, 0.08, 0.12, 1.0),
+                        Color(0.28, 0.34, 0.50, 0.5), 10, 8))
+        ai_chat_input.add_theme_stylebox_override(
+                "focus", _chat_style(Color(0.07, 0.08, 0.12, 1.0),
+                        Color(0.44, 0.52, 0.78, 0.9), 10, 8))
+        chat_v.add_child(ai_chat_input)
+        # -- футер: промпт + режим ИИ + отправка (акцентная)
         var chat_btns := HBoxContainer.new()
         chat_btns.add_theme_constant_override("separation", 8)
         chat_v.add_child(chat_btns)
-        chat_btns.add_child(_mk_button("СКОПИРОВАТЬ ПРОМПТ", _on_ai_chat_copy_prompt))
-        ai_chat_mode_btn = _mk_button("РЕЖИМ ИИ: ВЫКЛ", _on_ai_chat_mode_btn)
+        chat_btns.add_child(_chat_accent_button(
+                "КОПИРОВАТЬ ПРОМПТ", _on_ai_chat_copy_prompt,
+                Color(0.13, 0.20, 0.30), Color(0.55, 0.78, 0.97)))
+        ai_chat_mode_btn = _chat_accent_button(
+                "РЕЖИМ ИИ: ВЫКЛ", _on_ai_chat_mode_btn,
+                Color(0.09, 0.10, 0.14), COL_SEC)
         chat_btns.add_child(ai_chat_mode_btn)
-        _mk_label(chat_v, "Ответ внешней нейросети (можно целиком, с markdown):", 12, COL_SEC)
-        ai_chat_input = TextEdit.new()
-        ai_chat_input.custom_minimum_size = Vector2(0, 110)
-        ai_chat_input.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY
-        ai_chat_input.add_theme_font_size_override("font_size", 12)
-        chat_v.add_child(ai_chat_input)
-        var chat_send := HBoxContainer.new()
-        chat_send.add_theme_constant_override("separation", 8)
-        chat_v.add_child(chat_send)
-        chat_send.add_child(_mk_button("ОТПРАВИТЬ В СИМУЛЯЦИЮ", _on_ai_chat_send))
         var chat_spacer := Control.new()
         chat_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-        chat_send.add_child(chat_spacer)
-        chat_send.add_child(_mk_button("ЗАКРЫТЬ", _on_ai_chat_close))
+        chat_btns.add_child(chat_spacer)
+        chat_btns.add_child(_chat_accent_button(
+                "ОТПРАВИТЬ  ▶", _on_ai_chat_send,
+                Color(0.25, 0.30, 0.62), Color(0.94, 0.95, 1.0)))
 
 
 func _summary_column(parent: Control, title: String, min_w: float) -> VBoxContainer:
@@ -5064,6 +5112,7 @@ func _ai_agents_expected() -> bool:
 
 
 func _refresh_summary_agents() -> void:
+        _agents_refreshed_at = Time.get_ticks_msec()
         if summary_agents == null:
                 return
         summary_agents.clear()
@@ -5095,7 +5144,7 @@ func _refresh_summary_agents() -> void:
                 if fit != "":
                         state_txt += " · эффект %s" % fit
                 cur.set_text(0, state_txt)
-                cur.set_tooltip(0, last_txt)
+                cur.set_tooltip_text(0, last_txt)
                 cur.set_metadata(0, id)
         if not selected_present:
                 # Keep the first agent visible by default.
@@ -5151,21 +5200,32 @@ func _render_agent_thoughts() -> void:
 
 
 func _on_ai_chat_btn() -> void:
-        # Open the chat for the agent selected in the tree; the chat mode
-        # turns ON automatically (the gateway flips it on the first reply
-        # too, but an explicit enable makes the state visible at once).
+        # Open the chat for the agent selected in the tree; with NO explicit
+        # selection take the FIRST known agent (owner 2026-12-11: the button
+        # must just work — an empty click must never look like a dead panel).
+        # The chat mode turns ON automatically (the gateway flips it on the
+        # first reply too, but an explicit enable makes the state visible).
+        if _selected_agent_id == "" and not _ai_agents.is_empty():
+                _selected_agent_id = str(_ai_agents[0].get("ship_id", ""))
         if _selected_agent_id == "":
                 # No agents in the snapshot = the AI runtime is OFF (or the
                 # fleet is gone). Open the panel and say WHY — no command
                 # leaves (the closed gate answers honestly anyway).
                 ai_chat_ship = ""
                 ai_chat_panel.visible = true
-                ai_chat_log_label.clear()
-                ai_chat_log_label.append_text("[color=#9fb0d0]Runtime ИИ выключен: шлюз должен быть запущен с VON_AI_RUNTIME=1 (см. start_von.bat / start_ai_manual.bat).[/color]")
+                _chat_local_tail.clear()
+                _chat_clear_log()
+                _render_ai_chat_line(
+                        "system",
+                        "Runtime ИИ выключен или флота нет: шлюз должен быть "
+                        + "запущен с VON_AI_RUNTIME=1 (см. start_von.bat / "
+                        + "start_ai_manual.bat).",
+                        -1)
                 ai_chat_title.text = "ЧАТ С АГЕНТОМ"
-                ai_chat_mode_btn.text = "РЕЖИМ ИИ: ВЫКЛ"
+                _chat_refresh_mode_btn()
                 return
         ai_chat_ship = _selected_agent_id
+        _chat_local_tail.clear()
         _send({"type": "ai_mode", "ship_id": ai_chat_ship, "on": true})
         ai_chat_panel.visible = true
         _render_ai_chat()
@@ -5204,16 +5264,40 @@ func _on_ai_prompt_msg(d: Dictionary) -> void:
         var pkg := str(d.get("package", ""))
         if pkg != "":
                 DisplayServer.clipboard_set(pkg)
+                ai_chat_last_prompt_len = pkg.length()
                 if ai_chat_ship == str(d.get("ship_id", "")):
-                        var msg := ("промпт получен (%d символов) и уже в буфере обмена — "
-                                + "вставьте его во внешнюю нейросеть") % pkg.length()
+                        # Same wording the gateway logs, so the dedup in
+                        # _render_chat_tail replaces this instant line with
+                        # the server copy instead of doubling it.
+                        var msg := ("промпт собран (%d символов): скопирован в буфер "
+                                + "обмена — вставьте его во внешнюю нейросеть") % pkg.length()
                         _append_chat_local("system", msg)
+        else:
+                # The gateway could NOT build the package. It explains why in
+                # the "reason" field — the owner must never see a dead button
+                # (owner 2026-12-11: «не копируется системный промпт» was a
+                # silent empty-package reply). Show it in the feed at once.
+                ai_chat_last_prompt_len = 0
+                var why := str(d.get("reason", ""))
+                if why == "":
+                        why = ("шлюз вернул пустой пакет — проверьте, что он "
+                                + "запущен с VON_AI_RUNTIME=1")
+                _append_chat_local("system", "ПРОМПТ НЕ СОБРАН: " + why)
         _render_ai_chat()
 
 
 func _append_chat_local(dir_name: String, txt: String) -> void:
-        # A client-side line for the ai_prompt receipt (the server logs its
-        # own copy; this one is instant feedback while packets fly).
+        # A client-side line for instant feedback (ai_prompt receipts, the
+        # empty-package reason). The server's own copy arrives with the next
+        # snapshot; until then the line must SURVIVE every feed rebuild,
+        # else the owner sees a dead button again (bug 2026-12-11).
+        _chat_local_tail.append({
+                "dir": dir_name,
+                "text": txt,
+                "until_ms": Time.get_ticks_msec() + 30000,
+        })
+        if _chat_local_tail.size() > 10:
+                _chat_local_tail.pop_front()
         _render_ai_chat_line(dir_name, txt, -1)
 
 
@@ -5225,7 +5309,7 @@ func _on_ai_chat_blocks(blocks_v: Variant) -> void:
 
 
 func _render_ai_chat() -> void:
-        if ai_chat_log_label == null:
+        if ai_chat_log_v == null:
                 return
         var block := {}
         for b in _ai_chat_blocks:
@@ -5233,12 +5317,15 @@ func _render_ai_chat() -> void:
                         block = b
                         break
         if block.is_empty():
-                ai_chat_log_label.text = "[color=#9fb0d0]Ждём первый ответ шлюза…[/color]"
+                _ai_chat_mode = false
+                _chat_refresh_mode_btn()
+                _chat_clear_log()
                 ai_chat_title.text = "ЧАТ С АГЕНТОМ %s" % ai_chat_ship
-                ai_chat_mode_btn.text = "РЕЖИМ ИИ: ВЫКЛ"
+                _render_ai_chat_line("system", "Ждём первый ответ шлюза…", -1)
+                _render_chat_tail([])
                 return
         _ai_chat_mode = bool(block.get("mode", false))
-        ai_chat_mode_btn.text = "РЕЖИМ ИИ: ВКЛ" if _ai_chat_mode else "РЕЖИМ ИИ: ВЫКЛ"
+        _chat_refresh_mode_btn()
         var alive := bool(block.get("alive", true))
         var st := str(block.get("state", ""))
         # The verdict is None (JSON null) when the world accepted the last
@@ -5248,9 +5335,13 @@ func _render_ai_chat() -> void:
         ai_chat_title.text = "ЧАТ С АГЕНТОМ %s · %s%s" % [
                 ai_chat_ship, st, "" if alive else " · ПОТЕРЯН"]
         var chat_log: Array = block.get("log", [])
-        ai_chat_log_label.clear()
+        _chat_clear_log()
         if chat_log.is_empty():
-                ai_chat_log_label.append_text("[color=#9fb0d0]Лента пуста: соберите промпт и получите ответ внешней нейросети.[/color]")
+                _render_ai_chat_line(
+                        "system",
+                        "Лента пуста: соберите промпт и получите ответ внешней нейросети.",
+                        -1)
+                _render_chat_tail(chat_log)
                 return
         for e in chat_log:
                 var ev: Dictionary = e
@@ -5261,23 +5352,152 @@ func _render_ai_chat() -> void:
                 )
         if verdict != "":
                 _render_ai_chat_line("system", "последний вердикт мира: %s" % verdict, -1)
+        _render_chat_tail(chat_log)
+
+
+func _render_chat_tail(block_log: Array) -> void:
+        # Re-render the instant client lines that the server copy has not
+        # covered yet (dedup by exact text) and drop the expired ones.
+        var now := Time.get_ticks_msec()
+        var known := {}
+        for e in block_log:
+                known[str(e.get("text", ""))] = true
+        var fresh: Array = []
+        for e in _chat_local_tail:
+                if int(e.get("until_ms", 0)) < now:
+                        continue
+                if known.has(str(e.get("text", ""))):
+                        continue
+                fresh.append(e)
+                _render_ai_chat_line(
+                        str(e.get("dir", "system")), str(e.get("text", "")), -1)
+        _chat_local_tail = fresh
 
 
 func _render_ai_chat_line(dir_name: String, txt: String, tick: int) -> void:
-        if ai_chat_log_label == null:
+        # One modern chat bubble (owner 2026-12-11): a rounded panel with a
+        # colored role accent on the left edge, a small role/time header and
+        # the message body. Plain text (bbcode off): LLM replies carry
+        # markdown fences and JSON — nothing may break the renderer.
+        if ai_chat_log_v == null:
                 return
-        var col := "#9fb0d0"      # system: grey-blue
         var who := "СИСТЕМА"
+        var who_col := Color(0.56, 0.64, 0.78)
+        var bg := Color(0.085, 0.095, 0.14)
+        var accent := Color(0.38, 0.46, 0.62)
         if dir_name == "sim":
-                col = "#81c784"   # sim: green
                 who = "СИМ"
+                who_col = Color(0.51, 0.78, 0.58)
+                bg = Color(0.062, 0.10, 0.075)
+                accent = Color(0.32, 0.66, 0.44)
         elif dir_name == "owner":
-                col = "#ffd54f"   # owner: yellow
                 who = "ВЫ"
-        var t := ""
+                who_col = Color(0.99, 0.84, 0.44)
+                bg = Color(0.115, 0.095, 0.05)
+                accent = Color(0.85, 0.68, 0.28)
+        var bubble := PanelContainer.new()
+        var sb := _chat_style(bg, accent * Color(1, 1, 1, 0.55), 10, 8)
+        sb.border_color = accent
+        sb.set_border_width(SIDE_LEFT, 3)
+        sb.set_border_width(SIDE_TOP, 0)
+        sb.set_border_width(SIDE_RIGHT, 0)
+        sb.set_border_width(SIDE_BOTTOM, 0)
+        bubble.add_theme_stylebox_override("panel", sb)
+        var v := VBoxContainer.new()
+        v.add_theme_constant_override("separation", 2)
+        bubble.add_child(v)
+        var head := who
         if tick >= 0:
-                t = "[color=#6b7688]%.2f г[/color] " % (float(tick) / TICKS_PER_YEAR)
-        ai_chat_log_label.append_text("%s[color=%s][%s][/color] %s\n" % [t, col, who, txt])
+                head += "  ·  %.2f г" % (float(tick) / TICKS_PER_YEAR)
+        var hl := Label.new()
+        hl.text = head
+        hl.add_theme_font_size_override("font_size", 10)
+        hl.add_theme_color_override("font_color", who_col)
+        v.add_child(hl)
+        var body := RichTextLabel.new()
+        body.bbcode_enabled = false
+        body.fit_content = true
+        body.scroll_active = false
+        body.text = txt
+        body.add_theme_font_size_override("normal_font_size", 13)
+        body.add_theme_color_override("default_color", Color(0.90, 0.92, 0.97))
+        body.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+        body.custom_minimum_size = Vector2(0, 18)
+        v.add_child(body)
+        ai_chat_log_v.add_child(bubble)
+        if ai_chat_panel != null and ai_chat_panel.visible:
+                call_deferred("_chat_scroll_bottom")
+
+
+func _chat_scroll_bottom() -> void:
+        # Follow the newest bubble once the layout pass has measured it.
+        if ai_chat_scroll != null:
+                ai_chat_scroll.scroll_vertical = int(
+                        ai_chat_scroll.get_v_scroll_bar().max_value) + 1000
+
+
+func _chat_clear_log() -> void:
+        if ai_chat_log_v != null:
+                for c in ai_chat_log_v.get_children():
+                        c.queue_free()
+
+
+func _chat_refresh_mode_btn() -> void:
+        # The mode button is a visible SWITCH: green when the manual AI
+        # control is on, dim grey when off (owner 2026-12-11).
+        if ai_chat_mode_btn == null:
+                return
+        if ai_chat_dot != null:
+                ai_chat_dot.add_theme_color_override(
+                        "font_color",
+                        Color(0.36, 0.72, 0.48) if _ai_chat_mode
+                        else Color(0.34, 0.38, 0.46))
+        if _ai_chat_mode:
+                ai_chat_mode_btn.text = "РЕЖИМ ИИ: ВКЛ"
+                ai_chat_mode_btn.add_theme_stylebox_override(
+                        "normal", _chat_style(Color(0.10, 0.24, 0.15, 1.0),
+                                Color(0.36, 0.72, 0.48, 0.9), 10, 6))
+                ai_chat_mode_btn.add_theme_stylebox_override(
+                        "hover", _chat_style(Color(0.13, 0.30, 0.19, 1.0),
+                                Color(0.45, 0.82, 0.56, 0.9), 10, 6))
+                ai_chat_mode_btn.add_theme_color_override(
+                        "font_color", Color(0.72, 0.93, 0.78))
+        else:
+                ai_chat_mode_btn.text = "РЕЖИМ ИИ: ВЫКЛ"
+                ai_chat_mode_btn.add_theme_stylebox_override(
+                        "normal", _chat_style(Color(0.09, 0.10, 0.14, 1.0),
+                                Color(0.30, 0.38, 0.55, 0.4), 10, 6))
+                ai_chat_mode_btn.add_theme_stylebox_override(
+                        "hover", _chat_style(Color(0.12, 0.14, 0.20, 1.0),
+                                Color(0.38, 0.46, 0.62, 0.6), 10, 6))
+                ai_chat_mode_btn.add_theme_color_override(
+                        "font_color", COL_SEC)
+
+
+func _chat_style(bg: Color, border: Color, radius: int, margin: int = 8) -> StyleBoxFlat:
+        var s := StyleBoxFlat.new()
+        s.bg_color = bg
+        s.border_color = border
+        s.set_corner_radius_all(radius)
+        s.set_border_width_all(1)
+        s.set_content_margin_all(margin)
+        return s
+
+
+func _chat_accent_button(text: String, cb: Callable, accent: Color, txt_col: Color) -> Button:
+        var b := _mk_button(text, cb)
+        b.add_theme_font_size_override("font_size", 13)
+        b.add_theme_stylebox_override(
+                "normal", _chat_style(accent, accent.lightened(0.18), 10, 6))
+        b.add_theme_stylebox_override(
+                "hover", _chat_style(accent.lightened(0.12), accent.lightened(0.3), 10, 6))
+        b.add_theme_stylebox_override(
+                "pressed", _chat_style(accent.darkened(0.18), accent.lightened(0.1), 10, 6))
+        b.add_theme_color_override("font_color", txt_col)
+        b.add_theme_color_override("font_hover_color", txt_col)
+        b.add_theme_color_override("font_pressed_color", txt_col)
+        b.add_theme_color_override("font_focus_color", txt_col)
+        return b
 
 
 func _refresh_summary() -> void:

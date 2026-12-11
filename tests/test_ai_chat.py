@@ -144,6 +144,9 @@ def test_closed_gate_is_honest_and_block_empty(monkeypatch) -> None:
     assert any("не исполнен" in e["text"] for e in s.ai_chats[ship_id]["log"])
     msg = json.loads(s.ai_prompt_cmd(ship_id))
     assert msg["package"] == ""
+    # Owner 2026-12-11: an empty package MUST explain itself — the client
+    # renders the reason; a silent reply reads as a dead button.
+    assert "runtime ИИ выключен" in msg["reason"]
     assert s.ai_chat_block() == []
 
 
