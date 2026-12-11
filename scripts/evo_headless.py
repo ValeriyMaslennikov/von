@@ -157,6 +157,12 @@ def main() -> int:
     print(f"evolution: gen={rep['generations']} tech={rep['tech_level']} "
           f"engines={rep['engines']}", flush=True)
     print(f"stars_reached: {rep['stars_reached']}", flush=True)
+    # PHASE 9 (§59): the memory-evolution verdicts, when the AI gate is open.
+    ai = rep.get("ai")
+    if ai:
+        print(f"ai_evolution: agents={ai['agents']} degraded={ai['degraded']} "
+              f"spec={ai['specialization']} fitness_best={ai['fitness_best']} "
+              f"fitness_avg={ai['fitness_avg']}", flush=True)
 
     if done:
         if os.path.exists(STATE):

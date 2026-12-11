@@ -226,6 +226,29 @@ def test_agent_view_prefers_specialization() -> None:
     assert proto.agent_view(ship)["role"] == "explorer"  # specialization
 
 
+def test_evolution_report_ai_block_gate_discipline(monkeypatch) -> None:
+    """The report's `ai` block exists ONLY under the gate (additive key,
+    closed gate = byte-identical dict)."""
+    monkeypatch.setattr(ai_pkg, "AI_RUNTIME", True)
+    sim = sim_mod.SimState.create(seed=20261211)
+    ship = sim.spawn_ship("ai-1", "sol", "sol-p1", is_bot=True, bot_class=DemoBot)
+    ship.state = "ORBITING"
+    ship.hold_kg = 2_000_000.0
+    assert any(sim.build_child(ship.id, design=None) for _ in range(6))
+
+    # The flag is read at CALL time: closing it drops the key entirely.
+    monkeypatch.setattr(ai_pkg, "AI_RUNTIME", False)
+    assert "ai" not in sim.evolution_report()
+
+    monkeypatch.setattr(ai_pkg, "AI_RUNTIME", True)
+    block = sim.evolution_report()["ai"]
+    assert block["agents"] >= 1
+    assert isinstance(block["specialization"], dict)
+    assert block["fitness_best"] is not None
+    assert block["lineage"] and "ai_fitness" in block["lineage"][0]
+    assert "inherited_from" in block["lineage"][0]
+
+
 def test_closed_gate_build_child_writes_no_memory(monkeypatch) -> None:
     monkeypatch.setattr(ai_pkg, "AI_RUNTIME", False)
     sim = sim_mod.SimState.create(seed=20261211)

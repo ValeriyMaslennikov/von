@@ -2574,7 +2574,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         """
         ranked = sorted(self.ships.values(), key=fitness, reverse=True)
         best = best_genome(self)
-        return {
+        report = {
             "tick": self.tick,
             "years": round(self.years, 3),
             "tech_level": tech_level(self),
@@ -2595,6 +2595,51 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 for s in ranked[:8]
             ],
         }
+        # PHASE 9 (§59.4-5 acceptance evidence; owner gate): the MEMORY
+        # evolution verdicts in the same report -- additive `ai` key, so a
+        # closed gate leaves the dict byte-identical (the golden contract).
+        from vnp_sim.ai import AI_RUNTIME
+        from vnp_sim.ai.memory import ai_fitness
+
+        if AI_RUNTIME:
+            mem_ships = [
+                s
+                for s in self.ships.values()
+                if isinstance(getattr(s, "ai_memory", None), dict) and s.ai_memory
+            ]
+            spec: dict[str, int] = {}
+            degraded = 0
+            for s in mem_ships:
+                role = s.ai_memory.get("role")
+                if role:
+                    spec[role] = spec.get(role, 0) + 1
+                if s.ai_memory.get("degraded"):
+                    degraded += 1
+            fits = sorted(mem_ships, key=ai_fitness, reverse=True)
+            report["ai"] = {
+                "agents": len(mem_ships),
+                "degraded": degraded,
+                "specialization": spec,
+                "fitness_best": ai_fitness(fits[0]) if fits else None,
+                "fitness_avg": (
+                    round(sum(ai_fitness(s) for s in fits) / len(fits), 1) if fits else None
+                ),
+                "lineage": [
+                    {
+                        "id": s.id,
+                        "gen": s.gen,
+                        "ai_fitness": ai_fitness(s),
+                        "children": s.children,
+                        "refusal_weight": round(
+                            float(sum(s.ai_memory.get("refusals", {}).values())), 2
+                        ),
+                        "role": s.ai_memory.get("role"),
+                        "inherited_from": s.ai_memory.get("inherited_from"),
+                    }
+                    for s in fits[:8]
+                ],
+            }
+        return report
 
     def any_transit(self) -> bool:
         return any(s.state == "TRANSIT" for s in self.ships.values())

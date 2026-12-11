@@ -3,7 +3,7 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
-## [Unreleased] — NIGHT 7 2026-12-11: PHASE 8 acceptance completed (RULE e2e + live MANUAL server), protocol fixes, PHASE 9 slice 1 (memory evolution, ТЗ §59), the MANUAL copy-paste bridge + system prompt v2 (owner's deferred directive) (base 7c40dda)
+## [Unreleased] — NIGHT 7 2026-12-11: PHASE 8 acceptance completed (RULE e2e + live MANUAL server), protocol fixes, PHASE 9 slices 1+2+3 (memory evolution, weighted mutations, agent specialization; ТЗ §59/§59.5/§59.6), the MANUAL copy-paste bridge + system prompt v2 (owner's deferred directive) (base 7c40dda)
 
 Owner night shift 7 (autonomous decisions per the night directive; the
 developer-agent played the probe's AI in live sessions). Journals:
@@ -11,6 +11,22 @@ reports/night-2026-12-11-2.md, reports/AI-LIVE-SESSION-2026-12-11.md,
 reports/AI-MANUAL-COPYPASTE-2026-12-11.md.
 
 ### Added
+
+- **PHASE 9 slices 2+3 — weighted memory mutations + agent
+  specialization (ТЗ instructions.md §59.5/§59.6, v1.6)**: the refusal
+  ledger is FLOAT-WEIGHTED and mutates at inheritance on the REGISTERED
+  stream `genome:<child_id>mem` (I-3: forget p=0.35, survivors decay
+  exp(−0.18) with a ±0.25 multiplicative jitter, floor 0.05, top-16 by
+  weight; fresh refusals add +1.0 on top of decayed ancestry); the
+  agent's STABLE specialization `ai_memory["role"]` (inherit p=0.7,
+  else the birth-telemetry mutation — a mutation must change), rendered
+  by `agent_view` with the telemetry fallback; the evolution report
+  carries an additive `ai` block (agents/degraded/specialization/
+  fitness best+avg/lineage with provenance) and evo_headless prints the
+  `ai_evolution:` line; `remember_refusal`/`refusal_share`/`ai_fitness`
+  operate on weights; gate closed = byte-identical (golden cb2a8ba0…).
+  Tests 518 passed 1 skipped (+7). evo evidence: 18 prints, gen 3,
+  0 bot_errors, weights decay across generations (2.0 → 0.82…1.92).
 
 - **MANUAL copy-paste bridge (night-7 continuation, owner directive):
   drive the probe through an external chat WITHOUT API tokens** —

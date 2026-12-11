@@ -113,6 +113,20 @@ Per the master roadmap (`instructions.md` §26, the authoritative phase system):
   2×refusals − 50×degraded − 100×refusal-share, additive `ai_fitness`
   field in the `agents` block) and the 3-refusal degradation flag with
   its reflect thought — all owner-gated, the fleet path untouched.
+- **PHASE 9 — slices 2+3 (2026-12-11)**: the ТЗ is instructions.md
+  §59.5/§59.6 (v1.6). Slice 2 — weighted memory mutations on the
+  REGISTERED stream `genome:<child_id>mem` (invariant I-3): the refusal
+  ledger becomes float-weighted, each inherited entry is wholly
+  forgotten with p=0.35 and survivors decay exponentially
+  (exp(−λ), λ=0.18) with a ±0.25 multiplicative jitter, floor 0.05 —
+  fresh experience (+1.0) stacks on decayed ancestry. Slice 3 — agent
+  SPECIALIZATION: the stable lineage role (`ai_memory["role"]`) kept
+  with p=0.7, else mutated to the birth telemetry (a mutation must
+  change); `agent_view` renders the specialization, telemetry stays the
+  fallback. The evolution report carries an additive `ai` block (agents,
+  degraded, specialization distribution, fitness best/avg, lineage).
+  Owner-gated (`VON_AI_RUNTIME=1`); closed gate = byte-identical
+  (golden cb2a8ba0…).
 - Fleet ceiling: the population limit is **resources, not policy** — sim
   `MAX_SHIPS=None`, bot `FLEET_LIMIT=1000` (owner directive 2026-12-10).
 
