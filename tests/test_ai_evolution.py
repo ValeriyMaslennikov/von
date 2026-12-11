@@ -86,9 +86,98 @@ def test_build_child_inherits_memory_under_gate(monkeypatch) -> None:
     child = sim.ships[child_id]
     m = getattr(child, "ai_memory", None)
     assert isinstance(m, dict) and "sol-p2" in m["visited"]
-    assert m["refusals"].get("not_enough_fuel") == 1
+    # Slice 2 (§59.5): the inherited refusal is a FLOAT weight on the
+    # registered stream -- either forgotten (>p) or decayed into
+    # [MIN_WEIGHT, 1.0*exp(-lambda)*jitter_max] (never an int count reset).
+    w = m["refusals"].get("not_enough_fuel")
+    assert w is None or (
+        isinstance(w, float) and mem.MIN_WEIGHT <= w <= 1.1
+    )
     assert m["goals"] == []
-    assert any("напечатан" in n for n in ship.ai_memory["notes"])
+    assert m.get("inherited_from") == "ai-1"
+    # The parent's note records the MUTATION (slice 2 wording).
+    assert any("с мутацией" in n for n in ship.ai_memory["notes"])
+
+
+def test_memory_mutation_is_deterministic_per_stream(monkeypatch) -> None:
+    """§59.5.3: the same seed + child_id rebuilds byte-identical memory
+    from the REGISTERED stream `genome:<child_id>mem` (invariant I-3)."""
+    from vnp_sim.core.rng import generator, stream_seed
+    from vnp_sim.universe.bots import DeterministicRng
+
+    rebuilt = []
+    for _ in range(2):
+        # A FRESH parent each run: inherit_memory appends the lineage note
+        # to the parent's ledger, and the note tail is part of what the
+        # next child inherits.
+        parent = _Stub("parent", dirty=True)
+        parent.ai_memory["notes"] = parent.ai_memory["notes"][-16:]
+        child = _Stub("child")
+        child.ai_memory = None
+        rng = DeterministicRng(generator(stream_seed(20261211, "genome:child-1mem")))
+        rebuilt.append(mem.inherit_memory(parent, child, rng=rng))
+    assert rebuilt[0] == rebuilt[1]
+    # Every surviving entry is a float weight BELOW its parent count
+    # (exponential decay wins the jitter on most entries) or the entry is
+    # gone (forgotten).
+    parent_ref = _Stub("parent", dirty=True).ai_memory["refusals"]
+    for key, w in rebuilt[0]["refusals"].items():
+        assert isinstance(w, float)
+        assert w < parent_ref[key]
+    # visited transfers whole (§59.1: the parent REALLY was there).
+    assert rebuilt[0]["visited"] == ["sol-p1", "sol-p2", "sol-p3"]
+    assert rebuilt[0]["inherited_from"] == "parent"
+
+
+def test_memory_mutation_forgets_and_keeps_order() -> None:
+    """§59.5.2: over many streams the top-16-by-weight prune holds and the
+    forgetting actually happens (the stochastic nature is exercised)."""
+    from vnp_sim.core.rng import generator, stream_seed
+    from vnp_sim.universe.bots import DeterministicRng as DR
+
+    parent = _Stub("parent", dirty=True)
+    parent.ai_memory["notes"] = parent.ai_memory["notes"][-16:]
+    top_by_weight = [
+        k
+        for k, _ in sorted(
+            parent.ai_memory["refusals"].items(), key=lambda kv: -float(kv[1])
+        )
+    ][:6]
+    forgotten_seen = False
+    for i in range(20):
+        child = _Stub(f"child-{i}")
+        child.ai_memory = None
+        rng = DR(generator(stream_seed(20261211 + i, f"genome:child-{i}mem")))
+        m = mem.inherit_memory(parent, child, rng=rng)
+        assert len(m["refusals"]) <= mem.INHERIT_REFUSALS_LIMIT
+        # Whatever survives must come from the parent's strongest entries.
+        for key in m["refusals"]:
+            assert key in top_by_weight or parent.ai_memory["refusals"][key] >= 5
+        if len(m["refusals"]) < mem.INHERIT_REFUSALS_LIMIT:
+            forgotten_seen = True
+    assert forgotten_seen, "FORGET_PROB=0.35 must forget entries across seeds"
+
+
+def test_remember_refusal_accumulates_on_inherited_weight() -> None:
+    """§59.5: a fresh refusal adds +1.0 to the decayed inherited weight --
+    it must never reset the inheritance to an integer count."""
+    ship = _Stub("ship")
+    ship.ai_memory["refusals"] = {"not_enough_fuel": 0.66}
+    mem.remember_refusal(ship, "not_enough_fuel")
+    assert ship.ai_memory["refusals"]["not_enough_fuel"] == 1.66
+    mem.remember_refusal(ship, "not_enough_fuel")
+    assert ship.ai_memory["refusals"]["not_enough_fuel"] == 2.66
+
+
+def test_ai_fitness_monotonic_on_float_weights() -> None:
+    """§59.5.4: the verdict stays monotonic when the ledger is weighted."""
+    light = _Stub("light")
+    light.ai_memory["refusals"] = {"x": 0.5}
+    heavy = _Stub("heavy")
+    heavy.ai_memory["refusals"] = {"x": 5.0}
+    assert mem.ai_fitness(light) > mem.ai_fitness(heavy)
+    clean = _Stub("clean")
+    assert mem.ai_fitness(clean) > mem.ai_fitness(light)
 
 
 def test_closed_gate_build_child_writes_no_memory(monkeypatch) -> None:

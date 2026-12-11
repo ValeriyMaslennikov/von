@@ -22,10 +22,17 @@ PHASE 9 additions (all gated by VON_AI_RUNTIME at the call sites):
   learned refusals ledger, recent notes) and NO goals of its own;
 - ai_fitness(ship): the deterministic effectiveness verdict (§59.3) from
   the counters and the memory -- the future selection input.
+- inherit_memory(parent, child, rng=...) -- SLICE 2 (§59.5): weighted
+  memory mutations. The refusal ledger becomes FLOAT-WEIGHTED and mutates
+  on the registered stream `genome:<child_id>mem`: each inherited refusal
+  is wholly forgotten with probability FORGET_PROB; a survivor's weight
+  decays by exp(-FORGET_LAMBDA) and jitters multiplicatively. Fresh
+  refusals add 1.0 -- recent experience outweighs forgotten ancestry.
 """
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 NOTES_LIMIT = 32
@@ -41,6 +48,12 @@ REFUSAL_PENALTY = 2.0
 CHILDREN_REWARD = 100.0
 VISIT_REWARD = 10.0
 DEGRADED_PENALTY = 50.0
+# Slice 2 (§59.5): the weighted-mutation constants. The ТЗ pins them here
+# so the evolution of memory cannot be silently re-tuned.
+FORGET_PROB = 0.35          # an inherited refusal is wholly forgotten
+FORGET_LAMBDA = 0.18        # exponential weight decay per generation
+WEIGHT_JITTER_SIGMA = 0.25  # multiplicative jitter on a surviving weight
+MIN_WEIGHT = 0.05           # the floor: quieter entries are erased
 
 
 def empty_memory() -> dict[str, Any]:
@@ -64,9 +77,15 @@ def remember_visit(ship: Any, planet_id: str) -> None:
 
 
 def remember_refusal(ship: Any, reason: str) -> None:
+    """A refusal the agent EXPERIENCED itself: +1.0 to the float weight.
+
+    Slice 2 (§59.5): the ledger is weighted, so an accumulated inherited
+    weight must grow, never reset to an integer count (fresh experience
+    stacks on top of the decayed ancestry, it does not overwrite it).
+    """
     mem = ensure_memory(ship)
     key = str(reason)
-    mem["refusals"][key] = int(mem["refusals"].get(key, 0)) + 1
+    mem["refusals"][key] = round(float(mem["refusals"].get(key, 0.0)) + 1.0, 4)
 
 
 def set_goal(ship: Any, goal: str) -> None:
@@ -85,14 +104,20 @@ def add_note(ship: Any, note: str) -> None:
         del mem["notes"][: len(mem["notes"]) - NOTES_LIMIT]
 
 
-def inherit_memory(parent: Any, child: Any) -> dict[str, Any]:
-    """§59.1: the child's memory is a PRUNED copy of the parent's.
+def inherit_memory(parent: Any, child: Any, rng: Any = None) -> dict[str, Any]:
+    """§59.1/§59.5: the child's memory is a PRUNED, MUTATED copy of the
+    parent's.
 
-    Deterministic, RNG-free, and honest: only what the parent actually saw
-    transfers; the child's goals start empty. The caps ARE the mutation --
-    every generation the inherited ledger narrows (PHASE 9: volume
-    mutation; weighted/policy mutation lands with the future evolution
-    rung). Called from build_child ONLY under the AI runtime gate.
+    Deterministic, honest, and evolving: only what the parent actually saw
+    transfers; the child's goals start empty. Without `rng` (slice 1) the
+    prune is deterministic -- byte-compatible with the accepted slice 1.
+    With `rng` (slice 2, the registered stream `genome:<child_id>mem`) the
+    refusal ledger becomes FLOAT-WEIGHTED and mutates: each entry is wholly
+    forgotten with probability FORGET_PROB, a survivor's weight decays by
+    exp(-FORGET_LAMBDA) and jitters multiplicatively, entries below
+    MIN_WEIGHT are erased, the top-16 by WEIGHT pass on. The caps ARE the
+    mutation -- every generation the inherited ledger narrows. Called from
+    build_child ONLY under the AI runtime gate.
     """
     pmem = getattr(parent, "ai_memory", None)
     if not isinstance(pmem, dict):
@@ -100,12 +125,39 @@ def inherit_memory(parent: Any, child: Any) -> dict[str, Any]:
     mem = ensure_memory(child)
     mem["visited"] = [str(p) for p in pmem.get("visited", [])][:GOALS_LIMIT * 4]
     refusals = dict(pmem.get("refusals", {}) or {})
-    top = sorted(refusals.items(), key=lambda kv: (-int(kv[1]), kv[0]))
-    mem["refusals"] = dict(top[:INHERIT_REFUSALS_LIMIT])
+    if rng is None:
+        # Slice 1: the deterministic prune (count order), pinned by tests.
+        top = sorted(refusals.items(), key=lambda kv: (-float(kv[1]), kv[0]))
+        mem["refusals"] = dict(top[:INHERIT_REFUSALS_LIMIT])
+        forgotten = 0
+    else:
+        # Slice 2 (§59.5): the weighted mutation on the registered stream.
+        top = sorted(refusals.items(), key=lambda kv: (-float(kv[1]), kv[0]))
+        mutated: dict[str, float] = {}
+        forgotten = 0
+        for key, weight in top[:INHERIT_REFUSALS_LIMIT]:
+            if rng.random() < FORGET_PROB:
+                forgotten += 1
+                continue
+            jitter = max(0.5, 1.0 + rng.uniform(-WEIGHT_JITTER_SIGMA, WEIGHT_JITTER_SIGMA))
+            w = float(weight) * math.exp(-FORGET_LAMBDA) * jitter
+            if w < MIN_WEIGHT:
+                forgotten += 1
+                continue
+            mutated[key] = round(w, 2)
+        mem["refusals"] = mutated
+        mem["inherited_from"] = str(getattr(parent, "id", "?"))
     mem["notes"] = [str(n) for n in pmem.get("notes", [])][-INHERIT_NOTES_LIMIT:]
     mem["goals"] = []  # the child makes its own plans
     mem.setdefault("degraded", False)
-    add_note(parent, f"потомок {getattr(child, 'id', '?')} напечатан — память передана")
+    if rng is None:
+        add_note(parent, f"потомок {getattr(child, 'id', '?')} напечатан — память передана")
+    else:
+        add_note(
+            parent,
+            f"потомок {getattr(child, 'id', '?')} напечатан — "
+            f"память передана с мутацией ({forgotten} отказов забыто)",
+        )
     return mem
 
 
@@ -123,10 +175,14 @@ def check_degradation(ship: Any, recent_results: list[Any]) -> bool:
 
 
 def refusal_share(ship: Any) -> float:
-    """Refused decisions / all decided actions (deterministic, 0..1)."""
+    """Refused decisions / all decided actions (deterministic, 0..1).
+
+    Slice 2 (§59.5): the ledger is float-weighted, so the numerator is the
+    WEIGHT sum (an inherited refusal still counts, just decayed).
+    """
     counters = getattr(ship, "ai_counters", {}) or {}
     total = int(counters.get("total", 0))
-    refusals = int(sum((getattr(ship, "ai_memory", {}) or {}).get("refusals", {}).values()))
+    refusals = float(sum((getattr(ship, "ai_memory", {}) or {}).get("refusals", {}).values()))
     if total <= 0:
         return 0.0
     return min(1.0, refusals / total)
@@ -139,10 +195,9 @@ def ai_fitness(ship: Any) -> float:
     built children dominate, visited worlds reward, refusals and the
     degradation flag cost. Pure function of the ship's state.
     """
-    counters = getattr(ship, "ai_counters", {}) or {}
     children = int(getattr(ship, "children", 0) or 0)
     visits = len((getattr(ship, "ai_memory", {}) or {}).get("visited", []))
-    refusals = int(sum((getattr(ship, "ai_memory", {}) or {}).get("refusals", {}).values()))
+    refusals = float(sum((getattr(ship, "ai_memory", {}) or {}).get("refusals", {}).values()))
     degraded = bool((getattr(ship, "ai_memory", {}) or {}).get("degraded", False))
     score = (
         CHILDREN_REWARD * children
@@ -160,10 +215,14 @@ def ai_fitness(ship: Any) -> float:
 
 __all__ = [
     "DEGRADATION_STREAK",
+    "FORGET_LAMBDA",
+    "FORGET_PROB",
     "GOALS_LIMIT",
     "INHERIT_NOTES_LIMIT",
     "INHERIT_REFUSALS_LIMIT",
+    "MIN_WEIGHT",
     "NOTES_LIMIT",
+    "WEIGHT_JITTER_SIGMA",
     "add_note",
     "ai_fitness",
     "check_degradation",
