@@ -54,6 +54,10 @@ FORGET_PROB = 0.35          # an inherited refusal is wholly forgotten
 FORGET_LAMBDA = 0.18        # exponential weight decay per generation
 WEIGHT_JITTER_SIGMA = 0.25  # multiplicative jitter on a surviving weight
 MIN_WEIGHT = 0.05           # the floor: quieter entries are erased
+# Slice 3 (§59.6): the agent SPECIALIZATION. The role is a stable lineage
+# label (the panel and the future selection read it); it mutates 30% of
+# the time so the lineages do not ossify. NEVER a physics input (I-1).
+ROLE_INHERIT_PROB = 0.7
 
 
 def empty_memory() -> dict[str, Any]:
@@ -150,6 +154,27 @@ def inherit_memory(parent: Any, child: Any, rng: Any = None) -> dict[str, Any]:
     mem["notes"] = [str(n) for n in pmem.get("notes", [])][-INHERIT_NOTES_LIMIT:]
     mem["goals"] = []  # the child makes its own plans
     mem.setdefault("degraded", False)
+    # Slice 3 (§59.6): the SPECIALIZATION. ONE draw after the refusal
+    # mutations (the ТЗ pins the draw order), same registered stream. An
+    # unspecialized parent starts the lineage by telemetry (no draw); a
+    # specialized one passes the role with ROLE_INHERIT_PROB, else the
+    # role mutates to the birth telemetry (or the NEXT role in ROLES when
+    # the telemetry repeats the parent's -- a mutation must change).
+    parent_role = pmem.get("role")
+    if isinstance(parent_role, str) and parent_role:
+        if rng is not None and rng.random() >= ROLE_INHERIT_PROB:
+            from vnp_sim.ai.protocol import ROLES, ship_role
+
+            birth_role = ship_role(child)
+            if birth_role == parent_role:
+                birth_role = ROLES[(ROLES.index(parent_role) + 1) % len(ROLES)]
+            mem["role"] = birth_role
+        else:
+            mem["role"] = parent_role
+    elif rng is not None:
+        from vnp_sim.ai.protocol import ship_role
+
+        mem["role"] = ship_role(child)
     if rng is None:
         add_note(parent, f"потомок {getattr(child, 'id', '?')} напечатан — память передана")
     else:
@@ -222,6 +247,7 @@ __all__ = [
     "INHERIT_REFUSALS_LIMIT",
     "MIN_WEIGHT",
     "NOTES_LIMIT",
+    "ROLE_INHERIT_PROB",
     "WEIGHT_JITTER_SIGMA",
     "add_note",
     "ai_fitness",

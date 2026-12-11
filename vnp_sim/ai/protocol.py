@@ -166,9 +166,15 @@ def agent_view(ship: Any) -> dict[str, Any]:
     last = ring[-1] if ring else None
     from vnp_sim.ai.memory import ai_fitness
 
+    # Slice 3 (§59.6): the STABLE specialization (lineage label) wins over
+    # the dynamic telemetry role when the agent has one; the telemetry
+    # stays the fallback for unspecialized (gen-1) agents.
+    mem_obj = getattr(ship, "ai_memory", {}) or {}
+    specialized = mem_obj.get("role") if isinstance(mem_obj, dict) else None
+
     return {
         "ship_id": ship.id,
-        "role": ship_role(ship),
+        "role": specialized if specialized else ship_role(ship),
         "state": ship.state,
         "current_thought": last,
         "thoughts": ring[-THOUGHT_LIMIT:],

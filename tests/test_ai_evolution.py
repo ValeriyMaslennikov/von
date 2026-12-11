@@ -180,6 +180,52 @@ def test_ai_fitness_monotonic_on_float_weights() -> None:
     assert mem.ai_fitness(clean) > mem.ai_fitness(light)
 
 
+# ---------------- §59.6 agent specialization ----------------
+
+
+def test_specialization_inherits_and_mutates() -> None:
+    """§59.6.2: the KEEP draw is stream-reproducible; a mutation CHANGES
+    the role; the first specialization of an unspecialized line is the
+    birth telemetry."""
+    from vnp_sim.core.rng import generator, stream_seed
+    from vnp_sim.universe.bots import DeterministicRng as DR
+
+    parent = _Stub("parent")
+    parent.ai_memory["role"] = "engineer"
+    kept, mutated = [], []
+    for i in range(40):
+        child = _Stub(f"child-{i}")
+        child.ai_memory = None
+        rng = DR(generator(stream_seed(20261211 + i, f"genome:child-{i}mem")))
+        m = mem.inherit_memory(parent, child, rng=rng)
+        assert m["role"] in proto.ROLES
+        if m["role"] == "engineer":
+            kept.append(i)
+        else:
+            mutated.append(i)
+            assert m["role"] != "engineer"  # a mutation must change
+    assert kept and mutated, "ROLE_INHERIT_PROB=0.7 must show both outcomes"
+    # The unspecialized parent: the child takes the birth telemetry
+    # (a stub has no fuel -> quartermaster).
+    plain = _Stub("plain")
+    plain_child = _Stub("plain-child")
+    plain_child.ai_memory = None
+    rng = DR(generator(stream_seed(1, "genome:plain-childmem")))
+    m = mem.inherit_memory(plain, plain_child, rng=rng)
+    assert m["role"] == "quartermaster"
+
+
+def test_agent_view_prefers_specialization() -> None:
+    """§59.6.3: agent_view renders the memory role; the telemetry stays
+    the fallback."""
+    ship = _Stub("stub-1")
+    ship.state = "ORBITING"
+    ship.thoughts = []
+    assert proto.agent_view(ship)["role"] == "quartermaster"  # telemetry
+    ship.ai_memory["role"] = "explorer"
+    assert proto.agent_view(ship)["role"] == "explorer"  # specialization
+
+
 def test_closed_gate_build_child_writes_no_memory(monkeypatch) -> None:
     monkeypatch.setattr(ai_pkg, "AI_RUNTIME", False)
     sim = sim_mod.SimState.create(seed=20261211)
