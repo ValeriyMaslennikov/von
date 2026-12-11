@@ -8,6 +8,8 @@ the parts catalog until P2-T01/P3-T01 build it properly.
 
 from __future__ import annotations
 
+import math
+
 from vnp_sim.engineering.components import tank_component
 from vnp_sim.engineering.drone import build_research_drone
 from vnp_sim.engineering.materials import material
@@ -138,16 +140,19 @@ DROP_TANK_SHELL_KG = round(
 )
 
 
+_MATH_EXP = math.exp  # performance: bound once (called per unit per tick)
+
+
 def panel_health_of_dose(dose_years_1au: float) -> float:
     """Saturating BOL->EOL output of a photovoltaic array (PHYS stage 8).
 
     health = 1 - EOL_LOSS * (1 - exp(-dose/D0)); dose in "1-AU years" of
     full flux. Fresh array = 1.0, EOL floor = 1 - PANEL_EOL_LOSS = 0.55.
     """
-    import math
-
     return 1.0 - PANEL_EOL_LOSS * (
-        1.0 - math.exp(-max(0.0, dose_years_1au) / PANEL_DOSE_SCALE_YEARS)
+        1.0 - _MATH_EXP(
+            -max(0.0, dose_years_1au) / PANEL_DOSE_SCALE_YEARS
+        )
     )
 
 
@@ -193,6 +198,12 @@ class Unit:
         self.brain = brain
         # Per-part wear/failure state (P2-T01; spec 4.3). Only the world mutates.
         self.parts: dict[str, PartState] = {name: PartState(name=name) for name in PART_NAMES}
+        # Performance guard (2026-12-12, instructions.md #35): False is correct
+        # for fresh parts (wear 0, nothing unannounced). Every wear mutation
+        # path (add_wear / repair_wear / from_dict / world import) sets it
+        # True, so the world's per-tick failure net can skip clean units
+        # without ever missing a crossing.
+        self.parts_dirty = False
 
         # Action execution state (world-owned).
         self.queue: list[AnyAction] = []
@@ -270,6 +281,7 @@ class Unit:
     def add_wear(self, name: str, amount: float) -> None:
         """Accumulate part damage; clamped at 1.0 (failed). World checks crossing."""
         part = self.parts[name]
+        self.parts_dirty = True
         if part.failed:
             return
         self.parts[name] = part.model_copy(update={"wear": min(1.0, part.wear + amount)})
@@ -283,6 +295,7 @@ class Unit:
         parts never reach this code: they kill the unit outright (spec 10.3).
         """
         part = self.parts[name]
+        self.parts_dirty = True
         wear = max(0.0, min(1.0, part.wear - amount))
         failed = part.failed and wear >= 1.0
         self.parts[name] = part.model_copy(update={"wear": wear, "failed": failed})
@@ -351,6 +364,8 @@ class Unit:
         unit.mined_total_kg = data["mined_total_kg"]
         unit.salvaged_total_kg = data.get("salvaged_total_kg", 0.0)
         unit.parts = {name: PartState.model_validate(p) for name, p in data["parts"].items()}
+        # A restored unit may carry arbitrary wear -- run the failure net.
+        unit.parts_dirty = True
         # A save from before PHYS stage 3 has no engine part: fill it pristine.
         for missing in (n for n in PART_NAMES if n not in unit.parts):
             unit.parts[missing] = PartState(name=missing)

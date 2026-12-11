@@ -45,6 +45,7 @@ from vnp_sim.units.actions import (
 from vnp_sim.units.brain import ScriptedBrain
 from vnp_sim.units.parts import CRITICAL_PARTS
 from vnp_sim.units.unit import (
+    _MATH_EXP,
     BATTERY_KWH,
     BODY_MASS_KG,
     CARGO_CAP_KG,
@@ -64,6 +65,8 @@ from vnp_sim.units.unit import (
     MINE_OP_CAP_KG,
     MINE_TICKS_PER_HARDNESS,
     MOVE_COST_PER_TILE,
+    PANEL_DOSE_SCALE_YEARS,
+    PANEL_EOL_LOSS,
     REPAIR_KWH_PER_WEAR,
     REPAIR_ORE_KG_PER_WEAR,
     REPAIR_WEAR_PER_TICK,
@@ -182,7 +185,10 @@ class WorldState:
     # ---------------- Environment ----------------
     def _advance_environment(self, tick: int) -> None:
         self.tick = tick
-        self.sun_flux, self.sun_angle_rad = environment.sun_state(tick, 1440)
+        # Performance (2026-12-12): precomputed sol table -- identical floats
+        # to environment.sun_state(tick, 1440) (the table is that formula),
+        # without the per-tick trig (instructions.md #35).
+        self.sun_flux, self.sun_angle_rad = environment.sun_state_sol(tick)
         self.temperature_c = environment.temperature_c(self.sun_flux)
 
     # ---------------- Analytic resource catch-up (P2-T2, §6.4-6.6) ----------------
@@ -205,7 +211,7 @@ class WorldState:
             flux_pref = [0.0] * (n + 1)
             cold_pref = [0] * (n + 1)
             for t in range(n):
-                flux, _ = environment.sun_state(t, n)
+                flux = environment._SOL_FLUX[t]
                 flux_pref[t + 1] = flux_pref[t] + flux
                 cold_pref[t + 1] = cold_pref[t] + (1 if flux < COLD_FLUX_MAX else 0)
             cached = (flux_pref, cold_pref)
@@ -615,21 +621,42 @@ class WorldState:
         )
 
     def snapshot_for(self, unit: Unit) -> ObservationSnapshot:
-        """Frozen sensor-bounded observation for one unit (spec 9.1)."""
+        """Frozen sensor-bounded observation for one unit (spec 9.1).
+
+        Performance (2026-12-12, instructions.md #35): the per-cell Python
+        scan is vectorized with one numpy window + one nonzero() pass; the
+        emitted (x, y, kind, ab) tuples keep the exact scan order (x
+        ascending with antimeridian wrap, y ascending clamped) and the exact
+        int()/float() conversions, so the observation is byte-identical.
+        """
         radius = SENSOR_RADIUS
+        width = self.width
+        height = self.height
+        # x window with the same floor-mod wrap; numpy "%" matches Python's.
+        xs = np.arange(unit.x - radius, unit.x + radius + 1) % width
+        y0 = unit.y - radius
+        if y0 < 0:
+            y0 = 0
+        y1 = unit.y + radius + 1
+        if y1 > height:
+            y1 = height
+        ids_win = self.deposit_ids[np.ix_(xs, np.arange(y0, y1))]
+        ab_win = self.deposit_abundance[np.ix_(xs, np.arange(y0, y1))]
+        rows, cols = np.nonzero(ids_win >= 0)
+        deposit_fields = self.deposit_fields
         visible: list[tuple[int, int, str, float]] = []
-        for x in range(unit.x - radius, unit.x + radius + 1):
-            xw = x % self.width  # antimeridian wrap
-            for y in range(max(0, unit.y - radius), min(self.height, unit.y + radius + 1)):
-                dep_id = int(self.deposit_ids[xw, y])
-                if dep_id < 0:
-                    continue  # no deposit here at all
-                # Depleted cells are REPORTED with their true low abundance:
-                # the agent must be able to observe depletion and update its
-                # beliefs (spec 6.2); hiding them would trap its memory forever.
-                ab = float(self.deposit_abundance[xw, y])
-                kind = self.deposit_fields[dep_id].kind
-                visible.append((xw, y, kind, ab))  # raw value: brain and world must agree
+        append = visible.append
+        for r_i, c_i in zip(rows.tolist(), cols.tolist(), strict=True):
+            xw = int(xs[r_i])
+            y = y0 + c_i
+            # Depleted cells are REPORTED with their true low abundance:
+            # the agent must be able to observe depletion and update its
+            # beliefs (spec 6.2); hiding them would trap its memory forever.
+            dep_id = int(ids_win[r_i, c_i])
+            ab = float(ab_win[r_i, c_i])
+            append((xw, y, deposit_fields[dep_id].kind, ab))
+        # np.nonzero is row-major: x ascending, y ascending -- exactly the
+        # scan order, so the stable sort below is a no-op as before.
         visible.sort(key=lambda v: (v[0], v[1]))
         wrecks = [
             (w.x, w.y, w.mass_kg)
@@ -689,34 +716,78 @@ class WorldState:
         # Dose in "1-AU years": the sun_flux normalization is shared with the
         # solar charge, so 1.0 flux over TICKS_PER_YEAR ticks = 1 dose unit.
         dose_per_tick = self.sun_flux / TICKS_PER_YEAR
+        # Performance (2026-12-12, instructions.md #35): the environment does
+        # not change inside this loop, so it is read once; the health curve
+        # and the charge/drain arithmetic are inlined with the SAME float
+        # operations and evaluation order as the helpers they replace
+        # (Unit.charge / Unit.consume / max-min clamps) -- byte-identical.
+        temp_c = self.temperature_c
+        eol_loss = PANEL_EOL_LOSS
+        dose_scale = PANEL_DOSE_SCALE_YEARS
+        _exp = _MATH_EXP
+        battery_kwh = BATTERY_KWH
+        idle_drain = IDLE_DRAIN_PER_TICK
+        heater_floor = HEATER_ENERGY_FLOOR_KWH
+        heater_kwh_tick = HEATER_KWH_PER_TICK
+        apply_wear = self._apply_wear
+        cool_floor_c = DRONE_COOL_FLOOR_C
+        cool_k_tick = DRONE_COOL_K_PER_TICK
+        hot_clamp_c = DRONE_HOT_CLAMP_C
+        cold_c = THERMAL_COLD_C
         for unit in self.units.values():
             if not unit.alive:
                 continue
-            unit.panel_dose += dose_per_tick
-            unit.panel_health = panel_health_of_dose(unit.panel_dose)
-            unit.charge(charge_kwh_base * unit.panel_health)
-            before = unit.energy_kwh
-            unit.energy_kwh = max(0.0, unit.energy_kwh - IDLE_DRAIN_PER_TICK)
-            unit.energy_out_kwh += before - unit.energy_kwh
+            dose_now = unit.panel_dose + dose_per_tick
+            unit.panel_dose = dose_now
+            # panel_health_of_dose(dose), inlined with the same float
+            # expression and evaluation order (byte-identical):
+            # 1 - EOL_LOSS * (1 - exp(-max(0, dose) / D0)).
+            if dose_now < 0.0:
+                dose_now = 0.0
+            unit.panel_health = 1.0 - eol_loss * (
+                1.0 - _exp(-dose_now / dose_scale)
+            )
+            # Unit.charge(charge_kwh_base * unit.panel_health), inlined:
+            # added = min(BATTERY_KWH - energy, kwh); store if positive.
+            energy = unit.energy_kwh
+            room = battery_kwh - energy
+            added = charge_kwh_base * unit.panel_health
+            if added >= room:
+                added = room
+            if added > 0:
+                energy = energy + added
+                unit.energy_in_kwh += added
+            # Idle drain: energy = max(0.0, energy - IDLE_DRAIN_PER_TICK);
+            # energy_out += before - after (the same subtraction as before).
+            drained = energy - idle_drain
+            if drained > 0.0:
+                after = drained
+            else:
+                after = 0.0
+            unit.energy_out_kwh += energy - after
+            unit.energy_kwh = after
+            energy = after
             # PHYS stage 5 (§3.7/§13): bus thermal control. The bus heaters
             # hold the craft above the cold-stress threshold while the pack
             # keeps a reserve; a pack at/below the floor quits and the bus
             # soaks to ambient — the power part takes the cold wear again.
             # Cold death is an ENERGY outcome (no power -> no thermal
             # control), not an automatic timer.
-            if self.temperature_c < THERMAL_COLD_C:
-                if unit.energy_kwh > HEATER_ENERGY_FLOOR_KWH:
+            if temp_c < cold_c:
+                if energy > heater_floor:
                     # Heaters run: draw the pack down to the floor at worst.
-                    unit.consume(
-                        min(
-                            HEATER_KWH_PER_TICK,
-                            unit.energy_kwh - HEATER_ENERGY_FLOOR_KWH,
-                        )
-                    )
+                    # Unit.consume(min(HEATER_KWH_PER_TICK, energy - floor)).
+                    draw = energy - heater_floor
+                    if heater_kwh_tick < draw:
+                        draw = heater_kwh_tick
+                    if energy >= draw:
+                        unit.energy_kwh = energy - draw
+                        unit.energy_out_kwh += draw
+                        energy = unit.energy_kwh
                 else:
                     # Pack at/below the reserve: the heaters quit, the bus
                     # soaks to ambient and the power part takes cold wear.
-                    self._apply_wear(unit, "power", THERMAL_WEAR_PER_TICK, events)
+                    apply_wear(unit, "power", THERMAL_WEAR_PER_TICK, events)
             if unit.alive and unit.energy_kwh <= 0.0:
                 self._die(unit, "energy_starvation", events)
                 continue  # a corpse no longer thermally cycles
@@ -725,13 +796,18 @@ class WorldState:
             # pull it toward the environment; while it is hotter than the
             # tightest component limit, the hot soak wears parts faster.
             # (Cruise floor kept in sim: in flight the heaters hold the floor.)
-            target_c = max(DRONE_COOL_FLOOR_C, self.temperature_c)
+            target_c = temp_c if temp_c > cool_floor_c else cool_floor_c
             gap_c = target_c - unit.temp_c
-            step_c = max(-DRONE_COOL_K_PER_TICK, min(DRONE_COOL_K_PER_TICK, gap_c))
+            if gap_c < -cool_k_tick:
+                step_c = -cool_k_tick
+            elif gap_c > cool_k_tick:
+                step_c = cool_k_tick
+            else:
+                step_c = gap_c
             unit.temp_c += step_c
-            if unit.temp_c > DRONE_HOT_CLAMP_C:
+            if unit.temp_c > hot_clamp_c:
                 for part in DRONE_HOT_WEAR_PARTS:
-                    self._apply_wear(
+                    apply_wear(
                         unit, part, DRONE_HOT_WEAR_PER_TICK, events
                     )
 
@@ -770,8 +846,20 @@ class WorldState:
         Covers parts that arrive at wear 1.0 from outside the wear helpers
         (e.g. load/rebirth paths in later phases). Critical parts kill (I-2):
         death = D_power or D_compute (spec 10.3).
+
+        Performance (2026-12-12, instructions.md #35): every wear mutation
+        (add_wear / repair_wear / restore / import) sets unit.parts_dirty,
+        so a unit whose parts were not touched since the last sweep cannot
+        have gained an unannounced crossing -- skip it (byte-identical:
+        the sweep found nothing for such units anyway). Units from older
+        pickles without the attribute default to a full sweep.
         """
-        for name, part in list(unit.parts.items()):
+        if not getattr(unit, "parts_dirty", True):
+            return
+        unit.parts_dirty = False
+        # Direct iteration: the loop only ever REPLACES values of existing
+        # keys (no resize), so no defensive copy is needed.
+        for name, part in unit.parts.items():
             if part.wear >= 1.0 and not part.failed:
                 unit.parts[name] = part.model_copy(update={"failed": True})
                 events.append({"event": "PART_FAILED", "unit_id": unit.id, "part": name})
@@ -1486,6 +1574,9 @@ class WorldState:
         # the ledger (they were exported by the origin planet, spec 17.1); a
         # fresh-spawn body credit would double-count them.
         self._imported_kg += unit.cargo_kg + unit.body_mass_kg
+        # An imported body carries wear history from the origin planet --
+        # run the failure net on its first tick here.
+        unit.parts_dirty = True
         self.units[unit.id] = unit
         self._pending.append(
             {

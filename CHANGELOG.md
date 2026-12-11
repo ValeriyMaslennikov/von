@@ -3,6 +3,49 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — NIGHT 8 2026-12-12: simulation PERFORMANCE pass per instructions.md §35 (+51% warp ticks/s, +25% gateway slow path, 2.65x on the profiled slow window) with the determinism witness hash BYTE-IDENTICAL (base 5e810bb)
+
+Owner night directive: "продолжай работу согласно instructions.md и поработай
+над оптимизацией симуляции". Journal: reports/night-2026-12-12.md. No semantic
+change: `scripts/perf_witness.py` (seed 42, 3 ships, 11.43 sim-years, 1005
+events) printed the same sha256 before and after every optimization step
+(5aedd20672340d3cb2db61dce4b6955962aba4fb7edc225922fdfe03d225b72c).
+
+### Performance (all byte-identical, §35: profile -> optimize -> verify)
+
+- **New harnesses**: `scripts/perf_witness.py` (determinism witness sha256 +
+  slow/warp ticks-per-second) and `scripts/profile_sim.py` (cProfile of the
+  gateway realtime path W1 and the kyr-scale warp path W2). Baselines: warp
+  3.64M ticks/s, slow 2352 ticks/s, W1 287 us/tick.
+- `world/environment.py`: precomputed 1440-tick sol table (`sun_state_sol`)
+  returning exactly the floats the formula produces; per-tick trig is now an
+  O(1) lookup (I-5 kept: still a pure function of the tick).
+- `world/state.py advance()`: environment read into locals once; Unit.charge /
+  Unit.consume / max-min thermal clamps inlined with the same float expression
+  order; `_check_failures` iterates the parts dict directly (no per-unit list
+  copy per tick); panel health inlined into the hot loop (same expression).
+- `units/unit.py`: `panel_health_of_dose` binds math.exp at module level (no
+  per-call import); new `parts_dirty` guard (set by add_wear / repair_wear /
+  from_dict / world import) lets the per-tick failure net skip units whose
+  parts were untouched -- older pickles default to a full sweep.
+- `universe/panels.py`: the inverse-square panel flux factor is cached per
+  planet_id (a_au is immutable; cached value == the expression bit-for-bit) --
+  the slow path recomputed it per ship per tick.
+- `universe/sim.py step()`: hoisted method/dict lookups out of the per-tick
+  loop, drone scan skipped when no drone is in flight.
+- `units/my_bot.py`: bounded memos for the two PURE physics helpers
+  `_staged_fuel` / `_surface_ticket` (measured 740 calls / 40 unique and 160 /
+  11 per decide window) -- ~19x fewer forward() integrations per decision,
+  identical floats for identical arguments (no rng, no state read).
+- `world/state.py snapshot_for()`: the 625-cell Python sensor scan is one
+  numpy window (np.ix_ + nonzero); scan order and int()/float() conversions
+  preserved -- observations byte-identical.
+
+Results: warp 5.49M ticks/s (+51%), gateway slow path ~2950 ticks/s (+25%),
+profiled slow window 2.65x (287 -> 108 us/tick), bot decide window ~19x less
+forward() work. Ruff: the 4 new errors fixed (102 pre-existing ones outside
+tonight's scope untouched).
+
 ## [Unreleased] — NIGHT 7 2026-12-11: PHASE 8 acceptance completed, PHASE 9 slices 1+2+3 (ТЗ §59/§59.5/§59.6), the MANUAL copy-paste bridge + system prompt v2, and §58.9 the AI-CHAT in the Godot summary (no answer files; live-gateway e2e) (base 7c40dda)
 
 Owner night shift 7 (autonomous decisions per the night directive; the

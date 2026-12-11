@@ -2273,28 +2273,39 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         if ticks > WARP_FAST_THRESHOLD:
             self._step_fast(ticks, extra_active_planet)
             return
+        # Performance (2026-12-12, instructions.md #35): attribute lookups
+        # hoisted out of the per-tick loop; the drone scan is skipped when
+        # no drone is in flight (empty dict iterates zero times anyway --
+        # semantics untouched). Every expression kept in the same order so
+        # float results stay byte-identical.
+        age_panels = self._age_ship_panels
+        resolve_flyby = self._resolve_flyby
+        arrive = self._arrive
+        drone_arrive = self._drone_arrive
+        ships = self.ships
         for _ in range(ticks):
-            self.tick += 1
-            for ship in self.ships.values():
-                self._age_ship_panels(ship, 1)
+            tick_now = self.tick = self.tick + 1
+            for ship in ships.values():
+                age_panels(ship, 1)
                 if (ship.state == "TRANSIT" and ship.flyby_tick
                         and not ship.flyby_done
-                        and self.tick >= ship.flyby_tick):
-                    self._resolve_flyby(ship)
-                if ship.state == "TRANSIT" and self.tick >= ship.arrival_tick:
-                    self._arrive(ship)
-            for flight in list(self.drone_flights.values()):
-                if self.tick >= flight.arrival_tick:
-                    self._drone_arrive(flight)
-            if self.tick % DECIDE_EVERY_TICKS == 0:
+                        and tick_now >= ship.flyby_tick):
+                    resolve_flyby(ship)
+                if ship.state == "TRANSIT" and tick_now >= ship.arrival_tick:
+                    arrive(ship)
+            if self.drone_flights:
+                for flight in list(self.drone_flights.values()):
+                    if tick_now >= flight.arrival_tick:
+                        drone_arrive(flight)
+            if tick_now % DECIDE_EVERY_TICKS == 0:
                 self._run_bot_decisions()
                 self.maintain_rovers()
                 self._check_fleet_mortality()
-            active = {s.planet_id for s in self.ships.values() if s.state == "LANDED"}
+            active = {s.planet_id for s in ships.values() if s.state == "LANDED"}
             if extra_active_planet:
                 active.add(extra_active_planet)
             for pid in sorted(active):
-                self._advance_surface(pid, 1, self.tick)
+                self._advance_surface(pid, 1, tick_now)
 
     def _advance_surface(self, planet_id: str, n_ticks: int, end_tick: int) -> None:
         """Run n_ticks of rover work ending at end_tick (the warp sub-step).

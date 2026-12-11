@@ -24,6 +24,24 @@ def sun_state(tick: int, cycle_ticks: int) -> tuple[float, float]:
     return flux, angle
 
 
+# Performance (2026-12-12, instructions.md §35): the environment is a pure
+# function of (tick mod cycle_ticks), and every surface uses the 1440-tick
+# sol. A precomputed table returns EXACTLY the same floats the formula
+# produces for each phase (the table is built with the same expression), so
+# per-tick trig becomes an O(1) lookup -- byte-identical, invariant I-5 held.
+_SOL_N = 1440
+_SOL_FLUX = tuple(
+    max(0.0, math.sin(2.0 * math.pi * (t / _SOL_N))) for t in range(_SOL_N)
+)
+_SOL_ANGLE = tuple(2.0 * math.pi * (t / _SOL_N) for t in range(_SOL_N))
+
+
+def sun_state_sol(tick: int) -> tuple[float, float]:
+    """sun_state(tick, 1440) via the precomputed sol table (identical floats)."""
+    i = tick % _SOL_N
+    return _SOL_FLUX[i], _SOL_ANGLE[i]
+
+
 def temperature_c(flux: float) -> float:
     """Airless-body surface temperature class-C approximation (Celsius)."""
     return -70.0 + 60.0 * flux

@@ -50,12 +50,23 @@ class PanelsMixin:
         if ship.state == "TRANSIT" or not ship.planet_id:
             flux_factor = 1.0
         else:
-            try:
-                a_au = self.planet(ship.planet_id).a_au
-            except KeyError:
-                flux_factor = 1.0
-            else:
-                flux_factor = 1.0 / max(0.05, a_au * a_au)
+            # Performance (2026-12-12, instructions.md #35): a planet's a_au
+            # is immutable, so the inverse-square factor is cached per
+            # planet_id (the cached value is exactly the expression below --
+            # byte-identical, and the slow path called it per ship per tick).
+            cache = getattr(self, "_panel_flux_cache", None)
+            if cache is None:
+                cache = self._panel_flux_cache = {}
+            pid = ship.planet_id
+            flux_factor = cache.get(pid)
+            if flux_factor is None:
+                try:
+                    a_au = self.planet(pid).a_au
+                except KeyError:
+                    flux_factor = 1.0
+                else:
+                    flux_factor = 1.0 / max(0.05, a_au * a_au)
+                cache[pid] = flux_factor
         dose = flux_factor * (n_ticks / TICKS_PER_YEAR)
         ship.panel_dose += dose
         ship.panel_health = panel_health_of_dose(ship.panel_dose)
