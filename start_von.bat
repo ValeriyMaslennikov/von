@@ -9,6 +9,13 @@ set "VON_DIR=%~dp0"
 set "GODOT=C:\Users\User\Tools\godot\editor\Godot_v4.7.2-stable_win64.exe"
 set "PY=%VON_DIR%.venv\Scripts\python.exe"
 
+rem ---- AI runtime gate (§58.9): the summary chat + the agents panel ----
+rem The owner's launcher enables the AI runtime so the "ЧАТ С АГЕНТОМ (ИИ)"
+rem button in the Godot summary works out of the box. The gate stays an
+rem owner choice per run (§58.5): remove this line to fly the fleet with
+rem the AI layer fully OFF (byte-identical kernel, no thoughts).
+set "VON_AI_RUNTIME=1"
+
 rem ---- 1) gateway: reuse if already running ----
 powershell -NoProfile -Command "try { Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8765/api/health -TimeoutSec 2 | Out-Null; exit 0 } catch { exit 1 }" >nul 2>&1
 if errorlevel 1 (

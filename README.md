@@ -113,6 +113,15 @@ Per the master roadmap (`instructions.md` §26, the authoritative phase system):
   2×refusals − 50×degraded − 100×refusal-share, additive `ai_fitness`
   field in the `agents` block) and the 3-refusal degradation flag with
   its reflect thought — all owner-gated, the fleet path untouched.
+- **§58.9 AI-CHAT in the summary (2026-12-11)**: the owner's chat with an
+  external LLM lives IN the Godot summary now — the "ЧАТ С АГЕНТОМ (ИИ)"
+  button opens an overlay: the fresh prompt+observation package goes to
+  the OS clipboard, the pasted reply (markdown/prose tolerated) is
+  extracted, validated and executed through the ONE public action path
+  (dispatch_bot_action); the verdict and the agent's thoughts return to
+  the chat tape. NO answer files. The file bridge (prompt.txt/answer.txt)
+  stays as the CLI backup; start_von.bat enables VON_AI_RUNTIME=1 so the
+  chat works out of the box. Live-gateway e2e: scripts/e2e_ai_chat_check.py.
 - **PHASE 9 — slices 2+3 (2026-12-11)**: the ТЗ is instructions.md
   §59.5/§59.6 (v1.6). Slice 2 — weighted memory mutations on the
   REGISTERED stream `genome:<child_id>mem` (invariant I-3): the refusal

@@ -251,6 +251,64 @@ class ManualBackend(PolicyBackend):
         return None
 
 
+class ChatBackend(PolicyBackend):
+    """The §58.9 CHAT bridge backend: one pre-submitted raw reply.
+
+    The Godot summary chat (owner directive 2026-12-11: no more answer
+    FILES) submits the owner's pasted text BEFORE decide() runs; decide()
+    extracts the envelope from it (the same forgiving parser as the file
+    bridge) and hands it to ai.runtime.step -- validation, thoughts and
+    counters happen on the ACCEPTED runtime path, the action leaves
+    through sim.dispatch_bot_action (I-1, one public execution path).
+
+    A reply with no JSON envelope is NOT an exception: decide() returns
+    an honest reflect-only envelope (action=None) so the chat loop keeps
+    running and the owner sees the diagnostic in the panel's thoughts.
+    """
+
+    def __init__(self) -> None:
+        self._text: str | None = None
+
+    def submit(self, text: str) -> None:
+        """Store the raw owner paste (markdown fences/prose tolerated)."""
+        self._text = text
+
+    def decide(self, observation: dict[str, Any]) -> dict[str, Any]:
+        ship_id = observation["ship"]["id"]
+        text = self._text
+        self._text = None
+        if text is None or not str(text).strip():
+            return {
+                "protocol": VON_AI_PROTOCOL,
+                "ship_id": ship_id,
+                "thoughts": [
+                    {
+                        "kind": "reflect",
+                        "text": "Ответ не поступил: держу текущий курс.",
+                    }
+                ],
+                "action": None,
+                "rationale": "chat empty",
+            }
+        from vnp_sim.ai.manual import extract_envelope
+
+        try:
+            return extract_envelope(str(text))
+        except ValueError as exc:
+            return {
+                "protocol": VON_AI_PROTOCOL,
+                "ship_id": ship_id,
+                "thoughts": [
+                    {
+                        "kind": "reflect",
+                        "text": f"Ответ не распознан ({exc}). Действие не исполнено.",
+                    }
+                ],
+                "action": None,
+                "rationale": "chat parse error",
+            }
+
+
 class ApiBackend(PolicyBackend):
     """The external-LLM stub (§58.3.4). No keys live in this repo.
 
@@ -278,6 +336,7 @@ class ApiBackend(PolicyBackend):
 __all__ = [
     "MANUAL_TIMEOUT_S",
     "ApiBackend",
+    "ChatBackend",
     "ManualBackend",
     "PolicyBackend",
     "RuleBackend",

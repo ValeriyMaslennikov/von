@@ -2,7 +2,10 @@
 title Von - AI manual loop (copy-paste, no tokens)
 rem One double-click: starts the persistent MANUAL server so the owner
 rem can drive the probe by hand through a chat with ANY external neural
-rem network -- no API tokens. The loop (also printed by the server):
+rem network -- no API tokens.
+rem NOTE (2026-12-11, sec. 58.9): the PRIMARY loop now lives in the Godot
+rem summary ("CHAT WITH AGENT (AI)" button) -- no files at all. This
+rem server is the BACKUP file-queue loop for CLI scenarios. The loop:
 rem   1. copy runs/ai/<ship_id>/prompt.txt WHOLE into the external chat;
 rem   2. paste its reply WHOLE (markdown fences are fine) into
 rem      runs/ai/<ship_id>/answer.txt -- the server executes it;

@@ -115,6 +115,9 @@ class SimSession:
                     break
         self.view_planet = None
         self._open_corpus()
+        # §58.9: the AI-chat state lives in the SESSION, never in the sim
+        # state (the kernel/golden slice are untouched); restart clears it.
+        self.ai_chats: dict[str, dict] = {}
 
     def restart(self, seed: int | None = None) -> None:
         bots = sum(1 for s in self.sim.ships.values() if s.is_bot)
@@ -197,6 +200,189 @@ class SimSession:
             return []
         return [agent_view(s) for s in self.sim.ships.values()]
 
+    # ---------------- AI chat (§58.9: the CHAT bridge) ----------------
+
+    CHAT_LOG_TAIL = 200  # entries kept per agent (session memory)
+    CHAT_SNAPSHOT_TAIL = 30  # entries per agent in one snapshot
+    CHAT_TEXT_MAX = 500  # characters of one log entry in the snapshot
+
+    def _chat_state(self, ship_id: str) -> dict:
+        return self.ai_chats.setdefault(ship_id, {"mode": False, "log": []})
+
+    def _chat_entry(self, dir_: str, text: Any, tick: int | None = None) -> dict:
+        t = str(text)
+        return {
+            "dir": dir_,
+            "text": t[: self.CHAT_TEXT_MAX],
+            "tick": int(self.sim.tick if tick is None else tick),
+        }
+
+    def ai_chat_block(self) -> list[dict]:
+        """The additive `ai_chat` snapshot block (§58.9): chat state per
+        agent, ONLY under the AI gate; agents with a history stay visible
+        so the owner can re-open the chat after toggling the mode off."""
+        from vnp_sim.ai import AI_RUNTIME
+
+        if not AI_RUNTIME:
+            return []
+        out = []
+        for ship_id, st in self.ai_chats.items():
+            if len(st["log"]) > self.CHAT_LOG_TAIL:
+                del st["log"][: len(st["log"]) - self.CHAT_LOG_TAIL]
+            if not st["mode"] and not st["log"]:
+                continue
+            ship = self.sim.ships.get(ship_id)
+            out.append(
+                {
+                    "ship_id": ship_id,
+                    "mode": bool(st["mode"]),
+                    "alive": ship is not None,
+                    "state": (ship.state if ship is not None else ""),
+                    "verdict": (ship.last_result if ship is not None else None),
+                    "log": st["log"][-self.CHAT_SNAPSHOT_TAIL :],
+                }
+            )
+        return out
+
+    def ai_mode_cmd(self, ship_id: str, on: bool | None) -> None:
+        """§58.9 ai_mode: toggle the chat mode for one agent."""
+        from vnp_sim.ai import AI_RUNTIME
+
+        ship_id = str(ship_id or "")
+        st = self._chat_state(ship_id)
+        if not AI_RUNTIME:
+            st["log"].append(
+                self._chat_entry(
+                    "system",
+                    "runtime ИИ выключен — запустите шлюз с VON_AI_RUNTIME=1",
+                )
+            )
+            return
+        if ship_id not in self.sim.ships:
+            st["log"].append(
+                self._chat_entry("system", f"агент {ship_id} не найден во флоте")
+            )
+            return
+        st["mode"] = bool(on)
+        st["log"].append(
+            self._chat_entry(
+                "system",
+                "чат-режим включён: соберите промпт, вставьте его во внешнюю "
+                "нейросеть, её ответ вставьте сюда"
+                if st["mode"]
+                else "чат-режим выключен",
+            )
+        )
+
+    def ai_prompt_cmd(self, ship_id: str) -> str:
+        """§58.9 ai_prompt: build the FRESH paste-ready package (the §58.3.4
+        prompt + the current observation) and answer with a dedicated
+        message (4-8 KB -- it must NOT ride every snapshot)."""
+        from vnp_sim.ai import AI_RUNTIME
+
+        ship_id = str(ship_id or "")
+        st = self._chat_state(ship_id)
+        if not AI_RUNTIME:
+            st["log"].append(
+                self._chat_entry(
+                    "system",
+                    "runtime ИИ выключен — запустите шлюз с VON_AI_RUNTIME=1",
+                )
+            )
+            return json.dumps({"type": "ai_prompt", "ship_id": ship_id, "package": ""})
+        ship = self.sim.ships.get(ship_id)
+        if ship is None:
+            st["log"].append(
+                self._chat_entry("system", f"агент {ship_id} не найден во флоте")
+            )
+            return json.dumps({"type": "ai_prompt", "ship_id": ship_id, "package": ""})
+        from vnp_sim.ai.manual import build_prompt_package, load_system_prompt
+        from vnp_sim.ai.protocol import build_observation
+
+        obs = build_observation(self.sim, ship)
+        try:
+            package = build_prompt_package(load_system_prompt(), obs)
+        except ValueError as exc:
+            st["log"].append(self._chat_entry("system", f"промпт недоступен: {exc}"))
+            return json.dumps({"type": "ai_prompt", "ship_id": ship_id, "package": ""})
+        st["log"].append(
+            self._chat_entry(
+                "system",
+                f"промпт собран ({len(package)} символов): скопирован в буфер "
+                "обмена — вставьте его во внешнюю нейросеть",
+            )
+        )
+        return json.dumps(
+            {"type": "ai_prompt", "ship_id": ship_id, "package": package,
+             "tick": int(self.sim.tick)},
+            ensure_ascii=False,
+        )
+
+    def ai_chat_cmd(self, ship_id: str, text: str) -> None:
+        """§58.9 ai_chat: the owner's pasted reply -> the ACCEPTED manual
+        cycle (extract -> runtime.step -> dispatch_bot_action, I-1). A
+        reply without a JSON envelope is an honest system line, never a
+        crash; the fleet is untouched."""
+        from vnp_sim.ai import AI_RUNTIME
+
+        ship_id = str(ship_id or "")
+        st = self._chat_state(ship_id)
+        if not AI_RUNTIME:
+            st["log"].append(
+                self._chat_entry(
+                    "system", "runtime ИИ выключен — ответ не исполнен"
+                )
+            )
+            return
+        ship = self.sim.ships.get(ship_id)
+        if ship is None:
+            st["log"].append(
+                self._chat_entry(
+                    "system", f"агент {ship_id} не найден во флоте — ответ не исполнен"
+                )
+            )
+            return
+        st["mode"] = True  # chatting with an agent implies the chat mode
+        st["log"].append(self._chat_entry("owner", text))
+        from vnp_sim.ai.backend import ChatBackend
+        from vnp_sim.ai.runtime import step as ai_step
+
+        backend = ChatBackend()
+        backend.submit(text)
+        thoughts_before = len(ship.thoughts)
+        try:
+            action = ai_step(self.sim, ship, backend)
+        except Exception as exc:  # belt-and-braces: the runtime is honest
+            st["log"].append(
+                self._chat_entry(
+                    "system", f"ошибка runtime: {type(exc).__name__}: {exc}"
+                )
+            )
+            return
+        if action:
+            self.sim.dispatch_bot_action(ship.id, action)  # ONE path (I-1)
+            atype = str((action or {}).get("type") or "hold-course")
+            # None verdict = the world ACCEPTED the action (a refusal always
+            # carries its reason); the wording stays honest for the owner.
+            verdict_txt = (
+                "принят (отказов нет)"
+                if ship.last_result is None
+                else str(ship.last_result)
+            )
+            st["log"].append(
+                self._chat_entry("sim", f"действие: {atype}; вердикт мира: {verdict_txt}")
+            )
+        else:
+            # No action came out of the reply (empty/unparsed): the honest
+            # line -- the world simply holds the course, nothing executed.
+            st["log"].append(
+                self._chat_entry(
+                    "sim", "действие не исполнено: держим текущий курс"
+                )
+            )
+        for t in list(ship.thoughts)[thoughts_before:][-3:]:
+            st["log"].append(self._chat_entry("sim", f"мысль: {t.get('text', '')}"))
+
     def snapshot_msg(self) -> str:
         sim = self.sim
         if self.view_planet is not None:
@@ -227,6 +413,7 @@ class SimSession:
                     "planet_id": planet.id,
                     "hop_menus": hop_menus,
                     "agents": self._agents_block(),
+                    "ai_chat": self.ai_chat_block(),
                 }
             )
             return json.dumps(data)
@@ -245,6 +432,7 @@ class SimSession:
                 "ships": ships,
                 "drones_in_transit": sim.drones_in_transit(),
                 "agents": self._agents_block(),
+                "ai_chat": self.ai_chat_block(),
             }
         )
 
@@ -512,6 +700,15 @@ async def _apply_command(app: FastAPI, cmd: Command) -> None:
     elif cmd.type == "view_lineage":
         # Viewer summary menu (2026-12-06): the family tree + live routes.
         _broadcast(app, session.lineage_msg())
+    elif cmd.type == "ai_mode":
+        # §58.9: the AI chat bridge. The text becomes a VALIDATED envelope
+        # executed through dispatch_bot_action -- the client never touches
+        # the sim directly (I-8 holds: one new gated channel, no truth leak).
+        session.ai_mode_cmd(str(cmd.ship_id or ""), cmd.on)
+    elif cmd.type == "ai_prompt":
+        _broadcast(app, session.ai_prompt_cmd(str(cmd.ship_id or "")))
+    elif cmd.type == "ai_chat":
+        session.ai_chat_cmd(str(cmd.ship_id or ""), str(cmd.text or ""))
     _publish_events(session)
     for pkt in _EVENT_OUT.drain():
         _broadcast(app, pkt)

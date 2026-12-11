@@ -42,6 +42,12 @@ class Command(_Frozen):
         "view_lineage",  # viewer summary/genealogy menu: the full family tree
         # DRONE-F: interplanetary drone hops (manual/researcher control)
         "drone_travel",
+        # §58.9: the AI chat bridge (the owner's chat with an external LLM
+        # from the Godot summary). Still view-only I-8: the text becomes a
+        # validated §58.3.2 envelope executed through dispatch_bot_action.
+        "ai_mode",  # {ship_id, on} -- toggle the chat mode for an agent
+        "ai_prompt",  # {ship_id} -- build the fresh paste-ready package
+        "ai_chat",  # {ship_id, text} -- the owner's pasted reply
     ]
     seed: int | None = None
     ticks_per_second: float | None = None
@@ -60,6 +66,11 @@ class Command(_Frozen):
     # the section the camera opens: quarter resolution, no horizon ring. The
     # client prefetches these around the camera for the 3x3/5x5 stream.
     lod: bool = False
+    # §58.9 ai_chat: the RAW pasted external-LLM reply (markdown fences and
+    # prose tolerated -- extract_envelope pulls the JSON envelope out).
+    text: str | None = None
+    # §58.9 ai_mode: toggle the chat mode for one agent.
+    on: bool | None = None
 
 
 class StarView(_Frozen):

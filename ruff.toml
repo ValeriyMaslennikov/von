@@ -28,3 +28,7 @@ known-first-party = ["vnp_sim"]
 "scripts/ai_manual_loop.py" = ["RUF001", "RUF002", "RUF003"]
 "tests/test_ai_manual.py" = ["RUF001", "RUF002", "RUF003"]
 "tests/test_ai_evolution.py" = ["RUF001", "RUF002", "RUF003"]
+"tests/test_ai_chat.py" = ["RUF001", "RUF002", "RUF003"]
+# §58.9: the gateway SPEAKS RUSSIAN now -- the AI-chat diagnostics are
+# rendered for the owner (same precedent as the AI layer above).
+"vnp_sim/gateway/server.py" = ["RUF001"]

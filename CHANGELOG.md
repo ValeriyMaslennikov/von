@@ -3,7 +3,7 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
-## [Unreleased] — NIGHT 7 2026-12-11: PHASE 8 acceptance completed (RULE e2e + live MANUAL server), protocol fixes, PHASE 9 slices 1+2+3 (memory evolution, weighted mutations, agent specialization; ТЗ §59/§59.5/§59.6), the MANUAL copy-paste bridge + system prompt v2 (owner's deferred directive) (base 7c40dda)
+## [Unreleased] — NIGHT 7 2026-12-11: PHASE 8 acceptance completed, PHASE 9 slices 1+2+3 (ТЗ §59/§59.5/§59.6), the MANUAL copy-paste bridge + system prompt v2, and §58.9 the AI-CHAT in the Godot summary (no answer files; live-gateway e2e) (base 7c40dda)
 
 Owner night shift 7 (autonomous decisions per the night directive; the
 developer-agent played the probe's AI in live sessions). Journals:
@@ -11,6 +11,22 @@ reports/night-2026-12-11-2.md, reports/AI-LIVE-SESSION-2026-12-11.md,
 reports/AI-MANUAL-COPYPASTE-2026-12-11.md.
 
 ### Added
+
+- **§58.9 AI-CHAT in the Godot summary -- the owner chats with an
+  external LLM WITHOUT answer files (owner directive 2026-12-11)**:
+  the "CHAT WITH AGENT (AI)" button in the agents column opens a chat
+  overlay (log tape sim/owner/system, COPY PROMPT puts the fresh
+  prompt+observation package on the OS clipboard, a paste field sends
+  the raw reply to the gateway); the reply goes through the ACCEPTED
+  manual cycle (ChatBackend extract -> ai.runtime.step thoughts/counters
+  -> dispatch_bot_action, I-1); the chat state lives in the SESSION (not
+  the sim state -- golden untouched); additive ai_chat snapshot block
+  (gate-gated); Command += ai_mode/ai_prompt/ai_chat (+text/on);
+  start_von.bat enables VON_AI_RUNTIME=1 so the chat works out of the
+  box; the file bridge (prompt.txt/answer.txt) stays as the CLI backup.
+  Evidence: scripts/e2e_ai_chat_check.py on a LIVE gateway
+  (mode block, 18742-char package, fenced envelope executed, honest
+  garbage hold line). Tests 528 passed 1 skipped (+10).
 
 - **PHASE 9 slices 2+3 — weighted memory mutations + agent
   specialization (ТЗ instructions.md §59.5/§59.6, v1.6)**: the refusal

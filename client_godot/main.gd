@@ -208,6 +208,17 @@ var _summary_refresh_clock := 0.0
 # "agents" block; view-only (I-8) -- the client renders them verbatim.
 var _ai_agents: Array = []
 var _selected_agent_id := ""
+# §58.9: the AI chat overlay -- the owner chats with an external LLM right
+# in the summary (no answer FILES). View-only I-8 holds: the pasted text
+# leaves as a Command and returns as a VALIDATED envelope the sim executes.
+var ai_chat_panel: PanelContainer
+var ai_chat_log_label: RichTextLabel
+var ai_chat_input: TextEdit
+var ai_chat_title: Label
+var ai_chat_mode_btn: Button
+var ai_chat_ship := ""
+var _ai_chat_blocks: Array = []          # snapshot "ai_chat" additive block
+var _ai_chat_mode := false               # the open agent's chat-mode flag
 var _lineage: Array = []                # lineage_info.ships (все юниты эпохи)
 var _lineage_tick := 0                  # тик среза lineage_info
 var _lineage_by_id := {}
@@ -1169,6 +1180,10 @@ func _on_message(data: Variant) -> void:
                         _on_sim_event(data)
                 "drone_cmd_result":
                         _drone_notice("Перелёт дрона: %s" % ("принято" if bool(data.get("ok")) else "отказано — проверьте бак и окно"))
+                "ai_prompt":
+                        # §58.9: the fresh paste-ready package (prompt +
+                        # observation); it goes to the OS clipboard.
+                        _on_ai_prompt_msg(data)
                 "error":
                         push_warning("gateway error: %s" % [str(data)])
 
@@ -2225,6 +2240,8 @@ func _on_space_snapshot(d: Dictionary) -> void:
         var agents_arr: Array = d.get("agents", [])
         if not agents_arr.is_empty():
                 _ai_agents = agents_arr
+        # §58.9: the chat state rides the additive ai_chat key.
+        _on_ai_chat_blocks(d.get("ai_chat", []))
         var new_tick := float(int(d["tick"]))
         var step := new_tick - _tick_to
         if step > 0.0:
@@ -4290,6 +4307,8 @@ func _on_snapshot(d: Dictionary) -> void:
                 _ai_agents = agents_arr
         elif _ai_agents_expected():
                 _ai_agents = []
+        # §58.9: the chat state rides the additive ai_chat key.
+        _on_ai_chat_blocks(d.get("ai_chat", []))
         btn_pause.text = "Продолжить" if paused else "Пауза"
         hud_time.text = "Год %s" % fmt_years(float(d["tick"]) / TICKS_PER_YEAR)
         slider_label.text = "×%s · %s" % [_fmt_mult(multiplier), _rate_line()]
@@ -4824,6 +4843,56 @@ func _build_summary_menu() -> void:
         agent_thoughts.size_flags_vertical = Control.SIZE_EXPAND_FILL
         agent_thoughts.size_flags_stretch_ratio = 2.0
         agents_box.add_child(agent_thoughts)
+        # §58.9: the CHAT bridge — чат с внешней нейросетью прямо здесь,
+        # без файлов: промпт копируется в буфер, ответ вставляется в поле.
+        agents_box.add_child(
+                _mk_button("ЧАТ С АГЕНТОМ (ИИ)", _on_ai_chat_btn))
+
+        # Оверлей чата §58.9 поверх сводки: лента (сим/владелец/система),
+        # копирование промпта в буфер ОС, поле вставки ответа.
+        ai_chat_panel = PanelContainer.new()
+        ai_chat_panel.add_theme_stylebox_override("panel", _panel_style())
+        ai_chat_panel.anchor_left = 0.08
+        ai_chat_panel.anchor_right = 0.92
+        ai_chat_panel.anchor_top = 0.06
+        ai_chat_panel.anchor_bottom = 0.94
+        ai_chat_panel.visible = false
+        ai_chat_panel.mouse_filter = Control.MOUSE_FILTER_STOP
+        summary_panel.add_child(ai_chat_panel)
+        var chat_v := VBoxContainer.new()
+        chat_v.add_theme_constant_override("separation", 6)
+        ai_chat_panel.add_child(chat_v)
+        ai_chat_title = Label.new()
+        ai_chat_title.add_theme_font_size_override("font_size", 16)
+        ai_chat_title.add_theme_color_override("font_color", COL_TEXT)
+        ai_chat_title.text = "ЧАТ С АГЕНТОМ"
+        chat_v.add_child(ai_chat_title)
+        ai_chat_log_label = RichTextLabel.new()
+        ai_chat_log_label.bbcode_enabled = true
+        ai_chat_log_label.scroll_following = true
+        ai_chat_log_label.add_theme_font_size_override("normal_font_size", 12)
+        ai_chat_log_label.size_flags_vertical = Control.SIZE_EXPAND_FILL
+        chat_v.add_child(ai_chat_log_label)
+        var chat_btns := HBoxContainer.new()
+        chat_btns.add_theme_constant_override("separation", 8)
+        chat_v.add_child(chat_btns)
+        chat_btns.add_child(_mk_button("СКОПИРОВАТЬ ПРОМПТ", _on_ai_chat_copy_prompt))
+        ai_chat_mode_btn = _mk_button("РЕЖИМ ИИ: ВЫКЛ", _on_ai_chat_mode_btn)
+        chat_btns.add_child(ai_chat_mode_btn)
+        _mk_label(chat_v, "Ответ внешней нейросети (можно целиком, с markdown):", 12, COL_SEC)
+        ai_chat_input = TextEdit.new()
+        ai_chat_input.custom_minimum_size = Vector2(0, 110)
+        ai_chat_input.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY
+        ai_chat_input.add_theme_font_size_override("font_size", 12)
+        chat_v.add_child(ai_chat_input)
+        var chat_send := HBoxContainer.new()
+        chat_send.add_theme_constant_override("separation", 8)
+        chat_v.add_child(chat_send)
+        chat_send.add_child(_mk_button("ОТПРАВИТЬ В СИМУЛЯЦИЮ", _on_ai_chat_send))
+        var chat_spacer := Control.new()
+        chat_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+        chat_send.add_child(chat_spacer)
+        chat_send.add_child(_mk_button("ЗАКРЫТЬ", _on_ai_chat_close))
 
 
 func _summary_column(parent: Control, title: String, min_w: float) -> VBoxContainer:
@@ -5078,6 +5147,140 @@ func _render_agent_thoughts() -> void:
         agent_thoughts.text = "\n".join(lines) if not lines.is_empty() else "[color=#9fb0d0]Мыслей ещё нет.[/color]"
 
 
+# ---------- §58.9: AI chat (the owner <-> external LLM, no files) ----------
+
+
+func _on_ai_chat_btn() -> void:
+        # Open the chat for the agent selected in the tree; the chat mode
+        # turns ON automatically (the gateway flips it on the first reply
+        # too, but an explicit enable makes the state visible at once).
+        if _selected_agent_id == "":
+                # No agents in the snapshot = the AI runtime is OFF (or the
+                # fleet is gone). Open the panel and say WHY — no command
+                # leaves (the closed gate answers honestly anyway).
+                ai_chat_ship = ""
+                ai_chat_panel.visible = true
+                ai_chat_log_label.clear()
+                ai_chat_log_label.append_text("[color=#9fb0d0]Runtime ИИ выключен: шлюз должен быть запущен с VON_AI_RUNTIME=1 (см. start_von.bat / start_ai_manual.bat).[/color]")
+                ai_chat_title.text = "ЧАТ С АГЕНТОМ"
+                ai_chat_mode_btn.text = "РЕЖИМ ИИ: ВЫКЛ"
+                return
+        ai_chat_ship = _selected_agent_id
+        _send({"type": "ai_mode", "ship_id": ai_chat_ship, "on": true})
+        ai_chat_panel.visible = true
+        _render_ai_chat()
+
+
+func _on_ai_chat_close() -> void:
+        if ai_chat_panel != null:
+                ai_chat_panel.visible = false
+
+
+func _on_ai_chat_mode_btn() -> void:
+        if ai_chat_ship == "":
+                return
+        _send({"type": "ai_mode", "ship_id": ai_chat_ship, "on": not _ai_chat_mode})
+
+
+func _on_ai_chat_copy_prompt() -> void:
+        # The gateway builds the FRESH package (prompt + the CURRENT
+        # observation) and answers with the ai_prompt message; the client
+        # then puts it on the OS clipboard (§58.9: no files).
+        if ai_chat_ship != "":
+                _send({"type": "ai_prompt", "ship_id": ai_chat_ship})
+
+
+func _on_ai_chat_send() -> void:
+        if ai_chat_ship == "" or ai_chat_input == null:
+                return
+        var txt := ai_chat_input.text
+        if txt.strip_edges() == "":
+                return
+        ai_chat_input.text = ""
+        _send({"type": "ai_chat", "ship_id": ai_chat_ship, "text": txt})
+
+
+func _on_ai_prompt_msg(d: Dictionary) -> void:
+        var pkg := str(d.get("package", ""))
+        if pkg != "":
+                DisplayServer.clipboard_set(pkg)
+                if ai_chat_ship == str(d.get("ship_id", "")):
+                        _append_chat_local(
+                                "system",
+                                "промпт получен (%d символов) и уже в буфере обмена — "
+                                "вставьте его во внешнюю нейросеть" % pkg.length())
+        _render_ai_chat()
+
+
+func _append_chat_local(dir_name: String, txt: String) -> void:
+        # A client-side line for the ai_prompt receipt (the server logs its
+        # own copy; this one is instant feedback while packets fly).
+        _render_ai_chat_line(dir_name, txt, -1)
+
+
+func _on_ai_chat_blocks(blocks_v: Variant) -> void:
+        if blocks_v is Array:
+                _ai_chat_blocks = blocks_v
+        if ai_chat_panel != null and ai_chat_panel.visible:
+                _render_ai_chat()
+
+
+func _render_ai_chat() -> void:
+        if ai_chat_log_label == null:
+                return
+        var block := {}
+        for b in _ai_chat_blocks:
+                if str(b.get("ship_id", "")) == ai_chat_ship:
+                        block = b
+                        break
+        if block.is_empty():
+                ai_chat_log_label.text = "[color=#9fb0d0]Ждём первый ответ шлюза…[/color]"
+                ai_chat_title.text = "ЧАТ С АГЕНТОМ %s" % ai_chat_ship
+                ai_chat_mode_btn.text = "РЕЖИМ ИИ: ВЫКЛ"
+                return
+        _ai_chat_mode = bool(block.get("mode", false))
+        ai_chat_mode_btn.text = "РЕЖИМ ИИ: ВКЛ" if _ai_chat_mode else "РЕЖИМ ИИ: ВЫКЛ"
+        var alive := bool(block.get("alive", true))
+        var st := str(block.get("state", ""))
+        # The verdict is None (JSON null) when the world accepted the last
+        # action: no refusal means "принят", never a rendered "<null>".
+        var verdict_v: Variant = block.get("verdict", null)
+        var verdict := "" if verdict_v == null else str(verdict_v)
+        ai_chat_title.text = "ЧАТ С АГЕНТОМ %s · %s%s" % [
+                ai_chat_ship, st, "" if alive else " · ПОТЕРЯН"]
+        var chat_log: Array = block.get("log", [])
+        ai_chat_log_label.clear()
+        if chat_log.is_empty():
+                ai_chat_log_label.append_text("[color=#9fb0d0]Лента пуста: соберите промпт и получите ответ внешней нейросети.[/color]")
+                return
+        for e in chat_log:
+                var ev: Dictionary = e
+                _render_ai_chat_line(
+                        str(ev.get("dir", "system")),
+                        str(ev.get("text", "")),
+                        int(ev.get("tick", -1)),
+                )
+        if verdict != "":
+                _render_ai_chat_line("system", "последний вердикт мира: %s" % verdict, -1)
+
+
+func _render_ai_chat_line(dir_name: String, txt: String, tick: int) -> void:
+        if ai_chat_log_label == null:
+                return
+        var col := "#9fb0d0"      # system: grey-blue
+        var who := "СИСТЕМА"
+        if dir_name == "sim":
+                col = "#81c784"   # sim: green
+                who = "СИМ"
+        elif dir_name == "owner":
+                col = "#ffd54f"   # owner: yellow
+                who = "ВЫ"
+        var t := ""
+        if tick >= 0:
+                t = "[color=#6b7688]%.2f г[/color] " % (float(tick) / TICKS_PER_YEAR)
+        ai_chat_log_label.append_text("%s[color=%s][%s][/color] %s\n" % [t, col, who, txt])
+
+
 func _refresh_summary() -> void:
         var alive_n := 0
         var transit_n := 0
@@ -5330,7 +5533,12 @@ func _unhandled_input(event: InputEvent) -> void:
         # Меню-сводка открыто: Esc закрывает, остальной ввод съедает панель.
         if summary_open:
                 if event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
-                        _set_summary_open(false)
+                        # §58.9: the chat overlay sits ON TOP of the summary —
+                        # the first Esc closes the CHAT, the second the summary.
+                        if ai_chat_panel != null and ai_chat_panel.visible:
+                                _on_ai_chat_close()
+                        else:
+                                _set_summary_open(false)
                         get_viewport().set_input_as_handled()
                 return
         # Whole-planet chart (planet_map): ESC leaves back to the system view,
