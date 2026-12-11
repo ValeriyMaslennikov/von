@@ -5205,10 +5205,9 @@ func _on_ai_prompt_msg(d: Dictionary) -> void:
         if pkg != "":
                 DisplayServer.clipboard_set(pkg)
                 if ai_chat_ship == str(d.get("ship_id", "")):
-                        _append_chat_local(
-                                "system",
-                                "промпт получен (%d символов) и уже в буфере обмена — "
-                                "вставьте его во внешнюю нейросеть" % pkg.length())
+                        var msg := ("промпт получен (%d символов) и уже в буфере обмена — "
+                                + "вставьте его во внешнюю нейросеть") % pkg.length()
+                        _append_chat_local("system", msg)
         _render_ai_chat()
 
 
