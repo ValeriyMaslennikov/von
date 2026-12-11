@@ -125,7 +125,43 @@ def build_observation(sim: Any, ship: Any) -> dict[str, Any]:
     obs["role"] = ship_role(ship)
     obs["thoughts_recent"] = ring
     obs["memory"] = dict(getattr(ship, "ai_memory", {}) or {})
+    # §60: the DESIGN GUIDE -- what a build action's `design` may propose
+    # (the same fields/clamps reproduction.apply_design enforces), so a
+    # technology EXPERIMENT is proposed inside the legal bounds. The
+    # world still validates every field (I-1); this only tells the agent
+    # what the vocabulary IS. The build cost itself is NOT knowable
+    # before the validator runs -- the refusal is the honest feedback.
+    from vnp_sim.universe import sim as sim_mod
+    from vnp_sim.universe.reproduction import ENGINE_CLUSTER_MAX, TRAIT_KEYS
+
+    obs["design_guide"] = {
+        "can_build": str(getattr(ship, "state", "")) == "ORBITING",
+        "last_verdict": getattr(ship, "last_result", None),
+        "fields": {
+            "engine": sorted(
+                e.name for e in sim_mod.ENGINES.values()
+                if e.tier <= _tech_level_of(sim)
+            ),
+            "stages": "1..5",
+            "dry_kg_kg": "100000..400000",
+            "rover_count": "1..4",
+            "fuel_frac": "0.35..1.6",
+            "hold_frac": "0.35..2.0",
+            "engines": f"1..{ENGINE_CLUSTER_MAX}",
+            "traits": {k: "0.0..1.0" for k in TRAIT_KEYS},
+        },
+    }
     return obs
+
+
+def _tech_level_of(sim: Any) -> int:
+    """The fleet's earned technology level (the design guide's drive cap)."""
+    try:
+        from vnp_sim.universe.reproduction import tech_level
+
+        return int(tech_level(sim))
+    except Exception:
+        return 1
 
 
 def parse_envelope(envelope: dict[str, Any], ship_id: str | None = None) -> dict[str, Any]:

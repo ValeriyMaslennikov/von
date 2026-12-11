@@ -12,6 +12,18 @@ reports/AI-MANUAL-COPYPASTE-2026-12-11.md.
 
 ### Added
 
+- **PHASE 10 slice 1 -- technology experiments through the AI protocol
+  (ТЗ instructions.md §60)**: the observation gains `design_guide` (the
+  same fields/clamps the design validator enforces: engines by earned
+  tech, stages/dry_kg/rover_count/fuel_frac/hold_frac/engines/traits +
+  can_build + last_verdict); the chat agent's world verdicts now feed
+  the memory like the RULE path's (refusal weights §59.5); a build
+  action carrying a `design` lands in the agent's EXPERIMENT ledger
+  (`ai_memory["experiments"]`, tail 16, design -> world verdict); the
+  system prompt gains §3.1 (the experiment contract: change 1-2 fields
+  at a time, a refusal is data, the memory lives across generations).
+  Gate closed = byte-identical (golden cb2a8ba0...). Tests 533 passed.
+
 - **§58.9 AI-CHAT in the Godot summary -- the owner chats with an
   external LLM WITHOUT answer files (owner directive 2026-12-11)**:
   the "CHAT WITH AGENT (AI)" button in the agents column opens a chat

@@ -372,6 +372,25 @@ class SimSession:
             st["log"].append(
                 self._chat_entry("sim", f"действие: {atype}; вердикт мира: {verdict_txt}")
             )
+            # §60: the CHAT agent evolves like the RULE one -- the world's
+            # verdict feeds the memory (refusal weights + experiment ledger).
+            from vnp_sim.ai import memory as ai_mem
+
+            if ship.last_result is not None:
+                ai_mem.remember_refusal(ship, str(ship.last_result))
+            if atype == "build" and isinstance((action or {}).get("design"), dict):
+                ai_mem.remember_experiment(
+                    ship,
+                    action["design"],
+                    ship.last_result,
+                    tick=int(self.sim.tick),
+                )
+                st["log"].append(
+                    self._chat_entry(
+                        "sim",
+                        "эксперимент записан в память агента (design → вердикт)",
+                    )
+                )
         else:
             # No action came out of the reply (empty/unparsed): the honest
             # line -- the world simply holds the course, nothing executed.

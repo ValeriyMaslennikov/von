@@ -92,6 +92,32 @@ def remember_refusal(ship: Any, reason: str) -> None:
     mem["refusals"][key] = round(float(mem["refusals"].get(key, 0.0)) + 1.0, 4)
 
 
+EXPERIMENTS_LIMIT = 16
+
+
+def remember_experiment(ship: Any, design: dict, verdict: Any, tick: int = 0) -> None:
+    """§60: one TECHNOLOGY EXPERIMENT in the agent's memory.
+
+    The agent proposed a build design, the world returned its verdict
+    (None = accepted / a design_invalid:* reason / any other refusal) --
+    the pair is what future design proposals learn from. The ledger tail
+    is capped (EXPERIMENTS_LIMIT); the design is stored compactly (plain
+    JSON-safe scalars only). Gate-gated at the call site; the kernel
+    never reads this.
+    """
+    mem = ensure_memory(ship)
+    if "experiments" not in mem or not isinstance(mem.get("experiments"), list):
+        mem["experiments"] = []
+    compact: dict[str, Any] = {}
+    for k, v in (design or {}).items():
+        if isinstance(v, (int, float, str, bool)):
+            compact[str(k)] = v
+    mem["experiments"].append(
+        {"tick": int(tick), "design": compact, "verdict": verdict}
+    )
+    del mem["experiments"][: max(0, len(mem["experiments"]) - EXPERIMENTS_LIMIT)]
+
+
 def set_goal(ship: Any, goal: str) -> None:
     mem = ensure_memory(ship)
     goal = str(goal).strip()[:120]
@@ -240,6 +266,7 @@ def ai_fitness(ship: Any) -> float:
 
 __all__ = [
     "DEGRADATION_STREAK",
+    "EXPERIMENTS_LIMIT",
     "FORGET_LAMBDA",
     "FORGET_PROB",
     "GOALS_LIMIT",
@@ -256,6 +283,7 @@ __all__ = [
     "ensure_memory",
     "inherit_memory",
     "refusal_share",
+    "remember_experiment",
     "remember_refusal",
     "remember_visit",
     "set_goal",
