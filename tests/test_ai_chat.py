@@ -134,7 +134,7 @@ def test_ai_mode_toggle_and_unknown_ship(monkeypatch) -> None:
     assert ghost and ghost[0]["alive"] is False
 
 
-def test_closed_gate_is_honest_and_block_empty(monkeypatch) -> None:
+def test_closed_gate_is_honest_and_block_speaks(monkeypatch) -> None:
     monkeypatch.setattr(ai_pkg, "AI_RUNTIME", False)
     s = _session()
     ship_id = next(iter(s.sim.ships))
@@ -147,7 +147,15 @@ def test_closed_gate_is_honest_and_block_empty(monkeypatch) -> None:
     # Owner 2026-12-11: an empty package MUST explain itself — the client
     # renders the reason; a silent reply reads as a dead button.
     assert "runtime ИИ выключен" in msg["reason"]
-    assert s.ai_chat_block() == []
+    # Owner 2026-12-12 (bug: «Ждём первый ответ шлюза…» forever): the closed
+    # gate used to answer ai_mode with an EMPTY block -- the honest refusal
+    # lines never left the server and the client could not tell WHY. A
+    # closed gate must SPEAK: the refusal rides the snapshot block.
+    blocks = {b["ship_id"]: b for b in s.ai_chat_block()}
+    blk = blocks[ship_id]
+    assert blk["mode"] is False          # the gate refused: mode stays OFF
+    assert blk["alive"] is True
+    assert any("выключен" in e["text"] for e in blk["log"])
 
 
 def test_command_schema_accepts_ai_chat_types() -> None:
@@ -172,6 +180,11 @@ def test_snapshot_msg_carries_ai_chat_block(monkeypatch) -> None:
     assert "ai_chat" in snap
     blocks = {b["ship_id"]: b for b in snap["ai_chat"]}
     assert ship_id in blocks and blocks[ship_id]["mode"] is True
+    # Owner 2026-12-12: with the gate OFF the agents/thoughts stay hidden,
+    # but existing chat history keeps flowing (a closed gate must SPEAK --
+    # the refusal lines and the log trail are how the owner learns WHY).
     monkeypatch.setattr(ai_pkg, "AI_RUNTIME", False)
     snap2 = json.loads(s.snapshot_msg())
-    assert snap2.get("ai_chat", []) == []
+    assert snap2.get("agents", []) == []
+    blocks2 = {b["ship_id"]: b for b in snap2["ai_chat"]}
+    assert ship_id in blocks2 and blocks2[ship_id]["mode"] is True

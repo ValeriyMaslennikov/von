@@ -208,6 +208,9 @@ var _summary_refresh_clock := 0.0
 # "agents" block; view-only (I-8) -- the client renders them verbatim.
 var _ai_agents: Array = []
 var _agents_refreshed_at := 0            # e2e sentinel: agents tree rebuilt OK
+var _ai_agents_ever := false             # a non-empty agents block arrived this
+                                         # session: an EMPTY one then honestly
+                                         # clears the stale tree (bug 2026-12-12)
 var _selected_agent_id := ""
 # §58.9: the AI chat overlay -- the owner chats with an external LLM right
 # in the summary (no answer FILES). View-only I-8 holds: the pasted text
@@ -225,6 +228,14 @@ var _ai_chat_mode := false               # the open agent's chat-mode flag
 var _chat_local_tail: Array = []         # instant client lines (expire 30 s,
                                          # survive feed rebuilds, dedup vs log)
 var ai_chat_last_prompt_len := -1        # e2e sentinel: last ai_prompt package size
+var _ai_chat_feed_sig := ""              # last rendered feed signature: the
+                                         # feed rebuilds only on real change
+                                         # (it used to rebuild ~20x/s and
+                                         # yank the scroll under the reader)
+var _ai_chat_force_scroll := false       # snap to bottom once after open
+var _ai_chat_wait_deadline_ms := 0       # ai_mode watchdog: when the gateway
+                                         # must have answered by (0 = none)
+var _ai_chat_wait_warned := false        # one honest diagnostic per open
 var _lineage: Array = []                # lineage_info.ships (все юниты эпохи)
 var _lineage_tick := 0                  # тик среза lineage_info
 var _lineage_by_id := {}
@@ -2246,6 +2257,9 @@ func _on_space_snapshot(d: Dictionary) -> void:
         var agents_arr: Array = d.get("agents", [])
         if not agents_arr.is_empty():
                 _ai_agents = agents_arr
+                _ai_agents_ever = true
+        elif _ai_agents_expected():
+                _ai_agents = []
         # §58.9: the chat state rides the additive ai_chat key.
         _on_ai_chat_blocks(d.get("ai_chat", []))
         var new_tick := float(int(d["tick"]))
@@ -4311,6 +4325,7 @@ func _on_snapshot(d: Dictionary) -> void:
         var agents_arr: Array = d.get("agents", [])
         if not agents_arr.is_empty():
                 _ai_agents = agents_arr
+                _ai_agents_ever = true
         elif _ai_agents_expected():
                 _ai_agents = []
         # §58.9: the chat state rides the additive ai_chat key.
@@ -5106,9 +5121,13 @@ func _fmt_event_line(ev: Dictionary) -> String:
 
 
 func _ai_agents_expected() -> bool:
-        # The runtime is on when the server ever sent a non-empty agents block
-        # this session; an empty block then means the fleet died out.
-        return false
+        # The runtime is on when the server EVER sent a non-empty agents
+        # block this session; an empty block then honestly means the fleet
+        # died out OR the gateway restarted without VON_AI_RUNTIME=1
+        # (bug 2026-12-12: the old stub returned false, so a stale agent
+        # tree survived a gateway restart and the chat button silently
+        # talked to a closed gate).
+        return _ai_agents_ever
 
 
 func _refresh_summary_agents() -> void:
@@ -5213,6 +5232,10 @@ func _on_ai_chat_btn() -> void:
                 # leaves (the closed gate answers honestly anyway).
                 ai_chat_ship = ""
                 ai_chat_panel.visible = true
+                _ai_chat_feed_sig = ""       # the feed must rebuild for this open
+                _ai_chat_force_scroll = true
+                _ai_chat_wait_deadline_ms = 0
+                _ai_chat_wait_warned = false
                 _chat_local_tail.clear()
                 _chat_clear_log()
                 _render_ai_chat_line(
@@ -5225,6 +5248,15 @@ func _on_ai_chat_btn() -> void:
                 _chat_refresh_mode_btn()
                 return
         ai_chat_ship = _selected_agent_id
+        _ai_chat_feed_sig = ""
+        _ai_chat_force_scroll = true
+        # Watchdog (bug 2026-12-12: «Ждём первый ответ шлюза…» forever): if
+        # the gateway does not confirm ai_mode within 6 s, the owner gets an
+        # honest diagnostic instead of an eternal silence — most often a
+        # STALE gateway process is still listening (start_von.bat reuses a
+        # running one), possibly an old build without the chat bridge.
+        _ai_chat_wait_deadline_ms = Time.get_ticks_msec() + 6000
+        _ai_chat_wait_warned = false
         _chat_local_tail.clear()
         _send({"type": "ai_mode", "ship_id": ai_chat_ship, "on": true})
         ai_chat_panel.visible = true
@@ -5317,14 +5349,38 @@ func _render_ai_chat() -> void:
                         block = b
                         break
         if block.is_empty():
+                # Watchdog (owner 2026-12-12): an open chat with NO gateway
+                # block at all must never sit silent — after the deadline
+                # one honest diagnostic line explains the likely cause.
+                if ai_chat_panel.visible and ai_chat_ship != "" \
+                        and _ai_chat_wait_deadline_ms > 0 \
+                        and Time.get_ticks_msec() >= _ai_chat_wait_deadline_ms \
+                        and not _ai_chat_wait_warned:
+                        _ai_chat_wait_warned = true
+                        _append_chat_local(
+                                "system",
+                                "ШЛЮЗ НЕ ОТВЕТИЛ на включение чата (6 с). "
+                                + "Частая причина: работает СТАРЫЙ процесс "
+                                + "шлюза — start_von.bat переиспользует его "
+                                + "(«Gateway already running»). Закройте окно "
+                                + "«vnp-sim gateway» (или stop_von.bat) и "
+                                + "запустите start_von.bat заново.")
                 _ai_chat_mode = false
                 _chat_refresh_mode_btn()
-                _chat_clear_log()
-                ai_chat_title.text = "ЧАТ С АГЕНТОМ %s" % ai_chat_ship
-                _render_ai_chat_line("system", "Ждём первый ответ шлюза…", -1)
+                # Same rebuild gate as the real branch below: the waiting
+                # stub must not clear+re-render itself ~20x/s.
+                var esig := "empty|%s|%d|%s" % [
+                        ai_chat_ship, _chat_local_tail.size(),
+                        str(_ai_chat_wait_warned)]
+                if esig == _ai_chat_feed_sig:
+                        return
+                _ai_chat_feed_sig = esig
+                _chat_set_feed("system", "Ждём первый ответ шлюза…",
+                        "ЧАТ С АГЕНТОМ %s" % ai_chat_ship, false)
                 _render_chat_tail([])
                 return
         _ai_chat_mode = bool(block.get("mode", false))
+        _ai_chat_wait_deadline_ms = 0     # answered: the watchdog stands down
         _chat_refresh_mode_btn()
         var alive := bool(block.get("alive", true))
         var st := str(block.get("state", ""))
@@ -5332,15 +5388,23 @@ func _render_ai_chat() -> void:
         # action: no refusal means "принят", never a rendered "<null>".
         var verdict_v: Variant = block.get("verdict", null)
         var verdict := "" if verdict_v == null else str(verdict_v)
-        ai_chat_title.text = "ЧАТ С АГЕНТОМ %s · %s%s" % [
-                ai_chat_ship, st, "" if alive else " · ПОТЕРЯН"]
         var chat_log: Array = block.get("log", [])
-        _chat_clear_log()
+        # The feed rebuilds ONLY when something actually changed: this runs
+        # on every snapshot (~20 Hz), and a full clear+rebuild yanked the
+        # scroll under a reading owner (bug 2026-12-12, «ужасно» UX).
+        var sig := "%s|%s|%s|%s|%d|%s|%d" % [
+                ai_chat_ship, str(_ai_chat_mode), str(alive), st,
+                chat_log.size(), verdict, _chat_local_tail.size(),
+        ]
+        if sig == _ai_chat_feed_sig:
+                return
+        _ai_chat_feed_sig = sig
+        _chat_set_feed(
+                "chat", "",
+                "ЧАТ С АГЕНТОМ %s · %s%s" % [
+                        ai_chat_ship, st, "" if alive else " · ПОТЕРЯН"],
+                chat_log.is_empty())
         if chat_log.is_empty():
-                _render_ai_chat_line(
-                        "system",
-                        "Лента пуста: соберите промпт и получите ответ внешней нейросети.",
-                        -1)
                 _render_chat_tail(chat_log)
                 return
         for e in chat_log:
@@ -5353,6 +5417,23 @@ func _render_ai_chat() -> void:
         if verdict != "":
                 _render_ai_chat_line("system", "последний вердикт мира: %s" % verdict, -1)
         _render_chat_tail(chat_log)
+
+
+func _chat_set_feed(mode: String, stub_txt: String, title: String,
+        empty_log: bool) -> void:
+        # One entry point for the three feed shapes (waiting stub / empty log
+        # hint / real log): clears the bubbles, sets the title, renders the
+        # stub lines. Keeps _render_ai_chat readable.
+        _chat_clear_log()
+        ai_chat_title.text = title
+        _ai_chat_force_scroll = true
+        if mode == "system":
+                _render_ai_chat_line("system", stub_txt, -1)
+        elif empty_log:
+                _render_ai_chat_line(
+                        "system",
+                        "Лента пуста: соберите промпт и получите ответ внешней нейросети.",
+                        -1)
 
 
 func _render_chat_tail(block_log: Array) -> void:
@@ -5431,15 +5512,29 @@ func _render_ai_chat_line(dir_name: String, txt: String, tick: int) -> void:
 
 func _chat_scroll_bottom() -> void:
         # Follow the newest bubble once the layout pass has measured it.
-        if ai_chat_scroll != null:
-                ai_chat_scroll.scroll_vertical = int(
-                        ai_chat_scroll.get_v_scroll_bar().max_value) + 1000
+        # Politeness (owner 2026-12-12): snap only right after a feed
+        # rebuild (_ai_chat_force_scroll) OR when the reader is already
+        # near the bottom — an owner reading the history must never be
+        # yanked down by a background snapshot.
+        if ai_chat_scroll == null:
+                return
+        var bar := ai_chat_scroll.get_v_scroll_bar()
+        var near_bottom := float(bar.max_value
+                - ai_chat_scroll.scroll_vertical) < 420.0
+        if not (_ai_chat_force_scroll or near_bottom):
+                return
+        _ai_chat_force_scroll = false
+        ai_chat_scroll.scroll_vertical = int(bar.max_value) + 1000
 
 
 func _chat_clear_log() -> void:
+        # Immediate removal (not queue_free): a same-frame rebuild would
+        # otherwise leave GHOST bubbles visible until the frame ends — the
+        # watchdog e2e counted two (bug found 2026-12-12).
         if ai_chat_log_v != null:
                 for c in ai_chat_log_v.get_children():
-                        c.queue_free()
+                        ai_chat_log_v.remove_child(c)
+                        c.free()
 
 
 func _chat_refresh_mode_btn() -> void:

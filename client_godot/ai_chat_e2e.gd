@@ -8,6 +8,10 @@ extends Node
 ## class), chat open with no explicit selection, the prompt round trip
 ## (package -> clipboard sentinel), the mode switch both ways, an honest
 ## refusal for a non-JSON reply, and the empty-package reason feedback.
+## Bug regressions 2026-12-12 («Ждём первый ответ шлюза…» forever):
+## the ai_mode watchdog stays silent on a healthy gateway, fires ONE
+## honest diagnostic on a silent one; stale agents clear on an empty
+## agents block; a closed-gate refusal block renders in the feed.
 
 var npass := 0
 var nfail := 0
@@ -169,6 +173,74 @@ func _run() -> void:
                 ok("empty package shows the honest reason bubble")
         else:
                 bad("empty package shows the honest reason bubble")
+
+        # 8) watchdog regression (bug 2026-12-12): on a HEALTHY gateway the
+        #    ai_mode watchdog must stay silent; on a silent one it must fire
+        #    exactly ONE honest diagnostic, never spam. The socket is closed
+        #    first so live ~20 Hz snapshots cannot race the offline checks.
+        var wd_spam := false
+        for t in _bubble_texts():
+                if "ШЛЮЗ НЕ ОТВЕТИЛ" in str(t):
+                        wd_spam = true
+        if not wd_spam:
+                ok("watchdog silent on a healthy gateway")
+        else:
+                bad("watchdog silent on a healthy gateway")
+        main.peer.close()
+        await _wait(0.3)        # drain anything already buffered
+        main._ai_chat_blocks = []
+        main._ai_chat_wait_deadline_ms = 1      # long past the deadline
+        main._ai_chat_wait_warned = false
+        main._render_ai_chat()
+        var wd_after_1 := 0
+        for t in _bubble_texts():
+                if "ШЛЮЗ НЕ ОТВЕТИЛ" in str(t):
+                        wd_after_1 += 1
+        main._render_ai_chat()                  # a second pass must add nothing
+        var wd_after_2 := 0
+        for t in _bubble_texts():
+                if "ШЛЮЗ НЕ ОТВЕТИЛ" in str(t):
+                        wd_after_2 += 1
+        if wd_after_1 == 1 and wd_after_2 == 1:
+                ok("watchdog fires exactly one honest diagnostic")
+        else:
+                bad("watchdog fires exactly one honest diagnostic",
+                        "after1=%d after2=%d" % [wd_after_1, wd_after_2])
+
+        # 9) stale-agents regression (bug 2026-12-12): after the gateway ever
+        #    sent a non-empty agents block, an EMPTY block (a restart without
+        #    VON_AI_RUNTIME=1) must honestly clear the stale tree.
+        main._ai_agents_ever = true
+        main._ai_agents = [{"ship_id": "stale-1"}]
+        main._on_space_snapshot({"tick": 2, "years": 0.0, "ships": [],
+                "agents": [], "ai_chat": [], "multiplier": 1.0,
+                "tps": 20.0, "real_tps": 20.0, "paused": false,
+                "overloaded": false, "drones_in_transit": []})
+        if main._ai_agents.is_empty():
+                ok("stale agents clear on an empty agents block")
+        else:
+                bad("stale agents clear on an empty agents block",
+                        "n=%d" % main._ai_agents.size())
+
+        # 10) closed-gate refusal renders (bug 2026-12-12): the FIXED gateway
+        #     now emits a chat block carrying the honest refusal (pytest proves
+        #     the wire side); here we prove the client RENDERS that block
+        #     instead of waiting forever for «первый ответ шлюза».
+        main._on_ai_chat_blocks([
+                {"ship_id": main.ai_chat_ship, "mode": false, "alive": true,
+                 "state": "", "verdict": null, "log": [
+                         {"dir": "system",
+                          "text": "runtime ИИ выключен — запустите шлюз "
+                          + "с VON_AI_RUNTIME=1", "tick": 0}]}])
+        await _wait(0.2)
+        var refusal_seen := false
+        for t in _bubble_texts():
+                if "runtime ИИ выключен" in str(t):
+                        refusal_seen = true
+        if refusal_seen:
+                ok("closed-gate refusal block renders in the feed")
+        else:
+                bad("closed-gate refusal block renders in the feed")
         _finish()
 
 

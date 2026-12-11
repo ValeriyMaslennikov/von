@@ -219,12 +219,16 @@ class SimSession:
 
     def ai_chat_block(self) -> list[dict]:
         """The additive `ai_chat` snapshot block (§58.9): chat state per
-        agent, ONLY under the AI gate; agents with a history stay visible
-        so the owner can re-open the chat after toggling the mode off."""
-        from vnp_sim.ai import AI_RUNTIME
+        agent. Agents with a history stay visible so the owner can re-open
+        the chat after toggling the mode off.
 
-        if not AI_RUNTIME:
-            return []
+        Owner 2026-12-12 (bug: «Ждём первый ответ шлюза…» forever): with
+        the gate OFF the honest refusal lines written by ai_mode_cmd /
+        ai_chat_cmd were trapped in a log this block never broadcast --
+        the client saw an empty feed and could not tell WHY. A closed
+        gate must still SPEAK: chats with log entries are emitted whether
+        or not AI_RUNTIME is on (the gate still governs the agents/thoughts
+        block and whether actions execute)."""
         out = []
         for ship_id, st in self.ai_chats.items():
             if len(st["log"]) > self.CHAT_LOG_TAIL:
