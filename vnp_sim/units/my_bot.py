@@ -74,19 +74,31 @@ _K_SYS = math.exp(2.0 * CRUISE_SYS_KMS / UE_KMS) - 1.0     # ≈ 0.4918
 _K_STAR = math.exp(2.0 * CRUISE_STAR_KMS / UE_KMS) - 1.0   # ≈ 3.4817
 
 # --- EVO-V1: физика берётся из наблюдения, а не из этих констант ---
-# Зонд поколения 1 летает на nuclear-pulse, поэтому константы выше остаются
-# значением по умолчанию. Потомок может родиться с другим двигателем и другой
-# схемой ступеней — тогда стоимость перелёта считается по ЕГО у.
+# Зонд поколения 1 летает на nuclear-thermal (существующая техника, ТЗ
+# владельца 2026-12-12), поэтому константы выше остаются значением по
+# умолчанию. Потомок может родиться с другим двигателем и другой схемой
+# ступеней — тогда стоимость перелёта считается по ЕГО у.
 CRUISE_STAR_BY_ENGINE = {
-    "chemical": 12.0,
-    "nuclear-thermal": 25.0,
+    "chemical": 3.5,
+    "electric-ion": 40.0,
+    "nuclear-thermal": 8.0,
     "nuclear-pulse": 30.0,
-    "fusion": 120.0,
+    "fusion": 110.0,
 }
 # Приоритет эволюции: насколько ценен каждый следующий двигатель.
-ENGINE_DESIREE = {"fusion": 3, "nuclear-pulse": 2, "nuclear-thermal": 1, "chemical": 0}
+# REALISM 2026-12-12: electric-ion — топливно-дешёвый, но тяга ~Н: такой
+# потомок не сядет и не взлетит (орбитальный класс), поэтому на ничьей
+# рейтинга он проигрывает ядерной тепловой связке; 15% исследовательской
+# доли всё равно пробует его (честная селекция отберёт сама).
+ENGINE_DESIREE = {
+    "fusion": 4,
+    "nuclear-pulse": 3,
+    "nuclear-thermal": 2,
+    "electric-ion": 1,
+    "chemical": 0,
+}
 # Двигатель по умолчанию (поколение 1), если наблюдение ничего не сказало.
-DEFAULT_ENGINE = "nuclear-pulse"
+DEFAULT_ENGINE = "nuclear-thermal"
 
 
 def _k_cost(dv_kms, ue_kms):
@@ -103,8 +115,9 @@ def _k_cost(dv_kms, ue_kms):
 # Скорость истечения по семейству двигателя (км/с) — для оценки ЧУЖОГО
 # чертежа: у ребёнка может быть другой двигатель, чем у этого зонда.
 UE_BY_ENGINE = {
-    "chemical": 4.4,
-    "nuclear-thermal": 9.2,
+    "chemical": 4.42,
+    "electric-ion": 41.1,
+    "nuclear-thermal": 8.72,
     "nuclear-pulse": 40.0,
     "fusion": 110.0,
 }
@@ -116,7 +129,13 @@ def _ue_of(engine_name):
 
 
 # Двигатели по возрастанию у (для пессимистичной оценки потомка).
-_ENGINE_BY_UE = ("chemical", "nuclear-thermal", "nuclear-pulse", "fusion")
+_ENGINE_BY_UE = (
+    "chemical",
+    "nuclear-thermal",
+    "nuclear-pulse",
+    "electric-ion",
+    "fusion",
+)
 
 # --- PHYS stage 10: открытая физика поверхностного старта -----------------
 # Тяга одного модуля по семейству (кН) и масса модуля (кг) — те же таблицы,
@@ -125,14 +144,16 @@ _ENGINE_BY_UE = ("chemical", "nuclear-thermal", "nuclear-pulse", "fusion")
 # поэтому бот обязан считать по тем же открытым константам, иначе будет
 # стабильно предлагать нежизнеспособные стеки.
 ENGINE_THRUST_KN = {
-    "chemical": 12000.0,
-    "nuclear-thermal": 6000.0,
+    "chemical": 2230.0,
+    "electric-ion": 0.0033,
+    "nuclear-thermal": 4440.0,
     "nuclear-pulse": 3000.0,
     "fusion": 4000.0,
 }
 ENGINE_MODULE_MASS_KG = {
-    "chemical": 12_000.0,
-    "nuclear-thermal": 16_000.0,
+    "chemical": 3_525.0,
+    "electric-ion": 5_000.0,
+    "nuclear-thermal": 32_000.0,
     "nuclear-pulse": 18_000.0,
     "fusion": 24_000.0,
 }
@@ -228,8 +249,9 @@ class Bot:
             "rover_count": [1, 4],
             "fuel_frac": [0.35, 1.6], "hold_frac": [0.35, 2.0],
         }
-        self.tech_unlocked = {"chemical": True, "nuclear-thermal": True,
-                              "nuclear-pulse": True, "fusion": False}
+        self.tech_unlocked = {"chemical": True, "electric-ion": True,
+                              "nuclear-thermal": True,
+                              "nuclear-pulse": False, "fusion": False}
         # память корабля (живёт, пока жив этот экземпляр) — заводим до разбора данных,
         # чтобы конструктор не мог упасть: любой мусор в id/intel даёт безопасные значения
         self.birth = None            # снимок первого опроса
@@ -890,12 +912,46 @@ class Bot:
             k_land_parent = landing / mass_now
             k_child = math.expm1(math.log1p(k_land_parent) * (self.ue or UE_KMS) / ue_child)
         else:
-            k_child = self._k_sys()
+            # Честный NTP (реализм 2026-12-12): стек МАТЕРИ может быть слишком
+            # тяжёл для посадки на тяжёлых мирах, но потомок садится на СВОЙ
+            # стек и СВОЁ топливо. Оцениваем его билеты посадки+взлёта
+            # напрямую по телеметрии мира рождения (те же открытые формулы
+            # фикспойнта, что у среды), а не пульс-калибровку полного
+            # перелёта по системе (старый fallback завышал need x10).
+            k_child = None
+            ship_o = o["ship"]
+            birth = self.by_id.get(ship_o["planet"]) or {}
+            g_birth = _num(birth.get("g"), 0.0)
+            v_orb_birth = _num(birth.get("v_orb"), 0.0)
+            thrust_child = (
+                _num(design.get("engines"), 1) or 1
+            ) * ENGINE_THRUST_KN.get(str(design["engine"]), 0.0) * 1000.0
+            stages_child = int(_num(design.get("stages"), 1) or 1)
+            if g_birth > 0.0 and v_orb_birth > 0.0 and thrust_child > 0.0:
+                land = self._surface_ticket(
+                    design["dry_kg"], v_orb_birth, thrust_child, g_birth,
+                    ue_child, stages_child, "landing",
+                )
+                asc = self._surface_ticket(
+                    design["dry_kg"], v_orb_birth, thrust_child, g_birth,
+                    ue_child, stages_child, "ascent",
+                )
+                if land is not None and asc is not None:
+                    k_child = (
+                        (land[1] + asc[1])
+                        / max(1.0, design["dry_kg"]) / 2.0
+                    )
+            if k_child is None:
+                k_child = self._k_sys()
         need = design["dry_kg"] * 2.0 * k_child * 1.25
         # Родитель отдаёт 40% бака и доливает до живучести (симулятор гарантирует,
         # что ребёнок сядет), но обязан оставить себе топливо на посадку.
+        # РЕАЛИЗМ 2026-12-12: тот же контракт, что у среды (economy.build_child):
+        # родитель, чей текущий стек физически не садится (heavy world, честный
+        # NTP), получает keep = 0 — его единственное осмысленное действие всё
+        # равно стройка с орбиты, а не пульс-билет перелёта по системе.
         endowment = CHILD_FUEL_SHARE * fuel
-        parent_keep = landing if landing and landing > 0 else self._hop_cost(o["ship"]["hold"])
+        parent_keep = landing if landing and landing > 0 else 0.0
         # Safety factor: the parent must keep enough to land AND ascend (or at
         # least land + margin) after all top-ups. A mother that can't even land
         # is a wasted fleet slot.
@@ -1288,7 +1344,12 @@ class Bot:
             c["hops"] += _num(s.get("hops"), 0)
             c["stars"] += _num(s.get("visited_stars_n"), 0)
         candidates = [
-            name for name in ("fusion", "nuclear-pulse", "nuclear-thermal", "chemical")
+            name for name in (
+                # порядок = лестница ценности (15% исследовательская доля
+                # берёт ПЕРВОГО кандидата, поэтому ион после NTP)
+                "fusion", "nuclear-pulse", "nuclear-thermal", "electric-ion",
+                "chemical",
+            )
             if unlock.get(name)
         ]
         if candidates:

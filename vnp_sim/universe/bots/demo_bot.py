@@ -35,8 +35,13 @@ SOLAR_MASS_KG = 1.989e30
 AU_M = 1.495978707e11
 PLANET_DENSITY_KG_M3 = 5500.0
 ORBIT_ALT_M = 500_000.0
-UE_MS = 40_000.0  # nuclear-pulse exhaust velocity
-LOSS_LANDING = 1.0
+UE_MS = 40_000.0  # fallback exhaust velocity (the genome's value rules)
+# Gravity-loss multipliers (REALISM 2026-12-12, the published class-B
+# calibration of the world: landing K ~ 0.25 -> dv ~ 1.14-1.3x v_orb for
+# T >= 1 stacks; ascent K ~ 0.2 -> ~1.3x). The pilot estimates CONSERVATIVELY
+# above the sim's fixed-point tickets so a proposed action never silently
+# strand the craft on a refusal.
+LOSS_LANDING = 1.25
 LOSS_ASCENT = 1.3
 
 # Published fabrication tables (engineering/production.py FAB_SPECS): the
@@ -66,16 +71,19 @@ MIX_FRACTIONS = {
 ELEC_FRACTION = {"panel_set": 0.30, "smelter_rig": 0.10}
 
 
-def _fuel_for(dry_kg: float, dv_ms: float, stages: int = 1) -> float:
+def _fuel_for(dry_kg: float, dv_ms: float, stages: int = 1,
+              ue_ms: float = UE_MS) -> float:
     """Tsiolkovsky fuel for the ship AS DESIGNED (published world rule).
 
     stages == 1 is the textbook equation; a staged stack sheds spent modules
     (each stage burns fuel/n and drops dry/n of structure), so the same ticket
     costs LESS propellant. The demo pilot plans with its own blueprint's stage
     count -- the sim re-validates and charges the same formula.
+    REALISM 2026-12-12: the exhaust velocity comes from the pilot's ACTUAL
+    genome (the honest NTP fleet flies ue 8.72 km/s, not the pulse 40).
     """
     if stages <= 1:
-        return dry_kg * (math.expm1(dv_ms / UE_MS))
+        return dry_kg * (math.expm1(dv_ms / ue_ms))
     # The SEQUENTIAL staged model the sim flies (PHYS stage 4): a stage
     # burns its propellant share on the CURRENT stack, and only then sheds
     # its structure -- jettison never enters the rocket equation.
@@ -88,9 +96,9 @@ def _fuel_for(dry_kg: float, dv_ms: float, stages: int = 1) -> float:
         mass = dry_kg + mid
         total = 0.0
         for _j in range(stages - 1):
-            total += UE_MS * math.log(mass / (mass - per_fuel))
+            total += ue_ms * math.log(mass / (mass - per_fuel))
             mass -= per_fuel + per_struct
-        total += UE_MS * math.log(mass / (mass - per_fuel))
+        total += ue_ms * math.log(mass / (mass - per_fuel))
         if total < dv_ms:
             lo = mid
         else:
@@ -102,6 +110,13 @@ def _v_orbit_ms(radius_km: float) -> float:
     r_m = radius_km * 1000.0
     m = (4.0 / 3.0) * math.pi * r_m**3 * PLANET_DENSITY_KG_M3
     return math.sqrt(G_MS2 * m / (r_m + ORBIT_ALT_M))
+
+
+def _surface_g_ms2(radius_km: float) -> float:
+    """Surface gravity from the intel density model (same as _v_orbit_ms)."""
+    r_m = radius_km * 1000.0
+    m = (4.0 / 3.0) * math.pi * r_m**3 * PLANET_DENSITY_KG_M3
+    return G_MS2 * m / (r_m * r_m)
 
 
 def _hohmann_dv(a1: float, a2: float, mu: float) -> float:
@@ -152,6 +167,16 @@ class Bot:
             self.stages = max(1, int(stg or 1))
         except (TypeError, ValueError):
             self.stages = 1
+        # REALISM 2026-12-12: the exhaust velocity of the blueprint the pilot
+        # actually flies (the honest fleet defaults to nuclear-thermal,
+        # ue 8.72 km/s) -- the pulse constant above stays only as the fallback.
+        ue = getattr(self.genome, "ue_kms", None)
+        if ue is None and isinstance(self.genome, dict):
+            ue = self.genome.get("exhaust_velocity_kms")
+        try:
+            self.ue_ms = float(ue) * 1000.0 if ue else UE_MS
+        except (TypeError, ValueError):
+            self.ue_ms = UE_MS
 
     # -- cost model (from intel alone; the sim re-validates) ----------------
     def hop_fuel(self, p_from: dict, p_to: dict, dry_kg: float) -> float:
@@ -160,13 +185,38 @@ class Bot:
             dv = _hohmann_dv(float(p_from["a_au"]), float(p_to["a_au"]), mu)
         else:
             dv = 2.0 * (30_000.0 if p_from["star_id"] != p_to["star_id"] else 8_000.0)
-        return _fuel_for(dry_kg, dv, self.stages)
+        return _fuel_for(dry_kg, dv, self.stages, self.ue_ms)
 
     def landing_fuel(self, planet: dict, dry_kg: float) -> float:
-        return _fuel_for(dry_kg, LOSS_LANDING * _v_orbit_ms(float(planet["radius_km"])), self.stages)
+        dv = LOSS_LANDING * _v_orbit_ms(float(planet["radius_km"]))
+        return _fuel_for(dry_kg, dv, self.stages, self.ue_ms)
 
     def ascent_fuel(self, planet: dict, dry_kg: float) -> float:
-        return _fuel_for(dry_kg, LOSS_ASCENT * _v_orbit_ms(float(planet["radius_km"])), self.stages)
+        dv = LOSS_ASCENT * _v_orbit_ms(float(planet["radius_km"]))
+        return _fuel_for(dry_kg, dv, self.stages, self.ue_ms)
+
+    # REALISM 2026-12-12: the honest liftable-hold rule. With the real NTP
+    # cluster (2.22 MN per module, ue 8.72 km/s) a full 200 t hold does not
+    # climb off heavy worlds (g > ~7 m/s2) -- the fixed-point ascent ticket
+    # honestly refuses (too_heavy_to_lift). The published fill rule of the
+    # world (ASCENT_TWR_FILL_MIN = 1.15) bounds the liftable stack mass, and
+    # the hold and the ascent fuel SHARE that budget: hold + fuel(asc) must
+    # fit under the liftable ceiling.
+    ASCENT_TWR_FILL_MIN = 1.15  # published world rule (propulsion.py)
+
+    def liftable_hold_kg(self, planet: dict, dry_base_kg: float,
+                         thrust_n: float, hold_cap_kg: float) -> float:
+        g = _surface_g_ms2(float(planet["radius_km"]))
+        if g <= 0.0 or thrust_n <= 0.0:
+            return hold_cap_kg
+        liftable_mass = thrust_n / (self.ASCENT_TWR_FILL_MIN * g)
+        # the ascent burn itself scales with the stack (dry + hold), so the
+        # hold and the fuel split the ceiling: hold*(1+k) = ceil - dry*(1+k)
+        k_asc = self.ascent_fuel(planet, dry_base_kg) / max(1.0, dry_base_kg)
+        return max(0.0, min(
+            hold_cap_kg,
+            (liftable_mass - dry_base_kg * (1.0 + k_asc)) / (1.0 + k_asc),
+        ))
 
     def _find_planet(self, planet_id: str) -> dict | None:
         for p in self.planets:
@@ -303,9 +353,19 @@ class Bot:
             self.stages = max(1, int(g.get("stages", self.stages)))
         except (TypeError, ValueError):
             pass
+        try:
+            self.ue_ms = float(g.get("exhaust_velocity_kms", self.ue_ms / 1000.0)) * 1000.0
+        except (TypeError, ValueError):
+            pass
         dry = float(g.get("dry_kg", DEFAULT_DRY_KG)) + ship["hold_kg"]
         land_here = self.landing_fuel(here, dry) if here else 1e9
-        ascend_here = self.ascent_fuel(here, dry) if here else 1e9
+        # REALISM 2026-12-12: the honest cluster thrust of the blueprint the
+        # pilot flies. The observation's thrust_kn is ALREADY the cluster
+        # total (Genome.thrust_kn = family x engines) -- no extra multiply.
+        try:
+            self.thrust_n = float(g.get("thrust_kn", 0.0)) * 1000.0
+        except (TypeError, ValueError):
+            self.thrust_n = 0.0
 
         # PHASE 7 deeper (engineering/production.py, owner-gated PROD_CHAIN):
         # the industrial loop. One chain action per decision, ONLY when the
@@ -331,10 +391,18 @@ class Bot:
             # "ascent-only" surplus is a fuel-poverty loop -- the probe would
             # orbit, build a child, give away 40% of its tank and land again,
             # forever. The depot target is hold + full tank + landing margin.
-            tank_short = max(0.0, ship["fuel_cap_kg"] - ship["fuel_kg"])
-            need = HOLD_CAP_KG + tank_short + land_here
+            # REALISM: the HOLD LOAD at recall is the LIFTABLE share (the
+            # honest NTP cluster cannot climb a full 200 t bay off heavy
+            # worlds -- the sim's fill rule T = 1.15 bounds the stack), so the
+            # pilot recalls with a planned hold_kg instead of stranding.
+            dry_base = float(g.get("dry_kg", DEFAULT_DRY_KG))
+            want_hold = self.liftable_hold_kg(
+                here, dry_base, self.thrust_n, ship["hold_cap_kg"]
+            ) if here else ship["hold_cap_kg"]
+            fuel_target = self.ascent_fuel(here, dry_base + want_hold) if here else 0.0
+            need = want_hold + fuel_target + land_here
             if ship["depot_kg"] >= max(DEPOT_TARGET_KG, need):
-                return {"type": "recall"}
+                return {"type": "recall", "hold_kg": want_hold}
             return None  # the rover keeps working
 
         if state != "ORBITING":
@@ -358,6 +426,15 @@ class Bot:
         last = obs.get("last_result") or ""
         if PLANT_QC and "reliability_low" in last:
             return {"type": "overhaul_plant"}
+
+        # REALISM 2026-12-12: the honest NTP ascent of a loaded stack drains
+        # the tank -- before stranding in orbit, the pilot refines hold ore
+        # into propellant (the bus ISRU plant, published world rule).
+        if ship["hold_kg"] > 0.0 and ship["fuel_kg"] < land_here:
+            return {"type": "refine", "kg": min(
+                ship["hold_kg"],
+                max(0.0, land_here - ship["fuel_kg"]) * 1.1 + 1000.0,
+            )}
 
         # Claim an unharvested planet first (resources before travel).
         planet_id = ship["planet_id"]

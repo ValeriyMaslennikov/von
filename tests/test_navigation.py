@@ -26,6 +26,9 @@ def test_flag_off_no_correction_events() -> None:
     """A full hop with the gate closed: no nav fields, no correction."""
     sim = _make_sim()
     ship = next(iter(sim.ships.values()))
+    # MECHANICS under test: the nav-correction machinery is family-agnostic;
+    # Sol's honest 33.6 km/s hop needs the earned pulse study drive.
+    ship.engine_name = "nuclear-pulse"
     sim.tick = 1
     tgt = _other_planet(sim, ship)
     ok = sim.travel_to_planet(ship.id, tgt)
@@ -104,6 +107,8 @@ def test_gate_on_correction_burn_is_paid_and_deterministic(nav_on) -> None:
     """With the gate open a hop draws an error and pays the correction."""
     sim1, sim2 = _make_sim(), _make_sim()
     s1, s2 = sim1.ships["nav-probe"], sim2.ships["nav-probe"]
+    # family-agnostic mechanics: the earned pulse drive flies the Sol hop
+    s1.engine_name = s2.engine_name = "nuclear-pulse"
     tgt1, tgt2 = _other_planet(sim1, s1), _other_planet(sim2, s2)
     sim1.tick = sim2.tick = 1
     assert sim1.travel_to_planet(s1.id, tgt1)

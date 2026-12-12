@@ -273,10 +273,13 @@ def test_universe_transits_ride_the_scheduler_and_arrive_exactly() -> None:
     sim = SimState.create(seed=42)
     sim.spawn_bot_ship(Bot)
     ship = next(iter(sim.ships.values()))
+    # family-agnostic mechanics: the earned pulse drive flies the Sol hop
+    ship.engine_name = "nuclear-pulse"
     sim.step(ticks=2400)  # bench-style setup: the probe lands with its rover
     assert ship.state == "LANDED"
     # launch an honest transit through the public API: ascend first
     # (recall: depot load + ISRU top-off + the real ascent burn), then hop.
+    ship.fuel_kg = ship.fuel_cap_kg
     assert sim.recall(ship.id), "test setup: ascent refused"
     launched = False
     for planets in sim.planets_by_star.values():

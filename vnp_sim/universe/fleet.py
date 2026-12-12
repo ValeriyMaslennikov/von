@@ -475,8 +475,6 @@ class FleetMixin:
         if not replace and not leaky:
             return self._fail(ship, "drive_serviceable")
         cost = self._refit_cost_kg(ship)
-        if ship.hold_kg < cost:
-            return self._fail(ship, "not_enough_mass")
         # PHASE 7 deeper (engineering/production.py, owner gate PROD_CHAIN):
         # the bay prefers a FABRICATED spare over emergency machining from
         # raw ore. A fabricated part is a FINISHED GOOD (no BUILD_LOSS swarf;
@@ -484,6 +482,10 @@ class FleetMixin:
         # fabrication time); the emergency path is the historical raw-ore
         # machine shop and inherits the crust's own purity x plant condition.
         # Gate closed: source stays "emergency", lot_q 1.0 -- byte-identical.
+        # REALISM 2026-12-12: the mass gate prices the EFFECTIVE charge --
+        # a finished spare leaves the hold at its stocked mass, so a mother
+        # holding the spare but less than the with-loss cost is not refused
+        # for mass she does not need (the spare path charges need_modules).
         from vnp_sim.engineering.production import (
             PROD_CHAIN,
             REFINED_PURITY,
@@ -491,6 +493,28 @@ class FleetMixin:
             ensure_stocks,
             rebalance_after_take,
         )
+
+        effective_cost = cost
+        if PROD_CHAIN:
+            module_mass = _sim._engine_module_kg().get(ship.engine_name, 0.0)
+            kit_kg = self._tank_seal_kit_kg(ship)
+            spare_take_preview: dict[str, float] = {}
+            stocks_preview = ensure_stocks(ship)
+            spares_tbl = stocks_preview.get("spares", {})
+            has_drive = (not replace) or float(
+                spares_tbl.get("drive_module", 0.0)
+            ) + 1e-9 >= len(replace) * module_mass
+            has_kit = (not leaky) or (
+                float(spares_tbl.get("seal_kit", 0.0)) + 1e-9 >= kit_kg
+            )
+            if has_drive and has_kit and (replace or leaky):
+                if replace:
+                    spare_take_preview["drive_module"] = len(replace) * module_mass
+                if leaky:
+                    spare_take_preview["seal_kit"] = kit_kg
+                effective_cost = sum(spare_take_preview.values())
+        if ship.hold_kg < effective_cost:
+            return self._fail(ship, "not_enough_mass")
 
         source = "emergency"
         lot_q = 1.0

@@ -45,6 +45,7 @@ from vnp_sim.engineering.materials import material
 from vnp_sim.universe.propulsion import (
     BUILD_LOSS_FACTOR,
     ENGINE_CLUSTER_MAX,
+    ENGINES,
     FUEL_CAP_KG,
     SHIP_DRY_KG,
 )
@@ -56,18 +57,19 @@ PROBE_TANK_PRESSURE_MPA = 2.0
 PROBE_MISSION_DV_KMS = 20.0  # dearest intra-system hop + reserves (class req.)
 PROBE_ROVER_COUNT = 2  # the reference complement (heritable via the genome)
 
-# Engine module mass per family (t-scale pusher structures; FIXED per module).
-# PHYS stage 10 (clusters): a module's thrust is a fixed family constant
-# (3 MN for the Orion pulse plate), so its mass is one too -- the old "scaled
-# with the bus" filler made a heavier engine with the SAME thrust, which is
-# exactly the fictitious physics the honesty audit hunts. A cluster of n
-# modules prints n components at this mass and the hull frame closes the
-# rest (a design whose budget does not close is refused by the validator).
+# Engine module mass per family -- SINGLE SOURCE: propulsion.Engine's
+# `engine_mass_kg` (REALISM slice, owner directive 2026-12-12). One sim module
+# is a fixed CLUSTER of real reference engines (RS-25 single engine, 4x NERVA
+# pod, 14x NEXT-C wall...), so its dry mass comes from that reference, not
+# from a local table. PHYS stage 10 (clusters): a module's thrust is a fixed
+# family constant, so its mass is one too -- the old "scaled with the bus"
+# filler made a heavier engine with the SAME thrust, which is exactly the
+# fictitious physics the honesty audit hunts. A cluster of n modules prints n
+# components at this mass and the hull frame closes the rest (a design whose
+# budget does not close is refused by the validator).
 ENGINE_MODULE_KG = {
-    "chemical": 12_000.0,
-    "nuclear-thermal": 16_000.0,
-    "nuclear-pulse": 18_000.0,
-    "fusion": 24_000.0,
+    name: eng.engine_mass_kg if eng.engine_mass_kg > 0.0 else 18_000.0
+    for name, eng in ENGINES.items()
 }
 
 # Reference bus fractions (kg at the 120 t design): everything but the tank

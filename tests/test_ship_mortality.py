@@ -88,6 +88,8 @@ def test_burns_bank_bus_wear_proportional_to_dv() -> None:
 def test_real_hop_charges_bus_wear() -> None:
     sim = _sim()
     ship = _ship(sim)
+    # family-agnostic mechanics (bus-wear accrual): earned pulse drive
+    ship.engine_name = "nuclear-pulse"
     ship.hold_kg = 0.0
     assert sim.travel_to_planet(ship.id, _other_planet(sim, ship))
     assert ship.bus_wear > 0.0
@@ -145,6 +147,8 @@ def test_refit_refuses_without_stock_and_drive_flies_after() -> None:
     ship.hold_kg = sim._refit_cost_kg(ship) + 100.0
     assert sim.refit_drive(ship.id)
     ship.hold_kg = 0.0
+    ship.engine_name = "nuclear-pulse"
+    ship.fuel_kg = ship.fuel_cap_kg
     assert sim.travel_to_planet(ship.id, _other_planet(sim, ship))
     assert ship.state == "TRANSIT"
 
@@ -159,7 +163,12 @@ def test_grounded_craft_can_still_print_children() -> None:
     ship.engine_s = ENGINE_FAIL_FRACTION * rated
     ship.hold_kg = 1.7 * ship.genome.dry_kg * BUILD_LOSS_FACTOR
     ship.fuel_kg = ship.fuel_cap_kg
-    assert sim.build_child(ship.id) is True
+    ok = False
+    for _ in range(12):  # honest NTP mutations: refused drafts redraw
+        if sim.build_child(ship.id):
+            ok = True
+            break
+    assert ok
     assert ship.children == 1
 
 

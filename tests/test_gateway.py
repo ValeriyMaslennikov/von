@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 
+import pytest
+
 from vnp_sim.gateway.server import create_app
 from vnp_sim.world import mapgen
 
@@ -88,10 +90,11 @@ async def _test_autonomous_fleet_and_views(app) -> None:
     first = await sock.wait_for(lambda m: m["type"] == "space_snapshot")
     assert all(s["is_bot"] for s in first["ships"])
     probe = first["ships"][0]
-    assert probe["engine"] == "nuclear-pulse"
-    assert probe["exhaust_velocity_kms"] == 40.0
+    # REALISM 2026-12-12: the honest NTP seed (NERVA quad pods, 900 t tank)
+    assert probe["engine"] == "nuclear-thermal"
+    assert probe["exhaust_velocity_kms"] == pytest.approx(8.72, abs=0.05)
     assert probe["gen"] == 1
-    assert probe["fuel_cap_kg"] == 450_000.0
+    assert probe["fuel_cap_kg"] == 900_000.0
     probe_id = str(probe["id"])
 
     # 2) bots act on their own: one lands within a couple of decisions.

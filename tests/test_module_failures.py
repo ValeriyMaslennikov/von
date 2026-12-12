@@ -237,6 +237,8 @@ def test_tank_defect_odds_scale_with_causes() -> None:
 def test_leak_surcharge_is_charged_and_booked() -> None:
     sim = _sim()
     ship = _ship(sim)
+    # family-agnostic mechanics (leak booking on a hop): pulse drive
+    ship.engine_name = "nuclear-pulse"
     ship.tank_leak_frac = 0.04
     ship.fuel_kg = ship.fuel_cap_kg
     others = [p for p in sim.planets_by_star["sol"] if p.id != ship.planet_id]
@@ -297,9 +299,14 @@ def test_menu_prices_carry_the_surcharge() -> None:
 def test_child_tank_condition_comes_from_the_bench() -> None:
     sim = _sim()
     parent = _ship(sim, "mother")
-    parent.hold_kg = 1.7 * parent.dry_kg * BUILD_LOSS_FACTOR
+    parent.hold_kg = 1.1 * parent.dry_kg * BUILD_LOSS_FACTOR
     parent.fuel_kg = parent.fuel_cap_kg
-    assert sim.build_child(parent.id)
+    ok = False
+    for _ in range(12):  # honest NTP mutations: refused drafts redraw
+        if sim.build_child(parent.id):
+            ok = True
+            break
+    assert ok
     child = sim.ships[f"{parent.id}-c1"]
     ev = [e for e in sim.drain_events() if e.get("event") == "SHIP_BUILT"]
     assert ev

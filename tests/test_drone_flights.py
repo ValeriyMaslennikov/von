@@ -322,6 +322,8 @@ def test_rover_dispatch_updates_pairing_and_reunion() -> None:
     src = _landed_ship_with_rover(sim, "probe-77")
     rover_id = rover_unit_id("probe-77")
     ship = sim.ships["probe-77"]
+    # family-agnostic mechanics (the bus hop): earned pulse drive
+    ship.engine_name = "nuclear-pulse"
     assert ship.rover_planet_id == src
     assert sim.drone_travel_to_planet(src, rover_id, "sol-p2") is True
     assert ship.rover_planet_id == "sol-p2"  # the pairing follows the rover

@@ -183,7 +183,7 @@ def row_of_lat(lat_deg: float, height: int) -> int:
 
 
 def col_of_lon(lon_deg: float, width: int) -> int:
-    return int(((lon_deg + 180.0) / 360.0 * width)) % width
+    return int((lon_deg + 180.0) / 360.0 * width) % width
 
 
 def _fade(t: np.ndarray) -> np.ndarray:

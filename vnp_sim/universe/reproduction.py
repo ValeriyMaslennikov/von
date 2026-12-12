@@ -48,7 +48,10 @@ if TYPE_CHECKING:  # hints only: a runtime sim import here would be a cycle
     from vnp_sim.universe.sim import Ship
 
 # --- fleet spawn constants (moved verbatim from sim.py, P3-T3) --------------
-START_FUEL_KG = 340_000.0  # first generation launches ~3/4 fueled
+# First generation launches ~3/4 fueled. The tank follows the seed genome
+# (REALISM 2026-12-12: NTP seed carries 1.25 fuel fractions = 562.5 t), so
+# the spawn load tracks it instead of the old fixed 340 t of the 450 t tank.
+START_FUEL_KG = round(0.75 * Genome.seed_genome().fuel_cap_kg)
 
 SHIP_COLORS = (
     "#4fc3f7", "#ffb74d", "#81c784", "#f06292", "#9575cd",

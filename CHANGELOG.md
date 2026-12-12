@@ -3,6 +3,87 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+# Changelog
+
+All notable changes to this project are documented here. Format: Keep a
+Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
+
+## [Unreleased] — NIGHT 9 2026-12-12: PROPULSION REALISM + docs modularization + cleanup (owner: «где реализм двигателей?.. зонды обходились существующими технологиями», «instructions.md разросся», «почисти проект», «напиши о прошлых ошибках», «это симуляция, не игра»)
+
+Base: 927d8a6 (owner perf commit). Journal: reports/night-2026-12-12.md
+(NIGHT 9 section). The fleet flies EXISTING technologies only; every number
+now cites real hardware. Full suite: pytest green, ruff noise scoped.
+
+### Propulsion realism (the core of the directive)
+
+- **New single source of numbers**: docs/PROPULSION_REALISM.md -- the catalog
+  of real reference hardware (RS-25 flown TRL 9; NEXT-C ion wall flying on
+  Psyche + 100 kWe SP-100-class unit TRL 6; NERVA NRX quad pods TRL 6 from
+  the 1968-69 XE ground demos; Orion and gas-core fusion kept as
+  `buildable=False` DESIGN STUDIES, tiers 3-4), per-module masses/powers/
+  propellants/TRLs, and the DERIVED cruise caps (seed staged budget 2.06 ->
+  v_cap = (ue*2.06 - 2 km/s)/2). Old unwished caps (chemical 12, NTP 25,
+  fusion 120 km/s) violated the sim's own Tsiolkovsky budget -- replaced.
+- `vnp_sim/universe/propulsion.py`: Engine gained reference/isp_s/
+  engine_mass_kg/power_kw/propellant/trl/buildable/source fields; new
+  electric-ion family (the flown efficient tech the roster was missing);
+  DEFAULT_ENGINE nuclear-pulse -> **nuclear-thermal** (the top EXISTING
+  family); tier map re-based: chemical 0, ion 1, NTP 2 (baseline =
+  existing tech only), pulse 3 (earned study), fusion 4 (earned deeper;
+  genome.tech_level extended).
+- Honest fleet consequences (pinned by tests): the 4.37 ly hop on the NTP
+  cap takes ~163,800 years; Sol's only intra hop (33.6 km/s Hohmann) is
+  beyond NTP capacity (~22 km/s) -- refusal pinned by
+  test_ntp_cannot_afford_the_dearest_sol_hop; the seed probe is now a
+  DESIGNED 260 t / 4-stage / 2-quad / 900 t-fuel / 340 t-hold stack
+  (validated hull closure + 20 km/s class mission); START_FUEL tracks the
+  seed tank; ENGINE_MODULE_KG now DERIVED from Engine.engine_mass_kg
+  (single source).
+- `my_bot` knowledge tables synced (UE/cruise/thrust/mass per family, the
+  new tier map in candidates+desire, ENDOWMENT now prices the child's own
+  land+ascend tickets from birth-world telemetry instead of the pulse-era
+  full-hop proxy, parent_keep mirrors economy.build_child semantics).
+- `demo_bot`: ue from the flown genome (not the stale 40 km/s), the
+  LIFTABLE-HOLD rule (the sim's T=1.15 fill bound), recall with a planned
+  hold_kg, honest refine-before-stranding in orbit, LOSS_LANDING calibrated
+  to the world's K_land family; orbit-refine keeps the cycle alive after
+  the honest ascent drain.
+- economy.build_child/refit: the mass gate prices the EFFECTIVE charge
+  (a finished spare leaves the hold at its stocked mass).
+- fleet_design: the dv firewall validates the genome's STAGED capacity
+  (fleet_design_verdict "dv_short"), Vehicle gained nested_staging_ok for
+  the fleet's documented monolithic-bus model.
+
+### Docs modularization + lessons (owner directives)
+
+- instructions.md 2863 -> 597 lines (constitution only: philosophy,
+  invariants, agent rules, reporting, delivery). New section 3.8 "doc map"
+  keeps every historical "instructions.md N" resolvable (sections kept
+  verbatim in the new files).
+- New docs: ARCHITECTURE.md (parts II-XVIII), ROADMAP_PHASES.md (part XIX +
+  XXIV), AGENT_TASKS_ARCHIVE.md (part XXIII), TZ-AI-AGENT.md (parts
+  XXVI-XXVIII: TZ 58/59/60), PROPULSION_REALISM.md, LESSONS_LEARNED.md
+  (10 lessons: parse gate, runtime vs syntax, "you broke a lot", breadth
+  over depth, sourceless numbers, doc bloat, constant duplication, silent
+  refusals, repo junk, simulation-vs-game wording).
+- PLAN.md 6.5: phase depth audit table (deep/medium/shallow with honest
+  gaps); docs/ai_system_prompt.md teaches the new tier map.
+
+### Cleanup
+
+- scripts/archive/ deleted (18 legacy diagnostic scripts; git history keeps
+  them); ruff.toml: legacy capture/visual tools scoped with per-file
+  ignores so the noise stops growing; new-code lint footprint clean.
+
+### Tests
+
+- Full suite green; new pins: per-family derived cruise caps, the honest
+  NTP hop refusal, staged-dv verdict, liftable-hold demo cycle (land ->
+  mine -> climb -> honest hop refusal -> refine -> land again).
+- Determinism: unchanged paths are untouched; the propulsion/seed changes
+  are a declared semantic change (the witness hash changes with them --
+  documented in the night journal).
+
 ## [Unreleased] — NIGHT 8 2026-12-12: simulation PERFORMANCE pass per instructions.md §35 (+51% warp ticks/s, +25% gateway slow path, 2.65x on the profiled slow window) with the determinism witness hash BYTE-IDENTICAL (base 5e810bb)
 
 Owner night directive: "продолжай работу согласно instructions.md и поработай

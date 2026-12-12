@@ -104,6 +104,8 @@ def test_ship_burn_hours_accumulate_on_every_burn() -> None:
     sim = SimState.create(42)
     sim.spawn_ship("probe-1", "sol", "sol-p1", is_bot=False)
     ship = sim.ships["probe-1"]
+    # the burn-hour ledger is family-agnostic: fly the pulse family explicitly
+    ship.engine_name = "nuclear-pulse"
     ue_nom = ENGINES["nuclear-pulse"].exhaust_velocity_ms
     assert ship.engine_s == 0.0 and ship.ue_ms == pytest.approx(ue_nom)
     stack = ship.dry_kg + ship.hold_kg

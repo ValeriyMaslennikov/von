@@ -1,16 +1,26 @@
 """Propulsion roster + staging math (PHYS-V2, owner directive 2026-12-01).
 
-The v3 fleet had exactly one engine (nuclear-pulse, ue = 40 km/s, 15 kN) and no
-staging, so the Tsiolkovsky budget for a 4+ ly hop never fit the tank and no
-probe could leave Sol. This module keeps the SAME equation (Мещерский's
-consequence) but gives the designer a real choice:
+REALISM SLICE (owner directive 2026-12-12: «зонды обходились существующими
+технологиями пока что», with CONCRETE specs). Every family now carries its
+real-world reference hardware, measured Isp, per-module thrust, TRL and a data
+source; the full catalog with sources and derivations lives in
+docs/PROPULSION_REALISM.md (the single source for the numbers below).
 
-  engine family      ue (km/s)   thrust (MN)   note
-  -----------------  ---------   ------------   --------------------------------
-  chemical              4.4          12.0        current tech, useless interstellar
-  nuclear-thermal       9.2           6.0        NERVA-class, current-ish
-  nuclear-pulse        40.0           3.0        Orion-class (the fleet default)
-  fusion              110.0           4.0        Daedalus-class, near-future
+A sim "drive module" is a fixed CLUSTER of real engines (the genome mounts
+1..ENGINE_CLUSTER_MAX modules; thrust and mass are per module). The families:
+
+  family            tier  ue (km/s)  thrust (N/module)  TRL  status
+  ----------------  ----  ---------  -----------------  ---  ----------------
+  chemical           0        4.42        2.23e6        9   RS-25 (flown)
+  electric-ion       1       41.10        3.30          6   14x NEXT-C + 100 kWe
+  nuclear-thermal    2        8.72        4.44e6        6   4x NERVA NRX pod
+  nuclear-pulse      3       40.00        3.00e6        3   Orion study (NOT existing)
+  fusion             4      110.00        4.00e6        2   gas-core study (NOT existing)
+
+The fleet DEFAULT is nuclear-thermal: the top EXISTING family. Tiers 3-4 are
+design studies (buildable=False in the catalog): they are NOT available to the
+starting fleet -- a probe «обходится существующими технологиями» unless the
+fleet's own industry earns more (genome.tech_level).
 
 STAGING. A rocket may split into 1..n modules; every module but the last is
 jettisoned once its propellant is spent, so later stages push a lighter stack:
@@ -21,9 +31,11 @@ jettisoned once its propellant is spent, so later stages push a lighter stack:
 n = 1 collapses to the textbook rocket equation ue*ln((dry+fuel)/dry), which is
 exactly what the v3 tests assert, so single-stage ships are unchanged.
 
-THRUST matters as much as ue: the boost phase lasts t = v/(F/m), so a 5 kN
-fusion drive takes months to reach 100 km/s. Cruise speed is capped per family
-(see CRUISE_CAP_MS) — a probe cannot cruise faster than it can brake.
+THRUST matters as much as ue: the boost phase lasts t = v/(F/m), so a 6.6 N
+ion cluster takes decades to reach cruise. Cruise speed is capped per family
+(see CRUISE_CAP_MS) and the caps are DERIVED, not wished: the seed stack
+(dry 120 t, fuel 450 t, 5 stages) stages to a ln(mass-ratio) budget of 2.06,
+so 2*v_cruise + reserve must fit ue * 2.06 (derivation in the docs file).
 """
 
 from __future__ import annotations
@@ -42,14 +54,23 @@ FUEL_CAP_KG = 450_000.0  # mass ratio 4.75 on the seed bus (Tsiolkovsky-honest)
 BUILD_LOSS_FACTOR = 1.25  # ore kg per kg of finished dry mass
 CHILD_FUEL_SHARE = 0.4  # a parent endows its child with 40% of its propellant
 
-# Cruise-speed caps per family (m/s). Physics: you must be able to brake with
-# the propellant you kept, so cruise scales with ue, not with ambition.
+# Cruise-speed caps per family (m/s) -- DERIVED, not wished (owner directive
+# 2026-12-12: no more unverifiable numbers). The seed stack (SHIP_DRY_KG 120 t,
+# FUEL_CAP_KG 450 t, 5 stages) stages to a total ln(mass-ratio) budget of
+# 2.06 (product of the five stage ratios; see docs/PROPULSION_REALISM.md §2).
+# The cap is the cruise speed whose full boost+brake dv (2*v) plus a 2 km/s
+# landing reserve fits that budget: v_cap = (ue * 2.06 - 2 km/s) / 2, rounded
+# DOWN. nuclear-pulse keeps 30 km/s (Dyson's mid-band study value, 20-40);
+# fusion 110 = its exhaust velocity. Consequence on existing tech: a 4.24 ly
+# hop at the NTP cap takes ~1.6e5 years -- the honest timescale that makes
+# interstellar expansion an EARNED capability, not a game mechanic.
 CRUISE_INTRA_MS = 8_000.0  # inside one star system (unchanged from v3)
 CRUISE_CAP_MS = {
-    "chemical": 12_000.0,
-    "nuclear-thermal": 25_000.0,
-    "nuclear-pulse": 30_000.0,
-    "fusion": 120_000.0,
+    "chemical": 3_500.0,       # (4.42 * 2.06 - 2) / 2 = 3.55 -> 3.5
+    "electric-ion": 40_000.0,   # (41.1 * 2.06 - 2) / 2 = 41.3 -> 40
+    "nuclear-thermal": 8_000.0,  # (8.72 * 2.06 - 2) / 2 = 7.98 -> 8
+    "nuclear-pulse": 30_000.0,   # study value kept (Dyson 1973 mid-band)
+    "fusion": 110_000.0,        # study value = exhaust velocity
 }
 
 
@@ -71,6 +92,18 @@ class Engine:
     tier: int
     label: str
     rated_burn_s: float = 36_000.0
+    # --- REALISM fields (owner directive 2026-12-12): every family must
+    # name its real reference hardware and cite where the numbers come from.
+    # `buildable=False` marks a DESIGN STUDY: not an existing technology,
+    # reachable only when the fleet earns the tier through its own industry.
+    reference: str = ""
+    isp_s: float = 0.0  # reference specific impulse (s), ue = Isp * g0
+    engine_mass_kg: float = 0.0  # one sim module (a fixed real-engine cluster)
+    power_kw: float = 0.0  # module input power (electric families)
+    propellant: str = ""
+    trl: int = 0  # technology readiness level of the WEAKEST link
+    buildable: bool = True
+    source: str = ""
 
     @property
     def ue_kms(self) -> float:
@@ -91,17 +124,69 @@ class Engine:
         return CRUISE_CAP_MS.get(self.name, 30_000.0)
 
 
-# Thrusts are sized for the 100-500 t seed-ship class (owner directive
-# 2026-12-04: the fleet is tonnage-scale). kN-class drives under a 500+
-# tonne stack would put the boost phase at months of burn and blow every
-# rated resource on a single departure.
+# Thrust is PER MODULE (a fixed cluster of real engines -- see each family's
+# `reference`): the genome mounts 1..ENGINE_CLUSTER_MAX modules, so the
+# tonnage-scale stacks (owner directive 2026-12-04) get their lift from
+# clusters, not from inflated per-engine numbers.
 ENGINES: dict[str, Engine] = {
     e.name: e
     for e in (
-        Engine("chemical", 4_400.0, 12_000_000.0, 0, "chemical", rated_burn_s=36_000.0),
-        Engine("nuclear-thermal", 9_200.0, 6_000_000.0, 1, "NTP", rated_burn_s=108_000.0),
-        Engine("nuclear-pulse", 40_000.0, 3_000_000.0, 2, "Orion pulse", rated_burn_s=180_000.0),
-        Engine("fusion", 110_000.0, 4_000_000.0, 3, "DDG fusion", rated_burn_s=360_000.0),
+        # RS-25 (SSME): the best-measured chemical vacuum engine, flown since
+        # 1981. Isp 452 s vac, thrust 2.23 MN vac. One sim module = one RS-25.
+        Engine(
+            "chemical", 4_420.0, 2_230_000.0, 0, "RS-25 vacuum (LOX/LH2)",
+            rated_burn_s=36_000.0,
+            reference="RS-25 / SSME (SLS core, flown since 1981)",
+            isp_s=452.0, engine_mass_kg=3_525.0, power_kw=0.0,
+            propellant="LOX/LH2", trl=9,
+            source="NASA RS-25 data sheet (Isp 452 s vac, 2.23 MN)",
+        ),
+        # NEXT-C ion thrusters are FLYING (NASA Psyche since 2023): Isp up to
+        # 4190 s, 236 mN at 6.9 kW each. One sim module = a 14-thruster wall
+        # (3.30 N) on a 100 kWe-class fission power unit (SP-100 was
+        # ground-tested; never flown -> the family TRL is the power unit's 6).
+        # ENDURANCE is the ion family's real advantage: Dawn's NSTAR ran
+        # >50,000 h cumulative; rated_burn_s = 1.5e8 s (~41,700 h).
+        Engine(
+            "electric-ion", 41_100.0, 3.30, 1, "NEXT-C wall (xenon)",
+            rated_burn_s=150_000_000.0,
+            reference="14 x NEXT-C (Psyche-class) + 100 kWe fission unit",
+            isp_s=4190.0, engine_mass_kg=5_000.0, power_kw=96.6,
+            propellant="xenon", trl=6,
+            source="NASA NEXT-C (Isp 4190 s, 236 mN, 6.9 kW); SP-100 ground tests",
+        ),
+        # NERVA NRX/XE: full-size ground demonstrations (1968-69), never
+        # flown. Isp 889 s demonstrated (XE), ~1.11 MN per engine class.
+        # One sim module = a NERVA QUAD pod (4 x NRX, 4.44 MN) -- the cluster
+        # unit the heavy-launch NTP studies actually mounted per stage.
+        Engine(
+            "nuclear-thermal", 8_720.0, 4_440_000.0, 2, "NERVA quad (4x NRX, LH2)",
+            rated_burn_s=108_000.0,
+            reference="4 x NERVA NRX-class (XE-Prime ground demos 1968-69)",
+            isp_s=889.0, engine_mass_kg=32_000.0, power_kw=0.0,
+            propellant="LH2", trl=6,
+            source="NERVA XE test reports (1969): Isp ~889 s, ~1.11 MN/engine",
+        ),
+        # DESIGN STUDIES below -- NOT existing technologies (owner directive:
+        # the starting fleet «обходится существующими технологиями»). Kept in
+        # the catalog as the earn-through-evolution arc (tier 3+), with the
+        # study values that the fleet's history has been using.
+        Engine(
+            "nuclear-pulse", 40_000.0, 3_000_000.0, 3, "Orion pulse (study)",
+            rated_burn_s=180_000.0,
+            reference="Project Orion (Dyson 1973, exhaust 20-40 km/s)",
+            isp_s=4_079.0, engine_mass_kg=18_000.0, power_kw=0.0,
+            propellant="nuclear charges + pusher plate", trl=3, buildable=False,
+            source="G. Dyson, Project Orion (paper study, never built)",
+        ),
+        Engine(
+            "fusion", 110_000.0, 4_000_000.0, 4, "gas-core fusion (study)",
+            rated_burn_s=360_000.0,
+            reference="gas-core/fusion-thermal concept studies (TRL 2)",
+            isp_s=11_217.0, engine_mass_kg=24_000.0, power_kw=0.0,
+            propellant="fusion fuel", trl=2, buildable=False,
+            source="concept-study projections; no built hardware",
+        ),
     )
 }
 
@@ -283,8 +368,11 @@ def burn_time_s(dv_ms: float, thrust_n: float, ignition_mass_kg: float) -> float
         return 0.0
     return dv_ms * ignition_mass_kg / thrust_n
 
-# The v3 default: every first-generation probe starts here.
-DEFAULT_ENGINE = "nuclear-pulse"
+# The default: the top EXISTING family (owner directive 2026-12-12). The
+# launching civilisation's seed probes are nuclear-thermal (NERVA-class pods,
+# TRL 6) -- not the Orion study. Generation-1 probes «обходятся существующими
+# технологиями»; pulse/fusion stay earned-by-evolution design studies.
+DEFAULT_ENGINE = "nuclear-thermal"
 
 
 def engine(name: str) -> Engine:
@@ -426,7 +514,7 @@ LANDING_DV_MAX_MULT = 2.0  # program-class ceiling on dv/v_orb (descent)
 # honestly refused at ignition (too_heavy_to_lift).
 ASCENT_TWR_FILL_MIN = 1.15
 
-# Engine CLUSTERS (PHYS stage 10, owner decision 2026-12-07 "А. Кластеры"):
+# Engine CLUSTERS (PHYS stage 10, owner decision 2026-12-07 "A. Clusters"):
 # a genome may mount 1..ENGINE_CLUSTER_MAX identical drive modules. Thrust is
 # additive, mass is per module (engineering/probe.py prints one component per
 # module), and the fuel books never change (Tsiolkovsky does not care about

@@ -139,20 +139,26 @@ class Genome:
     def seed_genome() -> Genome:
         """Generation 1: the reference probe build (engineering/probe.py).
 
-        A DESIGNED two-stage stack (ТЗ §7: the controller chooses the stage
-        count): a single-stage 120 t probe cannot buy ascent + an
-        interstellar ticket + landing on one 450 t tank (27 + 418 + ~20 t =
-        465 t > 450 t, Tsiolkovsky with the nuclear-pulse drive), so the seed
-        design sheds a spent stage on the way -- the same blueprint rule the
-        sim prices for every child.
+        REALISM (owner directive 2026-12-12): the seed probe flies the
+        EXISTING nuclear-thermal family (NERVA quad pods, Isp 889 s
+        demonstrated). With ue = 8.72 km/s (not the old pulse 40 km/s) the
+        20 km/s class mission and the REPLICATION ECONOMICS honestly cost
+        hardware: a DESIGNED four-stage, 260 t dry stack carrying 2.0 fuel
+        fractions (900 t) and 1.7 hold fractions (340 t >= the 325 t child
+        price) -- staged capacity 21.8 km/s, validated by
+        engineering/probe.py (hull closes, delta-v passes). The old
+        two-stage 160 t pulse-era blueprint no longer closes under real
+        hardware numbers: two NERVA pods cannot lift a loaded mother off the
+        heavy Sol worlds AND feed a viable child (the birth guarantee
+        refuses the print). The launching civilisation designed accordingly.
         """
         return Genome(
             engine_name=DEFAULT_ENGINE,
-            stages=2,
-            dry_kg=160_000.0,
+            stages=4,
+            dry_kg=260_000.0,
             rover_count=2,
-            fuel_frac=1.0,
-            hold_frac=1.0,
+            fuel_frac=2.0,
+            hold_frac=1.7,
             engines=2,
             traits={
                 "boldness": 0.5,
@@ -195,8 +201,9 @@ class Genome:
         dry = self._jitter(rng, self.dry_kg, HARDWARE_MUTATION_SIGMA, DRY_MIN, DRY_MAX)
         # Rover complement mutates in whole units: a heavier complement is a
         # bigger part of the dry mass (the hull budget closes around it).
+        rover_step = -1 if rng.random() < 0.18 else (1 if rng.random() < 0.18 else 0)
         rover_count = int(
-            max(ROVER_MIN, min(ROVER_MAX, self.rover_count + (-1 if rng.random() < 0.18 else (1 if rng.random() < 0.18 else 0))))
+            max(ROVER_MIN, min(ROVER_MAX, self.rover_count + rover_step))
         )
         fuel = self._jitter(
             rng, self.fuel_frac, HARDWARE_MUTATION_SIGMA, FUEL_FRAC_MIN, FUEL_FRAC_MAX
@@ -255,13 +262,16 @@ class Genome:
 def tech_level(sim: Any) -> int:
     """Highest engine tier the fleet may build, from what it has actually done.
 
-    Baseline is tier 2: the seed probes were built with Orion-class pulse
-    drives by the launching civilisation, so that technology is available from
-    generation 1 (and every cheaper tier below it, trivially). Tier 3 (fusion)
-    must be *earned*: it needs interstellar industry, which the fleet only
-    proves once it has reached a second star or pushed deep down its own
-    lineage. This gate is what keeps "modify the offspring within current
-    technologies" a rule instead of a wish.
+    REALISM (owner directive 2026-12-12: «зонды обходились существующими
+    технологиями пока что»). Baseline is tier 2 = EXISTING TECHNOLOGIES ONLY:
+    chemical (TRL 9), electric-ion (TRL 6) and nuclear-thermal (TRL 6) -- the
+    families with real built hardware behind them (docs/PROPULSION_REALISM.md).
+    Tiers above that are DESIGN STUDIES the fleet must EARN with its own
+    industry, never inherit from the catalog: tier 3 (nuclear-pulse, the Orion
+    study) requires proven interstellar industry -- a third star reached or a
+    lineage deep enough to prove the drive chain; tier 4 (fusion) requires
+    multi-system maturity. This gate is what keeps "modify the offspring within
+    current technologies" a rule instead of a wish.
     """
     stars = set()
     gens = 1
@@ -273,6 +283,8 @@ def tech_level(sim: Any) -> int:
             except KeyError:
                 pass
         gens = max(gens, ship.gen)
+    if len(stars) >= 5 and gens >= 12:
+        return 4
     if len(stars) >= 3 or gens >= 6:
         return 3
     return 2

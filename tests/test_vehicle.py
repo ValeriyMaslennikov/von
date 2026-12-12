@@ -59,10 +59,12 @@ def test_stage_masses_close_the_ledger(vehicle: Vehicle) -> None:
 
 
 def test_twr_is_physical(vehicle: Vehicle) -> None:
-    """12 MN under a 72 t stack on Earth: TWR ~ 17, per stage."""
+    """REALISM: the honest RS-25-class booster (2.23 MN) under its ~68 t
+    stack gives TWR ~3.3 on Earth -- real launch vehicles lift at T 1.2-3
+    (Saturn V 1.2), the old 12 MN fantasy number gave 17."""
     twr0 = vehicle.twr_at_ignition(0, 9.81)
-    assert 10.0 < twr0 < 25.0
-    # The upper stage alone: 4.1 t over 6 MN -- an order of magnitude above.
+    assert 1.5 < twr0 < 25.0
+    # The upper stage alone: ~4 t over 2.23 MN -- far above the booster.
     assert vehicle.twr_at_ignition(1, 9.81) > twr0
 
 

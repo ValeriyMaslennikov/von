@@ -309,6 +309,9 @@ def test_refit_prefers_a_fabricated_spare(chain_sim) -> None:
         "ore": 5_000.0, "feedstock": 0.0, "materials": {},
         "spares": {"drive_module": module_mass},
     }
+    # REALISM: the mass gate now prices the EFFECTIVE charge (a finished
+    # spare leaves the hold at its stocked mass), so hold == stocks here is
+    # enough -- the with-loss emergency cost never gates this mother.
     ship.hold_kg = 5_000.0 + module_mass
     hold_before = ship.hold_kg
     assert sim.refit_drive(ship.id) is True

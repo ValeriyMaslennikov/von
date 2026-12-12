@@ -398,6 +398,28 @@ no `random`/`np.random` outside `core/rng.py` (CI grep); runs/ and zoo weights n
 
 ---
 
+## 6.5. Phase depth audit (owner directive 2026-12-12: "качество каждой фазы важнее продвижения")
+
+| Phase | Depth | Что закрыто проверяемо | Главные пробелы (честно) |
+|---|---|---|---|
+| 0 Foundation | deep | pytest 542, ruff, CI, детерминизм-свидетель | - |
+| 1 World/MVP | deep | сидированный мир, golden-перезапуск | качество рельефа (terrain) — класс B |
+| 2 Units/survival | deep | энергетика, износ, смерть I-2 | - |
+| 3 Propulsion/Energy | deep (2026-12-12) | честный ростер + источники (docs/PROPULSION_REALISM.md), выведенные потолки, TWR-гейты, TRL-тиры | мощность выжига не списывается из энергоучёта (PHYS слайс); паруса не реализованы; дроны на pulse (DRONE-PROP) |
+| 4 Orbital mechanics | deep | Хоман+окна, гравманёвры (owner-gated), nav-погрешности | n-тельная интеграция — class-C упрощение |
+| 5 Engineering | medium | компонентная сборка, ремонтопригодность, QC | экономика запчастей на длинных миссиях |
+| 6 Planetology | medium | генерация, частичная наблюдаемость | геология глубже коры; экзогеология событий |
+| 7 Mining/Manufacturing | deep | цепочка, качество лота, отходы §9.2 | экономика рециклинга |
+| 8 AI Runtime | deep | протокол sim↔AI, firewall, чат, e2e 13/13 | - |
+| 9 AI Evolution | medium | наследование памяти, вердикты эффективности | долгосрочные кривые деградации |
+| 10 Tech Evolution | shallow-medium | эксперименты через AI-протокол (срез 1) | честное открытие технологий из экспериментов (только tiers), связка с TRL |
+| 11 Population | medium | линии, статистика | конкуренция/симбиоз линий |
+| 12 Science platform | shallow | конфигурация экспериментов | статистика повторов, метанаборы |
+
+Правило: фаза считается закрытой только при deep (конкретные числа +
+источники + отказные ветки + e2e). Перевод shallow→medium→deep — явные
+слайсы с приёмкой, не «галочка».
+
 ## 7. Roadmap — Phases and Tickets
 
 > Gate rule (§0.2) applies to every phase. Sizes: S≈1 session, M≈2–3, L=split before assigning.

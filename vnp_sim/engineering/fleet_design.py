@@ -31,13 +31,14 @@ from __future__ import annotations
 import os
 
 from vnp_sim.engineering.assembly import Violation
-from vnp_sim.engineering.probe import build_vn_probe
+from vnp_sim.engineering.probe import PROBE_MISSION_DV_KMS, build_vn_probe
 from vnp_sim.engineering.vehicle import (
     SPARES_MIN_FRACTION,
     Stage,
     Vehicle,
 )
 from vnp_sim.universe.genome import Genome
+from vnp_sim.universe.propulsion import engine, staged_delta_v_kms
 
 # Fleet design policy (class-B, stated): replicated probes carry a parts
 # room of SPARES_FLEET_FRACTION of dry mass and a MISSION_YEARS design life
@@ -83,7 +84,11 @@ def fleet_vehicle(
         genome.engine_name,
         genome.rover_count,
         genome.fuel_cap_kg,
-        stages=1,
+        # The Vehicle model is MONOLITHIC by design; the assembly carries the
+        # genome's shed plan so its dv firewall validates the DELIVERED dv
+        # (REALISM 2026-12-12), and nested_staging_ok documents that the
+        # fleet prices that plan itself (fleet_design_verdict).
+        stages=genome.stages,
         engines=genome.engines,
     )
     return Vehicle(
@@ -92,6 +97,7 @@ def fleet_vehicle(
         payload_kg=0.0,  # rovers ride as components (probe.py ledger)
         mission_years=mission_years,
         spares_fraction=spares_fraction,
+        nested_staging_ok=True,
         extra_checks=dict(assembly.extra_checks),
     )
 
@@ -111,6 +117,22 @@ def fleet_design_verdict(
     where it must work, `quality` is the manufacturing QC score of the lot
     (PHASE 7 bridge; 1.0 = handbook-ideal production).
     """
+    # REALISM 2026-12-12: the design must fly its class mission at the dv it
+    # will actually DELIVER -- the genome's staged burn plan (the same
+    # staged_delta_v_kms the fleet prices), not the single-stage textbook
+    # value. The Vehicle model is monolithic, so this check lives here.
+    staged_dv = staged_delta_v_kms(
+        genome.dry_kg, genome.fuel_cap_kg, genome.stages,
+        engine(genome.engine_name).ue_kms,
+    )
+    if staged_dv + 1e-9 < PROBE_MISSION_DV_KMS:
+        return [
+            Violation(
+                "dv_short",
+                f"staged dv {staged_dv:.1f} km/s < mission "
+                f"{PROBE_MISSION_DV_KMS:.1f} km/s",
+            )
+        ]
     vehicle = fleet_vehicle(genome, mission_years, spares_fraction)
     # PHASE 7 bridge: the lot's QC score prices the reliability budget.
     vehicle.quality = float(quality)

@@ -61,8 +61,11 @@
   топлива). Роль — подсказка фокуса, а не запрет.
 - `ship` — телеметрия ТВОЕГО корабля (ниже).
 - `genome` — проект корабля (используется при печати потомка).
-- `tech_level` — уровень технологий: 0 chemical, 1 nuclear-thermal,
-  2 nuclear-pulse, 3 fusion. Влияет на доступные двигатели потомка.
+- `tech_level` — уровень технологий (реализм 2026-12-12): 0 chemical,
+  1 electric-ion, 2 nuclear-thermal (базовый уровень = СУЩЕСТВУЮЩАЯ
+  техника: chemical + ion + NTP), 3 nuclear-pulse (исследование Orion,
+  заработано), 4 fusion (заработано глубже). Влияет на доступные
+  двигатели потомка; характеристики семейств — docs/PROPULSION_REALISM.md.
 - `targets` — МЕНЮ ПЕРЕЛЁТОВ (только в состоянии ORBITING; иначе пусто).
   Каждая цель уже посчитана ТВОЕЙ физикой: цена топлива, длительность,
   флаг `affordable` — вердикт мира «по карману ли тебе этот рейс».
@@ -168,7 +171,7 @@
 {"protocol": 1, "ship_id": "...", "thoughts": [{"kind": "plan",
   "text": "Эксперимент: кластер 2 двигателя ради Δv"}],
  "action": {"type": "build",
-   "design": {"engine": "nuclear-pulse", "engines": 2, "stages": 3,
+   "design": {"engine": "nuclear-thermal", "engines": 2, "stages": 4,
               "dry_kg": 250000, "rover_count": 2,
               "fuel_frac": 1.2, "hold_frac": 1.4,
               "traits": {"boldness": 0.8, "drive": 0.7}}}}

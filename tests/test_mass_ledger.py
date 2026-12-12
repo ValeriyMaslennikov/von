@@ -49,12 +49,17 @@ def test_build_child_charges_component_sum_and_vents_waste() -> None:
     """
     sim = _sim(bots=1)
     parent = next(iter(sim.ships.values()))
-    parent.hold_kg = 300_000.0
-    parent.fuel_kg = 500_000.0
+    parent.hold_kg = 360_000.0
+    parent.fuel_kg = 900_000.0
     fleet_before = _fleet_mass(sim)
-    assert sim.build_child(parent.id)
+    ok = False
+    for _ in range(12):  # honest NTP mutations: refused drafts redraw
+        if sim.build_child(parent.id):
+            ok = True
+            break
+    assert ok
     child = sim.ships[f"{parent.id}-c1"]
-    ore_spent = 300_000.0 - parent.hold_kg
+    ore_spent = 360_000.0 - parent.hold_kg
     waste = sim.production_waste_kg
     assert ore_spent == pytest.approx(child.dry_kg * BUILD_LOSS_FACTOR)
     assert waste == pytest.approx(ore_spent - child.dry_kg)
@@ -111,6 +116,10 @@ def test_replacement_rover_is_fabricated_from_hold_not_from_nothing() -> None:
     assert ship.rover_slots == 0
 
     # No spares left: the next deploy must fabricate one FROM HOLD STOCK.
+    # REALISM: the honest NTP surface burns drained the tank across the kill
+    # cycle above -- top it up (white-box) so the fabrication deploy is
+    # affordable again.
+    ship.fuel_kg = 300_000.0
     ship.hold_kg = fab_cost + 10.0
     waste_before = sim.production_waste_kg
     assert sim.deploy(ship.id)
@@ -137,6 +146,9 @@ def test_replacement_rover_is_fabricated_from_hold_not_from_nothing() -> None:
     )
     if available + 1e-9 >= fab_cost:
         wrecks_before = len(surface.wrecks)
+        # REALISM: top the tank up again -- the honest NTP surface burns
+        # across the cycles above drained it below the landing ticket.
+        ship.fuel_kg = 300_000.0
         assert sim.deploy(ship.id)  # the base pays for the replacement
         events = sim.drain_events()
         fab = next(e for e in events if e.get("event") == "ROVER_FABRICATED")
@@ -183,6 +195,9 @@ def test_rover_fabrication_draws_depot_then_wrecks_in_order() -> None:
         died_tick=sim.tick, cause="test",
     )
     ship.hold_kg = 0.0
+    # REALISM: top the tank up (white-box) -- the honest NTP kill cycle
+    # above drained it below the landing ticket.
+    ship.fuel_kg = 300_000.0
     waste_before = sim.production_waste_kg
     # The staged scrap+wreck break the absolute books by construction (the
     # fixture conjures mass) -- the fab step itself must stay delta-neutral.
@@ -211,7 +226,11 @@ def test_genome_tonnage_bounds_and_component_price() -> None:
         pytest.approx(g.build_cost_kg)
     )
     # The assembly carries the rovers as hardware and validates clean.
-    a = build_vn_probe(g.dry_kg, g.engine_name, g.rover_count, g.fuel_cap_kg)
+    # REALISM: the seed design's OWN stage count (3) -- a 1-stage honest NTP
+    # stack cannot buy the 20 km/s class mission (13.1 km/s), and the seed
+    # is a DESIGNED staged stack for exactly that reason.
+    a = build_vn_probe(g.dry_kg, g.engine_name, g.rover_count, g.fuel_cap_kg,
+                       stages=g.stages)
     assert a.dry_mass_kg == pytest.approx(g.dry_kg)
     assert a.validate() == []
     rovers = [c for c in a.components if c.kind == "payload"]
@@ -233,14 +252,23 @@ def test_fleet_mass_balance_over_a_full_colony_cycle() -> None:
     else is relocated, never created.
     """
     sim = _sim(bots=1)
-    ship = next(iter(sim.ships.values()))
+    # REALISM: the light Sol world. The honest NTP ascent of a FULL 200 t
+    # hold is impossible on the heavy sol-p2 (the ticket refuses), so the
+    # full deploy->recall->build conservation cycle runs where it physically
+    # closes.
+    ship = sim.spawn_ship("s1", "sol", "sol-p1", is_bot=False)
     surface = sim.get_surface(ship.planet_id)
     depot_gift = 700_000.0
     surface.stored_kg["metal_ore"] += depot_gift
     before = _fleet_mass(sim) + _surface_mass(sim)
     assert sim.deploy(ship.id)
     assert sim.recall(ship.id)
-    assert sim.build_child(ship.id)
+    ok = False
+    for _ in range(12):  # honest NTP mutations: refused drafts redraw
+        if sim.build_child(ship.id):
+            ok = True
+            break
+    assert ok
     after = _fleet_mass(sim) + _surface_mass(sim)
     # Every burn event reports the propellant it vented as exhaust; the
     # bench acceptance fire of the child's fresh stack vents too (PHYS 11).

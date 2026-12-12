@@ -111,6 +111,7 @@ from vnp_sim.universe.panels import PanelsMixin
 from vnp_sim.universe.propulsion import (
     BUS_WEAR_PER_DV_KMS,
     CRUISE_CAP_MS,
+    DEFAULT_ENGINE,
     ENGINE_CLUSTER_MAX,
     ENGINE_FAIL_FRACTION,
     FUEL_CAP_KG,
@@ -235,7 +236,9 @@ INTER_CRUISE_MS = 30_000.0  # star-to-star: tens of thousands of years
 
 
 # PHYS-V2: per-drive interstellar cruise caps (you must be able to brake with
-# the propellant you kept, so cruise scales with ue).
+# the propellant you kept, so cruise scales with ue). DERIVED values live in
+# propulsion.CRUISE_CAP_MS (docs/PROPULSION_REALISM.md §2) -- this mirror is
+# re-copied at import so older readers of sim.ENGINE_CRUISE_MS stay honest.
 ENGINE_CRUISE_MS = dict(CRUISE_CAP_MS)
 
 # DECIDE_EVERY_TICKS (bot poll cadence, 1 sim hour) is imported from core.si (P1-T1).
@@ -301,11 +304,12 @@ def rover_unit_id(ship_id: str) -> str:
 # ---------------- Мещерский / Циолковский (real formulas) ----------------
 # fuel_for_dv / hop_duration_s / speed_at moved to universe/orbits.py (P3-T1)
 # and are re-imported at the top -- bodies unchanged, callers unchanged.
-def hop_cruise_ms(dep_star_id: str, tgt_star_id: str, engine_name: str = "nuclear-pulse") -> float:
+def hop_cruise_ms(dep_star_id: str, tgt_star_id: str, engine_name: str = DEFAULT_ENGINE) -> float:
     """Cruise speed: slower inside a system, capped by the drive between stars.
 
-    PHYS-V2: the interstellar cap is per engine family (fusion cruises far
-    faster than a pulse drive), which is what finally lets a probe leave Sol.
+    PHYS-V2: the interstellar cap is per engine family and DERIVED from the
+    staged Tsiolkovsky budget of the reference stack
+    (docs/PROPULSION_REALISM.md §2) -- not a design wish.
     """
     if dep_star_id == tgt_star_id:
         return INTRA_CRUISE_MS
@@ -325,7 +329,7 @@ class TravelPlan:
     fuel_kg: float
 
 
-def plan_travel(from_star: Star, to_star: Star, engine_name: str = "nuclear-pulse") -> TravelPlan:
+def plan_travel(from_star: Star, to_star: Star, engine_name: str = DEFAULT_ENGINE) -> TravelPlan:
     """Interstellar transfer numbers under the real rocket equation."""
     eng = ENGINES[engine_name]
     dist_m = distance_ly(from_star.position_ly, to_star.position_ly) * LIGHT_YEAR_M
@@ -1274,7 +1278,10 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             )
             return True
 
-        # --- Interstellar: 1 g boosts + 0.2 c-capped cruise (class-C) ---
+        # --- Interstellar: boost-cruise-brake; the cruise speed is the
+        # family cap (DERIVED from the staged Tsiolkovsky budget, see
+        # CRUISE_CAP_MS), and the boost/brake legs run at the real cluster
+        # acceleration -- no invented "1 g / 0.2 c" shortcuts.
         from_pos = self.planet_pos_au(dep)
         to_pos = self.planet_pos_au(target)
         dist_m = math.dist(from_pos, to_pos) * AU_M
@@ -2092,11 +2099,15 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             # --- EVO-V1: the design channel (bot may propose a child build) ---
             "genome": ship.genome.as_dict(),
             "tech_level": tech,
+            # REALISM tier map (2026-12-12): 0 chemical, 1 electric-ion,
+            # 2 nuclear-thermal (baseline: EXISTING tech only), 3 nuclear-pulse
+            # (Orion study, earned), 4 fusion (earned deeper).
             "tech_unlocked": {
                 "chemical": 0 <= tech,
-                "nuclear-thermal": 1 <= tech,
-                "nuclear-pulse": 2 <= tech,
-                "fusion": 3 <= tech,
+                "electric-ion": 1 <= tech,
+                "nuclear-thermal": 2 <= tech,
+                "nuclear-pulse": 3 <= tech,
+                "fusion": 4 <= tech,
             },
             "design_limits": {
                 "stages": [1, 5],

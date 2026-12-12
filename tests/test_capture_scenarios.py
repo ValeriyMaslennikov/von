@@ -5,10 +5,10 @@ while the physics stays untouched."""
 
 from __future__ import annotations
 
-import pytest  # noqa: F401  (pytest.raises больше не используется)
+import pytest
+from scripts.capture_scenarios import Scenario, build_sim, scenario_list
 
 import vnp_sim.universe.sim as simmod
-from scripts.capture_scenarios import Scenario, build_sim, scenario_list
 
 
 @pytest.fixture(autouse=True)

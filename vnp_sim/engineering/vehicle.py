@@ -123,6 +123,13 @@ class Vehicle:
     # printed from (1.0 = handbook-ideal). validate() prices the reliability
     # budget with it (lambda / q); see engineering/quality.py.
     quality: float = 1.0
+    # REALISM 2026-12-12: the fleet's own model runs the probe as ONE
+    # monolithic bus while the genome's staged shed-plan is priced at the
+    # fleet level (staged_delta_v_kms in fleet_design_verdict). Such a
+    # legitimately-nested assembly sets this flag; a USER who declares a
+    # multi-stage assembly inside one Vehicle stage without it is still a
+    # modeling error.
+    nested_staging_ok: bool = False
     extra_checks: dict = field(default_factory=dict)
 
     # ---------------- hierarchy physics ----------------
@@ -229,7 +236,7 @@ class Vehicle:
     def _check_twr(
         self, i: int, st: Stage, gravity_ms2: float
     ) -> list[Violation]:
-        if st.assembly.stages > 1:
+        if st.assembly.stages > 1 and not self.nested_staging_ok:
             # A nested staging table inside one stage is a modeling error:
             # the hierarchy is Stage-level, not Assembly-level.
             return [

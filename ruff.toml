@@ -32,3 +32,14 @@ known-first-party = ["vnp_sim"]
 # §58.9: the gateway SPEAKS RUSSIAN now -- the AI-chat diagnostics are
 # rendered for the owner (same precedent as the AI layer above).
 "vnp_sim/gateway/server.py" = ["RUF001"]
+# Legacy capture/visual sweep tools (owner 2026-12-05): Russian strings and
+# report labels are rendered for the owner; the sweep scripts predate the
+# line-length discipline. Kept alive (capture_scenarios has tests) -- the
+# noise is scoped here instead of polluting the main codebase.
+"scripts/capture_charts.py" = ["RUF001", "RUF002", "RUF100", "E501", "B007"]
+"scripts/capture_scenarios.py" = ["RUF001", "RUF002", "RUF003", "E501"]
+"scripts/galaxy_conquest_chunk.py" = ["E501", "RUF001", "UP031"]
+"scripts/rover_brain_live.py" = ["RUF001", "RUF002", "E501", "B007"]
+"scripts/e2e_gateway_check.py" = ["E501", "I001", "RUF100"]
+"scripts/profile_sim.py" = ["E501", "F841"]
+"scripts/design_smoke.py" = ["E501", "I001"]

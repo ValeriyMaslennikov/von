@@ -25,7 +25,6 @@ from vnp_sim.universe.propulsion import (
     BUILD_LOSS_FACTOR,
     ENGINE_FAIL_FRACTION,
     ENGINES,
-    SHIP_DRY_KG,
     bench_acceptance,
     bench_defect_p,
 )
@@ -33,7 +32,8 @@ from vnp_sim.universe.sim import SimState
 
 # enough hold stock for any mutated child's honest build price (the same
 # margin the fleet-limit test uses: 1.7 x the seed bus, x the build loss)
-CHILD_STOCK_KG = 1.7 * SHIP_DRY_KG * BUILD_LOSS_FACTOR
+# REALISM: covers the 260 t seed blueprint (325 t price) + 10% jitter
+CHILD_STOCK_KG = 1.1 * 260_000.0 * BUILD_LOSS_FACTOR
 
 
 def _rng(stream: str) -> DeterministicRng:
@@ -151,7 +151,12 @@ def test_built_child_carries_bench_hours() -> None:
     parent = _ship(sim, "mother")
     parent.hold_kg = CHILD_STOCK_KG
     parent.fuel_kg = parent.fuel_cap_kg
-    assert sim.build_child(parent.id)
+    ok = False
+    for _ in range(12):  # honest NTP mutations: refused drafts redraw
+        if sim.build_child(parent.id):
+            ok = True
+            break
+    assert ok
     child = sim.ships[f"{parent.id}-c1"]
     ev = [e for e in sim.drain_events() if e.get("event") == "SHIP_BUILT"]
     assert ev and ev[0]["child_id"] == child.id
@@ -179,7 +184,12 @@ def test_bench_burn_is_deterministic_per_child() -> None:
         parent = _ship(sim, "mother")
         parent.hold_kg = CHILD_STOCK_KG
         parent.fuel_kg = parent.fuel_cap_kg
-        assert sim.build_child(parent.id)
+        ok = False
+        for _ in range(12):  # honest NTP mutations: refused drafts redraw
+            if sim.build_child(parent.id):
+                ok = True
+                break
+        assert ok
         ev = [e for e in sim.drain_events() if e.get("event") == "SHIP_BUILT"]
         burn_a.append(float(ev[0]["bench_burn_kg"]))
         wear_a.append(float(ev[0]["bench_hours"]))

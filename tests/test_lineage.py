@@ -60,9 +60,14 @@ def test_death_is_recorded_and_ship_leaves_the_fleet() -> None:
 def test_build_child_registers_birth_with_parent() -> None:
     sim = _fresh_sim()
     ship = sim.ships["probe-01"]
-    ship.hold_kg = 260_000.0  # afford the child (seed dry 160 t x 1.25 = 200 t)
+    ship.hold_kg = 360_000.0  # afford the child (seed dry 260 t x 1.25 = 325 t)
     ship.state = "ORBITING"
-    assert sim.build_child("probe-01") is True
+    ok = False
+    for _ in range(12):  # honest NTP mutations: refused drafts redraw
+        if sim.build_child("probe-01"):
+            ok = True
+            break
+    assert ok
     lv = {r["id"]: r for r in sim.lineage_view()}
     child_id = "probe-01-c1"
     assert child_id in lv
@@ -84,9 +89,14 @@ def test_lineage_view_is_view_only_data() -> None:
     sim_b.births["probe-01"]["dry_kg"] = -1.0
     for sim in (sim_a, sim_b):
         ship = sim.ships["probe-01"]
-        ship.hold_kg = 260_000.0  # afford the child (seed dry 160 t x 1.25 = 200 t)
+        ship.hold_kg = 360_000.0  # afford the child (seed dry 260 t x 1.25 = 325 t)
         ship.state = "ORBITING"
-        assert sim.build_child("probe-01") is True
+        ok = False
+        for _ in range(12):  # honest NTP mutations: refused drafts redraw
+            if sim.build_child("probe-01"):
+                ok = True
+                break
+        assert ok
         child = sim.ships["probe-01-c1"]
         assert child.genome.as_dict() == sim_a.ships["probe-01-c1"].genome.as_dict()
         assert child.fuel_kg == sim_a.ships["probe-01-c1"].fuel_kg
