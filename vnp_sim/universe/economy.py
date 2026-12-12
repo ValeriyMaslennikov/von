@@ -45,6 +45,7 @@ from vnp_sim.universe.propulsion import (
     BUILD_LOSS_FACTOR,
     CHILD_FUEL_SHARE,
     bench_tank_defect_p,
+    engine,
     fuel_for_dv,
     surface_burn_ticket,
 )
@@ -208,13 +209,15 @@ class EconomyMixin:
         # PHYS stage 10: the reserve is the honest ascent ticket of THIS
         # stack (real cluster thrust, gravity losses); a stack that cannot
         # lift at all keeps no reserve (it is grounded either way).
+        # Э3 facade: the bus stage performs the ascent (uniform: legacy args).
+        ue_sur, thrust_sur, stages_sur = ship.surface_burn_params()
         reserve_ticket = surface_burn_ticket(
             ship.dry_kg + ship.hold_kg,
             low_orbit_speed_ms(planet),
-            ship.thrust_n,
+            thrust_sur,
             surface_gravity_ms2(planet),
-            ship.ue_ms,
-            ship.stages,
+            ue_sur,
+            stages_sur,
             phase="ascent",
         )
         reserve = reserve_ticket[1] if reserve_ticket is not None else 0.0
@@ -789,6 +792,8 @@ class EconomyMixin:
             child_genome.fuel_cap_kg,
             child_genome.stages,
             child_genome.engines,
+            child_genome.stage_engines,
+            child_genome.stage_fuel_frac,
         )
         violations = design_build.validate()
         if violations:
@@ -870,8 +875,20 @@ class EconomyMixin:
             planet = self.planet(ship.planet_id)
             v_orb = low_orbit_speed_ms(planet)
             g_ms2 = surface_gravity_ms2(planet)
-            child_thrust = child_genome.thrust_kn * 1000.0
-            child_ue_ms = child_genome.ue_kms * 1000.0
+            # Э3/Э5 (TZ §3.7, Q1 approved conservative): the guarantee prices
+            # the configuration the child is BORN in ("as built"): the BUS
+            # stage (the landing/ascent stage of the design) must land and
+            # ascend the FULL stack. Uniform genomes: the legacy single-family
+            # pricing (bit-identical).
+            if child_genome.is_stage_designed:
+                bus_spec = engine(child_genome.stage_engines[-1])
+                child_thrust = bus_spec.thrust_n * child_genome.engines
+                child_ue_ms = bus_spec.exhaust_velocity_ms
+                child_stages = 1  # the bus burns non-staged on the full stack
+            else:
+                child_thrust = child_genome.thrust_kn * 1000.0
+                child_ue_ms = child_genome.ue_kms * 1000.0
+                child_stages = child_genome.stages
             # 2026-12-04: viability is LAND + ASCEND. A child that can land
             # but never take off again (a heavy low-ue mutation) is a dead
             # fleet slot that squats on the depot -- the top-up must cover the
@@ -883,11 +900,11 @@ class EconomyMixin:
             # cannot feed up to a landable+ascendable tank (stranded).
             land_ticket = surface_burn_ticket(
                 child_genome.dry_kg, v_orb, child_thrust, g_ms2,
-                child_ue_ms, child_genome.stages, phase="landing",
+                child_ue_ms, child_stages, phase="landing",
             )
             asc_ticket = surface_burn_ticket(
                 child_genome.dry_kg, v_orb, child_thrust, g_ms2,
-                child_ue_ms, child_genome.stages, phase="ascent",
+                child_ue_ms, child_stages, phase="ascent",
             )
             if land_ticket is None or asc_ticket is None:
                 child_stranded = True  # physically dead here: refuse the print
@@ -895,9 +912,10 @@ class EconomyMixin:
                 need_land = land_ticket[1] + asc_ticket[1]
                 # Reserve the parent's own landing fuel: the top-up may never
                 # strand the builder to feed the child.
+                ue_p, thrust_p, stages_p = ship.surface_burn_params()
                 parent_keep_ticket = surface_burn_ticket(
-                    ship.dry_kg + ship.hold_kg, v_orb, ship.thrust_n, g_ms2,
-                    ship.ue_ms, ship.stages, phase="landing",
+                    ship.dry_kg + ship.hold_kg, v_orb, thrust_p, g_ms2,
+                    ue_p, stages_p, phase="landing",
                 )
                 parent_keep = (
                     parent_keep_ticket[1] if parent_keep_ticket else 0.0
@@ -931,14 +949,47 @@ class EconomyMixin:
         novelty = sum(
             1 for k in _HW_FIELDS if base_d.get(k) != child_genome.as_dict().get(k)
         )
-        bench, bench_wear_s = self._bench_new_drive(
-            stream=f"bench:{child_id}a{ship.build_attempts}",
-            thrust_n=child_genome.thrust_kn * 1000.0,
-            engine_name=child_genome.engine_name,
-            novelty=novelty,
-            fuel_available_kg=ship.fuel_kg - child_fuel,
-            tank_defect_p=bench_tank_defect_p(novelty, tech_level(self)),
-        )
+        if child_genome.is_stage_designed:
+            # Э5 (TZ §3.5): every designed stage passes acceptance of ITS
+            # family -- a separate deterministic stream per stage, the fuel
+            # drawn in stage order. The aggregate telemetry keeps the legacy
+            # keys (a defective ANY stage is a defective bench).
+            bench_stages: list[dict[str, Any]] = []
+            avail = ship.fuel_kg - child_fuel
+            for j, fam in enumerate(child_genome.stage_engines):
+                spec = engine(fam)
+                b_j, w_j = self._bench_new_drive(
+                    stream=f"bench:{child_id}a{ship.build_attempts}s{j}",
+                    thrust_n=spec.thrust_n * child_genome.engines,
+                    engine_name=fam,
+                    novelty=novelty,
+                    fuel_available_kg=avail,
+                    tank_defect_p=bench_tank_defect_p(novelty, tech_level(self)),
+                )
+                avail -= b_j["burn_kg"]
+                b_j["wear_s"] = w_j
+                bench_stages.append(b_j)
+            bench_wear_s = sum(b["wear_s"] for b in bench_stages)
+            bench = {
+                "burn_kg": sum(b["burn_kg"] for b in bench_stages),
+                "requested_kg": sum(b["requested_kg"] for b in bench_stages),
+                "complete": all(b["complete"] for b in bench_stages),
+                "defect": any(b["defect"] for b in bench_stages),
+                "wear_s": bench_wear_s,
+                "tank_defect": any(b["tank_defect"] for b in bench_stages),
+                "leak_frac": max(b["leak_frac"] for b in bench_stages),
+            }
+            bench_wear_stages = [b["wear_s"] for b in bench_stages]
+        else:
+            bench, bench_wear_s = self._bench_new_drive(
+                stream=f"bench:{child_id}a{ship.build_attempts}",
+                thrust_n=child_genome.thrust_kn * 1000.0,
+                engine_name=child_genome.engine_name,
+                novelty=novelty,
+                fuel_available_kg=ship.fuel_kg - child_fuel,
+                tank_defect_p=bench_tank_defect_p(novelty, tech_level(self)),
+            )
+            bench_wear_stages = None
         ship.fuel_kg = max(0.0, ship.fuel_kg - bench["burn_kg"])
         ship.fuel_kg -= child_fuel
         self.spawn_ship(
@@ -952,6 +1003,7 @@ class EconomyMixin:
             genome=child_genome,
             parent_id=ship.id,
             engine_s=bench_wear_s,
+            engine_s_stages=bench_wear_stages,
         )
         # PHYS stage 12 (§16 герметичность): the bench's seal check decides
         # the child's tank condition -- a found leak starts the craft's life
@@ -1016,9 +1068,17 @@ class EconomyMixin:
             if design_novel:
                 proven.add(fp)
                 self.tech_experiments = int(getattr(self, "tech_experiments", 0)) + 1
-            fam = child_genome.engine_name
+            # Э3 (TZ §4.3): on a designed stack the industry produced EVERY
+            # stage's family -- the maturity ledger keys each unique stage
+            # family of the child that actually flew (post-clamp/mutation).
+            fams = (
+                child_genome.stage_families()
+                if child_genome.is_stage_designed
+                else (child_genome.engine_name,)
+            )
             maturity = dict(getattr(self, "engine_maturity", {}) or {})
-            maturity[fam] = int(maturity.get(fam, 0)) + 1
+            for fam in dict.fromkeys(fams):
+                maturity[fam] = int(maturity.get(fam, 0)) + 1
             self.engine_maturity = maturity
         self._emit(
             "SHIP_BUILT",

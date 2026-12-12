@@ -471,6 +471,120 @@ def staged_fuel_for_dv(
     return 0.5 * (lo + hi)
 
 
+# --- Э3 (TZ-MULTISTAGE-TECH §3.2): the PER-STAGE generalization -------------
+# A designed stack may carry a DIFFERENT drive family (and fuel share) on
+# every stage: an ion cruise stage + a chemical landing stage is a real
+# interstellar architecture, and the old single-ue model refused it at the
+# assembly validator. The functions below are the SAME sequential physics
+# (a stage burns its share, then sheds its structure; shed mass carries no
+# momentum and never enters the rocket equation) with per-stage exhaust
+# velocities and fuel shares. STRUCTURE still distributes equally (dry/n per
+# stage -- there is no per-stage structure field yet; full stage objects are
+# the future PHASE 5 slice, TZ §10.2).
+#
+# BIT-COMPATIBILITY CONTRACT: the uniform path (one family, equal shares)
+# NEVER calls these -- the ship facade routes uniform genomes to the legacy
+# functions above, so every pre-existing number stays bit-identical. The
+# pin tests assert the general model agrees with the legacy one to 1e-12
+# on uniform arguments (same algebra, different summation order).
+
+
+def normalize_fuel_fracs(fracs: tuple[float, ...] | list[float]) -> tuple[float, ...]:
+    """Clamp shares to [0.02, 1] and renormalize the sum to exactly 1.0.
+
+    A stage below the floor is a dead stage (it carries structure it can
+    never push honestly) -- the floor keeps every stage a real engine stage;
+    the renormalization keeps the tank fully booked (mass conservation).
+    """
+    n = max(1, len(fracs))
+    raw = [min(1.0, max(0.02, float(x))) for x in fracs] or [1.0]
+    total = sum(raw)
+    if total <= 0.0:
+        return (1.0 / n,) * n
+    return tuple(round(x / total, 12) for x in raw)
+
+
+def stage_fuel_shares(stages: int, fracs: tuple[float, ...] | None) -> tuple[float, ...]:
+    """Per-stage fuel shares: explicit `fracs` or equal shares (1/n each)."""
+    n = max(1, int(stages))
+    if not fracs or len(fracs) != n:
+        return (1.0 / n,) * n
+    return normalize_fuel_fracs(fracs)
+
+
+def staged_delta_v_seq_kms(
+    dry_kg: float,
+    fuel_kg: float,
+    ue_kms_seq: tuple[float, ...],
+    fracs: tuple[float, ...] | None = None,
+    keep: tuple[bool, ...] | None = None,
+) -> float:
+    """Total dv (km/s) of a PER-STAGE stack: family/ue and fuel share per stage.
+
+    Same sequential model as `staged_delta_v_kms` (a stage burns its share on
+    the CURRENT stack, then sheds its equal structural share; the last stage
+    is the bus), generalized: `ue_kms_seq[j]` is stage j's exhaust velocity,
+    `fracs[j]` its share of the tank (normalized; default equal). `keep[j]`
+    marks a stage the pilot keeps ATTACHED after its burn (its structure
+    stays in the stack of every later burn -- the honest price of keeping;
+    default: every non-bus stage sheds, exactly the legacy behavior).
+    """
+    n = len(ue_kms_seq)
+    if n == 0 or dry_kg <= 0.0 or fuel_kg <= 0.0:
+        return 0.0
+    shares = stage_fuel_shares(n, fracs)
+    if keep is None or len(keep) != n:
+        keep = (False,) * (n - 1) + (True,)
+    per_struct = dry_kg / n
+    mass = dry_kg + fuel_kg
+    dv = 0.0
+    for j in range(n):
+        if mass <= 0.0:
+            break
+        burn = min(fuel_kg * shares[j], mass)
+        if burn <= 0.0:
+            break
+        dv += ue_kms_seq[j] * math.log(mass / (mass - burn))
+        mass -= burn
+        if j < n - 1 and not keep[j]:
+            mass -= min(per_struct, mass)
+    return dv
+
+
+def staged_fuel_for_dv_seq(
+    final_mass_kg: float,
+    dv_ms: float,
+    ue_ms_seq: tuple[float, ...],
+    fracs: tuple[float, ...] | None = None,
+) -> float:
+    """Propellant needed to BUY dv_ms with a per-stage stack (inverse).
+
+    Bisection over the monotone forward `staged_delta_v_seq_kms`, the same
+    discipline as `staged_fuel_for_dv`. `math.inf` when no finite tank of
+    this stack reaches the requested dv.
+    """
+    n = len(ue_ms_seq)
+    if dv_ms <= 0.0 or final_mass_kg <= 0.0 or n == 0:
+        return 0.0
+    ue_seq = tuple(u / 1_000.0 for u in ue_ms_seq)
+    dv_kms = dv_ms / 1_000.0
+    hi = max(1.0, final_mass_kg)
+    for _ in range(200):
+        if staged_delta_v_seq_kms(final_mass_kg, hi, ue_seq, fracs) >= dv_kms:
+            break
+        hi *= 2.0
+    else:
+        return float("inf")
+    lo = 0.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if staged_delta_v_seq_kms(final_mass_kg, mid, ue_seq, fracs) < dv_kms:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
 # --- PHYS stage 9 (spec §7/§11.2): honest surface launch + drone drop tanks ---
 # --- PHYS stage 10 (2026-12-07): honest LANDING + engine clusters -----------
 
@@ -860,9 +974,13 @@ __all__ = [
     "hop_duration_s",
     "hop_dv_ms",
     "landing_dv_ms",
+    "normalize_fuel_fracs",
     "safe_fill_cap_kg",
+    "stage_fuel_shares",
     "staged_delta_v_kms",
+    "staged_delta_v_seq_kms",
     "staged_fuel_for_dv",
+    "staged_fuel_for_dv_seq",
     "surface_burn_ticket",
     "ue_degradation_factor",
 ]

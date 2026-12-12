@@ -42,7 +42,11 @@ from typing import TYPE_CHECKING, Any
 
 from vnp_sim.core.rng import generator, stream_seed
 from vnp_sim.universe.genome import TRAIT_KEYS, Genome, tech_level
-from vnp_sim.universe.propulsion import ENGINE_CLUSTER_MAX, engine
+from vnp_sim.universe.propulsion import (
+    ENGINE_CLUSTER_MAX,
+    engine,
+    normalize_fuel_fracs,
+)
 
 if TYPE_CHECKING:  # hints only: a runtime sim import here would be a cycle
     from vnp_sim.universe.sim import Ship
@@ -75,6 +79,7 @@ class ReproductionMixin:
         genome: Genome | None = None,
         parent_id: str = "",
         engine_s: float = 0.0,
+        engine_s_stages: list[float] | None = None,
     ) -> Ship:
         if ship_id in self.ships:
             raise ValueError(f"duplicate ship id: {ship_id}")
@@ -100,13 +105,30 @@ class ReproductionMixin:
         # PHYS stage 10: the mounted cluster comes from the genome too.
         ship.engines = max(1, min(ENGINE_CLUSTER_MAX, int(ship.genome.engines)))
         ship.fuel_kg = min(ship.fuel_cap_kg, max(0.0, fuel_kg))
-        # PHYS stage 11: a bench-tested module starts with the hours its
-        # acceptance fire measured (0.0 for a clean bench). PHYS stage 12:
-        # the bench samples ONE unit of the batch -- the seeded hours go to
-        # the first module, the rest start pristine (an honest batch is not
-        # uniformly defective).
-        bench_s = max(0.0, float(engine_s))
-        ship.module_s = [bench_s] + [0.0] * (max(1, ship.engines) - 1)
+        # Э3 (TZ-MULTISTAGE-TECH §3.1): the per-stage stack truth mirrors the
+        # genome. Uniform genomes: () -- every legacy path stays bit-identical.
+        # Designed: stage j's family; the module-hour ledger is CONTIGUOUS
+        # BLOCKS of `engines` modules per stage (stage j's block starts at
+        # j*engines), each stage's first module seeded with its own bench
+        # acceptance hours (Э5: every stage passes ITS family's bench).
+        if ship.genome.is_stage_designed:
+            ship.stage_families = ship.genome.stage_families()
+            per = max(1, ship.engines)
+            ship.module_s = [0.0] * (len(ship.stage_families) * per)
+            wears = engine_s_stages or []
+            for j in range(len(ship.stage_families)):
+                w = float(wears[j]) if j < len(wears) else 0.0
+                if w > 0.0:
+                    ship.module_s[j * per] = w
+        else:
+            ship.stage_families = ()
+            # PHYS stage 11: a bench-tested module starts with the hours its
+            # acceptance fire measured (0.0 for a clean bench). PHYS stage 12:
+            # the bench samples ONE unit of the batch -- the seeded hours go to
+            # the first module, the rest start pristine (an honest batch is not
+            # uniformly defective).
+            bench_s = max(0.0, float(engine_s))
+            ship.module_s = [bench_s] + [0.0] * (max(1, ship.engines) - 1)
         ship.modules_announced = set()
         self._spawn_counter += 1
         if bot_class is not None:
@@ -293,6 +315,40 @@ class ReproductionMixin:
             engines = int(design.get("engines", g.engines))
         except (TypeError, ValueError):
             engines = g.engines
+
+        # --- Э3 (TZ-MULTISTAGE-TECH §3.1/§3.4.2): the per-stage fields ------
+        # `stage_engines` opts a design INTO the multi-family stack: one
+        # family per stage (length clamped to the stage count), every family
+        # checked against the SAME legality rule as the primary (catalog
+        # member with tier <= tech); an illegal family clamps to the
+        # parent's family at that stage (the same discipline, per stage).
+        # Omitting the fields inherits the parent's stage design (uniform
+        # parents raise uniform children).
+        stage_fams: tuple[str, ...] = ()
+        stage_fracs: tuple[float, ...] = ()
+        proposed = design.get("stage_engines")
+        if isinstance(proposed, (list, tuple)) and len(proposed) > 0:
+            parent_fams = g.stage_families()
+            fams: list[str] = []
+            for j in range(stages):
+                fam = None
+                raw_fam = proposed[j] if j < len(proposed) else None
+                if isinstance(raw_fam, str):
+                    fam = raw_fam
+                    if fam not in _sim.ENGINES or engine(fam).tier > tech:
+                        fam = None  # unbuildable stage drive: keep the parent's
+                fams.append(fam or parent_fams[min(j, len(parent_fams) - 1)])
+            fams[0] = name  # the primary invariant: stage 0 == engine_name
+            stage_fams = tuple(fams)
+            raw_fracs = design.get("stage_fuel_frac")
+            if isinstance(raw_fracs, (list, tuple)) and len(raw_fracs) > 0:
+                vals: list[float] = []
+                for j in range(stages):
+                    try:
+                        vals.append(float(raw_fracs[j]) if j < len(raw_fracs) else vals[-1])
+                    except (TypeError, ValueError):
+                        vals.append(1.0 / stages)
+                stage_fracs = normalize_fuel_fracs(vals)
         return replace(
             g,
             engine_name=name,
@@ -302,6 +358,8 @@ class ReproductionMixin:
             fuel_frac=max(0.35, min(1.6, fuel_frac)),
             hold_frac=max(0.35, min(2.0, hold_frac)),
             engines=max(1, min(ENGINE_CLUSTER_MAX, engines)),
+            stage_engines=stage_fams,
+            stage_fuel_frac=stage_fracs,
             traits=traits,
         ).clamp_to_tech(tech)
 

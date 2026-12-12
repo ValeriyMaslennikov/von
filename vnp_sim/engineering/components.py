@@ -59,9 +59,19 @@ class ComponentSpec:
     extra: dict = field(default_factory=dict)
 
 
-def engine_component(cid: str, engine_name: str, mass_kg: float) -> ComponentSpec:
-    """Wrap a propulsion-roster engine as a buildable component (no re-declaration)."""
+def engine_component(
+    cid: str, engine_name: str, mass_kg: float, stage_index: int | None = None
+) -> ComponentSpec:
+    """Wrap a propulsion-roster engine as a buildable component (no re-declaration).
+
+    `stage_index` (Э3) attributes the module to one stack stage: the assembly
+    validator groups engine components by it (one family per stage; different
+    stages may differ). None = the legacy unattributed component.
+    """
     eng: Engine = ENGINES[engine_name]
+    extra: dict = {"engine_name": eng.name, "rated_burn_s": eng.rated_burn_s}
+    if stage_index is not None:
+        extra["stage_index"] = int(stage_index)
     return ComponentSpec(
         cid=cid,
         kind="engine",
@@ -77,7 +87,7 @@ def engine_component(cid: str, engine_name: str, mass_kg: float) -> ComponentSpe
         # PHASE 5 (vehicle.py): the drive's design life rides with the
         # component -- ONE source of truth (the propulsion roster's
         # rated_burn_s); the hierarchy's life check consumes it.
-        extra={"engine_name": eng.name, "rated_burn_s": eng.rated_burn_s},
+        extra=extra,
     )
 
 

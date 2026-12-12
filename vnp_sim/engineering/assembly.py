@@ -19,7 +19,12 @@ from vnp_sim.engineering.components import (
     radiator_capacity_w,
     solar_power_w,
 )
-from vnp_sim.universe.propulsion import fuel_for_dv, staged_delta_v_kms
+from vnp_sim.universe.propulsion import (
+    fuel_for_dv,
+    stage_fuel_shares,
+    staged_delta_v_kms,
+    staged_delta_v_seq_kms,
+)
 
 # Required subsystems (owner instruction §5: "наличие всех обязательных
 # подсистем"; the minimal set a working craft cannot go without).
@@ -62,6 +67,13 @@ class Assembly:
     propellant_kg: float = 0.0  # loaded on top of the dry mass
     payload_kg: float = 0.0  # carried cargo (part of the final mass)
     stages: int = 1  # 2026-12-04: staged designs are evaluated AS DESIGNED
+    # Э3 (TZ-MULTISTAGE-TECH §3.4.3): the per-stage design. Empty tuple = the
+    # legacy uniform stack (one family everywhere; the single-ue checks).
+    # Non-empty: stage j's family, with `stage_fuel_frac` the normalized
+    # per-stage fuel shares -- the dv is priced by the per-stage sequential
+    # model and the validator allows different families BETWEEN stages.
+    stage_families: tuple[str, ...] = ()
+    stage_fuel_frac: tuple[float, ...] = ()
     extra_checks: dict = field(default_factory=dict)
 
     # ---------------- derived characteristics ----------------
@@ -92,19 +104,37 @@ class Assembly:
         """Mass left when the tanks run dry: dry bus + payload."""
         return self.dry_mass_kg + self.payload_kg
 
+    def stage_ue_kms_seq(self) -> tuple[float, ...]:
+        """Exhaust velocity (km/s) of each designed stage's family (Э3)."""
+        from vnp_sim.universe.propulsion import engine as _engine
+
+        return tuple(_engine(f).ue_kms for f in self.stage_families)
+
     def delta_v_kms(self) -> float:
         """Tsiolkovsky with the LOADED propellant, staged AS DESIGNED.
 
         stages == 1 is the textbook equation; stages > 1 sheds spent modules
         (the same staged_delta_v_kms the fleet flies), so a staged blueprint is
         validated at the Δv it will actually deliver — never less.
+
+        Э3: a designed per-stage stack prices the dv by the SEQUENTIAL
+        per-stage model (each stage burns its share with its own ue) -- the
+        mixed-family architectures finally price their honest capacity.
+        Uniform stacks keep the legacy single-ue math bit-identical.
         """
         if self.ue_ms <= 0.0:
             return 0.0
-        m0 = self.final_mass_kg() + self.propellant_kg
         m1 = self.final_mass_kg()
         if m1 <= 0.0:
             return 0.0
+        if self.stage_families and len(self.stage_families) == max(1, int(self.stages)):
+            return staged_delta_v_seq_kms(
+                m1,
+                self.propellant_kg,
+                self.stage_ue_kms_seq(),
+                stage_fuel_shares(max(1, int(self.stages)), self.stage_fuel_frac),
+            )
+        m0 = m1 + self.propellant_kg
         if self.stages > 1:
             return staged_delta_v_kms(m1, self.propellant_kg, self.stages, self.ue_ms / 1000.0)
         return self.ue_ms * math.log(m0 / m1) / 1000.0
@@ -145,6 +175,38 @@ class Assembly:
         if missing:
             return [Violation("missing_subsystem", ", ".join(sorted(missing)))]
         engines = [c for c in self.components if c.kind == "engine"]
+        if self.stage_families and len(self.stage_families) == max(1, int(self.stages)):
+            # Э3: a DESIGNED per-stage stack. The rule stays per-stage (the
+            # PROPULSION_REALISM §0.4 discipline, stage-wise): inside ONE
+            # stage every module is the same family; BETWEEN stages any
+            # legal families may mix (that is the target design freedom).
+            groups: dict[int, set[float]] = {}
+            for c in engines:
+                idx = int(c.extra.get("stage_index", -1))
+                if idx < 0:
+                    return [
+                        Violation(
+                            "engine_ambiguous",
+                            "per-stage stack has an unattributed engine component",
+                        )
+                    ]
+                groups.setdefault(idx, set()).add(round(c.exhaust_velocity_ms, 3))
+            for idx, fams in sorted(groups.items()):
+                if len(fams) > 1:
+                    return [
+                        Violation(
+                            "engine_ambiguous",
+                            f"stage {idx + 1}: {len(fams)} families in one stage",
+                        )
+                    ]
+            if sorted(groups) != list(range(len(self.stage_families))):
+                return [
+                    Violation(
+                        "engine_ambiguous",
+                        "per-stage stack does not cover every stage",
+                    )
+                ]
+            return []
         # PHYS stage 10: a CLUSTER of identical drive modules is a legal
         # design (one family, n mounted copies -- the genome's `engines`).
         # Ambiguity is mixing FAMILIES: two different exhaust velocities in

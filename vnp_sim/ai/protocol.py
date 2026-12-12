@@ -148,6 +148,17 @@ def build_observation(sim: Any, ship: Any) -> dict[str, Any]:
             "fuel_frac": "0.35..1.6",
             "hold_frac": "0.35..2.0",
             "engines": f"1..{ENGINE_CLUSTER_MAX}",
+            # Э3 (TZ-MULTISTAGE-TECH §3.8): the per-stage design vocabulary --
+            # a build may carry a DIFFERENT drive family (and a fuel share)
+            # per stage. Omitting both fields keeps the uniform stack.
+            "stage_engines": (
+                "optional list, one family per stage (len = stages); each "
+                "family must be legal at the earned tier; omit = uniform stack"
+            ),
+            "stage_fuel_frac": (
+                "optional list of positive shares summing to ~1.0 (len = "
+                "stages); omit = equal shares"
+            ),
             "traits": {k: "0.0..1.0" for k in TRAIT_KEYS},
         },
     }

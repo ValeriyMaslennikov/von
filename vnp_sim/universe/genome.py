@@ -41,6 +41,7 @@ from vnp_sim.universe.propulsion import (
     HOLD_CAP_KG,
     SHIP_DRY_KG,
     engine,
+    normalize_fuel_fracs,
 )
 
 # --- Bounds of the design space (class-B: plausible, not optimized) ---
@@ -95,6 +96,18 @@ class Genome:
     hold_frac: float = 1.0
     engines: int = 1  # PHYS stage 10: drive modules mounted (cluster)
     traits: dict[str, float] = field(default_factory=dict)
+    # --- Э3 (TZ-MULTISTAGE-TECH §3.1): the per-stage design ---------------
+    # A DESIGNED multi-family stack carries one drive family (and a fuel
+    # share) per stage: `stage_engines[j]` is stage j's family, and
+    # `stage_fuel_frac` sums to 1.0. EMPTY TUPLES = the UNIFORM legacy
+    # design: every stage flies `engine_name` with equal fuel shares, and
+    # every number the fleet ever produced stays bit-identical (the pin
+    # tests; the ship facade routes uniform genomes to the legacy physics).
+    # Invariant for designed genomes: stage_engines[0] == engine_name (the
+    # primary/interstellar family keys the cruise cap and the telemetry),
+    # len(stage_engines) == len(stage_fuel_frac) == stages.
+    stage_engines: tuple[str, ...] = ()
+    stage_fuel_frac: tuple[float, ...] = ()
 
     # ---------------- derived design ----------------
     @property
@@ -102,8 +115,40 @@ class Genome:
         return engine(self.engine_name).ue_kms
 
     @property
+    def is_stage_designed(self) -> bool:
+        """True when the genome carries an explicit per-stage design."""
+        return bool(self.stage_engines)
+
+    def stage_families(self) -> tuple[str, ...]:
+        """Family of every stage (uniform genomes repeat the primary)."""
+        if self.is_stage_designed:
+            return tuple(self.stage_engines)
+        return (self.engine_name,) * max(1, int(self.stages))
+
+    def stage_fractions(self) -> tuple[float, ...]:
+        """Normalized per-stage fuel shares (uniform: equal 1/n shares)."""
+        n = max(1, int(self.stages))
+        if self.is_stage_designed and len(self.stage_fuel_frac) == n:
+            return normalize_fuel_fracs(self.stage_fuel_frac)
+        return (1.0 / n,) * n
+
+    def stage_ue_kms_seq(self) -> tuple[float, ...]:
+        """Exhaust velocity (km/s) of each stage's family."""
+        return tuple(engine(f).ue_kms for f in self.stage_families())
+
+    def stage_ue_ms_seq(self) -> tuple[float, ...]:
+        """Exhaust velocity (m/s) of each stage's family."""
+        return tuple(engine(f).exhaust_velocity_ms for f in self.stage_families())
+
+    @property
     def thrust_kn(self) -> float:
-        """Cluster thrust: the family thrust times the module count (stage 10)."""
+        """Cluster thrust: the family thrust times the module count (stage 10).
+
+        The count is the cluster of ONE stage for designed stacks (each stage
+        mounts `engines` modules of its own family -- the hull budget pays
+        for every module); for uniform stacks it is the whole mounted cluster
+        (the legacy semantics, unchanged).
+        """
         return engine(self.engine_name).thrust_kn * self.engines
 
     @property
@@ -134,7 +179,7 @@ class Genome:
         return float(self.traits.get(name, default))
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        d = {
             "engine": self.engine_name,
             "stages": self.stages,
             "dry_kg": round(self.dry_kg, 1),
@@ -148,6 +193,13 @@ class Genome:
             "tier": self.tier,
             "traits": {k: round(v, 3) for k, v in sorted(self.traits.items())},
         }
+        # Э3: the per-stage design is ADDITIVE telemetry -- uniform genomes
+        # keep the legacy dict BYTE-identical (the witness hash pins the
+        # event payloads), designed genomes publish their stage plan.
+        if self.is_stage_designed:
+            d["stage_engines"] = list(self.stage_engines)
+            d["stage_fuel_frac"] = [round(x, 4) for x in self.stage_fractions()]
+        return d
 
     # ---------------- evolution ----------------
     @staticmethod
@@ -188,6 +240,13 @@ class Genome:
 
         `rng` is the ship's DeterministicRng (stdlib-random-like API), so this
         stays replayable. `tech` caps which engine family is reachable.
+
+        Э3: a DESIGNED parent stays designed -- the primary swap roll below
+        drives stage 0 (the invariant stage_engines[0] == engine_name), the
+        remaining stages draw their own ±1-tier steps and the fuel shares
+        jitter with renormalization. A UNIFORM parent never takes the
+        per-stage draws: its children are uniform too, with the exact legacy
+        draw order (the witness replays byte-identically).
         """
         name = self.engine_name
         # Engine swap: one tier up or down, bounded by the unlocked level.
@@ -233,9 +292,43 @@ class Genome:
                 min(1.0, max(0.0, base + rng.uniform(-TRAIT_MUTATION_SIGMA, TRAIT_MUTATION_SIGMA))),
                 4,
             )
-        return replace(self, engine_name=name, stages=stages, dry_kg=dry,
-                       rover_count=rover_count, fuel_frac=fuel, hold_frac=hold,
-                       engines=engines, traits=traits)
+        child = replace(self, engine_name=name, stages=stages, dry_kg=dry,
+                        rover_count=rover_count, fuel_frac=fuel, hold_frac=hold,
+                        engines=engines, traits=traits)
+        if not self.is_stage_designed:
+            return child
+        # --- Э3: the per-stage continuation of a DESIGNED lineage ----------
+        families = list(self.stage_engines)
+        # The stages roll above may have resized the stack: grow with the
+        # bus stage's family (the new stages join the landing end), or trim
+        # the tail; the fuel shares re-normalize either way.
+        while len(families) < child.stages:
+            families.append(families[-1])
+        families = families[: child.stages]
+        families[0] = child.engine_name  # the primary swap drove stage 0
+        order = sorted(ENGINES.values(), key=lambda e: e.tier)
+        for j in range(1, len(families)):
+            if rng.random() < 0.30:
+                idx = next((i for i, e in enumerate(order) if e.name == families[j]), 2)
+                step = 1 if rng.random() < 0.6 else -1
+                idx = max(0, min(len(order) - 1, idx + step))
+                candidate = order[idx]
+                if candidate.tier <= tech:
+                    families[j] = candidate.name
+        fracs = list(self.stage_fuel_frac)
+        while len(fracs) < child.stages:
+            fracs.append(fracs[-1] if fracs else 1.0)
+        fracs = fracs[: child.stages]
+        for j in range(len(fracs)):
+            fracs[j] = max(
+                0.02,
+                fracs[j] * (1.0 + rng.uniform(-HARDWARE_MUTATION_SIGMA, HARDWARE_MUTATION_SIGMA)),
+            )
+        return replace(
+            child,
+            stage_engines=tuple(families),
+            stage_fuel_frac=normalize_fuel_fracs(fracs),
+        )
 
     def copy(self) -> Genome:
         """A value-identical clone that OWNS its traits dict (17.4 #3).
@@ -258,6 +351,12 @@ class Genome:
         into its own genome object would silently rewrite the sim's truth
         (I-1 firewall). Values are bit-identical either way; only the
         object identity and dict ownership change.
+
+        Э3: the clamp is PER STAGE -- each designed stage claiming a family
+        above the earned tier is clamped to the best legal family (the same
+        discipline as the primary), and the invariant
+        stage_engines[0] == engine_name is re-asserted after the primary
+        clamp. Uniform genomes clamp exactly as before.
         """
         if engine(self.engine_name).tier > tech:
             best = max(
@@ -265,8 +364,22 @@ class Genome:
                 key=lambda e: e.tier,
                 default=ENGINES[DEFAULT_ENGINE],
             )
-            return replace(self, engine_name=best.name, traits=dict(self.traits))
-        return replace(self, traits=dict(self.traits))
+            clamped = replace(self, engine_name=best.name, traits=dict(self.traits))
+        else:
+            clamped = replace(self, traits=dict(self.traits))
+        if not clamped.is_stage_designed:
+            return clamped
+        best = max(
+            (e for e in ENGINES.values() if e.tier <= tech),
+            key=lambda e: e.tier,
+            default=ENGINES[DEFAULT_ENGINE],
+        )
+        families = list(clamped.stage_engines)
+        for j, fam in enumerate(families):
+            if engine(fam).tier > tech:
+                families[j] = best.name
+        families[0] = clamped.engine_name  # re-assert the primary invariant
+        return replace(clamped, stage_engines=tuple(families), traits=dict(clamped.traits))
 
     @staticmethod
     def _jitter(rng: Any, value: float, sigma: float, lo: float, hi: float) -> float:
@@ -295,6 +408,12 @@ def design_fingerprint(g: Genome) -> str:
         "fuel_frac": round(g.fuel_frac, 4),
         "hold_frac": round(g.hold_frac, 4),
     }
+    # Э3: the per-stage plan IS part of the proven configuration -- two
+    # stacks with the same totals but different stage families (or fuel
+    # splits) are different hardware claims.
+    if g.is_stage_designed:
+        payload["stage_engines"] = list(g.stage_engines)
+        payload["stage_fuel_frac"] = [round(x, 4) for x in g.stage_fractions()]
     return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 

@@ -42,7 +42,7 @@ from typing import TYPE_CHECKING, Any
 from vnp_sim.core.rng import generator, stream_seed
 from vnp_sim.universe import navigation
 from vnp_sim.universe.genome import tech_level
-from vnp_sim.universe.navigation import correction_dv_ms, correction_fuel_kg
+from vnp_sim.universe.navigation import correction_dv_ms
 from vnp_sim.universe.orbits import low_orbit_speed_ms, surface_gravity_ms2
 from vnp_sim.universe.propulsion import (
     BUILD_LOSS_FACTOR,
@@ -124,13 +124,16 @@ class FleetMixin:
         # old 1.0 x v_orb was the T->infinity ideal -- optimistic physics the
         # honesty audit replaced). A craft whose TWR cannot arrest the fall
         # (landing_dv_ms refuses) stays in orbit -- it must not fly here.
+        # Э3 facade: uniform ships keep the legacy arguments; designed ships
+        # price the descent on their BUS stage (surface_burn_params).
+        ue_sur, thrust_sur, stages_sur = ship.surface_burn_params()
         ticket = surface_burn_ticket(
             ship.dry_kg + ship.hold_kg,
             low_orbit_speed_ms(planet),
-            ship.thrust_n,
+            thrust_sur,
             surface_gravity_ms2(planet),
-            ship.ue_ms,
-            ship.stages,
+            ue_sur,
+            stages_sur,
             phase="landing",
         )
         if ticket is None:
@@ -303,13 +306,14 @@ class FleetMixin:
         #    ticket is the fixed point "pool -> stack -> dv -> pool" exactly
         #    like the drone hop plan (PHYS stage 9). The old 1.3x constant
         #    masked unlaunchable stacks (T = 0.55-0.84 on catalog worlds).
+        ue_sur, thrust_sur, stages_sur = ship.surface_burn_params()
         ticket = surface_burn_ticket(
             ship.dry_kg + ship.hold_kg,
             low_orbit_speed_ms(planet),
-            ship.thrust_n,
+            thrust_sur,
             g_ms2,
-            ship.ue_ms,
-            ship.stages,
+            ue_sur,
+            stages_sur,
             phase="ascent",
         )
         if ticket is None:
@@ -713,13 +717,11 @@ class FleetMixin:
             ship.nav_dv_ms = 0.0
             return
         corr_dv = correction_dv_ms(ship.nav_dv_ms, ship.nav_eps)
-        corr_fuel = correction_fuel_kg(
-            ship.dry_kg + ship.hold_kg, corr_dv, ship.ue_ms, ship.stages
-        )
+        corr_fuel = ship.staged_fuel(ship.dry_kg + ship.hold_kg, corr_dv)
         leak = self._leak_kg(ship, corr_fuel) if corr_fuel > 0.0 else 0.0
         if ship.fuel_kg + 1e-9 >= corr_fuel + leak:
             ship.fuel_kg = max(0.0, ship.fuel_kg - corr_fuel)
-            ship.burn_time_s(corr_dv, corr_fuel)
+            ship.burn_time_s(corr_dv, corr_fuel, ship.cruise_thrust_n, stage=0)
             leak = self._charge_leak(ship, corr_fuel)
             self._emit(
                 "SHIP_CORRECTION_BURN",

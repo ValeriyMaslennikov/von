@@ -100,6 +100,8 @@ def build_vn_probe(
     propellant_kg: float = PROBE_PROPELLANT_KG,
     stages: int = 1,
     engines: int = 1,
+    stage_engines: tuple[str, ...] = (),
+    stage_fuel_frac: tuple[float, ...] = (),
 ) -> Assembly:
     """Assemble the probe class for a (genome) design point.
 
@@ -114,6 +116,13 @@ def build_vn_probe(
     (1..ENGINE_CLUSTER_MAX). Every module is a separate component at the
     family's fixed mass/thrust (thrust is additive, mass is per module) --
     the TWR becomes a design variable the hull budget must pay for.
+
+    Э3 (TZ-MULTISTAGE-TECH §3.4.3): `stage_engines` (one family per stage)
+    prints PER-STAGE module components -- each stage mounts `engines` modules
+    of ITS family (the hull budget pays every module; a mixed stack is
+    honestly heavier than a uniform one). `stage_fuel_frac` rides to the
+    Assembly for the per-stage dv verdict. UNIFORM genomes (empty tuples)
+    keep the legacy printing byte-identical.
     """
     rover_total = rover_count * DRONE_TOTAL_DRY_KG
     scale = max(0.0, (dry_kg - rover_total)) / (PROBE_TOTAL_DRY_KG - _REF_ROVER_KG)
@@ -123,14 +132,35 @@ def build_vn_probe(
         "p-tank", propellant_kg, PROBE_TANK_PRESSURE_MPA, material("Ti-6Al-4V")
     )
     n_eng = max(1, min(ENGINE_CLUSTER_MAX, int(engines)))
-    engines_c = [
-        engine_component(
-            f"p-engine-{i + 1}",
-            engine_name,
-            ENGINE_MODULE_KG.get(engine_name, 18_000.0),
-        )
-        for i in range(n_eng)
-    ]
+    if stage_engines and len(stage_engines) == max(1, int(stages)):
+        # The DESIGNED per-stage stack: stage j mounts its own cluster of the
+        # stage's family; the components carry their stage index (the
+        # validator groups by it: one family per stage, families may differ).
+        n_st = max(1, int(stages))
+        engines_c: list[ComponentSpec] = []
+        for j, fam in enumerate(stage_engines[:n_st]):
+            engines_c.extend(
+                engine_component(
+                    f"p-engine-s{j + 1}-{i + 1}",
+                    fam,
+                    ENGINE_MODULE_KG.get(fam, 18_000.0),
+                    stage_index=j,
+                )
+                for i in range(n_eng)
+            )
+        stage_families: tuple[str, ...] = tuple(stage_engines[:n_st])
+        stage_fracs: tuple[float, ...] = stage_fuel_frac
+    else:
+        engines_c = [
+            engine_component(
+                f"p-engine-{i + 1}",
+                engine_name,
+                ENGINE_MODULE_KG.get(engine_name, 18_000.0),
+            )
+            for i in range(n_eng)
+        ]
+        stage_families = ()
+        stage_fracs = ()
     rovers = [
         ComponentSpec(
             cid=f"p-rover-{i + 1}",
@@ -209,6 +239,8 @@ def build_vn_probe(
         propellant_kg=propellant_kg,
         payload_kg=0.0,  # rovers ride as components; cargo rides in the hold
         stages=max(1, int(stages)),
+        stage_families=stage_families,
+        stage_fuel_frac=stage_fracs,
         extra_checks={"landing": True, "comms": True, "interstellar": True,
                       "survey": True},
     )
@@ -221,6 +253,8 @@ def probe_build_cost_kg(
     propellant_kg: float = PROBE_PROPELLANT_KG,
     stages: int = 1,
     engines: int = 1,
+    stage_engines: tuple[str, ...] = (),
+    stage_fuel_frac: tuple[float, ...] = (),
 ) -> float:
     """Ore price of one probe: its COMPONENT SUM x the §9.2 production loss.
 
@@ -230,7 +264,10 @@ def probe_build_cost_kg(
     factor — swarf, slag and failed prints. It replaces the old flat 240 kg
     "print" that conjured a 500 kg bus + a free 300 kg rover out of nowhere.
     """
-    build = build_vn_probe(dry_kg, engine_name, rover_count, propellant_kg, stages, engines)
+    build = build_vn_probe(
+        dry_kg, engine_name, rover_count, propellant_kg, stages, engines,
+        stage_engines, stage_fuel_frac,
+    )
     return build.dry_mass_kg * BUILD_LOSS_FACTOR
 
 

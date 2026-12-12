@@ -132,7 +132,9 @@ from vnp_sim.universe.propulsion import (
     drop_tank_walk,
     landing_dv_ms,
     staged_delta_v_kms,
+    staged_delta_v_seq_kms,
     staged_fuel_for_dv,
+    staged_fuel_for_dv_seq,
     surface_burn_ticket,
     ue_degradation_factor,
 )
@@ -491,6 +493,13 @@ class Ship:
     fuel_cap_kg: float = FUEL_CAP_KG
     hold_cap_kg: float = HOLD_CAP_KG
     stages: int = 1
+    # Э3 (TZ-MULTISTAGE-TECH §3.1): the per-stage stack truth, mirrored from
+    # the genome at spawn. Empty tuple = the UNIFORM legacy ship (every
+    # number below keeps the exact legacy code path); non-empty = stage j's
+    # family, len == stages. The bus (LAST) stage performs the surface
+    # burns; stage 0 (the primary/interstellar family) performs the cruise
+    # burns -- the honest mission-stage split of the approved TZ.
+    stage_families: tuple[str, ...] = ()
     # PHYS stage 10: drive modules mounted (cluster). Thrust is additive:
     # the honest liftoff becomes a function of the genome, not a constant.
     engines: int = 1
@@ -609,15 +618,17 @@ class Ship:
         else:
             self.module_s = [v] * len(self.module_s)
 
-    def _module_fail_s(self) -> float:
-        return ENGINE_FAIL_FRACTION * self.engine.rated_burn_s
+    def _module_fail_s(self, family: str | None = None) -> float:
+        if family is None:
+            return ENGINE_FAIL_FRACTION * self.engine.rated_burn_s
+        return ENGINE_FAIL_FRACTION * ENGINES.get(family, self.engine).rated_burn_s
 
     def alive_module_count(self) -> int:
         """Modules still under the hard-failure threshold (they fire)."""
         thr = self._module_fail_s()
         return sum(1 for s in self.module_s if s < thr)
 
-    def bank_burn(self, t: float) -> None:
+    def bank_burn(self, t: float, stage: int | None = None) -> None:
         """Bank t seconds of thrust into every ALIVE module (§15).
 
         Modules fire together; the seconds are real thrust time, so the burn
@@ -626,11 +637,23 @@ class Ship:
         that crosses the fail threshold during this burn still banked it --
         it fired -- and is dead for the NEXT burn (class-C: no mid-burn
         thrust transients).
+
+        Э3: `stage` attributes the burn to one stack stage (its modules
+        bank the hours; the others did not fire). None = the whole cluster
+        (the uniform legacy path).
         """
-        thr = self._module_fail_s()
-        for i, s in enumerate(self.module_s):
-            if s < thr:
-                self.module_s[i] = s + max(0.0, float(t))
+        if stage is None or not self.stage_families:
+            thr = self._module_fail_s()
+            for i, s in enumerate(self.module_s):
+                if s < thr:
+                    self.module_s[i] = s + max(0.0, float(t))
+            return
+        lo, hi = self._stage_range(stage)
+        fam = self.stage_families[stage]
+        thr = self._module_fail_s(fam)
+        for i in range(lo, hi):
+            if self.module_s[i] < thr:
+                self.module_s[i] += max(0.0, float(t))
 
     @property
     def ue_ms(self) -> float:
@@ -640,7 +663,13 @@ class Ship:
         mean (identical modules, thrust-weighted = arithmetic mean). A bench
         defect or a refit survivor honestly shifts the mean. Grounded (all
         dead): the floor value -- nothing flies on it anyway.
+
+        Э3: on a DESIGNED stack this is stage 0's effective ue (the cruise
+        family -- the ue the interstellar tickets price); the surface
+        tickets read `surface_ue_ms` (the bus stage's own ue).
         """
+        if self.stage_families:
+            return self.stage_ue_ms(0)
         nominal = self.engine.exhaust_velocity_ms
         thr = self._module_fail_s()
         alive = [s for s in self.module_s if s < thr]
@@ -657,16 +686,31 @@ class Ship:
         """Cumulative burn time of the most-worn module, in hours."""
         return self.engine_s / 3600.0
 
-    def burn_time_s(self, dv_ms: float, fuel_burned_kg: float) -> float:
+    def burn_time_s(
+        self,
+        dv_ms: float,
+        fuel_burned_kg: float,
+        thrust_n: float | None = None,
+        stage: int | None = None,
+    ) -> float:
         """Impulsive-burn duration at ignition mass; ALSO banks engine hours.
 
         t = dv * m0 / F with m0 = dry + hold + propellant (class-C constant
         start mass). The ALIVE modules accumulate the returned seconds (the
         dead ones stopped firing -- stage 12), and the bus banks its
         heat-cycling fatigue (PHYS stage 7, spec §10.3).
+
+        Э3: on a DESIGNED stack the caller passes the ACTIVE stage's thrust
+        and stage index (cruise burns -> stage 0, surface burns -> the bus);
+        `None` keeps the legacy whole-cluster semantics (uniform ships are
+        bit-identical: the defaults resolve to the same numbers).
         """
-        t = burn_time_s(dv_ms, self.thrust_n, self.dry_kg + self.hold_kg + fuel_burned_kg)
-        self.bank_burn(t)
+        t = burn_time_s(
+            dv_ms,
+            self.thrust_n if thrust_n is None else thrust_n,
+            self.dry_kg + self.hold_kg + fuel_burned_kg,
+        )
+        self.bank_burn(t, stage)
         self.bus_wear += BUS_WEAR_PER_DV_KMS * (dv_ms / 1000.0)
         return t
 
@@ -684,11 +728,108 @@ class Ship:
 
     @property
     def thrust_n(self) -> float:
-        """Cluster thrust: the family thrust times the ALIVE modules (stage 12)."""
+        """Cluster thrust: the family thrust times the ALIVE modules (stage 12).
+
+        Э3: on a DESIGNED stack this is the BUS stage's cluster thrust (the
+        stage that performs the surface burns -- what every TWR gate on this
+        ship prices). The cruise-stage thrust for the interstellar tickets
+        is `cruise_thrust_n`.
+        """
+        if self.stage_families:
+            return self.stage_thrust_n(self.bus_stage_index)
         return self.engine.thrust_n * self.alive_module_count()
+
+    @property
+    def cruise_thrust_n(self) -> float:
+        """Thrust of stage 0 (the primary/interstellar family), Э3."""
+        if self.stage_families:
+            return self.stage_thrust_n(0)
+        return self.engine.thrust_n * self.alive_module_count()
+
+    @property
+    def surface_ue_ms(self) -> float:
+        """Effective ue of the BUS stage -- what the surface tickets price (Э3)."""
+        if self.stage_families:
+            return self.stage_ue_ms(self.bus_stage_index)
+        return self.ue_ms
+
+    @property
+    def bus_stage_index(self) -> int:
+        return max(0, len(self.stage_families) - 1)
+
+    def _stage_range(self, stage: int) -> tuple[int, int]:
+        """module_s slice owned by `stage` (designed stacks: contiguous blocks)."""
+        n_st = max(1, len(self.stage_families))
+        per = max(1, len(self.module_s) // n_st)
+        lo = min(stage, n_st - 1) * per
+        return lo, min(lo + per, len(self.module_s))
+
+    def stage_thrust_n(self, stage: int) -> float:
+        """Cluster thrust of one stack stage: its family thrust x its ALIVE modules."""
+        if not self.stage_families:
+            return self.engine.thrust_n * self.alive_module_count()
+        fam = self.stage_families[stage]
+        lo, hi = self._stage_range(stage)
+        thr = self._module_fail_s(fam)
+        alive = sum(1 for s in self.module_s[lo:hi] if s < thr)
+        return ENGINES.get(fam, self.engine).thrust_n * alive
+
+    def stage_ue_ms(self, stage: int) -> float:
+        """Effective ue of one stack stage: its family's nominal ue degraded
+        by the mean of ITS modules' hours (the same §6 discipline, per stage)."""
+        if not self.stage_families:
+            return self.ue_ms
+        spec = ENGINES.get(self.stage_families[stage], self.engine)
+        lo, hi = self._stage_range(stage)
+        thr = self._module_fail_s(spec.name)
+        hours = list(self.module_s[lo:hi])
+        alive = [s for s in hours if s < thr]
+        if not alive:
+            alive = hours or [0.0]
+        mean_factor = sum(
+            ue_degradation_factor(s, spec.rated_burn_s) for s in alive
+        ) / len(alive)
+        return spec.exhaust_velocity_ms * mean_factor
+
+    def surface_burn_params(self) -> tuple[float, float, int]:
+        """(ue_ms, thrust_n, n_stages) the surface tickets price with (Э3).
+
+        Uniform ships: the legacy triple (ship.ue_ms, ship.thrust_n,
+        ship.stages) -- bit-identical. Designed ships: the BUS stage performs
+        the surface burns on the full attached stack in NON-staged mode
+        (stages=1 -- the approved Q1 semantics: the landing/ascent stage's
+        own exhaust and thrust, the whole stack's mass honestly carried).
+        """
+        if self.stage_families:
+            bus = self.bus_stage_index
+            return (self.stage_ue_ms(bus), self.stage_thrust_n(bus), 1)
+        return (self.ue_ms, self.thrust_n, self.stages)
+
+    def staged_fuel(self, final_mass_kg: float, dv_ms: float) -> float:
+        """The staged inverse ticket for a cruise burn (hop/travel/assist).
+
+        Uniform ships: `staged_fuel_for_dv` with the legacy arguments (the
+        exact pre-Э3 number). Designed ships: the per-stage sequential
+        inverse over each stage's EFFECTIVE ue and the genome's fuel shares.
+        """
+        if self.stage_families:
+            ue_seq = tuple(self.stage_ue_ms(j) for j in range(len(self.stage_families)))
+            fracs = self.genome.stage_fractions() if self.genome else None
+            return staged_fuel_for_dv_seq(final_mass_kg, dv_ms, ue_seq, fracs)
+        return staged_fuel_for_dv(
+            final_mass_kg, dv_ms, self.ue_ms, self.stages
+        )
 
     def dv_budget_kms(self) -> float:
         """Staged Δv the ship could spend with everything it carries now."""
+        if self.stage_families:
+            ue_seq = tuple(
+                self.stage_ue_ms(j) / 1_000.0 for j in range(len(self.stage_families))
+            )
+            fracs = self.genome.stage_fractions() if self.genome else None
+            return staged_delta_v_seq_kms(
+                self.dry_kg + self.hold_kg, self.fuel_kg, ue_seq, fracs
+            )
         return staged_delta_v_kms(
             self.dry_kg + self.hold_kg, self.fuel_kg, self.stages, self.ue_ms / 1_000.0
         )
@@ -732,6 +873,10 @@ class Ship:
             "color": self.color,
             "engine": self.engine_name,
             "stages": self.stages,
+            # Э3 additive telemetry: the per-stage stack plan of a DESIGNED
+            # ship (uniform ships keep the legacy view byte-identical).
+            **({"stage_families": list(self.stage_families)}
+               if self.stage_families else {}),
             "dry_kg": round(self.dry_kg, 1),
             "exhaust_velocity_kms": round(self.engine.exhaust_velocity_ms / 1000.0, 1),
             "ue_effective_kms": round(self.ue_ms / 1000.0, 2),
@@ -2065,16 +2210,18 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             planet = self._ship_planet(ship)
             v_orb = low_orbit_speed_ms(planet)
             g_ms2 = surface_gravity_ms2(planet)
-            ue = ship.ue_ms  # effective: an old drive pays more (PHYS stage 3)
+            # Э3 facade: uniform ships keep the legacy arguments; designed
+            # ships quote the BUS stage (the stage that will fly the burn).
+            ue_sur, thrust_sur, stages_sur = ship.surface_burn_params()
             landing_ticket = surface_burn_ticket(
-                ship.dry_kg + ship.hold_kg, v_orb, ship.thrust_n, g_ms2,
-                ue, ship.stages, phase="landing",
+                ship.dry_kg + ship.hold_kg, v_orb, thrust_sur, g_ms2,
+                ue_sur, stages_sur, phase="landing",
             )
             landing_fuel = landing_ticket[1] if landing_ticket else None
             # Ascent is quoted worst-case: return with a full cargo bay aboard.
             ascent_ticket = surface_burn_ticket(
-                ship.dry_kg + ship.hold_cap_kg, v_orb, ship.thrust_n, g_ms2,
-                ue, ship.stages, phase="ascent",
+                ship.dry_kg + ship.hold_cap_kg, v_orb, thrust_sur, g_ms2,
+                ue_sur, stages_sur, phase="ascent",
             )
             ascent_fuel = ascent_ticket[1] if ascent_ticket else None
             # PHYS stage 12 (§15): the quoted tickets carry the leak
