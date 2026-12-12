@@ -36,6 +36,10 @@ from vnp_sim.universe.sim import (
     star_mu,
 )
 
+# PHASE 3-D: the hop-carrying seed -- a CLOSE Sol pair an honest NTP rover
+# can fly (Hohmann 3.83 km/s; the dearest pairs refuse, see test_drone_flights).
+_HOP_SEED = 100
+
 
 # ---------------- honest ascent (Meshchersky gravity losses) ----------------
 def test_ascent_tends_to_the_orbital_speed_for_astrong_drive() -> None:
@@ -138,13 +142,15 @@ def test_walk_phase_split_is_the_exact_forward_chain() -> None:
 
 # ---------------- the capability: loaded hops with drop tanks ----------------
 def test_drop_tanks_enable_the_loaded_sol_hop() -> None:
-    """A full bay cannot cross Sol p1->p2 on the core tank; two modules can.
+    """A full bay cannot cross the p1->p2 pair on the core tank; two modules can.
 
     THE stage-9 capability: not a discount (the shells must be lifted), but
     an honest range extension -- the modules add propellant capacity and
-    shed their (hoop-stress sized) shells when empty.
+    shed their (hoop-stress sized) shells when empty. PHASE 3-D: the flight
+    runs on a CLOSE pair (seed 100, Hohmann 3.83 km/s) -- the NTP rover's
+    honest range; the DEAREST pairs refuse outright regardless of tanks.
     """
-    sim = SimState.create(42)
+    sim = SimState.create(_HOP_SEED)
     dep, tgt = sim.planet("sol-p1"), sim.planet("sol-p2")
     out: dict[str, str] = {}
     bare = sim.spawn_drone("sol-p1")
@@ -154,15 +160,26 @@ def test_drop_tanks_enable_the_loaded_sol_hop() -> None:
     assert bare_plan.fuel_kg > DRONE_FUEL_CAP_KG, (
         "a loaded hop must be honestly out of the core tank's range"
     )
+    # A FULL bay does not fit even WITH the two modules (the shells ride in
+    # the stack and the heavier ignition pays more gravity losses): the
+    # honest answer is still "fly light" -- unload at the base first.
     tanked = sim.spawn_drone("sol-p1", drop_tanks=DROP_TANK_MAX)
     tanked.cargo["ore"] = 12_000.0
     tanked_plan = sim.drone_hop_plan(dep, tgt, tanked, out)
     assert tanked_plan is not None
-    assert tanked_plan.fuel_kg <= tanked.fuel_cap_kg, (
-        "two modules must honestly carry the loaded hop"
+    assert tanked_plan.fuel_kg > tanked.fuel_cap_kg, (
+        "a full bay must stay honestly beyond even the tanked range"
     )
-    assert tanked_plan.drop_tanks == DROP_TANK_MAX
-    assert tanked_plan.shells_shed_kg == pytest.approx(
+    # A HALF bay fits with the modules: that is the range extension --
+    # not a discount (the shells are lifted and shed at exhaustion).
+    tanked.cargo["ore"] = 6_000.0
+    half_plan = sim.drone_hop_plan(dep, tgt, tanked, out)
+    assert half_plan is not None
+    assert half_plan.fuel_kg <= tanked.fuel_cap_kg, (
+        "two modules must honestly carry the half-bay hop"
+    )
+    assert half_plan.drop_tanks == DROP_TANK_MAX
+    assert half_plan.shells_shed_kg == pytest.approx(
         DROP_TANK_MAX * DROP_TANK_SHELL_KG
     )
 
@@ -171,12 +188,12 @@ def test_tanked_drone_flight_ledger_stays_consistent() -> None:
     """Departure exports the full body (shells aboard); arrival books the
     lighter craft; the difference is exactly the shed shells (debris).
 
-    A LIGHT flight only empties the modules it needs: with a full 48 t pool
-    the p1->p2 ticket (~15 t unloaded) burns tank 1 dry and part of tank 2,
-    so exactly ONE shell sheds and tank 2 arrives attached with its
-    leftover (honest books, not a blanket shed).
+    A LIGHT flight only empties the modules it needs: the seed-100 p1->p2
+    ticket (~11 t unloaded) fills and burns ONLY drop tank 1 -- exactly ONE
+    shell sheds and tank 2 arrives attached but unfilled (honest books, not
+    a blanket shed).
     """
-    sim = SimState.create(42)
+    sim = SimState.create(_HOP_SEED)
     src, dst = "sol-p1", "sol-p2"
     unit = sim.spawn_drone(src, drop_tanks=2)
     unit.fuel_kg = unit.fuel_cap_kg
@@ -224,7 +241,9 @@ def test_too_heavy_drone_refused_with_honest_reason() -> None:
     sim = SimState.create(42)
     dep, tgt = sim.planet("sol-p1"), sim.planet("sol-p2")
     unit = sim.spawn_drone("sol-p1")
-    unit.body_mass_kg = 1_600_000.0  # TWR ~ 0.3 with the pulse drive: grounded
+    # ~5 t t on the NTP pod (4.44 MN) over this world's 6.25 m/s2: TWR ~ 0.14
+    # is below the hover floor K(T) -- no climb program exists: grounded.
+    unit.body_mass_kg = 5_000_000.0
     out: dict[str, str] = {}
     assert sim.drone_hop_plan(dep, tgt, unit, out) is None
     assert out["refusal"] == "too_heavy_to_lift"
@@ -236,9 +255,9 @@ def test_too_heavy_drone_refused_with_honest_reason() -> None:
 
 
 def test_honest_ascent_is_cheaper_than_the_legacy_constant() -> None:
-    """The 1.3x constant was a blind guess; a 6 t rover on a 3 MN drive has
-    TWR ~ 16 and honestly pays ~1% gravity losses, not 30%."""
-    sim = SimState.create(42)
+    """The 1.3x constant was a blind guess; a 6 t rover on a 4.44 MN NTP pod
+    has TWR ~ 100+ and honestly pays ~1% gravity losses, not 30%."""
+    sim = SimState.create(_HOP_SEED)
     dep = sim.planet("sol-p1")
     unit = sim.spawn_drone("sol-p1")
     plan = sim.drone_hop_plan(dep, sim.planet("sol-p2"), unit)
@@ -246,7 +265,7 @@ def test_honest_ascent_is_cheaper_than_the_legacy_constant() -> None:
     legacy = 1.3 * low_orbit_speed_ms(dep)
     assert plan.dv_ascent_kms * 1000.0 < legacy
     # ...and the ticket is correspondingly lighter than the legacy one.
-    ue = ENGINES["nuclear-pulse"].exhaust_velocity_ms
+    ue = ENGINES["nuclear-thermal"].exhaust_velocity_ms
     dv_land = LOSS_LANDING * low_orbit_speed_ms(sim.planet("sol-p2"))
     dv_hoh, _ = hohmann(dep.a_au, sim.planet("sol-p2").a_au, star_mu(sim.stars["sol"]))
     legacy_ticket = fuel_for_dv(

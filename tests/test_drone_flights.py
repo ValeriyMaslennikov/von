@@ -4,6 +4,15 @@ Covers the drone as a rocket of its own: ISRU propellant synthesis from depot
 ore, the three-burn Tsiolkovsky hop budget (ascent + Hohmann + landing),
 window waits, fuel refusals, arrival on another planet with conserved mass,
 ship-rover pairing across a dispatch, and determinism of the whole cycle.
+
+PHASE 3-D (TZ-MULTISTAGE-TECH Э7, owner directive «существующие технологии»):
+the rover flies nuclear-thermal (TRL 6), NOT the Orion pulse study. Consequences
+pinned here honestly: the single-stage NTP range is ~14 km/s, so live hops run
+on a CLOSE pair (seed 100, Hohmann 3.83 km/s: an unloaded drone's 10.3 t ticket
+fits the 24 t tank, a loaded 18 t residual needs 30.9 t and must fly light) and
+the DEAREST pairs (seed 42, 33.65 km/s) refuse outright -- too_heavy_to_lift:
+the priced pool outweighs what an honest NTP rover can climb with. Those
+refusals are the realism slice's RESULT, not a regression.
 """
 
 import math
@@ -66,6 +75,11 @@ def _sol_pair() -> tuple[str, str]:
     return pids[0], pids[-1]
 
 
+# PHASE 3-D: the hop-carrying seed -- a CLOSE Sol pair (p1<->p2 Hohmann
+# 3.83 km/s) an honest NTP rover can fly with its 24 t tank.
+_HOP_SEED = 100
+
+
 # ---------------- hop physics ----------------
 def test_drone_hop_plan_matches_tsiolkovsky_on_total_dv() -> None:
     """Single stage: fuel = m1*(e^(dv_total/ue)-1) and nothing cheaper.
@@ -74,15 +88,15 @@ def test_drone_hop_plan_matches_tsiolkovsky_on_total_dv() -> None:
     against the explicit three-burn sum) — summing three separate
     e^(dv_i/ue)-1 terms would undercharge the flight.
     """
-    sim = SimState.create(42)
+    sim = SimState.create(_HOP_SEED)
     dep = sim.planet("sol-p1")
     tgt = sim.planet("sol-p2")
     unit = sim.spawn_drone("sol-p1")
     unit.cargo["ore"] = 40.0
     plan = sim.drone_hop_plan(dep, tgt, unit)
     assert isinstance(plan, DroneHopPlan)
-    ue = ENGINES["nuclear-pulse"].exhaust_velocity_ms
-    thrust = ENGINES["nuclear-pulse"].thrust_n
+    ue = ENGINES["nuclear-thermal"].exhaust_velocity_ms
+    thrust = ENGINES["nuclear-thermal"].thrust_n
     m1 = BODY_MASS_KG + 40.0
     dv_hoh, _t_s = hohmann(dep.a_au, tgt.a_au, star_mu(sim.stars["sol"]))
     # PHYS stage 10: the LANDING is honest too. The descent happens LAST: the
@@ -107,7 +121,7 @@ def test_drone_hop_plan_matches_tsiolkovsky_on_total_dv() -> None:
     dv_asc = ascent_dv_ms(
         low_orbit_speed_ms(dep),
         m1 + plan.fuel_kg,
-        ENGINES["nuclear-pulse"].thrust_n,
+        ENGINES["nuclear-thermal"].thrust_n,
         surface_gravity_ms2(dep),
     )
     total = dv_asc + dv_hoh + dv_land
@@ -124,21 +138,23 @@ def test_drone_hop_plan_matches_tsiolkovsky_on_total_dv() -> None:
 
 
 def test_drone_hop_budget_fits_the_tank_in_sol() -> None:
-    """An unloaded drone affords the dearest intra-Sol hop; a loaded one does not.
+    """An unloaded drone affords a CLOSE-pair hop; a loaded one does not.
 
     Honest physics, not a gameplay dial: propellant scales with the residual
-    mass, so a drone with a full bay (18 t residual) needs ~31 t for the
-    p1->p2 hop and its 24 t tank cannot carry it. The craft must fly LIGHT
-    (unload at the base first) — the G0 loop and the bot dispatch both do.
+    mass, so a drone with a full bay (18 t residual) needs ~30.9 t for the
+    seed-100 p1->p2 hop and its 24 t tank cannot carry it. The craft must fly
+    LIGHT (unload at the base first) — the G0 loop and the bot dispatch both
+    do. And the DEAREST pairs are simply out of an NTP rover's range: the
+    seed-42 pair (33.65 km/s Hohmann) refuses the flight outright.
     """
-    sim = SimState.create(42)
+    sim = SimState.create(_HOP_SEED)
     dep = sim.planet("sol-p1")
     tgt = sim.planet("sol-p2")
     unit = sim.spawn_drone("sol-p1")
     unloaded = sim.drone_hop_plan(dep, tgt, unit)
     assert unloaded is not None
     assert unloaded.fuel_kg <= DRONE_FUEL_CAP_KG, (
-        "the Sol system must stay flyable for an unloaded drone"
+        "a close-pair hop must stay flyable for an unloaded NTP drone"
     )
     unit.cargo["ore"] = 12_000.0  # full bay
     loaded = sim.drone_hop_plan(dep, tgt, unit)
@@ -146,10 +162,19 @@ def test_drone_hop_budget_fits_the_tank_in_sol() -> None:
     assert loaded.fuel_kg > DRONE_FUEL_CAP_KG, (
         "a loaded hop must be honestly out of tank range"
     )
+    # The realism consequence (PHASE 3-D): the dearest intra-system pair is
+    # beyond the honest single-stage NTP range -- the flight refuses.
+    far = SimState.create(42)
+    far_unit = far.spawn_drone("sol-p1")
+    far_unit.fuel_kg = far_unit.fuel_cap_kg
+    refusal: dict[str, str] = {}
+    assert far.drone_hop_plan(far.planet("sol-p1"), far.planet("sol-p2"),
+                              far_unit, refusal) is None
+    assert refusal.get("refusal") == "too_heavy_to_lift"
 
 
 def test_drone_hop_plan_has_window_and_duration() -> None:
-    sim = SimState.create(42)
+    sim = SimState.create(_HOP_SEED)
     plan = sim.drone_hop_plan(
         sim.planet("sol-p1"), sim.planet("sol-p2"), sim.spawn_drone("sol-p1")
     )
@@ -208,7 +233,7 @@ def test_refuel_keeps_mass_books_balanced() -> None:
 
 # ---------------- the hop itself ----------------
 def test_drone_flies_between_planets_and_keeps_identity() -> None:
-    sim = SimState.create(42)
+    sim = SimState.create(_HOP_SEED)
     src, dst = "sol-p1", "sol-p2"
     unit = sim.spawn_drone(src)
     _seed_depot(sim, src)
@@ -230,7 +255,7 @@ def test_drone_flies_between_planets_and_keeps_identity() -> None:
 
 
 def test_drone_departure_and_arrival_events_carry_physics() -> None:
-    sim = SimState.create(42)
+    sim = SimState.create(_HOP_SEED)
     src, dst = "sol-p1", "sol-p2"
     unit = sim.spawn_drone(src)
     _seed_depot(sim, src)
@@ -251,7 +276,7 @@ def test_drone_departure_and_arrival_events_carry_physics() -> None:
 
 
 def test_drone_hop_is_refused_without_fuel_and_reports_numbers() -> None:
-    sim = SimState.create(42)
+    sim = SimState.create(_HOP_SEED)
     src, dst = "sol-p1", "sol-p2"
     unit = sim.spawn_drone(src)  # dry tank
     assert sim.drone_travel_to_planet(src, unit.id, dst) is False
@@ -260,6 +285,21 @@ def test_drone_hop_is_refused_without_fuel_and_reports_numbers() -> None:
     assert failed and failed[0]["reason"] == "not_enough_fuel"
     assert failed[0]["fuel_needed_kg"] > failed[0]["fuel_has_kg"]
     assert unit.id not in sim.drone_flights  # nothing left the surface
+
+
+def test_drone_hop_refuses_the_dearest_pair_on_existing_tech() -> None:
+    """PHASE 3-D honest consequence: a 33.65 km/s Hohmann pair is beyond an
+    NTP rover's single-stage range -- the priced pool outweighs the stack it
+    must lift, and the flight refuses BEFORE any fuel is spent."""
+    sim = SimState.create(42)
+    src, dst = "sol-p1", "sol-p2"
+    unit = sim.spawn_drone(src)
+    unit.fuel_kg = unit.fuel_cap_kg
+    assert sim.drone_travel_to_planet(src, unit.id, dst) is False
+    assert unit.last_result == "too_heavy_to_lift"
+    failed = [e for e in sim.drain_events() if e["event"] == "ACTION_FAILED"]
+    assert failed and failed[0]["reason"] == "too_heavy_to_lift"
+    assert unit.id not in sim.drone_flights
 
 
 def test_drone_cannot_hop_to_another_star() -> None:
@@ -280,7 +320,7 @@ def test_drone_hop_refuses_same_planet_and_unknown_target() -> None:
 
 
 def test_mass_balance_holds_on_both_surfaces_across_a_round_trip() -> None:
-    sim = SimState.create(42)
+    sim = SimState.create(_HOP_SEED)
     src, dst = "sol-p1", "sol-p2"
     unit = sim.spawn_drone(src)
     _seed_depot(sim, src)
@@ -317,7 +357,7 @@ def _landed_ship_with_rover(sim: SimState, ship_id: str) -> str:
 
 
 def test_rover_dispatch_updates_pairing_and_reunion() -> None:
-    sim = SimState.create(42)
+    sim = SimState.create(_HOP_SEED)
     sim.spawn_ship("probe-77", "sol", "sol-p1", is_bot=False)
     src = _landed_ship_with_rover(sim, "probe-77")
     rover_id = rover_unit_id("probe-77")
@@ -351,7 +391,7 @@ def test_rover_dispatch_updates_pairing_and_reunion() -> None:
 
 
 def test_ship_lands_without_rover_when_it_is_away() -> None:
-    sim = SimState.create(42)
+    sim = SimState.create(_HOP_SEED)
     sim.spawn_ship("probe-88", "sol", "sol-p2", is_bot=False)
     src = _landed_ship_with_rover(sim, "probe-88")
     rover_id = rover_unit_id("probe-88")
@@ -383,8 +423,8 @@ def test_drone_cycle_is_deterministic_given_the_same_seed() -> None:
         fuel = sim.get_surface(dst).units[unit.id].fuel_kg
         return fingerprint, fuel
 
-    fp1, fuel1 = run(42)
-    fp2, fuel2 = run(42)
+    fp1, fuel1 = run(_HOP_SEED)
+    fp2, fuel2 = run(_HOP_SEED)
     assert fp1 == fp2
     assert fuel1 == pytest.approx(fuel2)
 

@@ -482,7 +482,10 @@ class Ship:
     build_attempts: int = 0  # every build attempt draws a fresh mutation
     children: int = 0
     last_result: str | None = None  # one-shot action feedback (spec 9.2)
-    engine_name: str = "nuclear-pulse"
+    # PHASE 3-D consistency: the field DEFAULT tracks the roster's top
+    # EXISTING family (spawn_ship always overrides it from the genome; the
+    # old pulse default was a leftover of the pre-realism era).
+    engine_name: str = DEFAULT_ENGINE
     genome: Genome = None  # type: ignore[assignment]  # set by spawn_ship
     dry_kg: float = SHIP_DRY_KG
     fuel_cap_kg: float = FUEL_CAP_KG
@@ -582,7 +585,7 @@ class Ship:
 
     @property
     def engine(self) -> EngineSpec:
-        return ENGINES.get(self.engine_name, ENGINES["nuclear-pulse"])
+        return ENGINES.get(self.engine_name, ENGINES[DEFAULT_ENGINE])
 
     # --- PHYS stage 12: per-module drive ledger (§15) ---------------------
     @property

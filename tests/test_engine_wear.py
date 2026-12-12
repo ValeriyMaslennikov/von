@@ -50,6 +50,10 @@ from vnp_sim.universe.sim import (
     surface_gravity_ms2,
 )
 
+# PHASE 3-D: the hop-carrying seed -- a CLOSE Sol pair an honest NTP rover
+# can fly (Hohmann 3.83 km/s); the dearest pairs refuse (see test_drone_flights).
+_HOP_SEED = 100
+
 
 def _seed_depot(sim: SimState, planet_id: str, kg: float = 30_000.0) -> None:
     surface = sim.get_surface(planet_id)
@@ -181,7 +185,7 @@ def test_drone_hop_refused_when_engine_is_worn_out() -> None:
 def test_drone_effective_ue_degrades_with_engine_wear() -> None:
     sim = SimState.create(42)
     unit = sim.spawn_drone("sol-p1")
-    ue_nom = ENGINES["nuclear-pulse"].exhaust_velocity_ms
+    ue_nom = ENGINES["nuclear-thermal"].exhaust_velocity_ms
     assert unit.effective_ue_ms == pytest.approx(ue_nom)
     part = unit.parts["engine"]
     unit.parts["engine"] = part.model_copy(update={"wear": 0.5})
@@ -193,7 +197,7 @@ def test_drone_effective_ue_degrades_with_engine_wear() -> None:
 
 
 def test_drone_hop_prices_with_the_degraded_ue() -> None:
-    sim = SimState.create(42)
+    sim = SimState.create(_HOP_SEED)
     dep = sim.planet("sol-p1")
     tgt = sim.planet("sol-p2")
     unit = sim.spawn_drone("sol-p1")
@@ -206,7 +210,7 @@ def test_drone_hop_prices_with_the_degraded_ue() -> None:
 
 
 def test_drone_hop_banks_engine_wear_and_soaks_heat() -> None:
-    sim = SimState.create(42)
+    sim = SimState.create(_HOP_SEED)
     src, dst = "sol-p1", "sol-p2"
     unit = sim.spawn_drone(src)
     _seed_depot(sim, src)
@@ -255,7 +259,7 @@ def _unload_to_depot(sim: SimState, planet_id: str, unit) -> None:
 
 
 def test_hot_soak_wear_is_priced_by_the_hours_above_the_clamp() -> None:
-    sim = SimState.create(42)
+    sim = SimState.create(_HOP_SEED)
     src, dst = "sol-p1", "sol-p2"
     unit = sim.spawn_drone(src)
     _seed_depot(sim, src)
@@ -300,12 +304,12 @@ def test_hop_fuel_split_matches_the_forward_burn_sequence() -> None:
     """
     from vnp_sim.universe.sim import hohmann, star_mu
 
-    sim = SimState.create(42)
+    sim = SimState.create(_HOP_SEED)
     dep, tgt = sim.planet("sol-p1"), sim.planet("sol-p2")
     unit = sim.spawn_drone("sol-p1")
     plan = sim.drone_hop_plan(dep, tgt, unit)
-    ue = ENGINES["nuclear-pulse"].exhaust_velocity_ms
-    thrust = ENGINES["nuclear-pulse"].thrust_n
+    ue = ENGINES["nuclear-thermal"].exhaust_velocity_ms
+    thrust = ENGINES["nuclear-thermal"].thrust_n
     m1 = BODY_MASS_KG
     dv_hoh, _ = hohmann(dep.a_au, tgt.a_au, star_mu(sim.stars["sol"]))
     # PHYS stage 10: the honest LANDING of the arrival stack (m1 + land_fuel,
@@ -328,7 +332,7 @@ def test_hop_fuel_split_matches_the_forward_burn_sequence() -> None:
     dv_asc = ascent_dv_ms(
         low_orbit_speed_ms(dep),
         m1 + plan.fuel_kg,
-        ENGINES["nuclear-pulse"].thrust_n,
+        ENGINES["nuclear-thermal"].thrust_n,
         surface_gravity_ms2(dep),
     )
     big_m = m1 + plan.fuel_kg  # the stack at the pad

@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 
 from vnp_sim.engineering.components import tank_component
-from vnp_sim.engineering.drone import build_research_drone
+from vnp_sim.engineering.drone import DRONE_ENGINE_FAMILY, build_research_drone
 from vnp_sim.engineering.materials import material
 from vnp_sim.units.actions import AnyAction, action_from_dict
 from vnp_sim.units.parts import PART_NAMES, PartState
@@ -32,11 +32,18 @@ SENSOR_RADIUS = 12  # Chebyshev tiles; spec 2.3: "AI must not see the whole map"
 # The hop math lives at the universe level (sim.drone_travel_to_planet); these
 # are the craft's own parameters, derived from the reference assembly in
 # vnp_sim/engineering/drone.py (components, materials, wall thickness).
-# Tank: an UNLOADED drone (6 t residual) affords the dearest intra-Sol
-# Hohmann hop (p1->p2 ~46 km/s total dv => ~21 t); a LOADED drone honestly
-# cannot (~30 t > tank) — it flies light after unloading at the base.
+# Tank: 24 t on a 6 t dry body -- the single-stage NTP range is
+# ue*ln((dry+prop)/dry) = 8.72*ln(5) ~= 14 km/s: close pairs fly, the
+# dearest intra-system Hohmann pairs honestly refuse (PHASE 3-D,
+# TZ-MULTISTAGE-TECH Э7; the old pulse 40 km/s exhaust was a TRL-3 study
+# the starting fleet never owned).
 DRONE_FUEL_CAP_KG = 24_000.0
-DRONE_ENGINE_NAME = "nuclear-pulse"  # propulsion.ENGINES roster (ue 40 km/s)
+# PHASE 3-D (owner directive «существующие технологии»): the rover flies
+# nuclear-thermal -- the top EXISTING family (NERVA-class, TRL 6), the same
+# family the seed probes fly. nuclear-pulse is a paper study (TRL 3). The
+# literal lives ONCE in the craft's build (engineering/drone.py, which this
+# module already imports); the flight model reads the same name.
+DRONE_ENGINE_NAME = DRONE_ENGINE_FAMILY  # == engineering.drone's build family
 # ISRU propellant plant: rate and specific energy (class-C engineering
 # approximation of electrolysis + liquefaction; documented in the roadmap).
 DRONE_REFUEL_KG_PER_TICK = 40.0

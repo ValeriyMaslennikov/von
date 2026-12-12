@@ -35,10 +35,19 @@ from vnp_sim.engineering.components import (
 from vnp_sim.engineering.materials import material
 
 # The design targets (single source of truth for the drone craft).
-DRONE_MISSION_DV_KMS = 46.2  # dearest intra-Sol Hohmann hop + reserves
+# PHASE 3-D (TZ-MULTISTAGE-TECH Э7, owner directive «существующие
+# технологии»): the rover flies nuclear-thermal. The mission dv is the
+# craft's HONEST single-stage range, ue*ln((dry+prop)/dry) =
+# 8.72*ln(30000/6000) = 14.04 km/s (class req): close planet pairs fly;
+# the dearest intra-system Hohmann pairs (30-50 km/s) honestly refuse --
+# that consequence is the point of the realism slice, not a regression.
+# The old 46.2 km/s requirement existed only because the drone flew the
+# Orion pulse STUDY (TRL 3) -- hardware the starting fleet never owned.
+DRONE_MISSION_DV_KMS = 14.0
 DRONE_TANK_PRESSURE_MPA = 2.0
 DRONE_PROPPELLANT_KG = 24_000.0
 DRONE_TOTAL_DRY_KG = 6_000.0  # == units.unit.BODY_MASS_KG
+DRONE_ENGINE_FAMILY = "nuclear-thermal"  # the top EXISTING family (TRL 6)
 
 
 def build_research_drone() -> Assembly:
@@ -53,7 +62,7 @@ def build_research_drone() -> Assembly:
         "d-tank", DRONE_PROPPELLANT_KG, DRONE_TANK_PRESSURE_MPA, material("Ti-6Al-4V")
     )
     fixed: list[ComponentSpec] = [
-        engine_component("d-engine", "nuclear-pulse", 1_600.0),
+        engine_component("d-engine", DRONE_ENGINE_FAMILY, 1_600.0),
         tank,
         solar_component("d-solar", 24.0, 0.40, 100.0),
         battery_component("d-battery", 120.0, 300.0),
