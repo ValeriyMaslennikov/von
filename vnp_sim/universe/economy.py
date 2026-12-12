@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Any
 
 from vnp_sim.core.rng import generator, stream_seed
 from vnp_sim.units.unit import BODY_MASS_KG
-from vnp_sim.universe.genome import tech_level
+from vnp_sim.universe.genome import design_fingerprint, tech_level
 from vnp_sim.universe.orbits import low_orbit_speed_ms, surface_gravity_ms2
 from vnp_sim.universe.propulsion import (
     BUILD_LOSS_FACTOR,
@@ -996,8 +996,26 @@ class EconomyMixin:
         # blueprint never reaches this line, and design=None is a photocopy,
         # not an experiment. engine_maturity keys the family the CHILD
         # actually flew (post-clamp/mutation): what was really produced.
+        # Э2 (TZ-MULTISTAGE-TECH §4.2): the EXPERIMENT is the blueprint being
+        # NEW -- the clamped design (apply_design output, before the
+        # replication noise) canonizes to a fingerprint; one already in
+        # sim.proven_designs is a PRODUCTION RUN of a proven configuration:
+        # maturity grows either way, the experiment ledger only on novelty.
+        # Repeating one blueprint can no longer farm the technology gate.
+        design_novel = False
         if design is not None:
-            self.tech_experiments = int(getattr(self, "tech_experiments", 0)) + 1
+            fp = design_fingerprint(base)
+            proven = getattr(self, "proven_designs", None)
+            if not isinstance(proven, set):
+                # A pre-Э2 pickle: the per-blueprint ledger never existed --
+                # start empty (honest default), the first designed build
+                # counts as the experiment it physically was.
+                proven = set()
+                self.proven_designs = proven
+            design_novel = fp not in proven
+            if design_novel:
+                proven.add(fp)
+                self.tech_experiments = int(getattr(self, "tech_experiments", 0)) + 1
             fam = child_genome.engine_name
             maturity = dict(getattr(self, "engine_maturity", {}) or {})
             maturity[fam] = int(maturity.get(fam, 0)) + 1
@@ -1011,6 +1029,7 @@ class EconomyMixin:
             child_fuel_kg=round(child_fuel, 1),
             child_gen=ship.gen + 1,
             experiment=design is not None,
+            experiment_novel=design_novel,
             bench_burn_kg=round(bench["burn_kg"], 1),
             bench_complete=bench["complete"],
             bench_defect=bench["defect"],

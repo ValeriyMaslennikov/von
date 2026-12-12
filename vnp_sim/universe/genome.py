@@ -27,6 +27,7 @@ Determinism: mutation draws only from the ship's own Rng stream
 
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -273,6 +274,30 @@ class Genome:
         return round(min(hi, max(lo, value + delta)), 4)
 
 
+def design_fingerprint(g: Genome) -> str:
+    """Canonical fingerprint of a CLAMPED blueprint (Э2, TZ-MULTISTAGE-TECH §4.2).
+
+    The proven-EXPERIMENT claim is the blueprint itself (the apply_design
+    output, BEFORE the replication noise mutates it): the same design dict
+    canonizes to the same string, so repeating it is a PRODUCTION RUN of an
+    already-proven configuration -- maturity grows, the experiment ledger
+    does not. Different hardware claims (any of the fields below) differ.
+    Traits are BEHAVIOUR, not hardware -- they are not part of the proven
+    configuration and never make a copy novel (a "novelty >= k fields"
+    rule would reward meaningless jitter: noise is not knowledge).
+    """
+    payload = {
+        "engine": g.engine_name,
+        "stages": int(g.stages),
+        "dry_kg": round(g.dry_kg, 1),
+        "rover_count": int(g.rover_count),
+        "engines": int(g.engines),
+        "fuel_frac": round(g.fuel_frac, 4),
+        "hold_frac": round(g.hold_frac, 4),
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
 def _living_milestones(sim: Any) -> tuple[set[str], int]:
     """(stars, generations) of the LIVING population -- what the sim sees now.
 
@@ -399,6 +424,7 @@ __all__ = [
     "TRAIT_KEYS",
     "Genome",
     "best_genome",
+    "design_fingerprint",
     "fitness",
     "fleet_milestones",
     "math",

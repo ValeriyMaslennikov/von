@@ -59,21 +59,31 @@ def _prove(sim: SimState, n: int, design: dict | None = None) -> None:
     honestly refuse (design_invalid:*): the harness retries and the counter
     must move ONLY on the successes (that is pinned by construction here --
     and asserted explicitly in the dedicated refusal test below).
+
+    Э2 (TZ-MULTISTAGE-TECH §4.2): an EXPERIMENT is a NEW proven
+    configuration, so the harness varies the blueprint per success (dry
+    step inside the buildable band, keyed by the children count so retries
+    never repeat a proven fingerprint). The tests' intent is unchanged:
+    n successful builds == n proven experiments.
     """
     ship = next(iter(sim.ships.values()))
     ship.state = "ORBITING"
     if design is None:
         design = {"stages": 4, "dry_kg": 260000.0, "engines": 2}
     successes = 0
-    for _ in range(400):
+    for _ in range(600):
         if successes >= n:
             return
         ship.hold_kg = 2_000_000.0  # keep the industry stocked
         ship.fuel_kg = ship.fuel_cap_kg  # ...and the tank full (children
         # are endowed 40% of the parent's fuel per build)
-        if sim.build_child(ship.id, design=dict(design)):
+        varied = dict(design)
+        varied["dry_kg"] = float(varied.get("dry_kg", 260000.0)) + 1000.0 * (
+            ship.children % 40
+        )
+        if sim.build_child(ship.id, design=varied):
             successes += 1
-    raise AssertionError(f"only {successes}/{n} builds landed in 400 attempts")
+    raise AssertionError(f"only {successes}/{n} builds landed in 600 attempts")
 
 
 # ---------------- the gate itself ----------------

@@ -73,19 +73,20 @@ from vnp_sim.universe.catalog import (
 )
 from vnp_sim.universe.economy import EconomyMixin
 from vnp_sim.universe.fleet import FleetMixin
+
+# Э1 (TZ-MULTISTAGE-TECH §5): the living-population scan (population_now in
+# tech_progress). Private by convention -- the public gate input is the
+# monotone registry (fleet_milestones).
 from vnp_sim.universe.genome import (
     TECH_EXP_T3,
     TECH_EXP_T4,
     Genome,
+    _living_milestones,
     best_genome,
     fitness,
     fleet_milestones,
     tech_level,
 )
-# Э1 (TZ-MULTISTAGE-TECH §5): the living-population scan (population_now in
-# tech_progress). Private by convention -- the public gate input is the
-# monotone registry (fleet_milestones).
-from vnp_sim.universe.genome import _living_milestones
 from vnp_sim.universe.minor import MinorBody, generate_minor_bodies
 from vnp_sim.universe.observability import (
     PLANET_FOG,
@@ -904,6 +905,13 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # (the pre-Э1 semantics) and the registry bootstraps itself from the
         # same scan on the first note_* touch, then stays monotone forever.
         self.milestones_high: dict[str, Any] = {"stars": set(), "generations": 1}
+        # Э2 (TZ-MULTISTAGE-TECH §4.2): the registry of PROVEN CONFIGURATIONS
+        # -- canonical fingerprints (genome.design_fingerprint) of every
+        # blueprint the industry has already built successfully. A repeat
+        # build of a fingerprint already here is a PRODUCTION RUN: maturity
+        # grows, `tech_experiments` does not (the gate can no longer be
+        # farmed by serial copies of one blueprint).
+        self.proven_designs: set[str] = set()
         # PHASE 6 (observability.py, owner-gated PLANET_FOG): planets whose
         # deposit richness a fleet ship has measured (a visit = a survey,
         # class-B). Grows forever; with the gate closed it stays empty and
