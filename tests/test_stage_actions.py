@@ -80,7 +80,6 @@ def test_recycle_stage_moves_the_mass_into_the_hold() -> None:
     assert sim.recycle_stage("X-1") is True
     assert ship.dry_kg == pytest.approx(dry0 - share)
     assert ship.hold_kg == pytest.approx(hold0 + share)
-    total = ship.dry_kg + ship.hold_kg + ship.fuel_kg
     ev = [e for e in sim.drain_events() if e["event"] == "STAGE_RECYCLED"]
     assert ev and ev[0]["recycled_kg"] == pytest.approx(share, rel=1e-6)
 
@@ -90,7 +89,6 @@ def test_recycle_refuses_on_hold_overflow() -> None:
     ship = sim.ships["X-1"]
     ship.state = "ORBITING"
     ship.hold_kg = ship.hold_cap_kg  # the hold is full
-    share = ship.dry_kg / ship.stages
     assert sim.recycle_stage("X-1") is False
     assert ship.last_result == "no_hold_space"
     assert ship.stages_attached == ship.stages  # nothing shed
