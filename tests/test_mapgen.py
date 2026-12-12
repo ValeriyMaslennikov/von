@@ -74,7 +74,9 @@ def test_map_is_seamless_across_the_antimeridian() -> None:
     # Reconstruct rows by applying the Up filter (row0 raw, rowN = prev + filt).
     rows = [np.frombuffer(raw[0:stride][1:], dtype=np.uint8).astype(np.int32)]
     for r in range(1, h):
-        filt = np.frombuffer(raw[r * stride + 1 : (r + 1) * stride], dtype=np.uint8).astype(np.int32)
+        filt = np.frombuffer(
+            raw[r * stride + 1 : (r + 1) * stride], dtype=np.uint8
+        ).astype(np.int32)
         rows.append((rows[-1] + filt) % 256)
     img = np.stack(rows).astype(np.uint8)  # (h, w*3)
     left = img[:, 0:3].astype(np.int32)

@@ -151,6 +151,15 @@ def build_observation(sim: Any, ship: Any) -> dict[str, Any]:
             "traits": {k: "0.0..1.0" for k in TRAIT_KEYS},
         },
     }
+    # PHASE 10 slice 2 (TZ-SIM-DEEPENING §1): the technology ladder is now
+    # EARNED -- a design study (pulse/fusion) opens only when the fleet's
+    # industry has proven it can build to spec (successful designed builds).
+    # The agent sees the same single-source numbers the viewer sees, so an
+    # EXPERIMENT becomes a plannable activity: build designed children,
+    # accumulate proven experiments, then the study families unlock.
+    progress_of = getattr(sim, "tech_progress", None)
+    if callable(progress_of):
+        obs["design_guide"]["tech_progress"] = progress_of()
     return obs
 
 

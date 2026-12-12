@@ -107,16 +107,16 @@ def atmosphere_for(radius_km: float, gravity_ms2: float, temp_c: float) -> str:
 # broken ground (slopes of 10-25 deg in the highlands) instead of a smooth
 # swell — the old share table put almost all energy into the 80 km octave
 # and every normal came out straight up ("поверхность плоская").
-# 3D-правка (владелец 2026-12-07, "отображение поверхности всё ещё ужасно"):
-# смещение доли энергии в СРЕДНИЕ октавы (4..16 ячеек на патч = 8-34 км
-# волны) -- именно они видны с рабочей высоты камеры и framing'а секции.
-# «Озёра»-правка (владелец 2026-12-08b): даже средние октавы дали гладкий
-# купол (остаточная шероховатость на масштабе ~2 км — всего ±20-30 м,
-# скриншоты von_lakes_top: впадины читаются как плоские «озёра»). Энергия
-# сдвинута ещё ниже по спектру: волны 2-17 км теперь несут ~55% рельефа
-# вместо ~26%. Сумма долей выросла, но она делит ОДНУ амплитуду
-# (roughness-driven), общая высота рельефа не меняется; тесты диапазона
-# высот (±4 км к сетке симуляции) проходят.
+# 3D fix (owner 2026-12-07, "the surface view is still hideous"): shift the
+# energy share into the MIDDLE octaves (4..16 cells per patch = 8-34 km
+# waves) -- exactly the band visible from the working camera height and the
+# section framing. "Lakes" fix (owner 2026-12-08b): even the middle octaves
+# left a smooth dome (residual roughness at the ~2 km scale is just +-20-30 m;
+# the von_lakes_top screenshots read the basins as flat "lakes"). The energy
+# moved further down the spectrum: 2-17 km waves now carry ~55% of the relief
+# instead of ~26%. The shares' sum grew, but they divide ONE amplitude
+# (roughness-driven), so the total relief height is unchanged; the height
+# range tests (+-4 km against the sim grid) still pass.
 _PATCH_OCTAVES = (
     (2, 0.42), (4, 0.50), (8, 0.58), (16, 0.55), (32, 0.38), (64, 0.24), (128, 0.14),
 )

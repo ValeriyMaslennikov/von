@@ -86,7 +86,7 @@ def generate_deposits(
     rng = rngs.get("deposits")
     next_id = 0
     for kind in RESOURCE_KINDS:
-        target = max(1, int(round(_FIELDS_PER_KIND[kind] * area_scale)))
+        target = max(1, round(_FIELDS_PER_KIND[kind] * area_scale))
         placed = 0
         attempts = 0
         while placed < target and attempts < 40 * target:

@@ -9,7 +9,7 @@ Mass budget (reference 120 t bus, mission: system-scale hops >= 20 km/s):
   engine module        ~18 t   (per-family; scaled with the bus)
   main tank            ~24 t   (hoop-stress sized for the propellant load)
   replicator bay       ~39 t   (smelter, machine shop, printers, assembly
-                                cell, QC lab — ТЗ §3.8/§9-10: the production
+                                cell, QC lab — Spec §3.8/§9-10: the production
                                 system rides ON the probe; it is no longer an
                                 abstract "depot")
   power                ~12 t   (solar farm + buffer bank; a system-bound

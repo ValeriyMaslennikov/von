@@ -3,10 +3,95 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
-# Changelog
+## [Unreleased] — NIGHT 9 session 2 2026-12-12: PHASE 10 slice 2 (the honest technology gate) + TZ for the next stages + cleanup sweep
 
-All notable changes to this project are documented here. Format: Keep a
-Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
+Base: af21ee2 (owner push of session 1). Journal: reports/night-2026-12-12-2.md.
+Tasks: the owner's TZ handoff (via ChatGPT) -- audit, cleanup, continue PHASE
+10 with working functionality -- plus the owner's directive "подготовь себе
+документацию-тз для следующих этапов".
+
+### PHASE 10 slice 2: technology discovery EARNED from proven experiments
+
+- **The gap** (PLAN §6.5): tier 3/4 flipped on star/generation milestones
+  alone -- a fleet that reached 3 systems could suddenly mount the Orion
+  study drive its industry never prototyped. Now milestones are NECESSARY
+  but not SUFFICIENT: a design study (catalog TRL < 6) opens only with a
+  PROVEN experimental record.
+- `vnp_sim/universe/genome.py`: `TECH_EXP_T3=8` / `TECH_EXP_T4=32` named
+  thresholds (the x4 proportion = the depth of the climb from proven
+  engineering: Orion TRL 3 vs gas-core fusion TRL 2); `tech_level(sim)`
+  reads `sim.tech_experiments` (core physical state, backend-independent --
+  RULE bots design children through the same EVO-V1 channel).
+- `vnp_sim/universe/economy.py` build_child: a SUCCESSFUL designed build =
+  one proven experiment (a refused blueprint produces no hardware and
+  counts for nothing; design=None is a photocopy, not an experiment);
+  `sim.engine_maturity[family]` keys the family the CHILD actually flew
+  (post-clamp/mutation); the SHIP_BUILT event carries an additive
+  `experiment` flag.
+- TRL linkage (single source: docs/PROPULSION_REALISM.md §5 new): TRL >= 6
+  families (chemical 9 / ion 6 / NTR 6) stay unconditionally inside the
+  baseline tier 2; TRL < 6 (pulse 3, fusion 2) open ONLY through the
+  experiment gate. No other opening path added.
+- Observability, ONE source of numbers `SimState.tech_progress()`:
+  evolution_report (additive `tech_experiments`/`engine_maturity`), the
+  gateway snapshot (additive `tech_progress` block, both modes), the gated
+  AI `design_guide.tech_progress` (an experiment is now a PLANNABLE
+  activity for the agent), docs/ai_system_prompt.md §3.1 ladder section.
+- Tests: tests/test_tech_gate.py -- 12 tests: milestones alone do NOT open
+  the pulse study (pinned refusal), milestones+8 open it END-TO-END (a
+  pulse child is actually PRINTED and the maturity ledger keys it), tier 4
+  needs its own 32, refusals/design-less builds never count, the ion birth
+  honesty (stocked parent prints an ion-design child; a drained parent is
+  honestly refused and not counted), gate discipline (the kernel
+  observation never carries design_guide).
+
+### TZ for the next stages (owner directive)
+
+- **docs/TZ-SIM-DEEPENING.md** (registered in instructions.md §3.8): 11
+  sections, each a SLICE of an existing §26 phase, not a competing
+  roadmap: PHASE 10-2 (this session) / 10-3 (family maturity ->
+  defect curves, production processes as technology) / 10-4 (component
+  design space with an energy-balance validator); PHASE 3-P (burn power
+  into the energy accounting: NEXT-C 96.6 kWe/module is declared but never
+  paid); PHASE 3-S (solar sails, IKAROS/NEA Scout class, real flux);
+  PHASE 3-D (DRONE-PROP: interplanetary drones currently fly the
+  nuclear-pulse STUDY drive -- existing-tech hop recalculation); ENV-1
+  (deterministic seeded environment stochasticity, gate-off by default);
+  CLIENT-1 (headless client runtime smoke -- the LESSONS §2 rule
+  executed); CORE-1 (the §39 architectural memo before any kernel
+  refactoring, owner approval required); PHASE 12-1 (batch reruns and
+  honest survival statistics).
+
+### Cleanup sweep (small, safe changes only)
+
+- CHANGELOG.md: duplicated header removed; README stage now carries
+  PHASE 10; PLAN §6.5 rows for PHASE 3/10 point at the TZ slices.
+- ruff: 26 pre-existing errors -> **0** ("the noise does not grow" -- now
+  finished): the dead `view_before` in the gateway command path, 4x
+  redundant `int(round(...))` casts, 4x unused unpacks, 4x Cyrillic «ТЗ»
+  in English docstrings (invariant I-11), one 101-char line, and two
+  historical Russian comments translated verbatim (mapgen 3D fix owner
+  quote, brain 2026-12-06 blacklist fix note -- meaning preserved).
+
+### Honest consequences found and recorded (NOT silently changed)
+
+- Ion/chemical reproduction through build_child is nearly impossible: the
+  birth guarantee (owner decision 2026-12-07: viability = land + ascend)
+  refuses an ion blueprint with a drained parent tank, and chemical
+  designs cannot close the 20 km/s mission dv. Honest physics, but it
+  means drive evolution through reproduction currently lives in the NTP
+  class only. Raised to the owner as a research finding + question
+  (orbital-only births?); no silent change (§38).
+
+### Checks (§53 + witness)
+
+- pytest: full suite green (556 collected, exit 0, 1 skipped as before);
+- ruff: All checks passed;
+- determinism witness: d8e097c9... -- byte-identical before/after (the
+  gate is never crossed in the witness scenario; crossing it later is the
+  DECLARED semantic change);
+- evo_headless fresh (~120 years): 0 bot_errors, fleet alive, tech=2;
+- gateway e2e: E2E OK; AI-chat e2e (gate open): AI-CHAT E2E OK (5/5).
 
 ## [Unreleased] — NIGHT 9 2026-12-12: PROPULSION REALISM + docs modularization + cleanup (owner: «где реализм двигателей?.. зонды обходились существующими технологиями», «instructions.md разросся», «почисти проект», «напиши о прошлых ошибках», «это симуляция, не игра»)
 

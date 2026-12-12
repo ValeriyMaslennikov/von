@@ -78,7 +78,7 @@ def move_delay_ticks(distance_km: float, terrain_code: int) -> int:
     speed = ROVER_SPEED_KMH.get(terrain_code, 0.0)
     if speed <= 0.0:
         return 10**9  # impassable: the graph never routes through it
-    return max(1, int(round(distance_km / speed * 60.0)))
+    return max(1, round(distance_km / speed * 60.0))
 
 # Rover traversability: slopes steeper than ~31 degrees are obstacles for a
 # wheeled craft (class-C approximation of real planetary rover slope limits,
@@ -354,7 +354,6 @@ def apply_craters(
 
 def _local_relief_km(heights: np.ndarray) -> np.ndarray:
     """Max-minus-min height over a (2w+1)^2 window; x wraps, poles edge-clamped."""
-    width, height = heights.shape
     hmax = heights.copy()
     hmin = heights.copy()
     for dx in range(-_ROUGH_WINDOW, _ROUGH_WINDOW + 1):
@@ -375,7 +374,7 @@ def _local_relief_km(heights: np.ndarray) -> np.ndarray:
 
 def _slope_km_per_km(heights: np.ndarray, params: SurfaceParams) -> np.ndarray:
     """Max absolute height gradient in km/km (per-column lat width, x wraps)."""
-    width, height = heights.shape
+    _, height = heights.shape
     cell_lon_km, cell_lat_km = params.cell_km
     lat_rad = np.pi / 2.0 - (np.arange(height) + 0.5) / height * np.pi
     lon_km = np.maximum(0.15, cell_lon_km * np.cos(lat_rad))  # (H,)

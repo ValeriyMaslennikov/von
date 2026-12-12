@@ -53,7 +53,7 @@ DRY_MIN, DRY_MAX = 100_000.0, 320_000.0  # kg: >=100 t per directive; buildable
 ROVER_MIN, ROVER_MAX = 1, 4  # working rovers aboard (part of the dry mass)
 FUEL_FRAC_MIN, FUEL_FRAC_MAX = 0.35, 1.6  # x FUEL_CAP_KG
 HOLD_FRAC_MIN, HOLD_FRAC_MAX = 0.35, 2.0  # x HOLD_CAP_KG
-# PHYS stage 10 (owner decision 2026-12-07, "А. Кластеры"): the genome may
+# PHYS stage 10 (owner decision 2026-12-07, "A. Clusters"): the genome may
 # mount 1..ENGINE_CLUSTER_MAX identical drive modules. Thrust is additive,
 # every module is printed and PAID for (engineering/probe.py), so the TWR
 # becomes a heritable DESIGN VARIABLE: a mother on a heavy world lays a
@@ -66,6 +66,20 @@ CLUSTER_MUTATION_PROB = 0.22
 TRAIT_KEYS = ("boldness", "drive", "patience", "curiosity")
 TRAIT_MUTATION_SIGMA = 0.12
 HARDWARE_MUTATION_SIGMA = 0.10
+
+# --- The technology gate's EXPERIMENTAL track record (PHASE 10 slice 2) ------
+# TZ-SIM-DEEPENING §1 / docs/PROPULSION_REALISM.md §5 (single source): a
+# design-study drive (catalog TRL < 6) opens only when the fleet's industry
+# has PROVEN it can build to spec. One successful world-validated designed
+# build = one proven technology experiment (sim.tech_experiments). The
+# thresholds are proportionate to how far the study climbs from proven
+# engineering: 8 proven builds to attempt the Orion-class study (TRL 3 --
+# substantial but engineering-continuous with NTP hardware), 32 = 4x for the
+# gas-core fusion study (TRL 2 -- a deeper climb from the same industrial
+# base). Milestones alone (stars/generations, kept unchanged) are NECESSARY
+# but no longer SUFFICIENT.
+TECH_EXP_T3 = 8
+TECH_EXP_T4 = 32
 
 
 @dataclass(frozen=True)
@@ -269,9 +283,23 @@ def tech_level(sim: Any) -> int:
     Tiers above that are DESIGN STUDIES the fleet must EARN with its own
     industry, never inherit from the catalog: tier 3 (nuclear-pulse, the Orion
     study) requires proven interstellar industry -- a third star reached or a
-    lineage deep enough to prove the drive chain; tier 4 (fusion) requires
-    multi-system maturity. This gate is what keeps "modify the offspring within
+    lineage deep enough to prove the drive chain -- AND a proven experimental
+    track record; tier 4 (fusion) requires multi-system maturity AND a much
+    longer proven record. This gate is what keeps "modify the offspring within
     current technologies" a rule instead of a wish.
+
+    PHASE 10 slice 2 (TZ-SIM-DEEPENING §1, honest technology discovery from
+    experiments): the milestone (stars/generations) alone no longer unlocks a
+    design study. The fleet's industry must also have PROVEN it can build to
+    spec -- a successful world-validated designed build (``build_child`` with
+    a design blueprint; the EVO-V1 channel RULE bots and chat agents both use)
+    counts as one proven technology experiment, ``sim.tech_experiments``. A
+    refused blueprint (design_invalid:*) produced no hardware and counts for
+    nothing; a plain genome-copy build without a design is a photocopy, not
+    an experiment. The TRL linkage is explicit: families with catalog
+    TRL >= 6 are existing tech (always inside baseline tier 2); families with
+    TRL < 6 (pulse TRL 3, fusion TRL 2) are studies that open ONLY through
+    this gate -- docs/PROPULSION_REALISM.md §5 is the single source.
     """
     stars = set()
     gens = 1
@@ -283,9 +311,12 @@ def tech_level(sim: Any) -> int:
             except KeyError:
                 pass
         gens = max(gens, ship.gen)
-    if len(stars) >= 5 and gens >= 12:
+    # Proven experiments (core physical state; getattr keeps foreign/saved
+    # sim objects at 0 = "no proven industry", the honest default).
+    exp = int(getattr(sim, "tech_experiments", 0) or 0)
+    if len(stars) >= 5 and gens >= 12 and exp >= TECH_EXP_T4:
         return 4
-    if len(stars) >= 3 or gens >= 6:
+    if (len(stars) >= 3 or gens >= 6) and exp >= TECH_EXP_T3:
         return 3
     return 2
 
@@ -326,6 +357,8 @@ def best_genome(sim: Any) -> Genome | None:
 
 
 __all__ = [
+    "TECH_EXP_T3",
+    "TECH_EXP_T4",
     "TRAIT_KEYS",
     "Genome",
     "best_genome",

@@ -988,6 +988,20 @@ class EconomyMixin:
                 generator(stream_seed(self.seed, f"genome:{child_id}mem"))
             )
             inherit_memory(ship, child, rng=mem_rng)
+        # PHASE 10 slice 2 (TZ-SIM-DEEPENING §1): a SUCCESSFUL designed build
+        # is one PROVEN technology experiment -- the world validated the
+        # blueprint and the industry paid to produce hardware that passed
+        # validate() + the TWR/dv verdicts above. Core state (the technology
+        # gate genome.tech_level reads it under any backend); a refused
+        # blueprint never reaches this line, and design=None is a photocopy,
+        # not an experiment. engine_maturity keys the family the CHILD
+        # actually flew (post-clamp/mutation): what was really produced.
+        if design is not None:
+            self.tech_experiments = int(getattr(self, "tech_experiments", 0)) + 1
+            fam = child_genome.engine_name
+            maturity = dict(getattr(self, "engine_maturity", {}) or {})
+            maturity[fam] = int(maturity.get(fam, 0)) + 1
+            self.engine_maturity = maturity
         self._emit(
             "SHIP_BUILT",
             parent_id=ship_id,
@@ -996,6 +1010,7 @@ class EconomyMixin:
             waste_kg=round(cost - design_build.dry_mass_kg, 1),
             child_fuel_kg=round(child_fuel, 1),
             child_gen=ship.gen + 1,
+            experiment=design is not None,
             bench_burn_kg=round(bench["burn_kg"], 1),
             bench_complete=bench["complete"],
             bench_defect=bench["defect"],

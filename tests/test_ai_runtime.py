@@ -1,6 +1,6 @@
 """PHASE 8: the AI Runtime (vnp_sim/ai, owner gate VON_AI_RUNTIME).
 
-The ТЗ is instructions.md §58 (ЧАСТЬ XXVI). These tests pin the protocol
+The spec is instructions.md §58 (PART XXVI). These tests pin the protocol
 schemas (§58.3), the backend behavior (§58.5), the runtime glue (§58.2)
 and the gateway's additive agents block (§58.6). The kernel stays
 view-only for the AI: no test lets an envelope write state directly.

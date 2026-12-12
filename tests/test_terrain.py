@@ -26,7 +26,7 @@ def test_surface_deterministic_per_seed() -> None:
 
 
 def test_heights_are_physical_kilometres() -> None:
-    h, mare, rough = _surface(7)
+    h, mare, _rough = _surface(7)
     assert h.shape == (256, 128)  # [x=lon, y=lat]
     assert mare.shape == (256, 128)
     # Moon-class relief: real range is about -9..+11 km; the generator may

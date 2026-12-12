@@ -136,6 +136,18 @@ Per the master roadmap (`instructions.md` §26, the authoritative phase system):
   degraded, specialization distribution, fitness best/avg, lineage).
   Owner-gated (`VON_AI_RUNTIME=1`); closed gate = byte-identical
   (golden cb2a8ba0…).
+- **PHASE 10 (Technology Evolution) — slices 1+2 (2026-12-12)**: the ТЗ is
+  instructions.md §60 (slice 1: the experiment loop — design_guide in the
+  observation, the experiment ledger in the agent's memory, chat-path
+  refusal learning) and docs/TZ-SIM-DEEPENING.md §1 (slice 2: the HONEST
+  technology gate — a design study (nuclear-pulse TRL 3, fusion TRL 2)
+  opens only on milestones AND a proven experimental record: one
+  successful world-validated designed build = one proven experiment
+  (`sim.tech_experiments`, thresholds 8/32 in `genome.TECH_EXP_T3/T4`,
+  docs/PROPULSION_REALISM.md §5); the per-family maturity
+  (`sim.engine_maturity`) keys what the industry actually produced; the
+  ladder is observable via `tech_progress` (evolution_report, the additive
+  gateway snapshot block, the gated design_guide).
 - Fleet ceiling: the population limit is **resources, not policy** — sim
   `MAX_SHIPS=None`, bot `FLEET_LIMIT=1000` (owner directive 2026-12-10).
 

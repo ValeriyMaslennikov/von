@@ -1,6 +1,6 @@
 """Mass-conservation tests for the tonnage rework (owner directive 2026-12-04).
 
-ТЗ §21.1: mass is never created without a source. The replication step used to
+Spec §21.1: mass is never created without a source. The replication step used to
 be the one hole (a flat 240 kg "print" conjured a 500 kg bus + a free rover);
 now the child price is its component sum x BUILD_LOSS_FACTOR, rovers are ship
 hardware, and every flow below is pinned by a test.
@@ -287,7 +287,6 @@ def test_refine_moves_hold_mass_into_the_tank() -> None:
     """Bus ISRU (2026-12-05): hold ore -> propellant, ledger exact."""
     sim = _sim(bots=1)
     ship = next(iter(sim.ships.values()))
-    surface = sim.get_surface(ship.planet_id)
     ship.hold_kg = 40_000.0
     ship.fuel_kg = 10_000.0
     tank_space = ship.fuel_cap_kg - ship.fuel_kg

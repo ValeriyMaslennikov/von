@@ -24,7 +24,7 @@ Scans every module of the vnp_sim package for `from vnp_sim.<pkg> ...` /
 - gateway     — composition root, may import everything; conversely NOTHING
                 inside vnp_sim except __main__.py may import gateway: the truth
                 firewall (I-1) has exactly one front door.
-- ai          — PHASE 8 (instructions.md §58, the owner's ТЗ): the agent
+- ai          — PHASE 8 (instructions.md §58, the owner's spec): the agent
                 runtime ABOVE the domains. universe and gateway may import it
                 (the sim polls the runtime hook; the gateway serves the agents
                 block); ai may import engineering/protocol/config/core and —

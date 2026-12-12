@@ -74,6 +74,8 @@ from vnp_sim.universe.catalog import (
 from vnp_sim.universe.economy import EconomyMixin
 from vnp_sim.universe.fleet import FleetMixin
 from vnp_sim.universe.genome import (
+    TECH_EXP_T3,
+    TECH_EXP_T4,
     Genome,
     best_genome,
     fitness,
@@ -878,6 +880,15 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             for b in belts
         }
         self._intel = self._build_intel()
+        # PHASE 10 slice 2 (TZ-SIM-DEEPENING §1): the fleet's ledger of PROVEN
+        # technology experiments -- successful world-validated designed builds
+        # -- and the per-engine-family maturity of that record. CORE physical
+        # state: the technology gate (genome.tech_level) reads it under any
+        # backend, because a design build is a physical act whatever pilot
+        # proposed it (I-1 intact: the world still decides what is buildable).
+        # The AI layer only OBSERVES it (additive, gate-gated blocks).
+        self.tech_experiments = 0
+        self.engine_maturity: dict[str, int] = {}
         # PHASE 6 (observability.py, owner-gated PLANET_FOG): planets whose
         # deposit richness a fleet ship has measured (a visit = a survey,
         # class-B). Grows forever; with the gate closed it stays empty and
@@ -2587,6 +2598,34 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         return out
 
     # ---------------- display helpers (viewer/gateway) ----------------
+    def tech_progress(self) -> dict[str, Any]:
+        """The fleet's technology-ladder status (PHASE 10 slice 2; TZ §1).
+
+        ONE source for the numbers every consumer shows: evolution_report,
+        the gateway snapshot (additive block) and the gated AI design_guide.
+        Public facts only (I-1/I-8: the viewer and the agent observe, the
+        world decides): the earned tier, the proven-experiment ledger against
+        the named thresholds, the per-family proven-build maturity and the
+        milestones the gate still needs.
+        """
+        stars: set[str] = set()
+        gens = 1
+        for ship in self.ships.values():
+            stars.add(ship.star_id)
+            if ship.state == "TRANSIT" and ship.depart_planet_id and ship.target_planet_id:
+                try:
+                    stars.add(self.planet(ship.target_planet_id).star_id)
+                except KeyError:
+                    pass
+            gens = max(gens, ship.gen)
+        return {
+            "tier": tech_level(self),
+            "experiments_proven": int(getattr(self, "tech_experiments", 0)),
+            "experiments_required": {"tier_3": TECH_EXP_T3, "tier_4": TECH_EXP_T4},
+            "milestones": {"stars_reached": len(stars), "generations": gens},
+            "engine_maturity": dict(getattr(self, "engine_maturity", {}) or {}),
+        }
+
     def evolution_report(self) -> dict[str, Any]:
         """Lineage state for the viewer / an external agent's selection loop.
 
@@ -2600,6 +2639,11 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             "tick": self.tick,
             "years": round(self.years, 3),
             "tech_level": tech_level(self),
+            # PHASE 10 slice 2: the proven-experiment ledger behind the tier
+            # (TZ-SIM-DEEPENING §1) -- the selection loop sees WHY a study
+            # drive is (not) buildable yet.
+            "tech_experiments": int(getattr(self, "tech_experiments", 0)),
+            "engine_maturity": dict(getattr(self, "engine_maturity", {}) or {}),
             "generations": max((s.gen for s in self.ships.values()), default=1),
             "stars_reached": sorted({sid for s in self.ships.values() for sid in s.visited_stars}),
             "engines": sorted({s.engine_name for s in self.ships.values()}),

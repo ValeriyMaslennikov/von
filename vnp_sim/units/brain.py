@@ -40,8 +40,8 @@ def _explore_points(width: int, height: int, home: tuple[int, int]) -> list[tupl
     """Ring waypoints around `home`, wrapped/clamped to the planet grid."""
     points: list[tuple[int, int]] = []
     for frac in _EXPLORE_RING_FRACTIONS:
-        rx = max(1, int(round(width * frac)))
-        ry = max(1, int(round(height * frac)))
+        rx = max(1, round(width * frac))
+        ry = max(1, round(height * frac))
         for dx, dy in _EXPLORE_DIRECTIONS:
             x = (home[0] + dx * rx) % width
             y = min(max(home[1] + dy * ry, 0), height - 1)
@@ -247,14 +247,15 @@ class ScriptedBrain:
             candidates.sort()
             _, tx, ty = candidates[0]
             if (tx, ty) == (ux, uy):
-                # 2026-12-06 (evo y=65890, barnard-p3): прямой майн из памяти
-                # обязан ставить target, как это делает ветка 3. Без target
-                # отказ "cell_depleted" не срабатывал в ветке обратной связи
-                # (`and self.target is not None`) — и ровер, чью собственную
-                # колонку прячет 256-срез сенсора (SENSOR_RADIUS=12 -> 625
-                # клеток, срез 256), бил мёртвую клетку под ногами КАЖДЫЙ
-                # тик: 320 тыс. отказов за один чанк. Вердикт мира должен
-                # доходить до blacklist'а в любом случае.
+                # 2026-12-06 (evo y=65890, barnard-p3): a direct memory mine
+                # MUST set the target exactly like branch 3 does. Without a
+                # target the "cell_depleted" refusal never fired in the
+                # feedback branch (`and self.target is not None`) -- and a
+                # rover whose own column falls outside the sensor's 256-cell
+                # slice (SENSOR_RADIUS=12 -> 625 cells, 256 kept) kept hitting
+                # a dead cell under its feet EVERY tick: 320k refusals per
+                # chunk. The world's verdict must reach the blacklist either
+                # way.
                 self.target = (tx, ty)
                 self.proposal = None
                 return (Mine(x=ux, y=uy),)

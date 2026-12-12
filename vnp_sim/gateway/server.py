@@ -449,6 +449,9 @@ class SimSession:
                     "hop_menus": hop_menus,
                     "agents": self._agents_block(),
                     "ai_chat": self.ai_chat_block(),
+                    # PHASE 10 slice 2 (additive, view-only): the technology
+                    # ladder's proven-experiment status (TZ-SIM-DEEPENING §1).
+                    "tech_progress": sim.tech_progress(),
                 }
             )
             return json.dumps(data)
@@ -468,6 +471,9 @@ class SimSession:
                 "drones_in_transit": sim.drones_in_transit(),
                 "agents": self._agents_block(),
                 "ai_chat": self.ai_chat_block(),
+                # PHASE 10 slice 2 (additive, view-only): the technology
+                # ladder's proven-experiment status (TZ-SIM-DEEPENING §1).
+                "tech_progress": sim.tech_progress(),
             }
         )
 
@@ -623,7 +629,6 @@ _EVENT_OUT = _EventOut()
 async def _apply_command(app: FastAPI, cmd: Command) -> None:
     session: SimSession = app.state.session
     sim = session.sim
-    view_before = session.view_planet
     if cmd.type == "pause":
         session.paused = True
     elif cmd.type == "resume":
