@@ -3,6 +3,45 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — 2026-12-12 (session 3): ТЗ «Многоступенчатые зонды и зрелость технологий» — DOC-ONLY, ждёт согласования владельца
+
+Base: 155e9e0 (owner push). Задание владельца (§8): «На текущем этапе
+выполнить только исследование и подготовку ТЗ» — КОД НЕ МЕНЯЛСЯ, тесты не
+тронуты (pytest 556 база HEAD).
+
+### Added
+
+- **docs/TZ-MULTISTAGE-TECH.md** (v1.0-draft, registered in instructions.md
+  §3.8): 12 sections -- verified current state with file:line addresses;
+  11 limitations (L1 single-engine genome + `engine_ambiguous` assembly
+  refusal assembly.py:156; L2 stages are equal-share formula terms, not
+  objects; L3 birth guarantee priced on the interstellar family; L4
+  tech_experiments farmable by repeating one blueprint economy.py:999; L5
+  stars/generations milestones read the LIVING population only -- tech_level
+  can REGRESS after fleet deaths; L6 burn power_kw declared but never
+  consumed; L7 no sails; L8 drones on nuclear-pulse TRL 3; L9 maturity
+  unused; L10 stale staged_fuel_for_dv docstring; L11 single-engine
+  maturity). Target architecture: per-stage genome fields
+  (stage_engines/stage_fuel_frac, uniform default bit-identical), explicit
+  stages_attached with jettison/recycle as PILOT decisions, per-stage
+  engine legality (TRL/tier rules unchanged), birth guarantee kept VERBATIM
+  (no orbital reproduction -- a conscious decision, not forgotten work),
+  experiment novelty via design fingerprint registry (proven_designs),
+  high-water-marks milestone registry (monotone, gate reads history,
+  population_now published alongside), three separate maturity stages
+  (buildability / experimental proof / operational record). 9 staged
+  implementation steps (Э1-Э9, Э1-Э2 recommended first: small, gate
+  hygiene) each with acceptance criteria and tests; 8 owner questions
+  (Q1 guarantee pricing basis, Q2 HWM, Q3 fingerprint, Q4 stage recycling,
+  Q5 drone re-pinning, Q6 PROPULSION_REALISM §0.4 amendment, Q7 ion branch,
+  Q8 thresholds); §10 lists what is intentionally NOT implemented.
+- Cross-reference note in TZ-SIM-DEEPENING §11: the new ТЗ EXTENDS its
+  slices (no competing order).
+
+### Changed
+
+- instructions.md §3.8 document map: TZ-MULTISTAGE-TECH.md row added.
+
 ## [Unreleased] — NIGHT 9 session 2 2026-12-12: PHASE 10 slice 2 (the honest technology gate) + TZ for the next stages + cleanup sweep
 
 Base: af21ee2 (owner push of session 1). Journal: reports/night-2026-12-12-2.md.
