@@ -212,7 +212,10 @@ PLAN §6.5): engine_maturity считается (срез PHASE 10-2), но ни
 ветки (недостижимый хоп); e2e deploy→hop→recall жив на новом носителе;
 документация (PROPULSION_REALISM.md + журнал) фиксирует пересчёт.
 
-**Статус**: ожидает (независим; малый объём — М).
+**Статус**: ГОТОВ (2026-12-12, Э7 ТЗ TZ-MULTISTAGE-TECH, коммит `91a4117`):
+носитель nuclear-thermal (Q5), честный пересчёт pinned в
+tests/test_drone_flights.py (живая пара seed 100) и tests/test_honest_launch.py
+(отказ дальней пары `too_heavy_to_lift`); PROPULSION_REALISM.md §4.
 
 ---
 
