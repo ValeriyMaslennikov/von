@@ -47,6 +47,10 @@ ACTION_TYPES = (
     "refine_propellant",
     "load_depot",
     "jettison",
+    # Э4 (TZ-MULTISTAGE-TECH §3.3): the pilot's stack decisions -- shed the
+    # bottom stage overboard, or demount it into the hold (reusable stock).
+    "jettison_stage",
+    "recycle_stage",
     "refit",
     "skim_belt",
     "overhaul_plant",

@@ -385,6 +385,105 @@ class FleetMixin:
         )
         return True
 
+    # --- Э4 (TZ-MULTISTAGE-TECH §3.3): the pilot owns the stack --------------
+    def _shed_stage(self, ship: Ship, into_hold: bool) -> tuple[float, str] | None:
+        """Common honest shed of the BOTTOM (spent-first) stage.
+
+        The per-stage structural share s = dry_kg / attached_stages leaves the
+        stack; the fuel is a pool and does NOT move (the stage's propellant
+        share is the tank's, not the structure's). `into_hold` False: the
+        structure LEAVES the books (debris, like vented cargo -- the §9.2
+        ledger stays closed through the logged event mass). True: the
+        structure moves INTO the hold (reusable stock; the hold cap referees
+        -- no free space, no free mass). Designed stacks: the stage's family
+        and its module-hour block leave with it; the next stage becomes the
+        primary (its family keys the cruise cap from now on -- the honest
+        consequence of having shed the cruise stage). The bus never sheds.
+        """
+        if ship.state not in ("ORBITING", "TRANSIT", "LANDED"):
+            return None
+        attached = ship.attached_stages
+        if attached <= 1:
+            return None  # the bus is the craft: nothing left to shed
+        if ship.stage_families and len(ship.stage_families) <= 1:
+            return None
+        share = ship.dry_kg / attached
+        if into_hold and ship.hold_kg + share > ship.hold_cap_kg + 1e-9:
+            return None
+        family = ship.stage_families[0] if ship.stage_families else ship.engine_name
+        ship.dry_kg = max(1.0, ship.dry_kg - share)
+        if into_hold:
+            ship.hold_kg += share
+        if ship.stage_families:
+            per = max(1, len(ship.module_s) // len(ship.stage_families))
+            ship.stage_families = ship.stage_families[1:]
+            ship.module_s = ship.module_s[per:]
+            ship.stages = len(ship.stage_families)
+            ship.engine_name = ship.stage_families[0]
+        else:
+            ship.stages = attached - 1
+        ship.stages_attached = ship.stages
+        return share, family
+
+    def jettison_stage(self, ship_id: str) -> bool:
+        """Drop the BOTTOM stack stage overboard (Э4, the pilot's decision).
+
+        The spent-first stage's structural mass leaves the ship (debris --
+        the event logs the exact kg, §9.2 closed); every later ticket prices
+        the lighter stack with one fewer stage. Refusals: the bus is the
+        last stage attached (last_stage), the craft is not flying.
+        """
+        ship = self.ships[ship_id]
+        if ship.state not in ("ORBITING", "TRANSIT", "LANDED"):
+            return self._fail(ship, "not_in_orbit")
+        shed = self._shed_stage(ship, into_hold=False)
+        if shed is None:
+            return self._fail(
+                ship, "last_stage" if ship.attached_stages <= 1 else "not_in_orbit"
+            )
+        share, family = shed
+        self._emit(
+            "STAGE_JETTISONED",
+            ship_id=ship_id,
+            stage_family=family,
+            jettisoned_kg=round(share, 1),
+            stages_attached=ship.attached_stages,
+            state=ship.state,
+        )
+        return True
+
+    def recycle_stage(self, ship_id: str) -> bool:
+        """Demount the BOTTOM stack stage INTO the hold (Э4, approved Q4).
+
+        The structural mass (and its drive modules) becomes hold stock --
+        real mass the production line can re-smelt (the reinstallation of
+        engines between stages is the future PHASE 5 slice, TZ §10.3). The
+        hold cap referees: no free space, no free mass. Mass conservation is
+        INSIDE the ship's books here: dry_kg down, hold_kg up the same kg.
+        """
+        ship = self.ships[ship_id]
+        if ship.state not in ("ORBITING", "TRANSIT", "LANDED"):
+            return self._fail(ship, "not_in_orbit")
+        shed = self._shed_stage(ship, into_hold=True)
+        if shed is None:
+            reason = (
+                "last_stage"
+                if ship.attached_stages <= 1
+                else "no_hold_space"
+            )
+            return self._fail(ship, reason)
+        share, family = shed
+        self._emit(
+            "STAGE_RECYCLED",
+            ship_id=ship_id,
+            stage_family=family,
+            recycled_kg=round(share, 1),
+            stages_attached=ship.attached_stages,
+            hold_kg=round(ship.hold_kg, 1),
+            state=ship.state,
+        )
+        return True
+
     # ---------------- PHYS stage 12: local component failures (§15) ----
 
     def _announce_module_failures(self, ship: Ship) -> None:

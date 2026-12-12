@@ -105,6 +105,10 @@ class ReproductionMixin:
         # PHYS stage 10: the mounted cluster comes from the genome too.
         ship.engines = max(1, min(ENGINE_CLUSTER_MAX, int(ship.genome.engines)))
         ship.fuel_kg = min(ship.fuel_cap_kg, max(0.0, fuel_kg))
+        # Э4: a fresh ship is fully attached (the runtime stack length starts
+        # at the born stage count; jettison_stage/recycle_stage are the only
+        # writers of `stages_attached`).
+        ship.stages_attached = ship.stages
         # Э3 (TZ-MULTISTAGE-TECH §3.1): the per-stage stack truth mirrors the
         # genome. Uniform genomes: () -- every legacy path stays bit-identical.
         # Designed: stage j's family; the module-hour ledger is CONTIGUOUS

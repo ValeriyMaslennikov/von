@@ -500,6 +500,12 @@ class Ship:
     # burns; stage 0 (the primary/interstellar family) performs the cruise
     # burns -- the honest mission-stage split of the approved TZ.
     stage_families: tuple[str, ...] = ()
+    # Э4 (TZ-MULTISTAGE-TECH §3.3): the RUNTIME stack length -- how many
+    # stages are still attached to the hull. 0 = "all attached" (the lazy
+    # legacy default: every pre-Э4 pickle and every fresh spawn reads
+    # `attached_stages` == ship.stages). jettison_stage/recycle_stage are
+    # PILOT decisions that shrink it; the bus (the last stage) never sheds.
+    stages_attached: int = 0
     # PHYS stage 10: drive modules mounted (cluster). Thrust is additive:
     # the honest liftoff becomes a function of the genome, not a constant.
     engines: int = 1
@@ -757,6 +763,13 @@ class Ship:
     def bus_stage_index(self) -> int:
         return max(0, len(self.stage_families) - 1)
 
+    @property
+    def attached_stages(self) -> int:
+        """How many stages are still on the stack (Э4; legacy default: all)."""
+        if self.stages_attached <= 0:
+            return max(1, int(self.stages))
+        return min(max(1, int(self.stages)), int(self.stages_attached))
+
     def _stage_range(self, stage: int) -> tuple[int, int]:
         """module_s slice owned by `stage` (designed stacks: contiguous blocks)."""
         n_st = max(1, len(self.stage_families))
@@ -803,7 +816,7 @@ class Ship:
         if self.stage_families:
             bus = self.bus_stage_index
             return (self.stage_ue_ms(bus), self.stage_thrust_n(bus), 1)
-        return (self.ue_ms, self.thrust_n, self.stages)
+        return (self.ue_ms, self.thrust_n, self.attached_stages)
 
     def staged_fuel(self, final_mass_kg: float, dv_ms: float) -> float:
         """The staged inverse ticket for a cruise burn (hop/travel/assist).
@@ -817,7 +830,7 @@ class Ship:
             fracs = self.genome.stage_fractions() if self.genome else None
             return staged_fuel_for_dv_seq(final_mass_kg, dv_ms, ue_seq, fracs)
         return staged_fuel_for_dv(
-            final_mass_kg, dv_ms, self.ue_ms, self.stages
+            final_mass_kg, dv_ms, self.ue_ms, self.attached_stages
         )
 
     def dv_budget_kms(self) -> float:
@@ -831,7 +844,8 @@ class Ship:
                 self.dry_kg + self.hold_kg, self.fuel_kg, ue_seq, fracs
             )
         return staged_delta_v_kms(
-            self.dry_kg + self.hold_kg, self.fuel_kg, self.stages, self.ue_ms / 1_000.0
+            self.dry_kg + self.hold_kg, self.fuel_kg, self.attached_stages,
+            self.ue_ms / 1_000.0,
         )
 
     def to_view(self, tick: int, sim: SimState) -> dict[str, Any]:
@@ -877,6 +891,7 @@ class Ship:
             # ship (uniform ships keep the legacy view byte-identical).
             **({"stage_families": list(self.stage_families)}
                if self.stage_families else {}),
+            "stages_attached": self.attached_stages,
             "dry_kg": round(self.dry_kg, 1),
             "exhaust_velocity_kms": round(self.engine.exhaust_velocity_ms / 1000.0, 1),
             "ue_effective_kms": round(self.ue_ms / 1000.0, 2),
@@ -2407,6 +2422,14 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             # Owner bug 2026-12-03: vent cargo that strands the probe.
             # The sim clamps the amount and keeps the ledger honest.
             self.jettison(ship.id, action.get("kg"))
+        elif atype == "jettison_stage":
+            # Э4 (TZ §3.3): shed the bottom stack stage (the pilot's stack
+            # decision; the bus never sheds -- the sim validates it).
+            self.jettison_stage(ship.id)
+        elif atype == "recycle_stage":
+            # Э4 (TZ §3.3, Q4 approved): demount the bottom stage into the
+            # hold (real mass moves dry -> hold; the hold cap referees).
+            self.recycle_stage(ship.id)
         elif atype == "refit":
             # PHYS stage 7 (§10.4): overhaul a spent drive from hold stock.
             self.refit_drive(ship.id)
