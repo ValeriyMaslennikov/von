@@ -79,8 +79,13 @@ from vnp_sim.universe.genome import (
     Genome,
     best_genome,
     fitness,
+    fleet_milestones,
     tech_level,
 )
+# Э1 (TZ-MULTISTAGE-TECH §5): the living-population scan (population_now in
+# tech_progress). Private by convention -- the public gate input is the
+# monotone registry (fleet_milestones).
+from vnp_sim.universe.genome import _living_milestones
 from vnp_sim.universe.minor import MinorBody, generate_minor_bodies
 from vnp_sim.universe.observability import (
     PLANET_FOG,
@@ -889,6 +894,16 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # The AI layer only OBSERVES it (additive, gate-gated blocks).
         self.tech_experiments = 0
         self.engine_maturity: dict[str, int] = {}
+        # Э1 (TZ-MULTISTAGE-TECH §5.2): the fleet's HISTORICAL high-water
+        # marks -- every star EVER reached, the deepest generation EVER born.
+        # Monotone by construction (note_star_reached / note_generation are
+        # the only writers): the technology gate reads this registry, so a
+        # fleet's earned credit survives the death or departure of the
+        # carriers. A pickle saved before this slice has no attribute --
+        # `genome.fleet_milestones` falls back to the living-population scan
+        # (the pre-Э1 semantics) and the registry bootstraps itself from the
+        # same scan on the first note_* touch, then stays monotone forever.
+        self.milestones_high: dict[str, Any] = {"stars": set(), "generations": 1}
         # PHASE 6 (observability.py, owner-gated PLANET_FOG): planets whose
         # deposit richness a fleet ship has measured (a visit = a survey,
         # class-B). Grows forever; with the gate closed it stays empty and
@@ -2597,6 +2612,36 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         out, self.pending = self.pending, []
         return out
 
+    # ---------------- historical high-water marks (Э1, TZ §5.2) ----------------
+    def _hwm_registry(self) -> dict[str, Any]:
+        """The milestones_high registry, bootstrapping legacy pickles once.
+
+        A sim unpickled from a pre-Э1 save carries no registry: this
+        bootstraps it from the CURRENT living-population scan (the same
+        numbers the gate would have read pre-Э1) and from then on the
+        registry is the sole monotone truth.
+        """
+        hwm = getattr(self, "milestones_high", None)
+        if not isinstance(hwm, dict) or "stars" not in hwm:
+            stars, gens = _living_milestones(self)
+            hwm = {"stars": set(stars), "generations": int(gens)}
+            self.milestones_high = hwm
+        return hwm
+
+    def note_star_reached(self, star_id: str) -> None:
+        """Record a reached star in the historical registry (monotone, Э1).
+
+        Called by FleetMixin._arrive (the physical arrival) and by spawn
+        (a probe born at a star is a fleet presence there). Never decreases.
+        """
+        hwm = self._hwm_registry()
+        hwm["stars"].add(str(star_id))
+
+    def note_generation(self, gen: int) -> None:
+        """Record a born generation in the historical registry (monotone, Э1)."""
+        hwm = self._hwm_registry()
+        hwm["generations"] = max(int(hwm.get("generations") or 1), int(gen))
+
     # ---------------- display helpers (viewer/gateway) ----------------
     def tech_progress(self) -> dict[str, Any]:
         """The fleet's technology-ladder status (PHASE 10 slice 2; TZ §1).
@@ -2607,22 +2652,22 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         world decides): the earned tier, the proven-experiment ledger against
         the named thresholds, the per-family proven-build maturity and the
         milestones the gate still needs.
+
+        Э1 (TZ-MULTISTAGE-TECH §5.2): `milestones` are the HISTORICAL
+        high-water marks the gate actually reads (a fleet keeps its credit
+        when carriers die); `population_now` is the LIVING spread. Before
+        this slice the single "milestones" block showed the living numbers
+        under historical-sounding names -- both are published now, and the
+        gate input is the monotone registry.
         """
-        stars: set[str] = set()
-        gens = 1
-        for ship in self.ships.values():
-            stars.add(ship.star_id)
-            if ship.state == "TRANSIT" and ship.depart_planet_id and ship.target_planet_id:
-                try:
-                    stars.add(self.planet(ship.target_planet_id).star_id)
-                except KeyError:
-                    pass
-            gens = max(gens, ship.gen)
+        stars_now, gens_now = _living_milestones(self)
+        stars_hwm, gens_hwm = fleet_milestones(self)
         return {
             "tier": tech_level(self),
             "experiments_proven": int(getattr(self, "tech_experiments", 0)),
             "experiments_required": {"tier_3": TECH_EXP_T3, "tier_4": TECH_EXP_T4},
-            "milestones": {"stars_reached": len(stars), "generations": gens},
+            "milestones": {"stars_reached": len(stars_hwm), "generations": gens_hwm},
+            "population_now": {"stars": len(stars_now), "generations": gens_now},
             "engine_maturity": dict(getattr(self, "engine_maturity", {}) or {}),
         }
 
@@ -2635,6 +2680,13 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         """
         ranked = sorted(self.ships.values(), key=fitness, reverse=True)
         best = best_genome(self)
+        # Э1 (TZ-MULTISTAGE-TECH §5.2): the HISTORICAL milestones the gate
+        # reads, plus the honest POPULATION-NOW spread. The legacy
+        # `stars_reached`/`generations` keys stay exactly what they were
+        # (a scan of the LIVING ships -- additive compatibility for the
+        # existing viewers); the monotone credit lives under `milestones`.
+        stars_hwm, gens_hwm = fleet_milestones(self)
+        stars_now, gens_now = _living_milestones(self)
         report = {
             "tick": self.tick,
             "years": round(self.years, 3),
@@ -2646,6 +2698,9 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             "engine_maturity": dict(getattr(self, "engine_maturity", {}) or {}),
             "generations": max((s.gen for s in self.ships.values()), default=1),
             "stars_reached": sorted({sid for s in self.ships.values() for sid in s.visited_stars}),
+            # Э1: historical high-water marks (monotone) vs the living fleet.
+            "milestones": {"stars_reached": len(stars_hwm), "generations": gens_hwm},
+            "population_now": {"stars": len(stars_now), "generations": gens_now},
             "engines": sorted({s.engine_name for s in self.ships.values()}),
             "best": best.as_dict() if best else None,
             "lineage": [

@@ -129,6 +129,12 @@ class ReproductionMixin:
                     rng=DeterministicRng(gen_rng),
                 )
         self.ships[ship_id] = ship
+        # Э1 (TZ-MULTISTAGE-TECH §5.2): the birth feeds the historical
+        # high-water marks -- the deepest generation EVER born and the star
+        # the fleet now occupies. Monotone; the technology gate reads the
+        # registry, so its credit survives the carriers' deaths.
+        self.note_generation(gen)
+        self.note_star_reached(star_id)
         # PHASE 6 (observability.py): a probe spawned ON a planet has mapped
         # its home world's deposits (fog-conditional event; gate-closed this
         # is bookkeeping only).

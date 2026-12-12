@@ -787,6 +787,10 @@ class FleetMixin:
         self._nav_correction_burn(ship)
         if target.star_id not in ship.visited_stars:
             ship.visited_stars = (*ship.visited_stars, target.star_id)
+        # Э1 (TZ-MULTISTAGE-TECH §5.2): the arrival feeds the historical
+        # high-water registry (the gate's monotone input) -- the visited_stars
+        # tuple above dies with the ship, the registry does not.
+        self.note_star_reached(target.star_id)
         try:
             inter = self.planet(ship.depart_planet_id).star_id != target.star_id
         except KeyError:

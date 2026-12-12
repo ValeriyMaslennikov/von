@@ -273,6 +273,47 @@ class Genome:
         return round(min(hi, max(lo, value + delta)), 4)
 
 
+def _living_milestones(sim: Any) -> tuple[set[str], int]:
+    """(stars, generations) of the LIVING population -- what the sim sees now.
+
+    Stars = every star a living ship sits at or flies toward; generations =
+    the deepest living gen. This is the POPULATION-NOW metric (Э1,
+    TZ-MULTISTAGE-TECH §5): it legitimately shrinks when carriers die or
+    leave -- the historical registry (`milestones_high`) is what must not.
+    """
+    stars: set[str] = set()
+    gens = 1
+    for ship in sim.ships.values():
+        stars.add(ship.star_id)
+        if ship.state == "TRANSIT" and ship.depart_planet_id and ship.target_planet_id:
+            try:
+                stars.add(sim.planet(ship.target_planet_id).star_id)
+            except KeyError:
+                pass
+        gens = max(gens, ship.gen)
+    return stars, gens
+
+
+def fleet_milestones(sim: Any) -> tuple[set[str], int]:
+    """(stars, generations) the technology gate reads (Э1, TZ §5.2).
+
+    The HIGH-WATER registry (``sim.milestones_high``) is authoritative when
+    present: every star the fleet has EVER reached and the deepest
+    generation EVER born -- monotone, survives fleet deaths (the gate can
+    only move forward). A sim saved before Э1 (a pickle without the
+    attribute) falls back to the LIVING-population scan -- exactly the
+    pre-Э1 semantics -- and the registry bootstraps itself from that same
+    scan on the first arrival/birth touch (SimState.note_star_reached /
+    note_generation), then stays monotone forever.
+    """
+    hwm = getattr(sim, "milestones_high", None)
+    if isinstance(hwm, dict) and "stars" in hwm:
+        stars = {str(s) for s in hwm["stars"]}
+        gens = max(1, int(hwm.get("generations") or 1))
+        return stars, gens
+    return _living_milestones(sim)
+
+
 def tech_level(sim: Any) -> int:
     """Highest engine tier the fleet may build, from what it has actually done.
 
@@ -300,17 +341,13 @@ def tech_level(sim: Any) -> int:
     TRL >= 6 are existing tech (always inside baseline tier 2); families with
     TRL < 6 (pulse TRL 3, fusion TRL 2) are studies that open ONLY through
     this gate -- docs/PROPULSION_REALISM.md §5 is the single source.
+
+    Э1 (TZ-MULTISTAGE-TECH §5.2): the milestones are HISTORICAL high-water
+    marks (`fleet_milestones`) -- a fleet that reached three systems keeps
+    that credit when the carriers die; the living spread is published
+    separately as population_now (tech_progress), so the names stop lying.
     """
-    stars = set()
-    gens = 1
-    for ship in sim.ships.values():
-        stars.add(ship.star_id)
-        if ship.state == "TRANSIT" and ship.depart_planet_id and ship.target_planet_id:
-            try:
-                stars.add(sim.planet(ship.target_planet_id).star_id)
-            except KeyError:
-                pass
-        gens = max(gens, ship.gen)
+    stars, gens = fleet_milestones(sim)
     # Proven experiments (core physical state; getattr keeps foreign/saved
     # sim objects at 0 = "no proven industry", the honest default).
     exp = int(getattr(sim, "tech_experiments", 0) or 0)
@@ -363,6 +400,7 @@ __all__ = [
     "Genome",
     "best_genome",
     "fitness",
+    "fleet_milestones",
     "math",
     "tech_level",
 ]
