@@ -233,6 +233,20 @@ class Assembly:
         if not solar:
             return [Violation("power_deficit", "no solar array")]
         gen = sum(solar_power_w(c.area_m2, c.efficiency) for c in solar)
+        # PHASE 10-4 (TZ-SIM-DEEPENING §3): the bus rating must be BACKED by
+        # the farm -- a PMAD rated above what the array generates at 1 AU is
+        # a fiction (the switchgear cannot route power that never arrives).
+        # The consumers' draw is checked below; the rating is the CEILING of
+        # what the bus may route, so the farm must at least cover it.
+        for c in self.components:
+            rating_w = float(c.extra.get("bus_rating_w", 0.0) or 0.0)
+            if rating_w > 0.0 and gen + 1e-9 < rating_w:
+                return [
+                    Violation(
+                        "bus_overrated",
+                        f"bus rating {rating_w:.0f} W > generation {gen:.0f} W",
+                    )
+                ]
         draw = 0.0
         for c in self.components:
             if c.kind == "solar" or c.kind == "radiator":

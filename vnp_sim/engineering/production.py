@@ -277,11 +277,31 @@ def _sanitize(stocks: dict[str, Any]) -> None:
 # --- power pacing -------------------------------------------------------------
 
 def chain_power_w(ship: Any, flux_w_m2: float) -> float:
-    """Array power available to the industrial line at the LOCAL flux."""
+    """Array power available to the industrial line at the LOCAL flux.
+
+    PHASE 10-4 (TZ-SIM-DEEPENING §3): a DESIGNED genome mounts its OWN farm
+    (`genome.panels_m2` replaces the dry-scaled reference area) and may cap
+    the bus at its PMAD rating (`genome.bus_kw` -- the switchgear routes no
+    more than it is rated for; the assembly validator already refused a bus
+    above the farm, so the cap binds only at bright flux). LEGACY genomes
+    (both fields 0.0 -- every ship the witness ever flew) keep the EXACT
+    legacy formula below, byte-identical.
+    """
+    genome = getattr(ship, "genome", None)
+    panels = float(getattr(genome, "panels_m2", 0.0) or 0.0)
+    bus_kw = float(getattr(genome, "bus_kw", 0.0) or 0.0)
+    health = float(getattr(ship, "panel_health", 1.0))
+    flux = max(0.0, flux_w_m2)
+    if panels > 0.0:
+        w = panels * ARRAY_ETA * flux * health
+        if bus_kw > 0.0:
+            w = min(w, bus_kw * 1000.0)
+        return w
     scale = max(0.1, float(ship.dry_kg) / SHIP_DRY_REF_KG)
-    return ARRAY_AREA_REF_M2 * scale * ARRAY_ETA * max(0.0, flux_w_m2) * float(
-        getattr(ship, "panel_health", 1.0)
-    )
+    legacy = ARRAY_AREA_REF_M2 * scale * ARRAY_ETA * flux * health
+    if bus_kw > 0.0:
+        return min(legacy, bus_kw * 1000.0)
+    return legacy
 
 
 def chain_budget_kg(ship: Any, tick: int, j_per_kg: float, flux_w_m2: float) -> float:

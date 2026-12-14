@@ -70,6 +70,36 @@ TRAIT_KEYS = ("boldness", "drive", "patience", "curiosity")
 TRAIT_MUTATION_SIGMA = 0.12
 HARDWARE_MUTATION_SIGMA = 0.10
 
+# --- PHASE 10-4 (TZ-SIM-DEEPENING §3): the COMPONENT design fields --------
+# The design channel proposes the BUS HARDWARE, not just the hull totals:
+# the solar farm (area), the PMAD bus (rated routing power) and the tank
+# shell class (material). Every default is the EXACT legacy behavior (0.0
+# fields = the dry-scaled reference hardware), so every fleet number ever
+# produced stays bit-identical (the witness hash pins the streams).
+# Formulas were FIXED BEFORE CODE -- docs/TZ-SIM-DEEPENING §3 (2026-12-14).
+# Panels: the farm area. Mass 2.2143 kg/m2 is the single source
+# (_REF_BUS_KG["solar"] / ARRAY_AREA_REF_M2, engineering/probe.py);
+# generation = A x 0.32 x 1361 W x panel_health. Bounds: ISS-class farms
+# reach ~2500 m2, NEA Scout flew 86 m2 -- the band is demonstrated
+# hardware, not a wish.
+PANELS_M2_MIN, PANELS_M2_MAX = 100.0, 2000.0
+# Bus: the PMAD rating (kW). Mass = kW x 5.08 -- the conservative fork:
+# the kg/kW of the REFERENCE farm itself (1550 kg / 304.9 kW); power
+# management is never lighter than its share of generation, so the
+# constant over-prices rather than invents optimism. A design that rates
+# the bus above its farm is refused (bus_overrated -- the validator).
+BUS_KW_MIN, BUS_KW_MAX = 10.0, 1000.0
+# Tank class: the shell MATERIAL from the engineering catalog (metals only
+# -- pressure vessels are metal; SiC-ceramic is excluded on purpose). The
+# hoop-stress sizing in tank_component prices the wall per material: the
+# Al shell is heavier than Ti at the same volume (yield 276 vs 880 MPa).
+TANK_MATERIAL_DEFAULT = "Ti-6Al-4V"
+TANK_MATERIALS: tuple[str, ...] = (
+    "Ti-6Al-4V",
+    "Al-6061-T6",
+    "Steel-304",
+)
+
 # --- The technology gate's EXPERIMENTAL track record (PHASE 10 slice 2) ------
 # TZ-SIM-DEEPENING §1 / docs/PROPULSION_REALISM.md §5 (single source): a
 # design-study drive (catalog TRL < 6) opens only when the fleet's industry
@@ -109,6 +139,16 @@ class Genome:
     # len(stage_engines) == len(stage_fuel_frac) == stages.
     stage_engines: tuple[str, ...] = ()
     stage_fuel_frac: tuple[float, ...] = ()
+    # --- PHASE 10-4 (TZ-SIM-DEEPENING §3): the component hardware --------
+    # 0.0 / the default material = the LEGACY reference hardware: the farm
+    # scales with dry mass (700 m2 x dry/120 t), the bus is unrated and the
+    # tank shell is Ti. A DESIGN carries explicit values; the blind
+    # mutation ladder never invents hardware (the design-channel discipline,
+    # the Э9 sail precedent) -- children inherit the fields unchanged via
+    # replace() and only the design channel proposes new ones.
+    panels_m2: float = 0.0
+    bus_kw: float = 0.0
+    tank_material: str = TANK_MATERIAL_DEFAULT
 
     # ---------------- derived design ----------------
     @property
@@ -119,6 +159,20 @@ class Genome:
     def is_stage_designed(self) -> bool:
         """True when the genome carries an explicit per-stage design."""
         return bool(self.stage_engines)
+
+    @property
+    def is_component_designed(self) -> bool:
+        """True when the genome carries explicit BUS hardware (PHASE 10-4).
+
+        A design carries a farm area, a bus rating or a non-default tank
+        material. Legacy genomes (and every pickle predating PHASE 10-4)
+        carry the class defaults, so every legacy number is bit-identical.
+        """
+        return (
+            bool(self.panels_m2)
+            or bool(self.bus_kw)
+            or self.tank_material != TANK_MATERIAL_DEFAULT
+        )
 
     def stage_families(self) -> tuple[str, ...]:
         """Family of every stage (uniform genomes repeat the primary)."""
@@ -205,6 +259,16 @@ class Genome:
         if self.is_stage_designed:
             d["stage_engines"] = list(self.stage_engines)
             d["stage_fuel_frac"] = [round(x, 4) for x in self.stage_fractions()]
+        # PHASE 10-4: the component hardware is ADDITIVE telemetry the same
+        # way -- a legacy genome keeps the dict byte-identical, a designed
+        # one publishes the bus hardware it carries.
+        if self.is_component_designed:
+            if self.panels_m2:
+                d["panels_m2"] = round(self.panels_m2, 1)
+            if self.bus_kw:
+                d["bus_kw"] = round(self.bus_kw, 1)
+            if self.tank_material != TANK_MATERIAL_DEFAULT:
+                d["tank_material"] = self.tank_material
         return d
 
     # ---------------- evolution ----------------
@@ -431,6 +495,15 @@ def design_fingerprint(g: Genome) -> str:
     if g.is_stage_designed:
         payload["stage_engines"] = list(g.stage_engines)
         payload["stage_fuel_frac"] = [round(x, 4) for x in g.stage_fractions()]
+    # PHASE 10-4: the BUS hardware is hardware too -- a different farm,
+    # bus rating or tank material is a different proven configuration.
+    if g.is_component_designed:
+        if g.panels_m2:
+            payload["panels_m2"] = round(g.panels_m2, 1)
+        if g.bus_kw:
+            payload["bus_kw"] = round(g.bus_kw, 1)
+        if g.tank_material != TANK_MATERIAL_DEFAULT:
+            payload["tank_material"] = g.tank_material
     return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 
@@ -555,6 +628,12 @@ def best_genome(sim: Any) -> Genome | None:
 
 
 __all__ = [
+    "BUS_KW_MAX",
+    "BUS_KW_MIN",
+    "PANELS_M2_MAX",
+    "PANELS_M2_MIN",
+    "TANK_MATERIALS",
+    "TANK_MATERIAL_DEFAULT",
     "TECH_EXP_T3",
     "TECH_EXP_T4",
     "TRAIT_KEYS",

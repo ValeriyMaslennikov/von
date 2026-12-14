@@ -41,7 +41,17 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from vnp_sim.core.rng import generator, stream_seed
-from vnp_sim.universe.genome import TRAIT_KEYS, Genome, tech_level
+from vnp_sim.universe.genome import (
+    BUS_KW_MAX,
+    BUS_KW_MIN,
+    PANELS_M2_MAX,
+    PANELS_M2_MIN,
+    TANK_MATERIAL_DEFAULT,
+    TANK_MATERIALS,
+    TRAIT_KEYS,
+    Genome,
+    tech_level,
+)
 from vnp_sim.universe.propulsion import (
     ENGINE_CLUSTER_MAX,
     engine,
@@ -360,6 +370,43 @@ class ReproductionMixin:
                     except (TypeError, ValueError):
                         vals.append(1.0 / stages)
                 stage_fracs = normalize_fuel_fracs(vals)
+
+        # --- PHASE 10-4 (TZ-SIM-DEEPENING §3): the component fields --------
+        # The bus hardware: the farm area, the PMAD rating and the tank
+        # shell material. Omitting a field INHERITS the parent's hardware
+        # (the same discipline as the stage fields); the clamp bounds are
+        # the demonstrated-hardware bands from genome.py. The legality is
+        # refereed down-stream by the assembly validator: an undersized
+        # farm refuses (power_deficit -- the LIVE balance), a bus rated
+        # above its farm refuses (bus_overrated), and the tank wall is
+        # re-verified per material (tank_overpressure). A tank material
+        # outside the catalog METALS keeps the parent's shell.
+        parent_panels = float(getattr(g, "panels_m2", 0.0) or 0.0)
+        panels = parent_panels
+        if "panels_m2" in design:
+            try:
+                panels = float(design.get("panels_m2"))
+            except (TypeError, ValueError):
+                panels = parent_panels
+            panels = max(0.0, min(PANELS_M2_MAX, panels))
+            if 0.0 < panels < PANELS_M2_MIN:
+                panels = PANELS_M2_MIN  # below the band: the smallest real farm
+        parent_bus = float(getattr(g, "bus_kw", 0.0) or 0.0)
+        bus = parent_bus
+        if "bus_kw" in design:
+            try:
+                bus = float(design.get("bus_kw"))
+            except (TypeError, ValueError):
+                bus = parent_bus
+            bus = max(0.0, min(BUS_KW_MAX, bus))
+            if 0.0 < bus < BUS_KW_MIN:
+                bus = BUS_KW_MIN
+        parent_tank = str(getattr(g, "tank_material", TANK_MATERIAL_DEFAULT))
+        tank_mat = parent_tank
+        raw_mat = design.get("tank_material")
+        if isinstance(raw_mat, str) and raw_mat in TANK_MATERIALS:
+            tank_mat = raw_mat
+
         return replace(
             g,
             engine_name=name,
@@ -371,6 +418,9 @@ class ReproductionMixin:
             engines=max(1, min(ENGINE_CLUSTER_MAX, engines)),
             stage_engines=stage_fams,
             stage_fuel_frac=stage_fracs,
+            panels_m2=panels,
+            bus_kw=bus,
+            tank_material=tank_mat,
             traits=traits,
         ).clamp_to_tech(tech)
 

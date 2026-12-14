@@ -179,15 +179,21 @@ def _bus_ref_total_kg() -> float:
     return float(_REF_BUS_TOTAL)
 
 
-def _tank_kg_per_prop() -> float:
-    """Tank shell mass per kg of propellant (hoop-stress sized, linear fit)."""
+def _tank_kg_per_prop(tank_material: str = "Ti-6Al-4V") -> float:
+    """Tank shell mass per kg of propellant (hoop-stress sized, linear fit).
+
+    PHASE 10-4 (TZ-SIM-DEEPENING §3): the shell MATERIAL is the tank class
+    a design chose -- the per-prop rate follows the material's yield through
+    the same hoop-stress sizing (a heavier-wall Al shell rates higher). The
+    default keeps the legacy Ti number bit-identical.
+    """
     from vnp_sim.engineering.components import tank_component
     from vnp_sim.engineering.materials import material
     from vnp_sim.engineering.probe import PROBE_PROPELLANT_KG, PROBE_TANK_PRESSURE_MPA
 
     ref = tank_component(
         "ref-tank", PROBE_PROPELLANT_KG, PROBE_TANK_PRESSURE_MPA,
-        material("Ti-6Al-4V"),
+        material(tank_material),
     )
     return ref.mass_kg / PROBE_PROPELLANT_KG
 

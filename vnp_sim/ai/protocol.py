@@ -163,6 +163,25 @@ def build_observation(sim: Any, ship: Any) -> dict[str, Any]:
                 "optional list of positive shares summing to ~1.0 (len = "
                 "stages); omit = equal shares"
             ),
+            # PHASE 10-4 (TZ-SIM-DEEPENING §3): the COMPONENT vocabulary --
+            # the bus hardware a design may mount. Every default keeps the
+            # legacy reference hardware; the assembly validator referees
+            # the power balance (power_deficit) and the bus rating
+            # (bus_overrated) -- an undersized farm is an honest refusal.
+            "panels_m2": (
+                "0 (=reference dry-scaled farm) or 100..2000 m2 of solar "
+                "array; mass 2.2143 kg/m2; generation = A x 0.32 x 1361 W "
+                "x panel health"
+            ),
+            "bus_kw": (
+                "0 (uncapped) or 10..1000 kW PMAD rating; mass 5.08 kg/kW; "
+                "the rating must not exceed the farm (bus_overrated) and "
+                "caps the chain/burn power at min(farm, bus)"
+            ),
+            "tank_material": (
+                "Ti-6Al-4V (default) | Al-6061-T6 | Steel-304 -- the tank "
+                "shell class; heavier-wall metals cost hull margin"
+            ),
             "traits": {k: "0.0..1.0" for k in TRAIT_KEYS},
         },
     }

@@ -795,6 +795,13 @@ class EconomyMixin:
             child_genome.engines,
             child_genome.stage_engines,
             child_genome.stage_fuel_frac,
+            # PHASE 10-4: the design's own bus hardware rides to the
+            # assembly -- the validator referees the LIVE power balance
+            # (a small farm on a big hull honestly refuses) and the bus
+            # rating (bus_overrated); legacy genomes pass the defaults.
+            panels_m2=float(getattr(child_genome, "panels_m2", 0.0) or 0.0),
+            bus_kw=float(getattr(child_genome, "bus_kw", 0.0) or 0.0),
+            tank_material=str(getattr(child_genome, "tank_material", "Ti-6Al-4V")),
         )
         violations = design_build.validate()
         if violations:

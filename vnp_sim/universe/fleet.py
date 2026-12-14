@@ -571,8 +571,15 @@ class FleetMixin:
         return cost
 
     def _tank_seal_kit_kg(self, ship: Ship) -> float:
-        """Mass of the tank seal kit: 10% of the hoop-stress tank shell."""
-        return _sim._tank_kg_per_prop() * ship.fuel_cap_kg * 0.10
+        """Mass of the tank seal kit: 10% of the hoop-stress tank shell.
+
+        PHASE 10-4: the shell MATERIAL is the tank class the design chose
+        (the genome's `tank_material`) -- a heavier-wall class carries a
+        proportionally heavier spare kit. Legacy genomes (the default Ti)
+        rate exactly the legacy number.
+        """
+        mat = str(getattr(ship.genome, "tank_material", "Ti-6Al-4V") or "Ti-6Al-4V")
+        return _sim._tank_kg_per_prop(mat) * ship.fuel_cap_kg * 0.10
 
     def refit_drive(self, ship_id: str) -> bool:
         """Overhaul the components that are due: dead/worn drive modules and

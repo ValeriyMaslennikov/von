@@ -42,6 +42,13 @@ from vnp_sim.engineering.components import (
 )
 from vnp_sim.engineering.drone import DRONE_TOTAL_DRY_KG
 from vnp_sim.engineering.materials import material
+from vnp_sim.engineering.production import ARRAY_AREA_REF_M2
+from vnp_sim.universe.genome import (
+    BUS_KW_MAX,
+    PANELS_M2_MAX,
+    TANK_MATERIAL_DEFAULT,
+    TANK_MATERIALS,
+)
 from vnp_sim.universe.propulsion import (
     BUILD_LOSS_FACTOR,
     ENGINE_CLUSTER_MAX,
@@ -92,6 +99,20 @@ _REF_BUS_KG = {
 _REF_BUS_TOTAL = sum(_REF_BUS_KG.values())
 _REF_ROVER_KG = PROBE_ROVER_COUNT * DRONE_TOTAL_DRY_KG  # 6 t aboard
 
+# --- PHASE 10-4 (TZ-SIM-DEEPENING §3): the component hardware rates --------
+# Every number derives from the REFERENCE BUS ITSELF (no new physics):
+# - the farm's kg/m2: 1550 kg / 700 m2 (single source: _REF_BUS_KG["solar"]
+#   over ARRAY_AREA_REF_M2) -- a design may mount a DIFFERENT AREA and pays
+#   exactly this rate per m2;
+# - the PMAD's kg/kW: the same farm's kg/kW (1550 kg / 304.9 kW) -- power
+#   management is never lighter than its share of generation, so the rate
+#   OVER-prices the switchgear (conservative, no invented optimism);
+# - the tank shell material: the catalog metals (genome.TANK_MATERIALS);
+#   the hoop-stress sizing in tank_component prices the wall per material.
+SOLAR_KG_PER_M2 = _REF_BUS_KG["solar"] / ARRAY_AREA_REF_M2
+# 2.2143 kg/m2 / 435.52 W/m2 = 0.005083 kg per WATT = 5.083 kg per kW.
+BUS_KG_PER_KW = SOLAR_KG_PER_M2 / (0.32 * 1361.0) * 1000.0
+
 
 def build_vn_probe(
     dry_kg: float = PROBE_TOTAL_DRY_KG,
@@ -102,6 +123,9 @@ def build_vn_probe(
     engines: int = 1,
     stage_engines: tuple[str, ...] = (),
     stage_fuel_frac: tuple[float, ...] = (),
+    panels_m2: float = 0.0,
+    bus_kw: float = 0.0,
+    tank_material: str = TANK_MATERIAL_DEFAULT,
 ) -> Assembly:
     """Assemble the probe class for a (genome) design point.
 
@@ -123,13 +147,27 @@ def build_vn_probe(
     honestly heavier than a uniform one). `stage_fuel_frac` rides to the
     Assembly for the per-stage dv verdict. UNIFORM genomes (empty tuples)
     keep the legacy printing byte-identical.
+
+    PHASE 10-4 (TZ-SIM-DEEPENING §3): the COMPONENT design fields mount the
+    bus hardware a design chooses. `panels_m2` prints the farm at the EXACT
+    area instead of the dry-scaled reference (the hull pays every m2 at
+    SOLAR_KG_PER_M2); `bus_kw` mounts the PMAD switchgear (mass at
+    BUS_KG_PER_KW) whose rating the validator referees against the farm
+    (bus_overrated) and the chain pacing caps against (power = min(farm,
+    bus)); `tank_material` prices the hoop-stress wall in the catalog metal
+    (the default Ti keeps every legacy number bit-identical). Defaults (0.0
+    / Ti) keep the legacy assembly byte-identical.
     """
     rover_total = rover_count * DRONE_TOTAL_DRY_KG
     scale = max(0.0, (dry_kg - rover_total)) / (PROBE_TOTAL_DRY_KG - _REF_ROVER_KG)
     f = _REF_BUS_KG
 
+    # PHASE 10-4: the tank shell material is a DESIGN field (catalog metals
+    # only; anything else falls back to the default -- defensive, the same
+    # hull-stress sizing prices whichever legal metal is chosen).
+    shell = tank_material if tank_material in TANK_MATERIALS else TANK_MATERIAL_DEFAULT
     tank = tank_component(
-        "p-tank", propellant_kg, PROBE_TANK_PRESSURE_MPA, material("Ti-6Al-4V")
+        "p-tank", propellant_kg, PROBE_TANK_PRESSURE_MPA, material(shell)
     )
     n_eng = max(1, min(ENGINE_CLUSTER_MAX, int(engines)))
     if stage_engines and len(stage_engines) == max(1, int(stages)):
@@ -173,11 +211,36 @@ def build_vn_probe(
         )
         for i in range(rover_count)
     ]
+    # PHASE 10-4: the DESIGNED farm prints at the EXACT area (defensive
+    # clamps keep the bounds even for direct construction); the hull pays
+    # every m2 at SOLAR_KG_PER_M2 instead of the dry-scaled reference mass.
+    panels_eff = max(0.0, min(float(panels_m2), PANELS_M2_MAX))
+    if panels_eff > 0.0:
+        solar_c = solar_component(
+            "p-solar", panels_eff, 0.32, panels_eff * SOLAR_KG_PER_M2
+        )
+    else:
+        solar_c = solar_component("p-solar", 700.0 * scale, 0.32, f["solar"] * scale)
+    # The PMAD switchgear: mass at BUS_KG_PER_KW, its rating rides in
+    # `extra` for the validator (bus_overrated) and the fleet pacing
+    # (chain_power_w caps at the rating). Zero own draw: the switchgear
+    # loss rides the conservative rates (class-B, documented).
+    bus_eff = max(0.0, min(float(bus_kw), BUS_KW_MAX))
+    pmad_c = None
+    if bus_eff > 0.0:
+        pmad_c = ComponentSpec(
+            cid="p-pmad", kind="computer", label="power bus (PMAD switchgear)",
+            material=material("Copper-C110"), mass_kg=bus_eff * BUS_KG_PER_KW,
+            power_draw_w=0.0, heat_w=0.0,
+            temp_min_c=-60.0, temp_max_c=110.0,
+            extra={"bus_rating_w": bus_eff * 1000.0},
+        )
     fixed: list[ComponentSpec] = [
         *engines_c,
         tank,
-        solar_component("p-solar", 700.0 * scale, 0.32, f["solar"] * scale),
+        solar_c,
         battery_component("p-battery", 2_000.0 * scale, f["battery"] * scale),
+        *(() if pmad_c is None else (pmad_c,)),
         radiator_component("p-radiator", 100.0 * scale, f["radiator"] * scale),
         ComponentSpec(
             cid="p-computer", kind="computer", label="avionics + fleet fault mgmt",
