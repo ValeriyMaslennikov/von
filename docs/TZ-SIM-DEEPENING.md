@@ -733,10 +733,11 @@ program the thermoelectric energy … ten years …»). Календарь си�
 свежий реестр; witness d8e097c9… байт-в-байт; ruff 0; evo_headless жив;
 документация: PROPULSION_REALISM §6 (+ закрытие class-B упрощения §11).
 
-**Статус**: РЕАЛИЗОВАНО (2026-12-15, сессия 9; приёмка в CHANGELOG и
-reports/night-2026-12-15-3.md: tests/test_reactor_lifetime.py 19 пинов,
-witness d8e097c9… байт-в-байт, evo_headless RUN COMPLETE y=65 флёт жив
-0 bot_errors, pickle round-trip между инвокациями, ruff 0).
+**Статус**: РЕАЛИЗОВАНО (2026-12-15, сессия 9, коммит `86e362d`;
+приёмка в CHANGELOG и reports/night-2026-12-15-3.md:
+tests/test_reactor_lifetime.py 19 пинов, witness d8e097c9… байт-в-байт,
+evo_headless RUN COMPLETE y=65 флёт жив 0 bot_errors, pickle round-trip
+между инвокациями, ruff 0).
 
 ---
 

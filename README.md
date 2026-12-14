@@ -185,6 +185,20 @@ Per the master roadmap (`instructions.md` §26, the authoritative phase system):
   drive), the interstellar hop accelerates at θ; the ue-priced fuel is
   INVARIANT (Tsiolkovsky does not care about thrust); only a ZERO supply
   still refuses outright. See docs/TZ-SIM-DEEPENING.md §12.
+- **PHASE 3-R (2026-12-15): the reactor block resource** — the 3-E class-B
+  simplification closes: each SP-100-class block carries a rated resource of
+  10 years of FULL load (REACTOR_RATED_S = 87,600 h — AIAA 1991-3588:
+  "full rated power over a period of ten years", "over 90% of initial power
+  after 13 years in space", the model reads 92% at 1.3×). Blocks accrue
+  OPERATING hours only (an electric burn banks the same real seconds the
+  engines bank, throttled burns bank the 1/θ stretch; a successful chain
+  action banks the elapsed the chain budget paces with — one energy
+  bookkeeping); the thermoelectric conversion fades per-block (1.0 → 0.90
+  at 150%, saturates); a block past 1.5× is DEAD hardware (0 W,
+  REACTOR_BLOCK_FAILED) — the craft does not die, it honestly loses the
+  power: the chain paces slower, the burn θ deepens. Refit restores the
+  DRIVE, never the reactor; pre-3-R pickles read zeros. See
+  docs/TZ-SIM-DEEPENING.md §13 and docs/PROPULSION_REALISM.md §6.
 - Fleet ceiling: the population limit is **resources, not policy** — sim
   `MAX_SHIPS=None`, bot `FLEET_LIMIT=1000` (owner directive 2026-12-10).
 

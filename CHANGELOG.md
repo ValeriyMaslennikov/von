@@ -3,6 +3,74 @@
 All notable changes to this project are documented here. Format: Keep a
 Changelog; versioning policy and tags: [docs/VERSIONING.md](docs/VERSIONING.md).
 
+## [Unreleased] — 2026-12-15 (session 9): PHASE 3-R — ресурс/наработка реакторного блока
+
+Base: `bbf1e2b` (owner push — сессия 8 применена). Директива владельца:
+«продолжай исходя из твоего сообщения (я все подтверждаю)» — подтверждён
+список честных остатков; рекомендуемый шаг = class-B остаток PHASE 3 из
+PLAN §6.5 — ресурс/наработка реакторного блока (упрощение, заявленное
+срезом 3-E в ТЗ §11/§6). Формулы зафиксированы ДО кода
+(docs/TZ-SIM-DEEPENING §13 — новый срез PHASE 3-R; «Порядок работ» → §14).
+Смешанный стэк (class-C, ТЗ §12 п.2) остаётся ЗАЯВЛЕННЫМ упрощением;
+CLIENT-1 не сработал (правок main.gd нет); CORE-1 ждёт запроса.
+Witness `d8e097c9…` НЕ ИЗМЕНИЛСЯ (химия/NTR: demand = 0 → банковка 0;
+цепочка ботов: blocks = 0 → 0 с).
+
+### PHASE 3-R — ресурс реакторного блока (TZ-SIM-DEEPENING §13) `86e362d`
+
+- **Внешний якорь** (трейл проверки в reports/night-2026-12-15-3.md):
+  SP-100 «designed to produce full rated power over a period of ten years
+  with high reliability», «over 90% of initial power after 13 years in
+  space» (AIAA 1991-3588, abstract arc.aiaa.org/doi/10.2514/6.1991-3588;
+  полный текст за Cloudflare-верификацией — числа из аннотации, оговорка
+  в ТЗ честно; второе подтверждение десятки лет — science.gov). Календарь
+  сима: `REACTOR_RATED_S` = 315,360,000 с = 87,600 ч (10 лет ПОЛНОЙ
+  нагрузки, YEAR_DAYS = 365); `REACTOR_FAIL_FRACTION` = 1.5 (тот же класс
+  порога, что `ENGINE_FAIL_FRACTION`).
+- **Банковка часов — только операционные события** (operating-stress,
+  календарной смерти нет): (а) электрический выжиг — реальные секунды t в
+  `Ship.burn_time_s` (единая точка; спрос читается НА ЗАЖИГАНИИ, до
+  bank_burn — пережёгший модуль всё ещё отработал выжиг); дроссель 3-T
+  автоматически удлиняет банковку (t = t_nominal/θ — слабый выжиг работает
+  блок дольше); (б) успешное действие цепочки (refine/smelt/fabricate —
+  только точки штампа `chain_tick`, отказы не банкуют) — тот же elapsed,
+  которым `chain_budget_kg` пейсит бюджет: бюджет = P × elapsed /
+  J_per_kg — одна бухгалтерия энергии (`reactor_bank_chain`).
+- **Деградация per-block**: `f(s) = 1 - 0.10 × clamp(s/RATED - 0.5, 0, 1)`
+  — 1.0 до 50 % ресурса, 0.90 при 150 %, насыщение (форма
+  `ue_degradation_factor`, свои константы); пин: 0.92 при 1.3× ресурса =
+  «over 90 % after 13 years» соблюдено.
+- **Предложение**: `reactor_supply_w = Σ_живые 100 кВтэ × f(s_блока)` в
+  `chain_power_w` — единый источник pacing цепочки И θ выжига; свежие
+  блоки = число 3-E бит-в-бит; легаси (blocks = 0) — байт-в-байт.
+- **Отказ**: блок за 1.5× ресурса — мёртвое железо (0 Вт); событие
+  `REACTOR_BLOCK_FAILED` раз на блок (реестр `reactor_announced`, единая
+  точка `_announce_module_failures` после каждого выжига и действия
+  цепочки); корабль НЕ гибнет — честно теряет мощность (цепочка медленнее,
+  θ глубже, `insufficient_power` при supply ≤ 0 — ветка 3-T сохранена).
+- **Состояние/save-load**: `Ship.reactor_s` + `reactor_announced`;
+  нормализация в `__post_init__` и `spawn_ship` (генома после конструктора
+  — как rebuild module_s); getattr-безопасность — пре-3-R пикли читают
+  нули (честное возобновление, не выдуманный возраст); рефит
+  восстанавливает двигатель, НЕ реактор (паттерн bus_wear); ребёнок —
+  с нулевым реестром; мутации и Э2-отпечаток не тронуты (реестр —
+  состояние корабля).
+- **Телеметрия аддитивна** при blocks > 0 (to_view + _bot_observation):
+  reactor_blocks/alive/hours/rated_hours/kw; легаси-дикты байт-идентичны.
+- **Технические находки**: цикл импорта genome↔propulsion снят ленивым
+  импортом `REACTOR_BLOCK_KW`; `_reactor_ledger` возвращает ЖИВОЙ список
+  (срез-копия теряла банковки — поймано дым-тестом); спрос на зажигании
+  против спроса после bank_burn (модули, пережёгшие ресурс этим же
+  выжигом).
+- **Верификация**: pytest полный сюит EXIT=0 (696 collected: 694 passed +
+  2 skipped; +19 новых пинов tests/test_reactor_lifetime.py, перевёрнутых
+  пинов НЕТ — все прежние числа держатся бит-в-бит); witness `d8e097c9…`
+  байт-в-байт (slow + warp); ruff 0; evo_headless EVO_FRESH RUN COMPLETE
+  y=65, флёт жив 0 bot_errors, pickle round-trip между 17 инвокациями;
+  кросс-инвокационный pickle реакторного корабля (реестр и supply
+  сходятся); слоевой контракт соблюдён (engineering → universe.propulsion
+  разрешён матрицей; цикл genome→propulsion не создан).
+
 ## [Unreleased] — 2026-12-15 (session 8): PHASE 3-T — честное дросселирование электрического выжига
 
 Base: `91cd88d` (owner push — сессия 7 применена). Директива владельца:
