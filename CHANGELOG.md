@@ -39,7 +39,7 @@ PHASE 12-1; CORE-1 — порог согласования владельца, �
   pre-10-4 пикли читают класс-дефолты. tests/test_component_design.py —
   18 пинов.
 
-### ENV-1 — стохастика среды (TZ-SIM-DEEPENING §7) — гейт `VON_ENV_STOCH`
+### ENV-1 — стохастика среды (TZ-SIM-DEEPENING §7) — гейт `VON_ENV_STOCH` `eafe279`
 
 - **Детерминированная погода** (formulas fixed BEFORE code): пылевая буря
   — пуассоновский процесс 1.5/местный год (Zurek & Martin 1993 —
