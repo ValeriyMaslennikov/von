@@ -60,6 +60,25 @@ PHASE 12-1; CORE-1 — порог согласования владельца, �
 - tests/test_env_stoch.py — 12 пинов; spec_ru.md §2.5 (раздел среды);
   witness на закрытом гейте байт-в-байт.
 
+### PHASE 12-1 — научная платформа: пакет повторов (TZ-SIM-DEEPENING §10)
+
+- **scripts/batch_runs.py** (design fixed BEFORE code): сетка
+  seeds×конфигураций гейтов → полный прогон флота на RULE-ботах (петля
+  evo_headless, фиксированный stride, стоп по years) → строка JSONL на
+  прогон (формат метанабора зафиксирован в докстринге и пине: seed,
+  config, ships_alive, extinct_before_threshold, death_causes, счётчики
+  миссии, tech_experiments/maturity/service_record, milestones, fleet_kg,
+  evolution, runtime БЕЗ wall-clock); сводка summarize(): медианы и
+  квартили 25/50/75 ПО ПРОГОНАМ (не средние по живым), честные отказные
+  ветки — extinct_runs + список seeds, масса живых без вымерших с явным
+  n_extinct_excluded; гейты — setattr с восстановлением (CLI — env до
+  импорта); интеграция: runs/<name>/metrics.jsonl + summary.json +
+  reports/BATCH-<дата>.md.
+- **Воспроизводимость на уровне пакета (I-3/I-5)**: два одинаковых
+  вызова run_batch — байт-в-байт одинаковые записи (пин).
+- tests/test_batch_runs.py — 5 пинов; PLAN §6.5 PHASE 12: shallow→medium;
+  ~1.7 с на 6-летний прогон.
+
 ## [Unreleased] — 2026-12-14 (session 5): ТЗ TZ-MULTISTAGE-TECH завершено — Э6, Э8, Э9, Q8
 
 Base: 1754b5a (owner push — сессия 4 применена). Директива владельца:

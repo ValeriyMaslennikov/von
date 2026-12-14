@@ -420,7 +420,34 @@ engine_maturity, ai_fitness-кривые, причины смертей) в JSON
 отказные ветки (популяции, вымершие до порога); документация формата
 метанабора.
 
-**Статус**: ожидает (после PHASE 10-3: метрики должны быть осмысленными).
+**Дизайн (фиксирован ДО кода, 2026-12-14, сессия 6)**:
+
+- **Формат метанабора** (метаданные зафиксированы в докстринге
+  `scripts/batch_runs.py`): одна строка JSONL = ОДИН прогон; обязательные
+  ключи: `seed`, `config` (словарь гейтов), `years_target`, `years_done`,
+  `ships_alive`, `extinct_before_threshold` (честная отказная ветка:
+  флот умер до порога лет), `deaths`, `death_causes` (Counter→dict),
+  `transits`/`arrivals`/`inter_arrivals`/`landings`, `builds`, `fails`,
+  `bot_errors`, `tech_experiments`, `tech_level`, `engine_maturity`,
+  `engine_service_record`, `milestones` (звёзды/поколения), `fleet_kg`
+  (dry/fuel/hold), `evolution` (gen/engines/fitness — при открытом гейте
+  ИИ), `runtime` (stride/ticks — БЕЗ wall-clock: метрики детерминированы).
+- **Сводный отчёт**: агрегаты по ПОВТОРАМ (не по живым кораблям):
+  медиана и квартили (25/50/75) ships_alive, tech_experiments, deaths,
+  generations, stars; `extinct_runs` — число и список seeds вымерших
+  прогонов; агрегаты живой массы — только по НЕ вымершим, с явным
+  `n_extinct` рядом (учёт вымирания, не среднее по выжившим).
+- **Гейты**: конфигурация = словарь (`env_stoch`, `prod_chain`,
+  `ai_runtime`); CLI ставит os.environ ДО импорта, in-process API
+  (тесты) переключает константы модулей setattr'ом с восстановлением
+  после прогона (пин: гейт восстановлен).
+- **Воспроизводимость пакета**: шаг STRIDE фиксирован, стоп по
+  `years_done >= years_target` (без wall-budget в метриках); ДВА
+  одинаковых вызова run_batch → байт-в-байт одинаковый JSONL (пин).
+- **Интеграция**: CLI пишет `runs/batch-<stamp>/metrics.jsonl` +
+  `summary.json` + краткий `reports/BATCH-<дата>.md` владельцу.
+
+**Статус**: РЕАЛИЗОВАНО (2026-12-14/15, сессия 6; см. CHANGELOG/коммит).
 
 ---
 
