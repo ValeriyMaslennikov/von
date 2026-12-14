@@ -148,6 +148,33 @@ Per the master roadmap (`instructions.md` §26, the authoritative phase system):
   (`sim.engine_maturity`) keys what the industry actually produced; the
   ladder is observable via `tech_progress` (evolution_report, the additive
   gateway snapshot block, the gated design_guide).
+- **TZ-MULTISTAGE-TECH Э1–Э9 (PHASE 5/10 gate hygiene + PHASE 3-D/P/S,
+  2026-12-12/14)**: the probe drive is a PER-STAGE stack (one family + fuel
+  share per stage, per-stage components/benches, the birth guarantee reads
+  the LANDING stage); experiment novelty Э2 (a proven experiment = a NEW
+  blueprint — the fingerprint ledger, anti-farming); jettison/recycle
+  (Э4); drones fly nuclear-thermal (Э7, honest hop recalculation);
+  electric burns pay real kW (Э8, `insufficient_power` before pricing);
+  the solar sail joins as the sixth family (Э9: IKAROS ×10 wings,
+  ue = ∞, thrust 1/r², 0.5 km/s demonstrated cap); defect odds follow the
+  families' proven practice (Э6: `0.4 + 0.6·8/(8+experience)` over
+  `engine_maturity + engine_service_record`). Witness `d8e097c9…`
+  byte-identical on every slice.
+- **PHASE 10-4 / ENV-1 / PHASE 12-1 (2026-12-14/15)**: the design channel
+  mounts COMPONENT hardware (farm `panels_m2`, PMAD `bus_kw`, tank shell
+  material — the live energy balance `power_deficit`/`bus_overrated`);
+  deterministic weather under `VON_ENV_STOCH` (dust storms, cold waves —
+  mars-analog constants); the science platform's repeat package
+  (`scripts/batch_runs.py`: seeds × gate-configs grid, medians/quartiles
+  over RUNS, byte-identical package replay).
+- **PHASE 3-E (2026-12-15): the booked fission power** — the bus ledger's
+  missing source closes honestly: `reactor_blocks` (0..5) books SP-100-class
+  units (100 kWe / 3600 kg each — the conservative end of the program's
+  2770–3600 kg estimate band, ground-tested hardware class); supply =
+  farm(local flux) + reactor, the bus ceiling cuts the SUM, the validator
+  referees the SUM (`power_deficit`/`bus_overrated`); the ion family
+  becomes the honest all-system NEP class; legacy craft (0 blocks) stay
+  bit-identical. See docs/PROPULSION_REALISM.md §6 and docs/TZ-SIM-DEEPENING.md §11.
 - Fleet ceiling: the population limit is **resources, not policy** — sim
   `MAX_SHIPS=None`, bot `FLEET_LIMIT=1000` (owner directive 2026-12-10).
 
