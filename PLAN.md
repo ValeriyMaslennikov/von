@@ -420,6 +420,16 @@ no `random`/`np.random` outside `core/rng.py` (CI grep); runs/ and zoo weights n
 источники + отказные ветки + e2e). Перевод shallow→medium→deep — явные
 слайсы с приёмкой, не «галочка».
 
+Развитие ведёт основной рабочий маршрут `docs/VON-NEUMANN-RESEARCH-PROGRAM.md`
+(директива владельца 2026-12-15, этапы 0-6 с зависимостями и точками
+согласования; зарегистрирован в instructions.md §3.8/§3.9): этап 1 —
+физический аудит по docs/TZ-PHYSICS-FIDELITY.md, этап 2 — CORE-1 по
+docs/TZ-CORE-1-MIXED-STACK.md (реализация только после решения владельца),
+этап 3 — ступени как объекты по docs/TZ-STAGE-OBJECTS.md (архитектура на
+согласование), этап 4 — производственные процессы PHASE 10-3 п.2,
+этап 5 — интеграция с существующим AI-протоколом, этап 6 — кампании
+RESEARCH.md. Эта таблица глубины остаётся критерием закрытия фаз.
+
 ## 7. Roadmap — Phases and Tickets
 
 > Gate rule (§0.2) applies to every phase. Sizes: S≈1 session, M≈2–3, L=split before assigning.

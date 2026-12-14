@@ -38,7 +38,14 @@ a full work cycle. Headless batch mode + realtime watch mode.
 
 ## Status
 
-Per the master roadmap (`instructions.md` §26, the authoritative phase system):
+Per the master roadmap (`instructions.md` §26, the authoritative phase system).
+Further development follows the research program
+[docs/VON-NEUMANN-RESEARCH-PROGRAM.md](docs/VON-NEUMANN-RESEARCH-PROGRAM.md)
+(owner directive 2026-12-15: physics fidelity over game balance — the
+mandatory principles, stage order 0–6, owner sign-off points and the
+progress journal live there; the physics-fidelity registry including the
+Class-A/B/C model classification and the honest violations ledger is
+[docs/TZ-PHYSICS-FIDELITY.md](docs/TZ-PHYSICS-FIDELITY.md)).
 
 - **PHASE 0–3 complete** — architecture audit, physical foundation, global
   time/event architecture, propulsion & energy (incl. the two-domain core
