@@ -84,6 +84,12 @@ class FleetMixin:
             return self._fail(ship, "not_in_orbit")
         if ship.engine_worn_out:
             return self._fail(ship, "engine_worn_out")
+        # Э8 (PHASE 3-P): an electric bus pays the burn's kW before it
+        # prices anything (the array at THIS world's flux -- the honest
+        # first answer, the same discipline as the ascent pricing).
+        power_refusal = self._burn_power_refusal(ship, None)
+        if power_refusal:
+            return self._fail(ship, power_refusal)
         if not ship.rover_available:
             return self._fail(ship, "no_rover_aboard")
         surface = self.get_surface(ship.planet_id)
@@ -153,12 +159,16 @@ class FleetMixin:
         leak = self._charge_leak(ship, fuel_req)
         self._announce_module_failures(ship)
         ship.state = "LANDED"
+        # Э8: an electric landing publishes the kW it drew (additive field,
+        # absent for power_kw=0 families -- the event stream is byte-stable).
+        burn_kw = ship.electric_burn_demand_w(None) / 1000.0
         self._emit(
             "LANDING_BURN",
             ship_id=ship_id,
             dv_kms=round(dv_ms / 1000.0, 2),
             fuel_spent_kg=round(fuel_req, 1),
             leaked_kg=round(leak, 1),
+            **({"burn_power_kw": round(burn_kw, 1)} if burn_kw > 0.0 else {}),
         )
         if rover_away or rid in self.drone_flights:
             # The rover works on another planet -- or is IN FLIGHT toward this
@@ -209,6 +219,11 @@ class FleetMixin:
             # the depot (nothing was loaded yet) -- the craft mines on and
             # pays for its overhaul (refit) instead.
             return self._fail(ship, "engine_worn_out")
+        # Э8 (PHASE 3-P): the ascent of an electric bus pays the kW first
+        # (the array at THIS world's flux; the honest first answer).
+        power_refusal = self._burn_power_refusal(ship, None)
+        if power_refusal:
+            return self._fail(ship, power_refusal)
         surface = self.get_surface(ship.planet_id)
         rid = _sim.rover_unit_id(ship_id)
         rover = surface.units.get(rid)
@@ -337,12 +352,14 @@ class FleetMixin:
         leak = self._charge_leak(ship, fuel_req)
         self._announce_module_failures(ship)
         ship.state = "ORBITING"
+        burn_kw = ship.electric_burn_demand_w(None) / 1000.0  # Э8 telemetry
         self._emit(
             "ASCENT_BURN",
             ship_id=ship_id,
             dv_kms=round(dv_ms / 1000.0, 2),
             fuel_spent_kg=round(fuel_req, 1),
             leaked_kg=round(leak, 1),
+            **({"burn_power_kw": round(burn_kw, 1)} if burn_kw > 0.0 else {}),
         )
         self._emit("SHIP_ORBITING", ship_id=ship_id, planet_id=ship.planet_id)
         return True
@@ -791,6 +808,40 @@ class FleetMixin:
         for fam in ship.burn_families(stage):
             rec[fam] = int(rec.get(fam, 0)) + 1
 
+    def _burn_power_refusal(self, ship: Ship, stage: int | None) -> str | None:
+        """Э8 (TZ-SIM-DEEPENING §4, PHASE 3-P): electric burns pay real kW.
+
+        The VARIANT IS FIXED BEFORE CODE (the TZ demands exactly one): an
+        electric burn the craft's power system cannot cover is REFUSED
+        outright -- no throttling. Rationale (documented in
+        docs/PROPULSION_REALISM.md §3): the priced tickets (TWR gravity
+        losses, staged fuel) are computed for the FULL cluster; a partially
+        fired burn would re-price every ticket path. The module is a
+        rated-fired unit in this class-C model (real NEXT-C throttles; that
+        refinement is a future slice, not this one).
+
+        The SUPPLY is the craft's solar array at the LOCAL flux -- the SAME
+        honest pacing the production chain uses (chain_power_w: 700 m2 x
+        eta 0.32 x the local flux, scaled with dry mass, degraded by
+        panel_health). Class-B simplification, stated in PROPULSION_REALISM
+        §1: the ion module's SP-100-class fission block is part of its
+        reference MASS/TRL story, but the sim's bus-power ledger models the
+        array only -- ignoring a source is the conservative direction (it
+        can only refuse more). A craft far from the star (array ~0) or with
+        a degraded array honestly cannot start an ion burn: the ion family
+        is inner-system orbital class -- the honest consequence the TZ asks
+        the simulation to expose.
+        """
+        demand_w = ship.electric_burn_demand_w(stage)
+        if demand_w <= 0.0:
+            return None  # non-electric burns are bit-identical (witness safe)
+        from vnp_sim.engineering.production import chain_power_w
+
+        supply_w = chain_power_w(ship, self._chain_flux(ship))
+        if supply_w + 1e-9 < demand_w:
+            return "insufficient_power"
+        return None
+
     def _bench_new_drive(
         self,
         *,
@@ -862,7 +913,14 @@ class FleetMixin:
         corr_dv = correction_dv_ms(ship.nav_dv_ms, ship.nav_eps)
         corr_fuel = ship.staged_fuel(ship.dry_kg + ship.hold_kg, corr_dv)
         leak = self._leak_kg(ship, corr_fuel) if corr_fuel > 0.0 else 0.0
-        if ship.fuel_kg + 1e-9 >= corr_fuel + leak:
+        # Э8 (PHASE 3-P): the correction is a real burn of the cruise stage
+        # -- an electric cruise stage that cannot draw its kW stays UNPAID
+        # (the honest deficit branch below, the same answer as no fuel).
+        power_refusal = self._burn_power_refusal(ship, 0)
+        if (
+            ship.fuel_kg + 1e-9 >= corr_fuel + leak
+            and not power_refusal
+        ):
             ship.fuel_kg = max(0.0, ship.fuel_kg - corr_fuel)
             ship.burn_time_s(corr_dv, corr_fuel, ship.cruise_thrust_n, stage=0)
             self._note_engine_service(ship, 0)  # Э6: the correction flew
@@ -876,6 +934,12 @@ class FleetMixin:
                 leaked_kg=round(leak, 1),
                 eps=round(ship.nav_eps, 6),
                 burn_no=ship.nav_burn_no,
+                # Э8: the correction's kW, published only for electric burns.
+                **(
+                    {"burn_power_kw": round(ship.electric_burn_demand_w(0) / 1000.0, 1)}
+                    if ship.electric_burn_demand_w(0) > 0.0
+                    else {}
+                ),
             )
         else:
             self._emit(

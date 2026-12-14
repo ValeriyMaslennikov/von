@@ -804,6 +804,43 @@ class Ship:
         alive = sum(1 for s in self.module_s[lo:hi] if s < thr)
         return ENGINES.get(fam, self.engine).thrust_n * alive
 
+    def stage_alive_modules(self, stage: int) -> int:
+        """Modules of one stack stage that still fire (Э8's power demand).
+
+        Uniform ships: the whole mounted cluster (the legacy semantics).
+        """
+        if not self.stage_families:
+            return self.alive_module_count()
+        j = max(0, min(int(stage), len(self.stage_families) - 1))
+        lo, hi = self._stage_range(j)
+        thr = self._module_fail_s(self.stage_families[j])
+        return sum(1 for s in self.module_s[lo:hi] if s < thr)
+
+    def electric_burn_demand_w(self, stage: int | None) -> float:
+        """Bus power the burn's ELECTRIC modules demand (Э8, PHASE 3-P).
+
+        `power_kw x modules` of every electric family that fires this burn
+        (the catalog's PPU budget, e.g. NEXT-C 96.6 kW/module). Families
+        with power_kw = 0 (chemical / NTR / pulse / fusion) demand nothing:
+        their paths stay bit-identical. stage=None = the whole-cluster burn
+        (every attached stage fires, the same semantics burn_families uses).
+        """
+        if not self.stage_families:
+            spec = self.engine
+            if spec.power_kw <= 0.0:
+                return 0.0
+            return spec.power_kw * 1000.0 * self.alive_module_count()
+        if stage is None:
+            indexes = range(self.attached_stages)
+        else:
+            indexes = (max(0, min(int(stage), len(self.stage_families) - 1)),)
+        demand = 0.0
+        for j in indexes:
+            spec = ENGINES.get(self.stage_families[j], self.engine)
+            if spec.power_kw > 0.0:
+                demand += spec.power_kw * 1000.0 * self.stage_alive_modules(j)
+        return demand
+
     def stage_ue_ms(self, stage: int) -> float:
         """Effective ue of one stack stage: its family's nominal ue degraded
         by the mean of ITS modules' hours (the same §6 discipline, per stage)."""
@@ -1393,6 +1430,12 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             return self._fail(ship, "already_there")
         dep = self._ship_planet(ship)
         engine = ship.engine
+        # Э8 (PHASE 3-P): the departure burn of an electric craft pays its kW
+        # BEFORE anything is priced (the array at the departure world's flux
+        # -- the honest first answer, like the TWR refusals below).
+        power_refusal = self._burn_power_refusal(ship, None)
+        if power_refusal:
+            return self._fail(ship, power_refusal)
         final_mass = ship.dry_kg + ship.hold_kg
         # A trip must leave the ship able to DEORBIT at the destination, not
         # just to reach it: a probe that arrives in orbit with no landing fuel
@@ -1499,6 +1542,17 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 fuel_spent_kg=round(fuel_req, 1),
                 leaked_kg=round(leak, 1),
                 transfer="hohmann",
+                # Э8: the departure's kW, published only for electric burns
+                # (additive field, absent for power_kw=0 families).
+                **(
+                    {
+                        "burn_power_kw": round(
+                            ship.electric_burn_demand_w(None) / 1000.0, 1
+                        )
+                    }
+                    if ship.electric_burn_demand_w(None) > 0.0
+                    else {}
+                ),
             )
             return True
 
@@ -1663,6 +1717,17 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             fuel_spent_kg=round(fuel_req, 1),
             leaked_kg=round(leak, 1),
             transfer="hohmann+flyby",
+            # Э8: the departure's kW, published only for electric burns
+            # (additive field, absent for power_kw=0 families).
+            **(
+                {
+                    "burn_power_kw": round(
+                        ship.electric_burn_demand_w(None) / 1000.0, 1
+                    )
+                }
+                if ship.electric_burn_demand_w(None) > 0.0
+                else {}
+            ),
             assist_id=route.assist_id,
             assist_saving_kms=round(route.saving_ms / 1000.0, 2),
             assist_v_inf_kms=round(route.v_inf_ms / 1000.0, 2),
