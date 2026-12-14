@@ -78,7 +78,7 @@ from vnp_sim.units.unit import (
     panel_health_of_dose,
 )
 from vnp_sim.world import deposits as deposits_mod
-from vnp_sim.world import environment
+from vnp_sim.world import environment, weather
 from vnp_sim.world import terrain as terrain_mod
 from vnp_sim.world.wrecks import Wreck
 
@@ -127,12 +127,24 @@ class WorldState:
         params: terrain_mod.SurfaceParams | None = None,
         width: int = terrain_mod.DEFAULT_WIDTH,
         height: int = terrain_mod.DEFAULT_HEIGHT,
+        env_seed: int | None = None,
     ) -> None:
         self._rngs = rngs
         self.params = params or terrain_mod.SurfaceParams()
         self.width = int(width)
         self.height = int(height)
         self.tick = 0
+        # ENV-1 (TZ-SIM-DEEPENING §7): the deterministic weather ledger over
+        # the registered `env:<planet_id>` stream of the EPISODE seed (a
+        # stream independent of `surface:<pid>` -- the weather never consumes
+        # the terrain/unit draws). Gate closed (or no env seed passed -- every
+        # historical call shape): the ledger is None and NOTHING changes
+        # (the witness hash pins the closed-gate bytes). The period comes
+        # from the planet's own data when the caller supplies it.
+        self._env_seed = env_seed
+        self._weather = None  # lazy: WeatherLedger once the period is known
+        self._weather_period_days: float | None = None
+        self._weather_planet_id: str | None = None
         # Physical size of one grid cell (km). The equirectangular grid is
         # 2:1 (width = 2*height), so x and y cells match at the equator.
         # Rover travel time is distance / speed, not a fixed number of
@@ -190,6 +202,54 @@ class WorldState:
         # without the per-tick trig (instructions.md #35).
         self.sun_flux, self.sun_angle_rad = environment.sun_state_sol(tick)
         self.temperature_c = environment.temperature_c(self.sun_flux)
+        # ENV-1: the gate-open weather (a dust storm dims the insolation, a
+        # cold wave shifts the temperature). Gate closed: the ledger is None
+        # and these lines do not exist -- byte-identical.
+        self._ensure_weather()
+        if self._weather is not None:
+            w = self._weather.at(tick // weather.SOL_TICKS)
+            if w.flux_mult != 1.0:
+                self.sun_flux = self.sun_flux * w.flux_mult
+            if w.temp_delta_c != 0.0:
+                self.temperature_c = self.temperature_c + w.temp_delta_c
+
+    def _ensure_weather(self) -> None:
+        """Build the weather ledger lazily (ENV-1; gate + env seed + period).
+
+        The ledger is forward-only and replays deterministically from sol 0,
+        so rebuilding it on LOAD (or at any later tick) reproduces the exact
+        draw sequence -- a save/resume is byte-identical without persisting
+        the RNG state.
+        """
+        if self._weather is not None:
+            return
+        if not weather.ENV_STOCH or self._env_seed is None:
+            return
+        if self._weather_period_days is None or self._weather_planet_id is None:
+            return
+        self._weather = weather.WeatherLedger(
+            self._env_seed, self._weather_planet_id, self._weather_period_days
+        )
+
+    def set_weather_period(self, planet_id: str, period_days: float) -> None:
+        """Attach the planet's local year (ENV-1); builds the ledger lazily.
+
+        Called by the fleet's surface seam (get_surface) which knows the
+        planet's orbital period. Gate closed: nothing is built, the method
+        is a no-op (every historical run stays byte-identical).
+        """
+        if not weather.ENV_STOCH or self._env_seed is None:
+            return
+        self._weather_period_days = float(period_days)
+        self._weather_planet_id = str(planet_id)
+        self._ensure_weather()
+
+    def weather_now(self) -> weather.WeatherState | None:
+        """The weather state at the current tick (None = the gate is closed)."""
+        self._ensure_weather()
+        if self._weather is None:
+            return None
+        return self._weather.at(self.tick // weather.SOL_TICKS)
 
     # ---------------- Analytic resource catch-up (P2-T2, §6.4-6.6) ----------------
     # The warp complement: resource processes advance in closed form over the
@@ -1612,7 +1672,7 @@ class WorldState:
 
     # ---------------- Save/load (P1-T04) ----------------
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d = {
             "world_version": _WORLD_VERSION,
             "scenario_id": self.scenario_id,
             "width": self.width,
@@ -1673,6 +1733,16 @@ class WorldState:
             "exported_kg": self._exported_kg,
             "imported_kg": self._imported_kg,
         }
+        # ENV-1: the weather parameters ride ONLY when a ledger exists (the
+        # gate-open path) -- a gate-closed save stays byte-identical. The
+        # ledger itself is rebuilt on load (it replays deterministically).
+        if getattr(self, "_weather", None) is not None:
+            d["weather"] = {
+                "env_seed": self._env_seed,
+                "planet_id": self._weather_planet_id,
+                "period_days": self._weather_period_days,
+            }
+        return d
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> WorldState:
@@ -1730,4 +1800,12 @@ class WorldState:
         world._exported_kg = float(data.get("exported_kg", 0.0))
         world._imported_kg = float(data.get("imported_kg", 0.0))
         world._pending = []
+        # ENV-1: the pre-ENV-1 saves (and gate-closed saves) carry no weather
+        # block -- the attributes still EXIST (the defensive defaults), the
+        # ledger rebuilds lazily when a saved block names its parameters.
+        wdata = data.get("weather")
+        world._env_seed = wdata.get("env_seed") if wdata else None
+        world._weather = None
+        world._weather_period_days = wdata.get("period_days") if wdata else None
+        world._weather_planet_id = wdata.get("planet_id") if wdata else None
         return world

@@ -391,14 +391,55 @@ class EconomyMixin:
     # lands on the ONE plant ledger (quality.py).
 
     def _chain_flux(self, ship: Ship) -> float:
-        """Local solar flux of the craft's current station (1361 x L / a^2)."""
+        """Local solar flux of the craft's current station (1361 x L / a^2).
+
+        ENV-1 (TZ-SIM-DEEPENING §7, gate VON_ENV_STOCH): a ship STATIONED at
+        a planet (LANDED / ORBITING) sees the planet's WEATHER -- a dust
+        storm dims the insolation, so the production-chain pacing and the
+        Э8 burn supply honestly sag. TRANSIT ships carry no local weather.
+        Gate closed: no ledger exists and this is the exact legacy formula
+        (byte-identical, witness-pinned).
+        """
         from vnp_sim.engineering.fleet_design import local_flux_w_m2
 
         planet = self.planet(ship.planet_id)
         star = self.stars.get(planet.star_id)
-        return local_flux_w_m2(
+        flux = local_flux_w_m2(
             star.luminosity_solar if star else 1.0, planet.a_au
         )
+        if getattr(ship, "state", "") == "TRANSIT":
+            return flux
+        from vnp_sim.world import weather as weather_mod
+
+        if not weather_mod.ENV_STOCH:
+            return flux
+        w = self._env_ledger(ship.planet_id).at(self.tick // weather_mod.SOL_TICKS)
+        return flux * w.flux_mult
+
+    def _env_ledger(self, planet_id: str):
+        """The sim-cached weather ledger of a planet (ENV-1; gate-aware).
+
+        Lives in the UNIVERSE layer on purpose: the local year derives from
+        the planet's orbital period (catalog.kepler_period_years) -- a
+        world-layer import of vnp_sim.universe would violate the P1 layer
+        contract. Gate closed: the caller never reaches this helper.
+        """
+        from vnp_sim.universe.catalog import kepler_period_years
+        from vnp_sim.world import weather as weather_mod
+
+        cache = getattr(self, "_env_weather", None)
+        if cache is None:
+            cache = self._env_weather = {}
+        led = cache.get(planet_id)
+        if led is None:
+            planet = self.planet(planet_id)
+            star = self.stars.get(planet.star_id)
+            years = kepler_period_years(
+                planet.a_au, star.mass_solar if star else 1.0
+            )
+            led = weather_mod.WeatherLedger(self.seed, planet_id, years * 365.25)
+            cache[planet_id] = led
+        return led
 
     def refine_ore(self, ship_id: str, kg: float | None = None) -> bool:
         """PHASE 7 deeper (production.py, owner-gated PROD_CHAIN): HOLD ORE

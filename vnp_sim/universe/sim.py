@@ -1401,7 +1401,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
 
             planet = self.planet(planet_id)
             rngs = RngRegistry(stream_seed(self.seed, f"surface:{planet_id}"))
-            self.surfaces[planet_id] = WorldState(
+            surface = WorldState(
                 rngs,
                 terrain_mod.SurfaceParams(
                     radius_km=planet.radius_km,
@@ -1413,7 +1413,24 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 ),
                 width=self.size,
                 height=max(1, self.size // 2),
+                # ENV-1 (TZ-SIM-DEEPENING §7): the weather ledger draws from
+                # the registered `env:<planet_id>` stream of the EPISODE seed
+                # (independent of the surface stream -- no terrain draw is
+                # consumed). Gate closed: the ledger is never built and the
+                # weather never exists (byte-identical).
+                env_seed=self.seed,
             )
+            from vnp_sim.world import weather as weather_mod
+
+            if weather_mod.ENV_STOCH:
+                from vnp_sim.universe.catalog import kepler_period_years
+
+                star = self.stars.get(planet.star_id)
+                years = kepler_period_years(
+                    planet.a_au, star.mass_solar if star else 1.0
+                )
+                surface.set_weather_period(planet_id, years * 365.25)
+            self.surfaces[planet_id] = surface
         return self.surfaces[planet_id]
 
     # ---------------- viewer imagery (survey map + local 3D patch) ----------
