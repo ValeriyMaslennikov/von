@@ -175,6 +175,16 @@ Per the master roadmap (`instructions.md` §26, the authoritative phase system):
   referees the SUM (`power_deficit`/`bus_overrated`); the ion family
   becomes the honest all-system NEP class; legacy craft (0 blocks) stay
   bit-identical. See docs/PROPULSION_REALISM.md §6 and docs/TZ-SIM-DEEPENING.md §11.
+- **PHASE 3-T (2026-12-15): the honest burn throttle** — the Э8 variant
+  (refuse when the array cannot cover the electric wall) is superseded by
+  the second TZ-authorized option: θ = clamp(supply/demand, 0, 1) — the
+  booked electric thrust scales by θ (surface tickets re-price with the
+  gravity losses, the fill line caps at the throttled liftoff margin, the
+  departure landing reserve prices the TARGET's clear-sky θ), the burn
+  duration banks 1/θ engine hours (a long weak burn honestly wears the
+  drive), the interstellar hop accelerates at θ; the ue-priced fuel is
+  INVARIANT (Tsiolkovsky does not care about thrust); only a ZERO supply
+  still refuses outright. See docs/TZ-SIM-DEEPENING.md §12.
 - Fleet ceiling: the population limit is **resources, not policy** — sim
   `MAX_SHIPS=None`, bot `FLEET_LIMIT=1000` (owner directive 2026-12-10).
 
