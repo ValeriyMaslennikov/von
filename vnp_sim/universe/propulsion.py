@@ -71,7 +71,16 @@ CRUISE_CAP_MS = {
     "nuclear-thermal": 8_000.0,  # (8.72 * 2.06 - 2) / 2 = 7.98 -> 8
     "nuclear-pulse": 30_000.0,   # study value kept (Dyson 1973 mid-band)
     "fusion": 110_000.0,        # study value = exhaust velocity
+    # Э9 (PHASE 3-S): the sail's cap is NOT Tsiolkovsky (no propellant) --
+    # it is the DEMONSTRATED solar-sail mission dv band (IKAROS ~0.1 km/s,
+    # NEA Scout ~0.4 km/s; class-B generous rounding). A sail stage cannot
+    # claim a cruise it never demonstrated: the honest slow-craft ceiling.
+    "solar-sail": 500.0,
 }
+
+# Э9 (TZ-SIM-DEEPENING §5, PHASE 3-S): the sail family name (the per-stage
+# design channel's wing; see SAIL notes at the catalog entry below).
+SAIL_FAMILY = "solar-sail"
 
 
 @dataclass(frozen=True)
@@ -186,6 +195,37 @@ ENGINES: dict[str, Engine] = {
             isp_s=11_217.0, engine_mass_kg=24_000.0, power_kw=0.0,
             propellant="fusion fuel", trl=2, buildable=False,
             source="concept-study projections; no built hardware",
+        ),
+        # Э9 (PHASE 3-S, TZ-SIM-DEEPENING §5): the SOLAR SAIL -- the fleet's
+        # sixth family and the only ZERO-PROPELLANT drive. EXISTING technique
+        # (flew): IKAROS (JAXA 2010) demonstrated a 196 m2 polyimide membrane
+        # (7.5 um, aluminized, measured reflectivity class 0.85); NEA Scout
+        # (NASA 2022) flew an 86 m2 CubeSat sail. One sim module = a bundle
+        # of 10 IKAROS-class wings: area A = 10 x 196 = 1960 m2, thrust at
+        # 1 AU from the REAL photon pressure (the TZ formula 2*P*A*R/c with
+        # P = 1361 W/m2, R = 0.85): 2*1361*1960*0.85 / 2.998e8 = 15.1 mN.
+        # ue = INF: the sail reflects EXTERNAL photons -- it carries no
+        # reaction mass at all (the fuel math returns exactly 0.0; the
+        # cruise cap 0.5 km/s above is the demonstrated-mission dv band).
+        # Thrust is NOT constant: it falls with the local solar flux
+        # (1/r^2, the same inverse-square ledger every solar consumer uses)
+        # and is zero in deep space -- the honest refusal branches (a sail
+        # stage cannot start a burn without a star). Thrust is sub-mN
+        # against tonnage stacks: the honest research result is that sails
+        # do NOT solve the fleet's logistics -- they are an auxiliary,
+        # design-channel wing (TZ: "крыло в design-канале"); the blind
+        # mutation ladder never draws it (the historical +-1 tier roll is
+        # preserved bit-identically), a pilot PROPOSES it per stage.
+        Engine(
+            "solar-sail", math.inf, 0.01512, 1, "IKAROS wing bundle (x10)",
+            # ~3.2 y of continuous thrust (IKAROS flew ~10 months; NEA Scout
+            # 2.5 years -- class-B generous rounding for the bundle).
+            rated_burn_s=100_000_000.0,
+            reference="10 x IKAROS (JAXA 2010, 196 m2, 7.5 um polyimide) = 1960 m2",
+            isp_s=0.0, engine_mass_kg=400.0, power_kw=0.0,
+            propellant="photons (no propellant)", trl=9,
+            source="JAXA IKAROS 2010 flight report (196 m2, ~1.12 mN at 1 AU); "
+                   "NASA NEA Scout 2022 (86 m2); thrust = 2*P*A*R/c, R=0.85",
         ),
     )
 }
@@ -990,6 +1030,7 @@ __all__ = [
     "LANDING_DV_MAX_MULT",
     "LANDING_K_BASE",
     "LANDING_K_HOVER_SLOPE",
+    "SAIL_FAMILY",
     "SHIP_DRY_KG",
     "UE_LOSS_MAX",
     "Engine",

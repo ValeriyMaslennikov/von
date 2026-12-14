@@ -979,6 +979,9 @@ class FleetMixin:
         ship.state = "ORBITING"
         ship.star_id = target.star_id
         ship.planet_id = target.id
+        # Э9 (PHASE 3-S): the sail stage's thrust context follows the craft
+        # -- the photon pressure at the NEW station (inverse square).
+        ship.planet_a_au = float(target.a_au)
         ship.target_planet_id = ""
         ship.wait_ticks = 0
         ship.hops += 1

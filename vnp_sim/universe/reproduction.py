@@ -105,6 +105,13 @@ class ReproductionMixin:
         # PHYS stage 10: the mounted cluster comes from the genome too.
         ship.engines = max(1, min(ENGINE_CLUSTER_MAX, int(ship.genome.engines)))
         ship.fuel_kg = min(ship.fuel_cap_kg, max(0.0, fuel_kg))
+        # Э9 (PHASE 3-S): the spawn station's orbital radius -- the flux
+        # context of a SAIL stage's thrust (inverse square; other families
+        # ignore it). Kept up to date at every arrival (fleet._arrive).
+        try:
+            ship.planet_a_au = float(self.planet(planet_id).a_au)
+        except KeyError:
+            ship.planet_a_au = 1.0
         # Э4: a fresh ship is fully attached (the runtime stack length starts
         # at the born stage count; jettison_stage/recycle_stage are the only
         # writers of `stages_attached`).

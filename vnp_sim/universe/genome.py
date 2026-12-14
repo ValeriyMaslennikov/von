@@ -39,6 +39,7 @@ from vnp_sim.universe.propulsion import (
     ENGINES,
     FUEL_CAP_KG,
     HOLD_CAP_KG,
+    SAIL_FAMILY,
     SHIP_DRY_KG,
     engine,
     normalize_fuel_fracs,
@@ -188,7 +189,12 @@ class Genome:
             "fuel_cap_kg": round(self.fuel_cap_kg, 1),
             "hold_cap_kg": round(self.hold_cap_kg, 1),
             "build_cost_kg": round(self.build_cost_kg, 1),
-            "exhaust_velocity_kms": round(self.ue_kms, 1),
+            # Э9: the sail family has NO exhaust velocity (external photons,
+            # no reaction mass) -- a non-finite ue publishes as null (JSON
+            # safe; every finite value keeps the exact legacy number).
+            "exhaust_velocity_kms": (
+                round(self.ue_kms, 1) if math.isfinite(self.ue_kms) else None
+            ),
             "thrust_kn": round(self.thrust_kn, 1),
             "tier": self.tier,
             "traits": {k: round(v, 3) for k, v in sorted(self.traits.items())},
@@ -250,9 +256,17 @@ class Genome:
         """
         name = self.engine_name
         # Engine swap: one tier up or down, bounded by the unlocked level.
+        # Э9: the ladder is the MISSION-DRIVE families ONLY -- the solar sail
+        # is a design-channel wing (TZ-SIM-DEEPENING §5: "крыло в
+        # design-канале"), never a blind mutation draw. Excluding it keeps
+        # the historical +-1 tier order of the five mission families exactly
+        # as it was (the witness replays byte-identically).
         roll = rng.random()
         if roll < 0.30:
-            order = sorted(ENGINES.values(), key=lambda e: e.tier)
+            order = sorted(
+                (e for e in ENGINES.values() if e.name != SAIL_FAMILY),
+                key=lambda e: e.tier,
+            )
             idx = next((i for i, e in enumerate(order) if e.name == name), 2)
             step = 1 if rng.random() < 0.6 else -1
             idx = max(0, min(len(order) - 1, idx + step))
@@ -306,7 +320,10 @@ class Genome:
             families.append(families[-1])
         families = families[: child.stages]
         families[0] = child.engine_name  # the primary swap drove stage 0
-        order = sorted(ENGINES.values(), key=lambda e: e.tier)
+        order = sorted(
+            (e for e in ENGINES.values() if e.name != SAIL_FAMILY),
+            key=lambda e: e.tier,
+        )
         for j in range(1, len(families)):
             if rng.random() < 0.30:
                 idx = next((i for i, e in enumerate(order) if e.name == families[j]), 2)

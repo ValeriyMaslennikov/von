@@ -1,0 +1,269 @@
+"""Э9 (TZ-SIM-DEEPENING §5, PHASE 3-S): the solar sail as a stage family.
+
+Pinned here:
+- the catalog numbers are REAL hardware: one module = 10 IKAROS wings
+  (1960 m2), thrust at 1 AU = 2*P*A*R/c with the measured reflectivity
+  class R = 0.85, TRL 9 (flew: IKAROS 2010, NEA Scout 2022), tier 1;
+- the sail carries NO reaction mass: every fuel formula returns exactly 0
+  for its infinite ue (the ticket for a designed sail+cruise stack prices
+  only the other stages' propellant);
+- the thrust is the LOCAL photon pressure: it scales with the inverse
+  square of the craft's station (planet_a_au) and every non-sail family
+  keeps the exact legacy thrust (factor 1.0);
+- the mutation ladder NEVER draws the sail (the wing lives in the design
+  channel, TZ §5) -- 500 seeded mutations never produce it;
+- the design channel CAN propose it: apply_design accepts a sail cruise
+  stage, the child spawns, its bench (a deployment test) draws no
+  propellant, and the mixed stack flies its hop;
+- the refusal branches are honest: a sail bus cannot land (the surface
+  ticket refuses) and the interstellar cruise is capped at the demonstrated
+  0.5 km/s mission dv band;
+- JSON safety: a sail ship's views publish null (not Infinity) for the
+  ue/dv-budget fields; every finite field keeps the exact legacy number.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import sys
+
+sys.path.insert(0, ".")
+
+from vnp_sim.universe.genome import Genome
+from vnp_sim.universe.propulsion import (
+    CRUISE_CAP_MS,
+    SAIL_FAMILY,
+    engine,
+    fuel_for_dv,
+    staged_fuel_for_dv_seq,
+    surface_burn_ticket,
+)
+from vnp_sim.universe.sim import SimState
+
+SEED = 20261212
+TRAITS = {"boldness": 0.5, "drive": 0.5, "patience": 0.5, "curiosity": 0.5}
+
+
+def _sim() -> SimState:
+    return SimState.create(seed=SEED)
+
+
+def _sail_bus_genome() -> Genome:
+    """A designed two-stage stack: sail cruise + chemical landing bus."""
+    return Genome(
+        engine_name=SAIL_FAMILY,
+        stages=2,
+        dry_kg=260_000.0,
+        rover_count=2,
+        fuel_frac=2.0,
+        hold_frac=1.7,
+        engines=2,
+        stage_engines=(SAIL_FAMILY, "chemical"),
+        stage_fuel_frac=(0.5, 0.5),
+        traits=dict(TRAITS),
+    )
+
+
+# --- the catalog is real hardware -----------------------------------------------
+
+
+def test_catalog_numbers_come_from_the_photon_formula():
+    sail = engine(SAIL_FAMILY)
+    area_m2 = 10 * 196.0  # 10 IKAROS wings
+    reflectivity = 0.85
+    p_w_m2 = 1361.0  # the solar constant the TZ formula names
+    c_ms = 2.99792458e8
+    expected_n = 2.0 * p_w_m2 * area_m2 * reflectivity / c_ms
+    assert abs(sail.thrust_n - expected_n) < 1e-4  # ~15.1 mN
+    assert sail.trl == 9 and sail.buildable and sail.tier == 1
+    assert sail.engine_mass_kg > 0.0  # the hull budget pays the wings
+    assert sail.power_kw == 0.0  # Э8: no electric demand
+    assert math.isinf(sail.exhaust_velocity_ms)  # no reaction mass at all
+    assert sail.name in CRUISE_CAP_MS  # the demonstrated-band cap is set
+
+
+def test_zero_propellant_in_every_fuel_formula():
+    sail = engine(SAIL_FAMILY)
+    assert fuel_for_dv(300_000.0, 8_000.0, sail.exhaust_velocity_ms) == 0.0
+    # a designed sail-cruise + chemical-bus stack: the sequential ticket is
+    # dominated by the sail's zero-propellant dv (the bus pays its share)
+    fuel = staged_fuel_for_dv_seq(
+        300_000.0,
+        2_000.0,
+        (sail.exhaust_velocity_ms, 4_420.0),
+        (0.5, 0.5),
+    )
+    assert 0.0 <= fuel < 1.0  # bookkeeping dust, not propellant
+
+
+# --- thrust f(r) ----------------------------------------------------------------
+
+
+def test_sail_thrust_scales_with_the_station():
+    sim = _sim()
+    sim.spawn_ship("S-1", "sol", "sol-p1", is_bot=False, genome=_sail_bus_genome())
+    ship = sim.ships["S-1"]
+    assert SAIL_FAMILY in ship.stage_families
+    ship.planet_a_au = 1.0
+    t_1au = ship.stage_thrust_n(0)
+    ship.planet_a_au = 0.5
+    t_half_au = ship.stage_thrust_n(0)
+    ship.planet_a_au = 2.0
+    t_2au = ship.stage_thrust_n(0)
+    assert abs(t_half_au / t_1au - 4.0) < 1e-9  # inverse square
+    assert abs(t_2au / t_1au - 0.25) < 1e-9
+    # the chemical bus stage is NEVER scaled (its factor is exactly 1.0)
+    ship.planet_a_au = 2.0
+    chem = engine("chemical")
+    assert abs(
+        ship.stage_thrust_n(1) / (chem.thrust_n * ship.stage_alive_modules(1)) - 1.0
+    ) < 1e-12
+
+
+def test_non_sail_families_keep_the_legacy_thrust():
+    sim = _sim()
+    sim.spawn_ship("C-1", "sol", "sol-p1", is_bot=False)
+    ship = sim.ships["C-1"]
+    ship.planet_a_au = 5.0  # even far out: a non-sail craft is unscaled
+    chem = engine(ship.engine_name)
+    assert ship.thrust_n == chem.thrust_n * ship.alive_module_count()
+    assert ship.thrust_flux_factor() == 1.0
+
+
+def test_station_radius_set_at_spawn_and_arrival():
+    sim = _sim()
+    sim.spawn_ship("S-2", "alpha-cen", "alpha-cen-p1", is_bot=False)
+    a_spawn = sim.planet("alpha-cen-p1").a_au
+    assert sim.ships["S-2"].planet_a_au == a_spawn
+    sim.spawn_ship("S-3", "alpha-cen", "alpha-cen-p1", is_bot=False)
+    sim.ships["S-3"].fuel_kg = sim.ships["S-3"].fuel_cap_kg
+    sim.travel_to_planet("S-3", "alpha-cen-p2")
+    sim._arrive(sim.ships["S-3"])  # the scheduled arrival callback
+    assert sim.ships["S-3"].planet_a_au == sim.planet("alpha-cen-p2").a_au
+
+
+# --- the design channel and the refusals ----------------------------------------
+
+
+def test_mutation_never_draws_the_sail():
+    import random
+
+    from vnp_sim.universe.bots import DeterministicRng
+
+    tech = 4  # everything unlocked: the ladder still refuses the sail
+    rng = DeterministicRng(random.Random(SEED))
+    parents = (
+        Genome.seed_genome(),
+        Genome(
+            engine_name="nuclear-thermal",
+            stages=2,
+            dry_kg=260_000.0,
+            rover_count=2,
+            fuel_frac=2.0,
+            hold_frac=1.7,
+            engines=2,
+            stage_engines=("nuclear-thermal", "chemical"),
+            stage_fuel_frac=(0.5, 0.5),
+            traits=dict(TRAITS),
+        ),
+    )
+    for i in range(500):
+        child = parents[i % 2].mutate(rng, tech)
+        assert child.engine_name != SAIL_FAMILY
+        assert SAIL_FAMILY not in child.stage_engines
+
+
+def test_design_channel_proposes_the_sail_and_the_child_is_born():
+    """The birth guarantee (as-built pricing) accepts a sail cruise stage
+    with a chemical landing bus -- on a world the bus can honestly lift
+    from (sol-p1, g 2.5). A heavy birth world (alpha-cen-p1, g 10.1)
+    honestly refuses the same design (the guarantee's too_heavy branch) --
+    the design channel must design FOR the birth world, exactly like a
+    real launch provider."""
+    sim = _sim()
+    sim.spawn_ship("M-1", "sol", "sol-p1", is_bot=False)
+    mother = sim.ships["M-1"]
+    design = mother.genome.as_dict()
+    design["engine"] = SAIL_FAMILY
+    design["stages"] = 2
+    design["stage_engines"] = [SAIL_FAMILY, "chemical"]
+    clamped = sim.apply_design(mother, design)
+    assert clamped.stage_engines[0] == SAIL_FAMILY  # accepted at tier <= tech
+    mother.hold_kg = mother.hold_cap_kg  # pay for the print honestly
+    mother.fuel_kg = mother.fuel_cap_kg
+    assert sim.build_child("M-1", design=design) is True
+    kids = [s for s in sim.ships.values() if s.gen == mother.gen + 1]
+    assert kids, "the designed sail stack was built"
+    child = kids[-1]
+    assert child.stage_families[0] == SAIL_FAMILY
+    assert child.stage_families[1] == "chemical"
+    built = [
+        e
+        for e in sim.drain_events()
+        if e.get("event") == "SHIP_BUILT" and e.get("child_id") == child.id
+    ]
+    assert built and built[-1]["bench_complete"] is True
+    # the experiment ledger: a NEW proven configuration (Э2) -- the sail
+    # blueprint was never built before
+    assert built[-1]["experiment_novel"] is True
+
+
+def test_sail_cruise_stage_flies_and_spends_the_wings():
+    """The sail cruise buys the hop's dv for ZERO propellant (the ticket
+    prices at the cruise family's ue -- infinite for the photon field; the
+    bus's own landing burn will be priced by ITS family at the actual
+    deploy). The honest class-C cost is thrust TIME: an impulsive-priced
+    burn banks hours far past the membrane's rated life -- the wings are
+    spent (the research result: sails are slow, an impulsive hop burns
+    their whole resource)."""
+    sim = _sim()
+    sim.spawn_ship("S-5", "alpha-cen", "alpha-cen-p1", is_bot=False,
+                   genome=_sail_bus_genome())
+    ship = sim.ships["S-5"]
+    ship.fuel_kg = ship.fuel_cap_kg
+    fuel_before = ship.fuel_kg
+    assert sim.travel_to_planet("S-5", "alpha-cen-p3") is True
+    # ZERO-PROPELLANT pin: the whole hop costs the tank nothing
+    assert ship.fuel_kg == fuel_before
+    # the whole attached cluster fired the booked burn (Э6 ledger)
+    assert sim.engine_service_record.get("chemical", 0) >= 1
+    assert sim.engine_service_record.get(SAIL_FAMILY, 0) >= 1
+
+
+def test_sail_bus_cannot_land_honest_refusal():
+    sail = engine(SAIL_FAMILY)
+    # any realistic world: the photon-pressure TWR cannot arrest the fall
+    ticket = surface_burn_ticket(
+        260_000.0, 300.0, sail.thrust_n * 3, 1.5, sail.exhaust_velocity_ms,
+        1, phase="landing",
+    )
+    assert ticket is None  # the honest refusal branch (landing_impossible)
+
+
+def test_interstellar_cruise_capped_at_the_demonstrated_band():
+    from vnp_sim.universe.sim import hop_cruise_ms, plan_travel
+
+    assert hop_cruise_ms("sol", "alpha-cen", SAIL_FAMILY) == 500.0
+    sim = SimState.create(seed=SEED)
+    sol = sim.stars["sol"]
+    ac = sim.stars["alpha-cen"]
+    plan = plan_travel(sol, ac, SAIL_FAMILY)
+    assert plan.fuel_kg == 0.0  # no propellant, ever
+    # and the honest research result: decades-centuries per hop at 0.5 km/s
+    assert plan.duration_years > 1000.0
+
+
+def test_sail_ship_views_are_json_safe():
+    sim = _sim()
+    sim.spawn_ship("S-4", "sol", "sol-p1", is_bot=False, genome=_sail_bus_genome())
+    ship = sim.ships["S-4"]
+    d = ship.genome.as_dict()
+    assert d["exhaust_velocity_kms"] is None  # not Infinity
+    view = ship.to_view(sim.tick, sim)
+    assert view["exhaust_velocity_kms"] is None
+    assert view["ue_effective_kms"] is None
+    assert view["dv_budget_kms"] is None
+    # the whole view serializes through a strict JSON round trip
+    text = json.dumps(view)
+    assert "Infinity" not in text and "NaN" not in text

@@ -124,6 +124,7 @@ from vnp_sim.universe.propulsion import (
     ENGINE_FAIL_FRACTION,
     FUEL_CAP_KG,
     HOLD_CAP_KG,
+    SAIL_FAMILY,
     SHIP_DRY_KG,
     Engine,
     ascent_dv_ms,
@@ -229,6 +230,17 @@ from vnp_sim.universe.reproduction import START_FUEL_KG  # noqa: E402
 # per scenario; tests may pin it to exercise the clamp mechanism).
 # None = unlimited. Read through the late binding _sim.MAX_SHIPS.
 MAX_SHIPS: int | None = None
+
+
+def _json_kms(value_kms: float, digits: int) -> float | None:
+    """Round a km/s value for a JSON view; non-finite -> None (Э9).
+
+    The sail family carries ue = inf and an unbounded dv budget (zero
+    propellant): publishing Infinity would break every strict JSON consumer
+    downstream (the gateway snapshot, the Godot client). Every finite value
+    keeps the exact legacy rounding -- bit-identical for all existing ships.
+    """
+    return round(value_kms, digits) if math.isfinite(value_kms) else None
 # Ship ISRU pacing (2026-12-06): the probe carries its own refinery (the
 # p-smelter component of engineering/probe.py). Solar farm ~305 kW at 1 AU,
 # ~20 kWh/kg for oxide reduction + electrolysis + liquefaction -> ~15 kg/h
@@ -550,6 +562,11 @@ class Ship:
     bus_wear: float = 0.0
     # Last tick the onboard ISRU harvested accumulated output (refine).
     refine_tick: int = -1
+    # Э9 (PHASE 3-S): the orbital radius (a, AU) of the craft's CURRENT
+    # station -- the flux context of a SAIL stage's thrust (inverse square;
+    # every non-sail family ignores it, factor 1.0). Set at spawn and kept
+    # up to date at every arrival; pre-Э9 pickles default to 1 AU.
+    planet_a_au: float = 1.0
     # PHYS stage 8 (§14): photovoltaic ageing. panel_dose is "1-AU years"
     # of accumulated flux; health saturates toward the EOL output.
     panel_dose: float = 0.0
@@ -732,6 +749,22 @@ class Ship:
         """
         return self.alive_module_count() == 0
 
+    def thrust_flux_factor(self) -> float:
+        """Solar-flux thrust factor of the craft's CURRENT station (Э9).
+
+        A SAIL stage's thrust is the real photon pressure: it falls with the
+        inverse square of the distance (the same ledger every solar consumer
+        uses) and vanishes without a star. Every OTHER family returns exactly
+        1.0 -- their paths stay bit-identical. (In TRANSIT the craft keeps
+        the departure station's factor: the class-C impulsive model books the
+        whole burn at the departure apsis.)
+        """
+        fams = self.stage_families or (self.engine_name,)
+        if SAIL_FAMILY not in fams:
+            return 1.0
+        a = max(1e-6, float(self.planet_a_au))
+        return 1.0 / max(0.05, a * a)
+
     @property
     def thrust_n(self) -> float:
         """Cluster thrust: the family thrust times the ALIVE modules (stage 12).
@@ -739,18 +772,20 @@ class Ship:
         Э3: on a DESIGNED stack this is the BUS stage's cluster thrust (the
         stage that performs the surface burns -- what every TWR gate on this
         ship prices). The cruise-stage thrust for the interstellar tickets
-        is `cruise_thrust_n`.
+        is `cruise_thrust_n`. Э9: a sail stage is flux-scaled here.
         """
         if self.stage_families:
             return self.stage_thrust_n(self.bus_stage_index)
-        return self.engine.thrust_n * self.alive_module_count()
+        thr = self.engine.thrust_n * self.alive_module_count()
+        return thr * self.thrust_flux_factor()
 
     @property
     def cruise_thrust_n(self) -> float:
         """Thrust of stage 0 (the primary/interstellar family), Э3."""
         if self.stage_families:
             return self.stage_thrust_n(0)
-        return self.engine.thrust_n * self.alive_module_count()
+        thr = self.engine.thrust_n * self.alive_module_count()
+        return thr * self.thrust_flux_factor()
 
     @property
     def surface_ue_ms(self) -> float:
@@ -795,14 +830,20 @@ class Ship:
         return lo, min(lo + per, len(self.module_s))
 
     def stage_thrust_n(self, stage: int) -> float:
-        """Cluster thrust of one stack stage: its family thrust x its ALIVE modules."""
+        """Cluster thrust of one stack stage: its family thrust x its ALIVE modules.
+
+        Э9: a SAIL stage's thrust carries the local-flux factor (1/r^2 of the
+        craft's station); every other family is unscaled (bit-identical).
+        """
         if not self.stage_families:
-            return self.engine.thrust_n * self.alive_module_count()
+            thr = self.engine.thrust_n * self.alive_module_count()
+            return thr * self.thrust_flux_factor()
         fam = self.stage_families[stage]
         lo, hi = self._stage_range(stage)
         thr = self._module_fail_s(fam)
         alive = sum(1 for s in self.module_s[lo:hi] if s < thr)
-        return ENGINES.get(fam, self.engine).thrust_n * alive
+        base = ENGINES.get(fam, self.engine).thrust_n * alive
+        return base * (self.thrust_flux_factor() if fam == SAIL_FAMILY else 1.0)
 
     def stage_alive_modules(self, stage: int) -> int:
         """Modules of one stack stage that still fire (Э8's power demand).
@@ -947,8 +988,11 @@ class Ship:
                if self.stage_families else {}),
             "stages_attached": self.attached_stages,
             "dry_kg": round(self.dry_kg, 1),
-            "exhaust_velocity_kms": round(self.engine.exhaust_velocity_ms / 1000.0, 1),
-            "ue_effective_kms": round(self.ue_ms / 1000.0, 2),
+            # Э9: the sail family has no exhaust velocity / an unbounded dv
+            # budget (zero propellant) -- non-finite numbers publish as null
+            # (JSON safe; finite values keep the exact legacy numbers).
+            "exhaust_velocity_kms": _json_kms(self.engine.exhaust_velocity_ms / 1000.0, 1),
+            "ue_effective_kms": _json_kms(self.ue_ms / 1000.0, 2),
             "engine_hours": round(self.engine_hours, 2),
             "engine_rated_hours": round(self.engine.rated_burn_s / 3600.0, 1),
             "engine_worn": self.engine_worn_out,
@@ -962,7 +1006,7 @@ class Ship:
             "panel_health": round(self.panel_health, 4),
             # PHYS stage 10: the honest CLUSTER thrust (modules x family).
             "thrust_kn": round(self.thrust_n / 1000.0, 1),
-            "dv_budget_kms": round(self.dv_budget_kms(), 1),
+            "dv_budget_kms": _json_kms(self.dv_budget_kms(), 1),
             "speed_kms": round(speed_kms, 2),
             "speed_reference": speed_ref,
             "phase": phase,
@@ -1575,7 +1619,12 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         leak_land = self._leak_kg(ship, landing_fuel)
         if ship.fuel_kg + 1e-9 < fuel_req + leak_dep + landing_fuel + leak_land:
             return self._fail(ship, "not_enough_fuel")
-        accel = engine.thrust_n / (final_mass + fuel_req)
+        accel_fam = engine.thrust_n
+        if engine.name == SAIL_FAMILY:
+            # Э9: the sail boosts at the DEPARTURE station's photon pressure
+            # (the class-C impulsive model books the whole burn there).
+            accel_fam *= ship.thrust_flux_factor()
+        accel = accel_fam / (final_mass + fuel_req)
         total_s = hop_duration_s(dist_m, v, accel)
         duration_ticks = max(1, int(total_s / TICK_SECONDS))
         ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
@@ -2380,10 +2429,10 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 "leaked_kg": round(ship.leaked_kg, 1),
                 "bus_wear": round(ship.bus_wear, 4),
                 "refit_cost_kg": round(self._refit_cost_kg(ship), 1),
-                "ue_effective_kms": round(ship.ue_ms / 1000.0, 2),
+                "ue_effective_kms": _json_kms(ship.ue_ms / 1000.0, 2),
                 "hops": ship.hops,
                 "visited_stars": list(ship.visited_stars),
-                "dv_budget_kms": round(ship.dv_budget_kms(), 2),
+                "dv_budget_kms": _json_kms(ship.dv_budget_kms(), 2),
                 "landing_fuel_kg": None if landing_fuel is None else round(landing_fuel, 1),
                 "ascent_fuel_kg": None if ascent_fuel is None else round(ascent_fuel, 1),
                 "can_land": can_land,
