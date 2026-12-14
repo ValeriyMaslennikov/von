@@ -47,10 +47,14 @@ from vnp_sim.universe.orbits import low_orbit_speed_ms, surface_gravity_ms2
 from vnp_sim.universe.propulsion import (
     BUILD_LOSS_FACTOR,
     ENGINE_SERVICE_FRACTION,
+    REACTOR_FAIL_FRACTION,
+    REACTOR_RATED_S,
     Engine,
     bench_acceptance,
     bench_defect_p,
     family_defect_factor,
+    reactor_alive_blocks,
+    reactor_supply_w,
     safe_fill_cap_kg,
     surface_burn_ticket,
 )
@@ -562,14 +566,22 @@ class FleetMixin:
     # ---------------- PHYS stage 12: local component failures (§15) ----
 
     def _announce_module_failures(self, ship: Ship) -> None:
-        """Emit ENGINE_MODULE_FAILED once per module that just died (§15).
+        """Emit ENGINE_MODULE_FAILED / REACTOR_BLOCK_FAILED once per part (§15).
 
-        Called after every burn: a module's hours crossed the hard-failure
-        threshold during it. The consequence is PHYSICAL, not a stat: the
-        cluster thrust and ue drop (the Ship properties derive from the
-        alive count), the survivors bank longer burns, the liftoff margin
-        shrinks. The pilot sees the event and the telemetry and decides
-        (§10.4/§16): refit the module or fly lamed.
+        Called after every burn AND after every successful chain action: a
+        module's or block's hours crossed the hard-failure threshold during
+        it. The consequence is PHYSICAL, not a stat: the drive cluster loses
+        its thrust and ue (the Ship properties derive from the alive count);
+        a dead reactor block drops its 100 kWe from the craft's power supply
+        (the chain paces slower, the burn theta deepens -- 3-R). The pilot
+        sees the event and the telemetry and decides (§10.4/§16): refit the
+        module -- or, for a reactor block, plan the craft's succession (a
+        refit restores the DRIVE, never the reactor or the bus).
+
+        The engine scan at a chain-action site is a no-op in practice (no
+        engine hours bank there): the scan is threshold + announced-set, so
+        the combined call is safe and keeps one announcement point per event
+        origin.
         """
         thr = ship._module_fail_s()
         for i, s in enumerate(ship.module_s):
@@ -582,6 +594,25 @@ class FleetMixin:
                     hours=round(s / 3600.0, 2),
                     alive_left=ship.alive_module_count(),
                     thrust_kn=round(ship.thrust_n / 1000.0, 1),
+                )
+        # PHASE 3-R: the reactor blocks' own failure book (additive: a craft
+        # without booked fission blocks carries an empty ledger -- no events,
+        # the legacy event stream stays byte-identical).
+        rthr = REACTOR_FAIL_FRACTION * REACTOR_RATED_S
+        announced = getattr(ship, "reactor_announced", None)
+        if announced is None:
+            announced = set()
+            ship.reactor_announced = announced
+        for i, s in enumerate(getattr(ship, "reactor_s", []) or []):
+            if s >= rthr and i not in announced:
+                announced.add(i)
+                self._emit(
+                    "REACTOR_BLOCK_FAILED",
+                    ship_id=ship.id,
+                    block_idx=i,
+                    hours=round(s / 3600.0, 2),
+                    alive_left=reactor_alive_blocks(ship),
+                    supply_kw=round(reactor_supply_w(ship) / 1000.0, 1),
                 )
 
     def _leak_kg(self, ship: Ship, priced_fuel_kg: float) -> float:

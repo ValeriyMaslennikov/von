@@ -48,6 +48,7 @@ from vnp_sim.universe.propulsion import (
     engine,
     family_defect_factor,
     fuel_for_dv,
+    reactor_bank_chain,
     surface_burn_ticket,
 )
 
@@ -286,6 +287,20 @@ class EconomyMixin:
         ship.last_result = reason
         return False
 
+    def _bank_reactor_chain_work(self, ship: Ship) -> None:
+        """PHASE 3-R (TZ-SIM-DEEPENING §13): the chain work just EXECUTED
+        drew the bus -- the mounted reactor blocks bank the same elapsed
+        period the chain budget paced with (one energy bookkeeping, the
+        budget IS power x elapsed). Called ONLY at the success stamps
+        (refine/smelt/fabricate -- right where chain_tick is set); refusals
+        never reach it. Any block that crossed the hard-failure threshold
+        publishes REACTOR_BLOCK_FAILED (the same announcement point pattern
+        the burns use). Additive: a craft without booked blocks banks
+        nothing -- the legacy event stream stays byte-identical.
+        """
+        if reactor_bank_chain(ship, self.tick):
+            self._announce_module_failures(ship)
+
     def skim_belt(self, ship_id: str) -> bool:
         """PHASE 6 completion (universe/minor.py, owner-gated SMALL_BODIES):
         one pass of belt skimming -- rendezvous with the rubble, collect,
@@ -492,6 +507,7 @@ class EconomyMixin:
         ship.hold_kg = max(0.0, ship.hold_kg - slag)
         ship.plant_wear = min(1.0, ship.plant_wear + batch * SMELTER_WEAR_PER_KG)
         ship.chain_tick = self.tick
+        self._bank_reactor_chain_work(ship)  # PHASE 3-R: the bus worked
         self._emit(
             "ORE_REFINED",
             ship_id=ship_id,
@@ -552,6 +568,7 @@ class EconomyMixin:
         ship.hold_kg = max(0.0, ship.hold_kg - slag)
         ship.plant_wear = min(1.0, ship.plant_wear + feed_used * SMELTER_WEAR_PER_KG)
         ship.chain_tick = self.tick
+        self._bank_reactor_chain_work(ship)  # PHASE 3-R: the bus worked
         self._emit(
             "MATERIALS_SMELTED",
             ship_id=ship_id,
@@ -632,6 +649,7 @@ class EconomyMixin:
         ship.hold_kg = max(0.0, ship.hold_kg - waste)
         ship.plant_wear = min(1.0, ship.plant_wear + wear_delta + mass * SMELTER_WEAR_PER_KG)
         ship.chain_tick = self.tick
+        self._bank_reactor_chain_work(ship)  # PHASE 3-R: the bus worked
         ship.chain_spare_q[kind] = REFINED_PURITY
         if kind == "smelter_rig":
             ship.chain_rigs += 1

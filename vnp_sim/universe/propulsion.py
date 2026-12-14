@@ -44,6 +44,8 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
+from vnp_sim.core.si import DECIDE_EVERY_TICKS, TICK_SECONDS
+
 # --- Mass model (kg) ---
 SHIP_DRY_KG = 120_000.0  # the von Neumann seed bus (>= 100 t, directive 2026-12-04)
 HOLD_CAP_KG = 200_000.0  # ore/child-stock: one 150 t child build fits aboard
@@ -437,6 +439,138 @@ def burn_time_s(dv_ms: float, thrust_n: float, ignition_mass_kg: float) -> float
     if thrust_n <= 0.0 or ignition_mass_kg <= 0.0:
         return 0.0
     return dv_ms * ignition_mass_kg / thrust_n
+
+
+# --- PHASE 3-R (TZ-SIM-DEEPENING §13): the reactor block RESOURCE -----------
+# --- (closes the 3-E class-B simplification "lifetime is not modeled") -----
+# Reference hardware: SP-100 -- "has been designed to produce full rated
+# power over a period of ten years with high reliability", "over 90% of
+# initial power after 13 years in space" (AIAA 1991-3588 "SP-100 progress",
+# abstract). The sim calendar year is 365 days (core/si.py YEAR_DAYS), so
+# ten years of FULL-LOAD operation = 315,360,000 s = 87,600 h.
+REACTOR_RATED_S = 315_360_000.0
+# Thermoelectric conversion fade: 1.0 below 50% of the resource, linear down
+# to 0.90 at 150%, saturates (the same ue_degradation discipline). The anchor
+# stays honest: at 1.3x the resource (13 years of full load) the model reads
+# 1 - 0.10 * 0.8 = 0.92 -- "over 90% of initial power after 13 years".
+REACTOR_LOSS_MAX = 0.10
+# Past this fraction of the resource the block is DEAD hardware (core burnup
+# / conversion end of life): it contributes 0 W. The same threshold class as
+# ENGINE_FAIL_FRACTION (1.5) -- one physics discipline for rated resources.
+REACTOR_FAIL_FRACTION = 1.5
+
+
+def reactor_power_factor(burn_s: float) -> float:
+    """Electric-output multiplier of a block with `burn_s` operating seconds.
+
+    1.0 below 50% of the rated resource, linear down to (1 - REACTOR_LOSS_MAX)
+    at 150%, saturates -- the exact ue_degradation_factor shape with the
+    reactor constants (single formula source, per-block hours).
+    """
+    return ue_degradation_factor(burn_s, REACTOR_RATED_S, REACTOR_LOSS_MAX)
+
+
+def _reactor_ledger(ship: Any) -> list[float]:
+    """The ship's per-block hours ledger, normalized to the genome's blocks.
+
+    Legacy pickles (pre-3-R) carry no attribute: they read ZEROS -- until the
+    slice the lifetime was not modeled, so zero accrued hours is the honest
+    resume (no invented age). A short list extends with zeros; extra entries
+    (impossible: the genome is fixed per ship) are ignored.
+    """
+    genome = getattr(ship, "genome", None)
+    blocks = int(getattr(genome, "reactor_blocks", 0) or 0)
+    if blocks <= 0:
+        return []
+    ledger = getattr(ship, "reactor_s", None)
+    if not isinstance(ledger, list):
+        ledger = [0.0] * blocks
+        ship.reactor_s = ledger
+    elif len(ledger) < blocks:
+        ledger = ledger + [0.0] * (blocks - len(ledger))
+        ship.reactor_s = ledger
+    elif len(ledger) > blocks:
+        # Defensive (a genome is fixed per ship): keep the live list, read
+        # only the first `blocks` entries.
+        del ledger[blocks:]
+    # The LIVE list (banking mutates it in place -- a slice copy would lose
+    # every banked second).
+    return ledger
+
+
+def reactor_supply_w(ship: Any) -> float:
+    """Electric W the MOUNTED fission blocks deliver RIGHT NOW (PHASE 3-R).
+
+    Sum over ALIVE blocks of REACTOR_BLOCK_KW x 1000 x the block's own power
+    factor (its accrued operating hours). Fresh blocks (s = 0) read factor
+    1.0 -- the 3-E supply bit-identical (integer-valued floats sum exactly);
+    a dead block (past REACTOR_FAIL_FRACTION x RATED) contributes 0 W; a
+    legacy craft (no blocks) contributes 0 W -- the exact legacy path.
+    """
+    # Lazy genome import: genome.py imports THIS module at its own module
+    # level (BUILD_LOSS_FACTOR, ENGINES, ...) -- a module-level edge back
+    # would be a circular import.
+    from vnp_sim.universe.genome import REACTOR_BLOCK_KW
+
+    w = 0.0
+    thr = REACTOR_FAIL_FRACTION * REACTOR_RATED_S
+    for s in _reactor_ledger(ship):
+        if s < thr:
+            w += REACTOR_BLOCK_KW * 1000.0 * reactor_power_factor(s)
+    return w
+
+
+def reactor_alive_blocks(ship: Any) -> int:
+    """Blocks still delivering power (below the hard-failure threshold)."""
+    thr = REACTOR_FAIL_FRACTION * REACTOR_RATED_S
+    return sum(1 for s in _reactor_ledger(ship) if s < thr)
+
+
+def reactor_bank_seconds(ship: Any, seconds: float) -> list[int]:
+    """Bank operating seconds into every ALIVE block; return indices that
+    crossed the hard-failure threshold during THIS bank.
+
+    The seconds are the SAME real seconds the engines bank (the burn
+    duration, 1/theta under the 3-T throttle) or the chain budget's own
+    elapsed period -- one energy bookkeeping, no second clock. A dead block
+    (already past the threshold) banks nothing -- it does not operate.
+    Pure bookkeeping: NO RNG draws, the caller owns the event emission.
+    """
+    if seconds <= 0.0:
+        return []
+    ledger = _reactor_ledger(ship)
+    if not ledger:
+        return []
+    thr = REACTOR_FAIL_FRACTION * REACTOR_RATED_S
+    crossed: list[int] = []
+    for i, s in enumerate(ledger):
+        if s >= thr:
+            continue
+        ns = s + float(seconds)
+        ledger[i] = ns
+        if ns >= thr:
+            crossed.append(i)
+    return crossed
+
+
+def reactor_bank_chain(ship: Any, tick: int) -> list[int]:
+    """Bank the chain-work period the craft just produced through (PHASE 3-R).
+
+    The elapsed is EXACTLY the period `chain_budget_kg` paces the budget with
+    (DECIDE_EVERY_TICKS after the first action, one decision period before
+    it): the budget IS power x elapsed / J_per_kg -- the same energy the bus
+    drew, so the same seconds hit the reactor's ledger. Stamp discipline:
+    only a SUCCESSFUL chain action banks (refusals never stamp chain_tick,
+    so they never reach this helper either).
+    """
+    genome = getattr(ship, "genome", None)
+    if int(getattr(genome, "reactor_blocks", 0) or 0) <= 0:
+        return []
+    prev = int(getattr(ship, "chain_tick", -1))
+    elapsed = DECIDE_EVERY_TICKS if prev < 0 else max(0, int(tick) - prev)
+    if elapsed <= 0:
+        return []
+    return reactor_bank_seconds(ship, elapsed * TICK_SECONDS)
 
 # The default: the top EXISTING family (owner directive 2026-12-12). The
 # launching civilisation's seed probes are nuclear-thermal (NERVA-class pods,
@@ -1030,6 +1164,9 @@ __all__ = [
     "LANDING_DV_MAX_MULT",
     "LANDING_K_BASE",
     "LANDING_K_HOVER_SLOPE",
+    "REACTOR_FAIL_FRACTION",
+    "REACTOR_LOSS_MAX",
+    "REACTOR_RATED_S",
     "SAIL_FAMILY",
     "SHIP_DRY_KG",
     "UE_LOSS_MAX",
@@ -1047,6 +1184,11 @@ __all__ = [
     "hop_dv_ms",
     "landing_dv_ms",
     "normalize_fuel_fracs",
+    "reactor_alive_blocks",
+    "reactor_bank_chain",
+    "reactor_bank_seconds",
+    "reactor_power_factor",
+    "reactor_supply_w",
     "safe_fill_cap_kg",
     "stage_fuel_shares",
     "staged_delta_v_kms",

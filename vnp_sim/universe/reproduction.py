@@ -152,6 +152,13 @@ class ReproductionMixin:
             bench_s = max(0.0, float(engine_s))
             ship.module_s = [bench_s] + [0.0] * (max(1, ship.engines) - 1)
         ship.modules_announced = set()
+        # PHASE 3-R (TZ-SIM-DEEPENING §13): every booked reactor block starts
+        # pristine -- the genome landed AFTER the Ship constructor ran, so the
+        # ledger is sized here (the same reason module_s is rebuilt above).
+        ship.reactor_s = [0.0] * max(
+            0, int(getattr(ship.genome, "reactor_blocks", 0) or 0)
+        )
+        ship.reactor_announced = set()
         self._spawn_counter += 1
         if bot_class is not None:
             ship.bot_class = bot_class

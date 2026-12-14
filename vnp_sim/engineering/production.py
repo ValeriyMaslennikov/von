@@ -63,7 +63,7 @@ from vnp_sim.engineering.quality import (
     BUILD_WEAR_PER_CHILD,
     production_waste_factor,
 )
-from vnp_sim.universe.genome import REACTOR_BLOCK_KW
+from vnp_sim.universe.propulsion import reactor_supply_w
 
 PROD_CHAIN: bool = os.environ.get("VON_PROD_CHAIN", "0") == "1"
 
@@ -293,12 +293,18 @@ def chain_power_w(ship: Any, flux_w_m2: float) -> float:
     fission does not scale with the solar flux (no 1/r^2, no panel_health).
     The supply is the SUM farm + reactor; the bus ceiling cuts the SUM.
     Zero booked blocks = the EXACT legacy path (witness-pinned).
+
+    PHASE 3-R (TZ-SIM-DEEPENING §13): the blocks deliver their AGED output
+    (`reactor_supply_w`: each alive block's own power factor over its
+    accrued operating hours; a block past REACTOR_FAIL_FRACTION x rated
+    delivers 0 W). FRESH blocks read factor 1.0 -- the 3-E sum bit-identical
+    (integer-valued floats); a degraded fleet honestly paces slower and
+    throttles deeper through the SAME single-source supply.
     """
     genome = getattr(ship, "genome", None)
     panels = float(getattr(genome, "panels_m2", 0.0) or 0.0)
     bus_kw = float(getattr(genome, "bus_kw", 0.0) or 0.0)
-    blocks = int(getattr(genome, "reactor_blocks", 0) or 0)
-    reactor_w = max(0, blocks) * REACTOR_BLOCK_KW * 1000.0
+    reactor_w = reactor_supply_w(ship)
     health = float(getattr(ship, "panel_health", 1.0))
     flux = max(0.0, flux_w_m2)
     if panels > 0.0:

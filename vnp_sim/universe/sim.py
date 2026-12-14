@@ -124,6 +124,7 @@ from vnp_sim.universe.propulsion import (
     ENGINE_FAIL_FRACTION,
     FUEL_CAP_KG,
     HOLD_CAP_KG,
+    REACTOR_RATED_S,
     SAIL_FAMILY,
     SHIP_DRY_KG,
     Engine,
@@ -132,6 +133,9 @@ from vnp_sim.universe.propulsion import (
     drop_tank_fuel_for_dv,
     drop_tank_walk,
     landing_dv_ms,
+    reactor_alive_blocks,
+    reactor_bank_seconds,
+    reactor_supply_w,
     staged_delta_v_kms,
     staged_delta_v_seq_kms,
     staged_fuel_for_dv,
@@ -555,6 +559,22 @@ class Ship:
     # Module indices whose ENGINE_MODULE_FAILED event was emitted already
     # (event bookkeeping; the live truth is module_s vs the fail threshold).
     modules_announced: set[int] = field(default_factory=set)
+    # PHASE 3-R (TZ-SIM-DEEPENING §13): the reactor blocks' OPERATING-hours
+    # ledger (SP-100 class hardware). One entry per booked block
+    # (genome.reactor_blocks); every ELECTRIC burn banks the burn's real
+    # seconds (the same t the engines bank), every SUCCESSFUL chain action
+    # banks the elapsed the chain budget paced with -- the reactor's share of
+    # the same energy bookkeeping. A block past REACTOR_FAIL_FRACTION x
+    # REACTOR_RATED_S is DEAD hardware: it delivers 0 W (the craft loses its
+    # power honestly: the chain paces slower, theta deepens). Fresh ship:
+    # zeros; pre-3-R pickles read zeros too (until the slice the lifetime was
+    # not modeled -- no invented age). Refit does NOT reset it (the bus_wear
+    # pattern: the power hardware ages irreparably; a fresh block = a fresh
+    # build).
+    reactor_s: list[float] = field(default_factory=list)
+    # Block indices whose REACTOR_BLOCK_FAILED event was emitted already
+    # (event bookkeeping; the live truth is reactor_s vs the fail threshold).
+    reactor_announced: set[int] = field(default_factory=set)
     # PHYS stage 12 (§15 "утечки"): share of every priced burn that seeps
     # past a defective tank seal (0.0 = sealed). Found by the bench (§16
     # герметичность), fixed by refit. `leaked_kg` is the vented-propellant
@@ -620,6 +640,13 @@ class Ship:
         if len(self.module_s) != max(1, self.engines):
             # A fresh/legacy construction: every module starts pristine.
             self.module_s = [0.0] * max(1, self.engines)
+        # PHASE 3-R: every booked reactor block starts pristine (zeros).
+        # getattr-guard: a pre-3-R pickle resumes without the attribute and
+        # the ledger normalizes lazily in the propulsion helpers.
+        blocks = int(getattr(self.genome, "reactor_blocks", 0) or 0)
+        ledger = getattr(self, "reactor_s", None)
+        if not isinstance(ledger, list) or len(ledger) != max(0, blocks):
+            self.reactor_s = [0.0] * max(0, blocks)
 
     @property
     def engine(self) -> EngineSpec:
@@ -734,14 +761,45 @@ class Ship:
         `None` keeps the legacy whole-cluster semantics (uniform ships are
         bit-identical: the defaults resolve to the same numbers).
         """
+        # PHASE 3-R (TZ-SIM-DEEPENING §13): the burn's electric demand is the
+        # AT-IGNITION draw (the modules that actually fired) -- read it BEFORE
+        # bank_burn retires any module that crosses its fail threshold during
+        # this very burn. Non-electric families (demand = 0) and blockless
+        # craft bank nothing: bit-identical paths.
+        reactor_load_w = self.electric_burn_demand_w(stage)
         t = burn_time_s(
             dv_ms,
             self.thrust_n if thrust_n is None else thrust_n,
             self.dry_kg + self.hold_kg + fuel_burned_kg,
         )
         self.bank_burn(t, stage)
+        # The mounted reactor blocks bank the SAME real seconds the engines
+        # bank (the 3-T throttle already stretched t to t_nominal/theta
+        # through the reduced thrust).
+        if reactor_load_w > 0.0:
+            self.bank_reactor_s(t)
         self.bus_wear += BUS_WEAR_PER_DV_KMS * (dv_ms / 1000.0)
         return t
+
+    def bank_reactor_s(self, seconds: float) -> list[int]:
+        """PHASE 3-R: bank operating seconds into every ALIVE reactor block.
+
+        Returns the block indices that crossed the hard-failure threshold
+        during THIS bank (the caller emits REACTOR_BLOCK_FAILED once per
+        block). Bookkeeping only: no RNG draws, no events here.
+        """
+        return reactor_bank_seconds(self, seconds)
+
+    @property
+    def reactor_hours(self) -> float:
+        """Operating hours of the MOST-WORN reactor block (0.0 = no blocks)."""
+        ledger = getattr(self, "reactor_s", None)
+        return (max(ledger) / 3600.0) if ledger else 0.0
+
+    @property
+    def reactor_alive(self) -> int:
+        """Reactor blocks still delivering power (below the hard-fail point)."""
+        return reactor_alive_blocks(self)
 
     @property
     def engine_worn_out(self) -> bool:
@@ -1050,6 +1108,23 @@ class Ship:
             "leaked_kg": round(self.leaked_kg, 1),
             "bus_wear": round(self.bus_wear, 4),
             "panel_health": round(self.panel_health, 4),
+            # PHASE 3-R (TZ-SIM-DEEPENING §13): the reactor blocks' resource
+            # -- additive ONLY when the craft books fission blocks (the
+            # legacy dicts stay byte-identical). reactor_kw is the ACTUAL
+            # fission generation now (degraded + dead blocks excluded).
+            **(
+                {
+                    "reactor_blocks": int(
+                        getattr(self.genome, "reactor_blocks", 0) or 0
+                    ),
+                    "reactor_alive": self.reactor_alive,
+                    "reactor_hours": round(self.reactor_hours, 2),
+                    "reactor_rated_hours": round(REACTOR_RATED_S / 3600.0, 1),
+                    "reactor_kw": round(reactor_supply_w(self) / 1000.0, 1),
+                }
+                if int(getattr(self.genome, "reactor_blocks", 0) or 0) > 0
+                else {}
+            ),
             # PHYS stage 10: the honest CLUSTER thrust (modules x family).
             "thrust_kn": round(self.thrust_n / 1000.0, 1),
             "dv_budget_kms": _json_kms(self.dv_budget_kms(), 1),
@@ -2552,6 +2627,22 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 "tank_leak_pct": round(ship.tank_leak_frac * 100.0, 1),
                 "leaked_kg": round(ship.leaked_kg, 1),
                 "bus_wear": round(ship.bus_wear, 4),
+                # PHASE 3-R (TZ-SIM-DEEPENING §13): the reactor blocks'
+                # resource -- additive ONLY when the craft books fission
+                # blocks (the legacy observation stays byte-identical).
+                **(
+                    {
+                        "reactor_blocks": int(
+                            getattr(ship.genome, "reactor_blocks", 0) or 0
+                        ),
+                        "reactor_alive": ship.reactor_alive,
+                        "reactor_hours": round(ship.reactor_hours, 2),
+                        "reactor_rated_hours": round(REACTOR_RATED_S / 3600.0, 1),
+                        "reactor_kw": round(reactor_supply_w(ship) / 1000.0, 1),
+                    }
+                    if int(getattr(ship.genome, "reactor_blocks", 0) or 0) > 0
+                    else {}
+                ),
                 "refit_cost_kg": round(self._refit_cost_kg(ship), 1),
                 "ue_effective_kms": _json_kms(ship.ue_ms / 1000.0, 2),
                 "hops": ship.hops,
