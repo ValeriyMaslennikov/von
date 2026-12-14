@@ -888,6 +888,46 @@ class Ship:
                 demand += spec.power_kw * 1000.0 * self.stage_alive_modules(j)
         return demand
 
+    def burn_throttle_factor(self, stage: int | None, supply_w: float) -> float:
+        """Fraction of the burn's rated electric power the bus can draw (3-T).
+
+        PHASE 3-T (TZ-SIM-DEEPENING §12): theta = min(1, supply / demand) of
+        the burn's ELECTRIC demand (Э8). The Э8 pass branch is pinned
+        bit-identical: `supply + 1e-9 >= demand` -> exactly 1.0 (the burns
+        that flew before book the same numbers). demand = 0 (non-electric
+        families) -> 1.0 without even reading the supply. supply <= 0 with a
+        live demand -> 0.0: the burn cannot start on zero watts (the kept
+        Э8 refusal branch). 0 < theta < 1 -- the honest throttle: the
+        electric modules fire at the fraction of rated power the craft's
+        power system actually supplies; the booked electric thrust scales by
+        theta, the duration banks 1/theta engine hours, the telemetry
+        publishes the drawn kW and the additive `throttle` field.
+        """
+        demand_w = self.electric_burn_demand_w(stage)
+        if demand_w <= 0.0:
+            return 1.0
+        if supply_w + 1e-9 >= demand_w:
+            return 1.0
+        if supply_w <= 0.0:
+            return 0.0
+        return supply_w / demand_w
+
+    def stage_family_electric(self, stage: int) -> bool:
+        """Whether the BOOKED thrust family of a burn is electric (3-T).
+
+        The gate scales the thrust the booking already uses -- nothing else:
+        surface tickets and burn-duration banking book the BUS stage's family
+        on designed stacks (the one engine family on uniform craft), the
+        nav-correction and the interstellar accel book stage 0 / the primary
+        (= engine_name). Non-electric families (chemical / NTR / pulse /
+        fusion / sail) never scale -- their paths stay bit-identical.
+        """
+        if not self.stage_families:
+            return self.engine.power_kw > 0.0
+        j = max(0, min(int(stage), len(self.stage_families) - 1))
+        spec = ENGINES.get(self.stage_families[j], self.engine)
+        return spec.power_kw > 0.0
+
     def stage_ue_ms(self, stage: int) -> float:
         """Effective ue of one stack stage: its family's nominal ue degraded
         by the mean of ITS modules' hours (the same §6 discipline, per stage)."""
@@ -1497,12 +1537,14 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             return self._fail(ship, "already_there")
         dep = self._ship_planet(ship)
         engine = ship.engine
-        # Э8 (PHASE 3-P): the departure burn of an electric craft pays its kW
+        # Э8 -> PHASE 3-T: the departure burn of an electric craft pays its kW
         # BEFORE anything is priced (the array at the departure world's flux
-        # -- the honest first answer, like the TWR refusals below).
-        power_refusal = self._burn_power_refusal(ship, None)
-        if power_refusal:
-            return self._fail(ship, power_refusal)
+        # -- the honest first answer, like the TWR refusals below). A zero
+        # supply refuses outright; a partial supply throttles the booked
+        # electric thrust (the reserve and the executions below scale).
+        theta = self._burn_throttle(ship, None)
+        if theta <= 0.0:
+            return self._fail(ship, "insufficient_power")
         final_mass = ship.dry_kg + ship.hold_kg
         # A trip must leave the ship able to DEORBIT at the destination, not
         # just to reach it: a probe that arrives in orbit with no landing fuel
@@ -1511,10 +1553,29 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # the TARGET world (its gravity, the ship's cluster thrust). A craft
         # that physically cannot land there refuses the hop before burning
         # anything -- honest, instead of stranding it in a new orbit.
+        # PHASE 3-T: the reserve is priced at the throttle the craft will
+        # actually fly at the target (its clear-sky supply -- the REAL
+        # landing re-checks at the deploy gate with the local weather); a
+        # zero supply there refuses the hop honestly (landing_impossible).
+        from vnp_sim.engineering.fleet_design import local_flux_w_m2
+
+        t_star = self.stars.get(target.star_id)
+        theta_land = self._burn_throttle_at(
+            ship,
+            None,
+            local_flux_w_m2(
+                t_star.luminosity_solar if t_star else 1.0, target.a_au
+            ),
+        )
+        reserve_thrust = ship.thrust_n
+        if theta_land < 1.0 and ship.stage_family_electric(
+            ship.bus_stage_index
+        ):
+            reserve_thrust *= theta_land
         landing_ticket = surface_burn_ticket(
             final_mass,
             low_orbit_speed_ms(target),
-            ship.thrust_n,
+            reserve_thrust,
             surface_gravity_ms2(target),
             ship.ue_ms,
             ship.stages,
@@ -1568,7 +1629,16 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             duration_ticks = max(1, int(total_s / TICK_SECONDS))
             ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
             # PHYS stage 3: the departure burn runs on the ship's own drive.
-            ship.burn_time_s(dv_ms, fuel_req)
+            # PHASE 3-T: the throttled electric booking banks the REAL
+            # duration (t = dv*m0/F_eff = t_nominal/theta).
+            ship.burn_time_s(
+                dv_ms,
+                fuel_req,
+                ship.thrust_n * theta
+                if theta < 1.0
+                and ship.stage_family_electric(ship.bus_stage_index)
+                else None,
+            )
             self._note_engine_service(ship)  # Э6: the hop flew (no refusal)
             # PHASE 4 (navigation.py): the burn EXECUTES with a class-B error
             # (owner-gated; no draw while NAV_UNCERTAINTY is False). The
@@ -1609,16 +1679,26 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 fuel_spent_kg=round(fuel_req, 1),
                 leaked_kg=round(leak, 1),
                 transfer="hohmann",
-                # Э8: the departure's kW, published only for electric burns
-                # (additive field, absent for power_kw=0 families).
+                # Э8 -> 3-T: the departure publishes the kW it DREW (theta x
+                # demand when throttled, plus the additive `throttle` field;
+                # only for electric burns -- absent for power_kw=0 families).
                 **(
                     {
                         "burn_power_kw": round(
-                            ship.electric_burn_demand_w(None) / 1000.0, 1
-                        )
+                            ship.electric_burn_demand_w(None) * theta / 1000.0, 1
+                        ),
+                        "throttle": round(theta, 3),
                     }
-                    if ship.electric_burn_demand_w(None) > 0.0
-                    else {}
+                    if ship.electric_burn_demand_w(None) > 0.0 and theta < 1.0
+                    else (
+                        {
+                            "burn_power_kw": round(
+                                ship.electric_burn_demand_w(None) / 1000.0, 1
+                            )
+                        }
+                        if ship.electric_burn_demand_w(None) > 0.0
+                        else {}
+                    )
                 ),
             )
             return True
@@ -1647,12 +1727,23 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             # Э9: the sail boosts at the DEPARTURE station's photon pressure
             # (the class-C impulsive model books the whole burn there).
             accel_fam *= ship.thrust_flux_factor()
+        elif theta < 1.0 and ship.stage_family_electric(0):
+            # PHASE 3-T: the boost/brake legs run at the throttled electric
+            # thrust -- the hop honestly takes longer (hop_duration_s).
+            accel_fam *= theta
         accel = accel_fam / (final_mass + fuel_req)
         total_s = hop_duration_s(dist_m, v, accel)
         duration_ticks = max(1, int(total_s / TICK_SECONDS))
         ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
         # PHYS stage 3: boost + brake both run this drive (dv = out and back).
-        ship.burn_time_s(dv, fuel_req)
+        # PHASE 3-T: the throttled electric booking banks the REAL duration.
+        ship.burn_time_s(
+            dv,
+            fuel_req,
+            ship.thrust_n * theta
+            if theta < 1.0 and ship.stage_family_electric(ship.bus_stage_index)
+            else None,
+        )
         self._note_engine_service(ship)  # Э6: the interstellar hop flew
         leak = self._charge_leak(ship, fuel_req)
         self._announce_module_failures(ship)
@@ -1742,7 +1833,17 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         flyby_tick = min(flyby_tick, self.tick + duration_ticks - 1)
         ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
         # PHYS stage 3: the departure burn onto E0 runs on the ship's drive.
-        ship.burn_time_s(route.dv_total_ms, fuel_req)
+        # PHASE 3-T: the throttled electric booking banks the REAL duration
+        # (theta recomputed at the same station -- the same deterministic
+        # value the travel gate used).
+        theta_a = self._burn_throttle(ship, None)
+        ship.burn_time_s(
+            route.dv_total_ms,
+            fuel_req,
+            ship.thrust_n * theta_a
+            if theta_a < 1.0 and ship.stage_family_electric(ship.bus_stage_index)
+            else None,
+        )
         self._note_engine_service(ship)  # Э6: the assist hop flew
         ship.nav_burn_no += 1
         ship.nav_eps = navigation.draw_burn_error(

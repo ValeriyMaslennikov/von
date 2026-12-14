@@ -84,12 +84,16 @@ class FleetMixin:
             return self._fail(ship, "not_in_orbit")
         if ship.engine_worn_out:
             return self._fail(ship, "engine_worn_out")
-        # Э8 (PHASE 3-P): an electric bus pays the burn's kW before it
+        # Э8 -> PHASE 3-T: an electric bus pays the burn's kW before it
         # prices anything (the array at THIS world's flux -- the honest
-        # first answer, the same discipline as the ascent pricing).
-        power_refusal = self._burn_power_refusal(ship, None)
-        if power_refusal:
-            return self._fail(ship, power_refusal)
+        # first answer, the same discipline as the ascent pricing). A zero
+        # supply refuses outright; a partial supply THROTTLES: the booked
+        # electric descent thrust scales by theta and the honest landing
+        # ticket re-prices (gravity losses rise) -- the TWR answer where
+        # thrust, not power, is the real limit.
+        theta = self._burn_throttle(ship, None)
+        if theta <= 0.0:
+            return self._fail(ship, "insufficient_power")
         if not ship.rover_available:
             return self._fail(ship, "no_rover_aboard")
         surface = self.get_surface(ship.planet_id)
@@ -134,6 +138,11 @@ class FleetMixin:
         # Э3 facade: uniform ships keep the legacy arguments; designed ships
         # price the descent on their BUS stage (surface_burn_params).
         ue_sur, thrust_sur, stages_sur = ship.surface_burn_params()
+        # PHASE 3-T: the descent flies at the throttled electric thrust when
+        # the array cannot cover the wall (the ticket re-prices with F_eff;
+        # a non-electric booked family never scales -- bit-identical).
+        if theta < 1.0 and ship.stage_family_electric(ship.bus_stage_index):
+            thrust_sur *= theta
         ticket = surface_burn_ticket(
             ship.dry_kg + ship.hold_kg,
             low_orbit_speed_ms(planet),
@@ -154,21 +163,37 @@ class FleetMixin:
         if ship.fuel_kg + 1e-9 < fuel_req + leak:
             return self._fail(ship, "not_enough_fuel")
         ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
-        ship.burn_time_s(dv_ms, fuel_req)  # PHYS stage 3: landing-burn hours
+        # PHASE 3-T: the throttled electric booking banks the REAL duration
+        # (t = dv*m0/F_eff = t_nominal/theta -- the 1/theta engine hours).
+        ship.burn_time_s(
+            dv_ms,
+            fuel_req,
+            thrust_sur
+            if theta < 1.0 and ship.stage_family_electric(ship.bus_stage_index)
+            else None,
+        )  # PHYS stage 3: landing-burn hours
         self._note_engine_service(ship)  # Э6: the landing flew (no refusal)
         leak = self._charge_leak(ship, fuel_req)
         self._announce_module_failures(ship)
         ship.state = "LANDED"
-        # Э8: an electric landing publishes the kW it drew (additive field,
-        # absent for power_kw=0 families -- the event stream is byte-stable).
+        # Э8 -> 3-T: an electric landing publishes the kW it DREW (theta x
+        # demand when throttled, plus the additive `throttle` field; the
+        # unthrottled event stream is byte-stable).
         burn_kw = ship.electric_burn_demand_w(None) / 1000.0
+        power_fields: dict[str, Any] = {}
+        if burn_kw > 0.0:
+            if theta < 1.0:
+                power_fields["burn_power_kw"] = round(burn_kw * theta, 1)
+                power_fields["throttle"] = round(theta, 3)
+            else:
+                power_fields["burn_power_kw"] = round(burn_kw, 1)
         self._emit(
             "LANDING_BURN",
             ship_id=ship_id,
             dv_kms=round(dv_ms / 1000.0, 2),
             fuel_spent_kg=round(fuel_req, 1),
             leaked_kg=round(leak, 1),
-            **({"burn_power_kw": round(burn_kw, 1)} if burn_kw > 0.0 else {}),
+            **power_fields,
         )
         if rover_away or rid in self.drone_flights:
             # The rover works on another planet -- or is IN FLIGHT toward this
@@ -219,11 +244,13 @@ class FleetMixin:
             # the depot (nothing was loaded yet) -- the craft mines on and
             # pays for its overhaul (refit) instead.
             return self._fail(ship, "engine_worn_out")
-        # Э8 (PHASE 3-P): the ascent of an electric bus pays the kW first
-        # (the array at THIS world's flux; the honest first answer).
-        power_refusal = self._burn_power_refusal(ship, None)
-        if power_refusal:
-            return self._fail(ship, power_refusal)
+        # Э8 -> PHASE 3-T: the ascent of an electric bus pays the kW first
+        # (the array at THIS world's flux); a zero supply refuses outright,
+        # a partial supply throttles the booked electric climb thrust (the
+        # fill line and the ticket below honestly re-price with F_eff).
+        theta = self._burn_throttle(ship, None)
+        if theta <= 0.0:
+            return self._fail(ship, "insufficient_power")
         surface = self.get_surface(ship.planet_id)
         rid = _sim.rover_unit_id(ship_id)
         rover = surface.units.get(rid)
@@ -302,8 +329,14 @@ class FleetMixin:
         #    refused honestly at ignition below.
         planet = self._ship_planet(ship)
         g_ms2 = surface_gravity_ms2(planet)
+        # PHASE 3-T: the fuel line tops up only to what the THROTTLED
+        # cluster can still lift (T = 1.15 on F_eff) -- an electric bus on
+        # partial power cannot fill past its throttled liftoff margin.
+        fill_thrust = ship.thrust_n
+        if theta < 1.0 and ship.stage_family_electric(ship.bus_stage_index):
+            fill_thrust *= theta
         fill_cap = safe_fill_cap_kg(
-            ship.dry_kg + ship.hold_kg, ship.thrust_n, g_ms2
+            ship.dry_kg + ship.hold_kg, fill_thrust, g_ms2
         )
         fuel_load = self._take_from_depot(
             surface, min(ship.fuel_cap_kg - ship.fuel_kg, max(0.0, fill_cap - ship.fuel_kg))
@@ -324,6 +357,11 @@ class FleetMixin:
         #    like the drone hop plan (PHYS stage 9). The old 1.3x constant
         #    masked unlaunchable stacks (T = 0.55-0.84 on catalog worlds).
         ue_sur, thrust_sur, stages_sur = ship.surface_burn_params()
+        # PHASE 3-T: the climb runs at the throttled electric thrust (the
+        # ticket re-prices with F_eff; T <= K(T) honestly answers
+        # too_heavy_to_lift where thrust, not power, is the real limit).
+        if theta < 1.0 and ship.stage_family_electric(ship.bus_stage_index):
+            thrust_sur *= theta
         ticket = surface_burn_ticket(
             ship.dry_kg + ship.hold_kg,
             low_orbit_speed_ms(planet),
@@ -347,19 +385,36 @@ class FleetMixin:
             # mining (the depot grows). No teleport to orbit, ever.
             return self._fail(ship, "not_enough_fuel")
         ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
-        ship.burn_time_s(dv_ms, fuel_req)  # PHYS stage 3: ascent-burn hours
+        # PHASE 3-T: the throttled booking banks the REAL duration
+        # (t = dv*m0/F_eff = t_nominal/theta -- the 1/theta engine hours).
+        ship.burn_time_s(
+            dv_ms,
+            fuel_req,
+            thrust_sur
+            if theta < 1.0 and ship.stage_family_electric(ship.bus_stage_index)
+            else None,
+        )  # PHYS stage 3: ascent-burn hours
         self._note_engine_service(ship)  # Э6: the ascent flew (no refusal)
         leak = self._charge_leak(ship, fuel_req)
         self._announce_module_failures(ship)
         ship.state = "ORBITING"
-        burn_kw = ship.electric_burn_demand_w(None) / 1000.0  # Э8 telemetry
+        # Э8 -> 3-T: the ascent publishes the kW it DREW (theta x demand
+        # when throttled, plus the additive `throttle` field).
+        burn_kw = ship.electric_burn_demand_w(None) / 1000.0
+        power_fields: dict[str, Any] = {}
+        if burn_kw > 0.0:
+            if theta < 1.0:
+                power_fields["burn_power_kw"] = round(burn_kw * theta, 1)
+                power_fields["throttle"] = round(theta, 3)
+            else:
+                power_fields["burn_power_kw"] = round(burn_kw, 1)
         self._emit(
             "ASCENT_BURN",
             ship_id=ship_id,
             dv_kms=round(dv_ms / 1000.0, 2),
             fuel_spent_kg=round(fuel_req, 1),
             leaked_kg=round(leak, 1),
-            **({"burn_power_kw": round(burn_kw, 1)} if burn_kw > 0.0 else {}),
+            **power_fields,
         )
         self._emit("SHIP_ORBITING", ship_id=ship_id, planet_id=ship.planet_id)
         return True
@@ -815,17 +870,24 @@ class FleetMixin:
         for fam in ship.burn_families(stage):
             rec[fam] = int(rec.get(fam, 0)) + 1
 
-    def _burn_power_refusal(self, ship: Ship, stage: int | None) -> str | None:
-        """Э8 (TZ-SIM-DEEPENING §4, PHASE 3-P): electric burns pay real kW.
+    def _burn_throttle(self, ship: Ship, stage: int | None) -> float:
+        """PHASE 3-T (TZ-SIM-DEEPENING §12): the burn's throttle factor.
 
-        The VARIANT IS FIXED BEFORE CODE (the TZ demands exactly one): an
-        electric burn the craft's power system cannot cover is REFUSED
-        outright -- no throttling. Rationale (documented in
-        docs/PROPULSION_REALISM.md §3): the priced tickets (TWR gravity
-        losses, staged fuel) are computed for the FULL cluster; a partially
-        fired burn would re-price every ticket path. The module is a
-        rated-fired unit in this class-C model (real NEXT-C throttles; that
-        refinement is a future slice, not this one).
+        SUPERSEDES the Э8 outright refusal (PHASE 3-P): the TZ §4 п.3
+        authorized BOTH variants ("честный отказ ... или дросселирование"),
+        Э8 fixed refusal for its slice, and PLAN §6.5 / PROPULSION_REALISM
+        §3 п.6 recorded throttling as the documented future slice -- set in
+        motion by the owner directive 2026-12-15 ("переходи к следующему
+        рекомендуемому шагу"). theta = min(1, supply/demand): the electric
+        modules fire at the fraction of rated power the craft's power system
+        can draw; the booked electric thrust scales by theta (the tickets
+        re-price honestly -- gravity losses rise), the duration banks
+        1/theta engine hours (the honest price of a long weak burn), the
+        telemetry publishes the drawn kW and the additive `throttle` field.
+        theta = 1.0 is the EXACT Э8 pass branch (bit-identical); theta = 0
+        (zero supply -- no farm light, no booked reactor) keeps the Э8
+        refusal (`insufficient_power`): a burn cannot start on zero watts,
+        and reverting to the Э8 variant is one threshold line here.
 
         The SUPPLY is the craft's power system at the LOCAL station -- the
         SAME honest pacing the production chain uses (chain_power_w: the
@@ -837,20 +899,34 @@ class FleetMixin:
         Class-B simplification, stated in PROPULSION_REALISM §1/§6: the ion
         module's OWN SP-100-class fission block is part of its reference
         MASS/TRL story, but stays UNBOOKED in the bus ledger -- ignoring an
-        unbooked source is the conservative direction (it can only refuse
-        more; a design that wants nuclear burns BOOKS an explicit reactor
+        unbooked source is the conservative direction (it can only throttle
+        harder; a design that wants nuclear burns BOOKS an explicit reactor
         component with its full mass). A craft far from the star (array ~0)
-        without a booked reactor honestly cannot start an ion burn.
+        without a booked reactor honestly throttles to nothing -- theta 0
+        refuses the burn outright.
         """
         demand_w = ship.electric_burn_demand_w(stage)
         if demand_w <= 0.0:
-            return None  # non-electric burns are bit-identical (witness safe)
+            return 1.0  # non-electric burns are bit-identical (witness safe)
         from vnp_sim.engineering.production import chain_power_w
 
-        supply_w = chain_power_w(ship, self._chain_flux(ship))
-        if supply_w + 1e-9 < demand_w:
-            return "insufficient_power"
-        return None
+        return ship.burn_throttle_factor(
+            stage, chain_power_w(ship, self._chain_flux(ship))
+        )
+
+    def _burn_throttle_at(self, ship: Ship, stage: int | None, flux_w_m2: float) -> float:
+        """PHASE 3-T: the throttle factor at an ARBITRARY station's flux.
+
+        The departure's landing reserve prices the TARGET world's clear-sky
+        supply (`local_flux_w_m2` of the target's star and orbit): the
+        guarantee "the craft can still deorbit at the destination" must hold
+        under the throttle it will actually fly there. The REAL landing
+        re-checks at the deploy gate with the local weather (ENV-1) -- the
+        arrival's own theta.
+        """
+        from vnp_sim.engineering.production import chain_power_w
+
+        return ship.burn_throttle_factor(stage, chain_power_w(ship, flux_w_m2))
 
     def _bench_new_drive(
         self,
@@ -923,18 +999,38 @@ class FleetMixin:
         corr_dv = correction_dv_ms(ship.nav_dv_ms, ship.nav_eps)
         corr_fuel = ship.staged_fuel(ship.dry_kg + ship.hold_kg, corr_dv)
         leak = self._leak_kg(ship, corr_fuel) if corr_fuel > 0.0 else 0.0
-        # Э8 (PHASE 3-P): the correction is a real burn of the cruise stage
-        # -- an electric cruise stage that cannot draw its kW stays UNPAID
-        # (the honest deficit branch below, the same answer as no fuel).
-        power_refusal = self._burn_power_refusal(ship, 0)
+        # Э8 -> PHASE 3-T: the correction is a real burn of the cruise stage
+        # -- a zero supply leaves it UNPAID (the honest deficit branch below,
+        # the same answer as no fuel); a partial supply throttles it: the
+        # correction banks 1/theta cruise-stage hours on the throttled
+        # thrust and the event publishes the drawn kW + `throttle`.
+        theta_corr = self._burn_throttle(ship, 0)
         if (
             ship.fuel_kg + 1e-9 >= corr_fuel + leak
-            and not power_refusal
+            and theta_corr > 0.0
         ):
             ship.fuel_kg = max(0.0, ship.fuel_kg - corr_fuel)
-            ship.burn_time_s(corr_dv, corr_fuel, ship.cruise_thrust_n, stage=0)
+            corr_thrust = ship.cruise_thrust_n
+            if (
+                theta_corr < 1.0
+                and ship.stage_family_electric(0)
+            ):
+                corr_thrust *= theta_corr
+                ship.burn_time_s(corr_dv, corr_fuel, corr_thrust, stage=0)
+            else:
+                ship.burn_time_s(
+                    corr_dv, corr_fuel, ship.cruise_thrust_n, stage=0
+                )
             self._note_engine_service(ship, 0)  # Э6: the correction flew
             leak = self._charge_leak(ship, corr_fuel)
+            corr_kw = ship.electric_burn_demand_w(0) / 1000.0
+            corr_power: dict[str, Any] = {}
+            if corr_kw > 0.0:
+                if theta_corr < 1.0:
+                    corr_power["burn_power_kw"] = round(corr_kw * theta_corr, 1)
+                    corr_power["throttle"] = round(theta_corr, 3)
+                else:
+                    corr_power["burn_power_kw"] = round(corr_kw, 1)
             self._emit(
                 "SHIP_CORRECTION_BURN",
                 ship_id=ship.id,
@@ -944,12 +1040,8 @@ class FleetMixin:
                 leaked_kg=round(leak, 1),
                 eps=round(ship.nav_eps, 6),
                 burn_no=ship.nav_burn_no,
-                # Э8: the correction's kW, published only for electric burns.
-                **(
-                    {"burn_power_kw": round(ship.electric_burn_demand_w(0) / 1000.0, 1)}
-                    if ship.electric_burn_demand_w(0) > 0.0
-                    else {}
-                ),
+                # Э8/3-T: the correction's kW, only for electric burns.
+                **corr_power,
             )
         else:
             self._emit(

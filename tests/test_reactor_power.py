@@ -240,14 +240,17 @@ def _ion_ship(sim: SimState, ship_id: str, engines: int, reactor_blocks: int):
     return ship
 
 
-def test_dim_star_refuses_without_a_booked_reactor():
+def test_dim_star_throttles_without_a_booked_reactor():
     sim = _sim()
     ship = _ion_ship(sim, "I-1", engines=2, reactor_blocks=0)
     demand = ship.electric_burn_demand_w(None)
     assert demand == pytest.approx(2 * 96_600.0)  # 2 x NEXT-C modules
     supply = chain_power_w(ship, sim._chain_flux(ship))
     assert supply < demand  # the eps-eri farm cannot cover the wall
-    assert sim._burn_power_refusal(ship, None) == "insufficient_power"
+    # PHASE 3-T: the deficit is no longer an outright refusal -- the burn
+    # THROTTLES to the fraction the farm can actually draw (and the honest
+    # TWR/hours consequences price the weak burn downstream).
+    assert sim._burn_throttle(ship, None) == pytest.approx(supply / demand)
 
 
 def test_booked_blocks_make_the_ion_burn_fly_at_the_dim_star():
@@ -260,19 +263,22 @@ def test_booked_blocks_make_the_ion_burn_fly_at_the_dim_star():
                                                    panel_health=ship.panel_health),
                                                 sim._chain_flux(ship)) + 200_000.0)
     assert supply >= demand
-    assert sim._burn_power_refusal(ship, None) is None
+    # full coverage: the exact Э8 pass branch (theta = 1.0 bit-identical)
+    assert sim._burn_throttle(ship, None) == 1.0
 
 
 def test_module_count_must_match_the_block_count():
     sim = _sim()
     # 3 modules (289.8 kWe demand) against 2 blocks (200 kWe): the honest
-    # deficit -- booking hardware below the demand is still a deficit
+    # deficit -- booking hardware below the demand still THROTTLES the wall
+    # (theta = 200/289.8); the full set covers every module at theta = 1.
     short = _ion_ship(sim, "I-3", engines=3, reactor_blocks=2)
     assert short.electric_burn_demand_w(None) == pytest.approx(3 * 96_600.0)
-    assert sim._burn_power_refusal(short, None) == "insufficient_power"
+    supply = chain_power_w(short, sim._chain_flux(short))
+    assert sim._burn_throttle(short, None) == pytest.approx(supply / (3 * 96_600.0))
     # the third block covers the third module
     full = _ion_ship(sim, "I-4", engines=3, reactor_blocks=3)
-    assert sim._burn_power_refusal(full, None) is None
+    assert sim._burn_throttle(full, None) == 1.0
 
 
 def test_non_electric_families_demand_nothing():
@@ -280,7 +286,8 @@ def test_non_electric_families_demand_nothing():
     sim.spawn_ship("N-1", "eps-eri", "eps-eri-p1", is_bot=False)
     ship = sim.ships["N-1"]
     assert ship.engine.power_kw == 0.0
-    assert sim._burn_power_refusal(ship, None) is None
+    # demand 0 -> theta = 1.0 without even reading the supply (3-T п.1)
+    assert sim._burn_throttle(ship, None) == 1.0
 
 
 # --- the Э2 fingerprint, apply_design, mutations, pickles ------------------------

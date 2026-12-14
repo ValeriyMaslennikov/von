@@ -1,9 +1,12 @@
-"""Э8 (TZ-SIM-DEEPENING §4, PHASE 3-P): electric burns pay real kW.
+"""Э8 (TZ-SIM-DEEPENING §4, PHASE 3-P) + PHASE 3-T (§12): electric burns
+pay real kW -- and THROTTLE honestly when the supply cannot cover the wall.
 
-The variant FIXED BEFORE CODE: an electric burn the craft's power system
-cannot cover is REFUSED outright ("insufficient_power"), no throttling -- the
-priced tickets (TWR gravity losses, staged fuel) are computed for the FULL
-cluster, and the module is a rated-fired unit in this class-C model.
+The Э8 slice fixed the outright refusal ("insufficient_power"); PHASE 3-T
+supersedes it with the throttle variant the TZ §4 п.3 authorized from the
+start (theta = min(1, supply/demand): the booked electric thrust scales,
+the duration banks 1/theta engine hours, telemetry publishes the drawn kW
+and the additive `throttle` field). Only a ZERO supply refuses outright
+now (a burn cannot start on zero watts).
 
 Pinned here:
 - the demand model: power_kw x alive modules of every ELECTRIC family that
@@ -12,18 +15,31 @@ Pinned here:
 - the supply model: the craft's solar array at the LOCAL flux -- the SAME
   chain_power_w pacing the production chain uses (700 m2, eta 0.32, dry-mass
   scale, panel_health);
-- an ion craft at a far/dim station refuses the departure BEFORE any fuel is
-  spent; near the star the power gate passes (the next honest gate answers);
-- the ion-cruise + chemical-bus DESIGNED stack (the Э3 example) flies on the
-  bus's honest landing ticket while the ion stage pays its kW;
-- the burn events carry burn_power_kw ONLY for electric burns (additive).
+- the throttle branches: the Э8 pass branch is exactly theta = 1.0 (the
+  burns that flew before book the same numbers); a zero supply is theta = 0
+  and refuses; 0 < theta < 1 throttles;
+- the fuel invariant: a ue-priced ticket (Tsiolkovsky) does not depend on
+  thrust -- the throttled departure spends the EXACT staged price;
+- the hours 1/theta: a throttled correction banks dv*m0/(F*theta) seconds
+  (the honest price of a long weak burn);
+- the honest refusal names: a uniform ion craft at a dim station now
+  reaches the TWR gates and is refused by PHYSICS (landing_impossible),
+  not by the power book -- thrust, not power, is its real limit;
+- the ion-cruise + chemical-bus DESIGNED stack at a dim station FLIES
+  throttled on the bus's honest landing ticket (the ion stage draws its
+  throttled kW; the chem bus thrust never scales);
+- the burn events carry burn_power_kw ONLY for electric burns (additive;
+  `throttle` appears only when theta < 1).
 """
 
 from __future__ import annotations
 
+import math
 import sys
 
 sys.path.insert(0, ".")
+
+import pytest
 
 from vnp_sim.engineering.production import chain_power_w
 from vnp_sim.universe.genome import Genome
@@ -103,20 +119,26 @@ def test_designed_mixed_stack_demands_only_electric_stages():
 # --- the honest refusals -------------------------------------------------------
 
 
-def test_ion_departure_refuses_at_dim_flux_before_pricing():
+def test_ion_departure_throttles_at_dim_flux_the_twr_gate_answers():
     sim = _sim()
     # eps-eri worlds sit far out: the array cannot cover one ion wall
     ship = _ion_ship(sim, "I-3", "eps-eri", "eps-eri-p1")
     planets = [p for p in sim.planets_by_star["eps-eri"] if p.id != "eps-eri-p1"]
     assert planets
     fuel_before = ship.fuel_kg
+    # PHASE 3-T: the partial supply THROTTLES (the Э8 refusal is gone) --
+    # the gate passes and the honest LANDING RESERVE at the dim target
+    # (priced at the throttled electric thrust) answers: a uniform ion
+    # craft cannot deorbit anywhere, bright or dim. Fuel untouched: the
+    # reserve refuses BEFORE any fuel is booked.
     assert sim.travel_to_planet("I-3", planets[0].id) is False
-    assert ship.last_result == "insufficient_power"
+    assert ship.last_result == "landing_impossible"
     assert ship.fuel_kg == fuel_before  # nothing was priced or spent
-    # and the array model agrees with the refusal: supply < the demand
+    # the throttle factor agrees with the honest model: supply < demand
     demand = ship.electric_burn_demand_w(None)
     supply = chain_power_w(ship, sim._chain_flux(ship))
     assert supply < demand
+    assert ship.burn_throttle_factor(None, supply) == supply / demand
 
 
 def test_power_gate_passes_where_the_array_is_strong():
@@ -138,21 +160,25 @@ def test_ion_cruise_with_chemical_bus_flies_and_books_service():
     assert sim.engine_service_record.get("chemical") == 1
 
 
-def test_degraded_panels_refuse_an_outer_system_ion_burn():
+def test_degraded_panels_throttle_an_outer_system_ion_burn():
     sim = _sim()
     ship = _ion_ship(sim, "I-6", "sol", "sol-p2")  # 1.26 AU: a weaker array
     ship.panel_health = 0.1
     planets = [p for p in sim.planets_by_star["sol"] if p.id != "sol-p2"]
+    # PHASE 3-T: the throttled gate passes; the honest reserve answers --
+    # a bare ion craft cannot land at ANY target (the TWR limit).
     assert sim.travel_to_planet("I-6", planets[0].id) is False
-    assert ship.last_result == "insufficient_power"
+    assert ship.last_result == "landing_impossible"
 
 
-def test_ion_landing_refuses_on_power_at_dim_stations():
+def test_ion_landing_refuses_on_throttled_twr_at_dim_stations():
     sim = _sim()
     ship = _ion_ship(sim, "I-7", "eps-eri", "eps-eri-p1")
-    # the POWER gate answers before the TWR gate here (the dim array first)
+    # PHASE 3-T: the partial supply no longer refuses -- the descent ticket
+    # prices at the throttled electric thrust and the TWR gate answers with
+    # the PHYSICS refusal (the ion wall can never arrest a fall).
     assert sim.deploy("I-7") is False
-    assert ship.last_result == "insufficient_power"
+    assert ship.last_result == "landing_impossible"
 
 
 # --- the telemetry is additive -------------------------------------------------
@@ -177,3 +203,144 @@ def test_departure_event_carries_power_only_for_electric_burns():
         if e.get("event") == "SHIP_DEPARTED" and e.get("ship_id") == "C-2"
     ]
     assert chem_events and "burn_power_kw" not in chem_events[-1]
+
+
+# --- PHASE 3-T: the throttle model (TZ-SIM-DEEPENING §12) ----------------------
+
+
+def test_throttle_branches_are_pinned():
+    """theta = min(1, supply/demand): the three branches, unit-pinned."""
+    sim = _sim()
+    ship = _ion_ship(sim, "T-1", "eps-eri", "eps-eri-p1")
+    demand = ship.electric_burn_demand_w(None)
+    assert demand > 0.0
+    # the Э8 pass branch is EXACTLY 1.0 (the burns that flew before book
+    # the same numbers -- the 1e-9 tolerance rides with the pass branch)
+    assert ship.burn_throttle_factor(None, demand) == 1.0
+    assert ship.burn_throttle_factor(None, demand - 1e-10) == 1.0
+    # partial supply -> the honest fraction
+    half = demand / 2.0
+    assert ship.burn_throttle_factor(None, half) == 0.5
+    # zero supply -> the kept Э8 refusal branch
+    assert ship.burn_throttle_factor(None, 0.0) == 0.0
+    # non-electric demand never even reads the supply
+    assert ship.burn_throttle_factor(None, 0.0) == 0.0
+    sim.spawn_ship("T-2", "sol", "sol-p1", is_bot=False)  # the NTR default
+    craft = sim.ships["T-2"]
+    assert craft.electric_burn_demand_w(None) == 0.0
+    assert craft.burn_throttle_factor(None, 0.0) == 1.0
+
+
+def test_throttled_departure_spends_the_exact_ue_ticket():
+    """The fuel invariant: Tsiolkovsky does not care about thrust."""
+    sim = _sim()
+    # the ion-cruise + chemical-bus stack at a DIM station: the Э8 model
+    # refused this hop outright; PHASE 3-T flies it throttled.
+    _ion_ship(sim, "T-3", "eps-eri", "eps-eri-p1", bus="chemical")
+    ship = sim.ships["T-3"]
+    ship.fuel_kg = ship.fuel_cap_kg
+    planets = [p for p in sim.planets_by_star["eps-eri"] if p.id != "eps-eri-p1"]
+    assert sim.travel_to_planet("T-3", planets[0].id) is True
+    events = [
+        e for e in sim.drain_events()
+        if e.get("event") == "SHIP_DEPARTED" and e.get("ship_id") == "T-3"
+    ]
+    assert events
+    ev = events[-1]
+    # the telemetry shows the THROTTLED draw and the additive field
+    theta = ship.burn_throttle_factor(
+        None, chain_power_w(ship, sim._chain_flux(ship))
+    )
+    assert 0.0 < theta < 1.0
+    assert ev["throttle"] == round(theta, 3)
+    demand_kw = ship.electric_burn_demand_w(None) / 1000.0
+    assert ev["burn_power_kw"] == round(demand_kw * theta, 1)
+    # the FUEL is the exact ue-priced staged ticket (thrust-independent)
+    from vnp_sim.universe.orbits import hohmann, star_mu
+    from vnp_sim.universe.propulsion import staged_fuel_for_dv
+
+    dep = sim.planet("eps-eri-p1")
+    mu = star_mu(sim.stars[dep.star_id])
+    dv_ms, _ = hohmann(dep.a_au, planets[0].a_au, mu)
+    ticket = staged_fuel_for_dv(
+        ship.dry_kg + ship.hold_kg, dv_ms, ship.ue_ms, ship.stages
+    )
+    assert ev["fuel_spent_kg"] == round(ticket, 1)
+
+
+def test_throttled_correction_banks_one_over_theta_hours():
+    """The duration honesty: t = dv*m0/F_eff = t_nominal/theta (3-T п.4)."""
+    sim = _sim()
+    import vnp_sim.universe.navigation as navigation
+    from vnp_sim.universe.navigation import correction_dv_ms
+
+    navigation.NAV_UNCERTAINTY = True
+    try:
+        _ion_ship(sim, "T-4", "eps-eri", "eps-eri-p1", bus="chemical")
+        ship = sim.ships["T-4"]
+        assert ship.state == "ORBITING"
+        ship.nav_eps = 0.002
+        ship.nav_dv_ms = 5000.0
+        theta = ship.burn_throttle_factor(
+            0, chain_power_w(ship, sim._chain_flux(ship))
+        )
+        assert 0.0 < theta < 1.0
+        hours_before = list(ship.module_s)
+        fuel_before = ship.fuel_kg
+        sim._nav_correction_burn(ship)
+        # the fuel is the unchanged ue-priced correction
+        corr_dv = correction_dv_ms(5000.0, 0.002)
+        corr_fuel = ship.staged_fuel(ship.dry_kg + ship.hold_kg, corr_dv)
+        assert fuel_before - ship.fuel_kg == pytest.approx(corr_fuel)
+        # the cruise-stage hours banked the REAL (throttled) duration
+        booked = ship.module_s[0] - hours_before[0]
+        t_expected = corr_dv * (ship.dry_kg + ship.hold_kg + corr_fuel) / (
+            ship.stage_thrust_n(0) * theta
+        )
+        assert booked == pytest.approx(t_expected, rel=1e-9)
+        # the correction event carries the drawn kW and the throttle
+        evs = [
+            e for e in sim.drain_events()
+            if e.get("event") == "SHIP_CORRECTION_BURN"
+        ]
+        assert evs and evs[-1]["throttle"] == round(theta, 3)
+        assert evs[-1]["burn_power_kw"] == round(
+            ship.electric_burn_demand_w(0) / 1000.0 * theta, 1
+        )
+    finally:
+        navigation.NAV_UNCERTAINTY = False
+
+
+def test_gravity_losses_grow_as_theta_falls():
+    """The monotonicity the slice rides on: lower thrust -> higher losses."""
+    from vnp_sim.universe.propulsion import gravity_loss_dv_ms
+
+    v_orb, mass, thrust, g = 900.0, 50_000.0, 120_000.0, 1.5
+    full = gravity_loss_dv_ms(v_orb, mass, thrust, g)
+    half = gravity_loss_dv_ms(v_orb, mass, thrust * 0.5, g)
+    tenth = gravity_loss_dv_ms(v_orb, mass, thrust * 0.1, g)
+    assert 0.0 < full < half < tenth
+    # and below the hover ceiling the program honestly refuses
+    assert gravity_loss_dv_ms(v_orb, mass, thrust * 0.0001, g) == math.inf
+
+
+def test_fill_line_respects_the_throttled_thrust():
+    """The fuel line tops up only to what the throttled cluster can lift."""
+    from vnp_sim.universe.propulsion import safe_fill_cap_kg
+
+    dry_hold, thrust, g = 30_000.0, 400_000.0, 1.5
+    full = safe_fill_cap_kg(dry_hold, thrust, g)
+    half = safe_fill_cap_kg(dry_hold, thrust * 0.5, g)
+    assert 0.0 < half < full  # T = 1.15 on F_eff, not on the rated wall
+
+
+def test_zero_supply_still_refuses_the_burn():
+    """The kept Э8 branch: no farm light, no booked reactor -> no burn."""
+    sim = _sim()
+    ship = _ion_ship(sim, "T-5", "eps-eri", "eps-eri-p1")
+    ship.panel_health = 0.0  # the array is dead: the supply is exactly 0
+    planets = [p for p in sim.planets_by_star["eps-eri"] if p.id != "eps-eri-p1"]
+    fuel_before = ship.fuel_kg
+    assert sim.travel_to_planet("T-5", planets[0].id) is False
+    assert ship.last_result == "insufficient_power"
+    assert ship.fuel_kg == fuel_before
