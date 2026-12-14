@@ -46,6 +46,7 @@ from vnp_sim.universe.propulsion import (
     CHILD_FUEL_SHARE,
     bench_tank_defect_p,
     engine,
+    family_defect_factor,
     fuel_for_dv,
     surface_burn_ticket,
 )
@@ -949,6 +950,16 @@ class EconomyMixin:
         novelty = sum(
             1 for k in _HW_FIELDS if base_d.get(k) != child_genome.as_dict().get(k)
         )
+        # Э6 (TZ-MULTISTAGE-TECH §4.3): the TANK is the landing (bus) stage's
+        # hardware -- its seal odds price the landing family's proven practice.
+        landing_fam = (
+            child_genome.stage_families()[-1]
+            if child_genome.is_stage_designed
+            else child_genome.engine_name
+        )
+        tank_p = bench_tank_defect_p(novelty, tech_level(self)) * family_defect_factor(
+            self._family_experience(landing_fam)
+        )
         if child_genome.is_stage_designed:
             # Э5 (TZ §3.5): every designed stage passes acceptance of ITS
             # family -- a separate deterministic stream per stage, the fuel
@@ -964,7 +975,7 @@ class EconomyMixin:
                     engine_name=fam,
                     novelty=novelty,
                     fuel_available_kg=avail,
-                    tank_defect_p=bench_tank_defect_p(novelty, tech_level(self)),
+                    tank_defect_p=tank_p,
                 )
                 avail -= b_j["burn_kg"]
                 b_j["wear_s"] = w_j
@@ -987,7 +998,7 @@ class EconomyMixin:
                 engine_name=child_genome.engine_name,
                 novelty=novelty,
                 fuel_available_kg=ship.fuel_kg - child_fuel,
-                tank_defect_p=bench_tank_defect_p(novelty, tech_level(self)),
+                tank_defect_p=tank_p,
             )
             bench_wear_stages = None
         ship.fuel_kg = max(0.0, ship.fuel_kg - bench["burn_kg"])

@@ -270,6 +270,36 @@ def bench_defect_p(novelty: int, tech: int) -> float:
     return min(BENCH_P_CAP, p)
 
 
+# --- Э6 (TZ-MULTISTAGE-TECH §4.1.3/§4.3, PHASE 10-3): the family's proven ---
+# --- practice as a defect-odds factor (formulas FIXED BEFORE code) ---------
+# Experience of a family = its proven builds (sim.engine_maturity: what the
+# industry PRODUCED) plus its successful operating burns (sim.engine_service_
+# record: landings / ascents / hop departures the family's engines actually
+# flew, booked per executed burn, refusals never book). Both ledgers weigh 1:
+# each is one more time the fleet has done this before -- comparable
+# evidential weight, no invented exchange rate.
+MATURITY_DEFECT_FLOOR = 0.4  # a fully mature family keeps 40% of its base odds
+MATURITY_DEFECT_SAT = 8.0  # experience units for the half-effect
+
+
+def family_defect_factor(experience: int) -> float:
+    """Defect-odds multiplier of a family with `experience` proven events.
+
+    factor = FLOOR + (1 - FLOOR) * SAT / (SAT + experience): a saturating
+    curve -- the first proven builds/operations move the odds the most, the
+    effect saturates with experience and NEVER reaches zero (experience
+    sharpens a plant, it does not make manufacturing deterministic).
+    experience 0 -> exactly 1.0: the historical odds, bit-identical (the
+    witness scenario has no proven families -- every historical replay is
+    byte-identical). Monotone in experience; documented in
+    docs/PROPULSION_REALISM.md §5 (the single source).
+    """
+    exp = max(0, int(experience))
+    return MATURITY_DEFECT_FLOOR + (1.0 - MATURITY_DEFECT_FLOOR) * (
+        MATURITY_DEFECT_SAT / (MATURITY_DEFECT_SAT + exp)
+    )
+
+
 def bench_tank_defect_p(novelty: int, tech: int) -> float:
     """Tank-seal defect odds of a freshly built tank (§16 герметичность).
 
@@ -969,6 +999,7 @@ __all__ = [
     "drop_tank_fuel_for_dv",
     "drop_tank_walk",
     "engine",
+    "family_defect_factor",
     "fuel_for_dv",
     "gravity_loss_dv_ms",
     "hop_duration_s",

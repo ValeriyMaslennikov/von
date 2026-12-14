@@ -770,6 +770,23 @@ class Ship:
             return max(1, int(self.stages))
         return min(max(1, int(self.stages)), int(self.stages_attached))
 
+    def burn_families(self, stage: int | None) -> tuple[str, ...]:
+        """Families whose engines actually fire this burn (Э6 service credit).
+
+        stage=None (the legacy whole-cluster path): on a uniform ship the one
+        family; on a DESIGNED stack every ATTACHED stage fired (bank_burn
+        banks the whole alive cluster) -- each gets the credit. An explicit
+        stage index credits that stage's family only. Unique, in stage order.
+        """
+        if not self.stage_families:
+            return (self.engine_name,)
+        if stage is None:
+            fams = self.stage_families[: self.attached_stages]
+        else:
+            j = max(0, min(int(stage), len(self.stage_families) - 1))
+            fams = (self.stage_families[j],)
+        return tuple(dict.fromkeys(fams))
+
     def _stage_range(self, stage: int) -> tuple[int, int]:
         """module_s slice owned by `stage` (designed stacks: contiguous blocks)."""
         n_st = max(1, len(self.stage_families))
@@ -1058,6 +1075,15 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # The AI layer only OBSERVES it (additive, gate-gated blocks).
         self.tech_experiments = 0
         self.engine_maturity: dict[str, int] = {}
+        # Э6 (TZ-MULTISTAGE-TECH §4.1.3, PHASE 10-3): per-family ledger of
+        # SUCCESSFUL operating burns (landings / ascents / hop departures /
+        # corrections the family's engines actually flew -- booked only at
+        # burn execution, refusals never book). The operational-experience
+        # half of the family's proven practice: the PHASE 10-3 defect-odds
+        # input (_family_experience = maturity + service). NOT a gate input
+        # at this stage. Pre-Э6 pickles lazily default to an empty ledger
+        # (their families read 0 service experience; maturity they carry).
+        self.engine_service_record: dict[str, int] = {}
         # Э1 (TZ-MULTISTAGE-TECH §5.2): the fleet's HISTORICAL high-water
         # marks -- every star EVER reached, the deepest generation EVER born.
         # Monotone by construction (note_star_reached / note_generation are
@@ -1433,6 +1459,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
             # PHYS stage 3: the departure burn runs on the ship's own drive.
             ship.burn_time_s(dv_ms, fuel_req)
+            self._note_engine_service(ship)  # Э6: the hop flew (no refusal)
             # PHASE 4 (navigation.py): the burn EXECUTES with a class-B error
             # (owner-gated; no draw while NAV_UNCERTAINTY is False). The
             # ticket stays priced as planned -- the residual surfaces at
@@ -1500,6 +1527,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
         # PHYS stage 3: boost + brake both run this drive (dv = out and back).
         ship.burn_time_s(dv, fuel_req)
+        self._note_engine_service(ship)  # Э6: the interstellar hop flew
         leak = self._charge_leak(ship, fuel_req)
         self._announce_module_failures(ship)
         ship.state = "TRANSIT"
@@ -1589,6 +1617,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
         # PHYS stage 3: the departure burn onto E0 runs on the ship's drive.
         ship.burn_time_s(route.dv_total_ms, fuel_req)
+        self._note_engine_service(ship)  # Э6: the assist hop flew
         ship.nav_burn_no += 1
         ship.nav_eps = navigation.draw_burn_error(
             self.seed, ship.id, ship.nav_burn_no
@@ -2850,6 +2879,12 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             "milestones": {"stars_reached": len(stars_hwm), "generations": gens_hwm},
             "population_now": {"stars": len(stars_now), "generations": gens_now},
             "engine_maturity": dict(getattr(self, "engine_maturity", {}) or {}),
+            # Э6 (PHASE 10-3): the successful-operation ledger per family --
+            # the operational-experience half of the family's proven practice
+            # (the defect-odds input; NOT a gate input at this stage).
+            "engine_service_record": dict(
+                getattr(self, "engine_service_record", {}) or {}
+            ),
         }
 
     def evolution_report(self) -> dict[str, Any]:
@@ -2877,6 +2912,11 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             # drive is (not) buildable yet.
             "tech_experiments": int(getattr(self, "tech_experiments", 0)),
             "engine_maturity": dict(getattr(self, "engine_maturity", {}) or {}),
+            # Э6 (PHASE 10-3): the families' successful-operation ledger
+            # (additive observability of the defect-odds experience input).
+            "engine_service_record": dict(
+                getattr(self, "engine_service_record", {}) or {}
+            ),
             "generations": max((s.gen for s in self.ships.values()), default=1),
             "stars_reached": sorted({sid for s in self.ships.values() for sid in s.visited_stars}),
             # Э1: historical high-water marks (monotone) vs the living fleet.

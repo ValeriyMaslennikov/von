@@ -50,6 +50,7 @@ from vnp_sim.universe.propulsion import (
     Engine,
     bench_acceptance,
     bench_defect_p,
+    family_defect_factor,
     safe_fill_cap_kg,
     surface_burn_ticket,
 )
@@ -148,6 +149,7 @@ class FleetMixin:
             return self._fail(ship, "not_enough_fuel")
         ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
         ship.burn_time_s(dv_ms, fuel_req)  # PHYS stage 3: landing-burn hours
+        self._note_engine_service(ship)  # Э6: the landing flew (no refusal)
         leak = self._charge_leak(ship, fuel_req)
         self._announce_module_failures(ship)
         ship.state = "LANDED"
@@ -331,6 +333,7 @@ class FleetMixin:
             return self._fail(ship, "not_enough_fuel")
         ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
         ship.burn_time_s(dv_ms, fuel_req)  # PHYS stage 3: ascent-burn hours
+        self._note_engine_service(ship)  # Э6: the ascent flew (no refusal)
         leak = self._charge_leak(ship, fuel_req)
         self._announce_module_failures(ship)
         ship.state = "ORBITING"
@@ -754,6 +757,40 @@ class FleetMixin:
                 }
                 del self.ships[ship.id]
 
+    def _family_experience(self, family: str) -> int:
+        """Proven practice of one drive family (Э6; PHASE 10-3 single input).
+
+        engine_maturity[family] (what the industry PRODUCED, Э2/Э3) plus
+        engine_service_record[family] (the operations the family's engines
+        actually flew, Э6). Both ledgers are lazy-compatible: a missing entry
+        is 0 -- pre-Э6 pickles read 0 experience (their benches keep the
+        exact historical odds until the fleet earns practice from now on;
+        the maturity half of the ledger they already carry).
+        """
+        maturity = int((getattr(self, "engine_maturity", {}) or {}).get(family, 0))
+        service = int(
+            (getattr(self, "engine_service_record", {}) or {}).get(family, 0)
+        )
+        return maturity + service
+
+    def _note_engine_service(self, ship: Ship, stage: int | None = None) -> None:
+        """Book one successful operating burn into the families' ledger (Э6).
+
+        Called at the burn EXECUTION points only -- after the fuel was priced
+        and paid and burn_time_s banked the real seconds: a refused burn
+        (not_enough_fuel / landing_impossible / engine_worn_out) never reaches
+        a booking line, so the record counts operations performed WITHOUT
+        refusal (the honest "experience" of TZ §4.1.3). Core state, no event
+        emitted (the witness event stream is untouched); the record is
+        monotone (operations do not un-happen) and pickle-compatible.
+        """
+        rec = getattr(self, "engine_service_record", None)
+        if not isinstance(rec, dict):
+            rec = {}
+            self.engine_service_record = rec
+        for fam in ship.burn_families(stage):
+            rec[fam] = int(rec.get(fam, 0)) + 1
+
     def _bench_new_drive(
         self,
         *,
@@ -786,7 +823,14 @@ class FleetMixin:
         rng = DeterministicRng(generator(stream_seed(self.seed, stream)))
         from vnp_sim.engineering.quality import failure_rate_factor
 
-        defect_p = bench_defect_p(novelty, tech_level(self)) * failure_rate_factor(quality)
+        defect_p = (
+            bench_defect_p(novelty, tech_level(self))
+            * failure_rate_factor(quality)
+            # Э6 (TZ-MULTISTAGE-TECH §4.3): the family's proven practice
+            # (proven builds + successful operations) lowers the defect odds
+            # by the saturating factor; experience 0 = exactly 1.0 (legacy).
+            * family_defect_factor(self._family_experience(engine_name))
+        )
         report = bench_acceptance(
             thrust_n=thrust_n,
             ue_ms=eng.exhaust_velocity_ms,
@@ -821,6 +865,7 @@ class FleetMixin:
         if ship.fuel_kg + 1e-9 >= corr_fuel + leak:
             ship.fuel_kg = max(0.0, ship.fuel_kg - corr_fuel)
             ship.burn_time_s(corr_dv, corr_fuel, ship.cruise_thrust_n, stage=0)
+            self._note_engine_service(ship, 0)  # Э6: the correction flew
             leak = self._charge_leak(ship, corr_fuel)
             self._emit(
                 "SHIP_CORRECTION_BURN",
