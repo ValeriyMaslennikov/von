@@ -440,3 +440,37 @@ def test_born_child_starts_with_a_fresh_ledger():
     child.fuel_kg = child.fuel_cap_kg
     t = child.burn_time_s(2_000.0, 1_000.0)
     assert child.reactor_s == [pytest.approx(t), pytest.approx(t)]
+
+
+def test_chain_work_banks_through_the_economy_path(monkeypatch):
+    """V-9 fix (session 10, TZ-SIM-DEEPENING section 14): the successful
+    chain action banks the SAME elapsed the budget paced with -- through
+    the REAL economy path (refine_ore), not only the direct helper.
+
+    The stamp discipline: chain_tick lands AFTER the banking (the budget
+    paced with the OLD chain_tick; the bank must read the same one). The
+    probe before the fix: chain_tick was stamped first, the bank read
+    elapsed 0 and the blocks never aged through any chain work.
+    """
+    monkeypatch.setattr("vnp_sim.engineering.production.PROD_CHAIN", True)
+    sim = _sim()
+    ship = _ship(sim, "I-1", _ion_genome(engines=2, reactor_blocks=2))
+    ship.state = "LANDED"
+    ship.hold_kg = 100_000.0
+    assert ship.chain_tick == -1
+    assert sim.refine_ore(ship.id) is True
+    from vnp_sim.core.si import DECIDE_EVERY_TICKS, TICK_SECONDS
+
+    # the first action: ONE decision period, the same one the budget paced
+    assert ship.reactor_s == [
+        pytest.approx(DECIDE_EVERY_TICKS * TICK_SECONDS),
+        pytest.approx(DECIDE_EVERY_TICKS * TICK_SECONDS),
+    ]
+    assert ship.chain_tick == sim.tick
+    # the next action after real elapsed banks the real elapsed
+    sim.tick += 120
+    ship.hold_kg = 100_000.0
+    assert sim.refine_ore(ship.id) is True
+    assert ship.reactor_s[0] == pytest.approx(
+        (DECIDE_EVERY_TICKS + 120) * TICK_SECONDS
+    )

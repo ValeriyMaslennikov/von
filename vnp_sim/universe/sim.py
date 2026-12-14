@@ -1286,6 +1286,18 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # at this stage. Pre-Э6 pickles lazily default to an empty ledger
         # (their families read 0 service experience; maturity they carry).
         self.engine_service_record: dict[str, int] = {}
+        # PHASE 10-3 item 2 (TZ-SIM-DEEPENING section 14): the fleet's
+        # proven-practice ledger of SUCCESSFUL PRODUCTION-CHAIN operations
+        # (refine / smelt / fabricate / recycle -- booked ONLY at the
+        # success stamps, right where chain_tick is set and the reactor
+        # work banks; refusals never record). CORE physical state: the
+        # recycling PROCESS gate (production.recycling_proven) reads it
+        # under any backend -- running a process is a physical act whatever
+        # pilot proposed it (I-1 intact). The AI layer only OBSERVES it
+        # (additive keys in tech_progress). Pre-slice pickles lazily
+        # default to an empty ledger (nothing was counted before the slice
+        # existed -- the honest resume invents no age).
+        self.chain_service_record: dict[str, int] = {}
         # Э1 (TZ-MULTISTAGE-TECH §5.2): the fleet's HISTORICAL high-water
         # marks -- every star EVER reached, the deepest generation EVER born.
         # Monotone by construction (note_star_reached / note_generation are
@@ -2717,6 +2729,13 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 "plant_wear": round(ship.plant_wear, 4),
                 "panel_health": round(ship.panel_health, 4),
             }
+            # PHASE 10-3 item 2 (§14): the scrap partition is published ONLY
+            # when the craft actually carries recycled structure (the
+            # additive-when-nonzero pattern; the legacy chain dict stays
+            # byte-identical otherwise).
+            _scrap = float(_st.get("scrap", 0.0))
+            if _scrap > 1e-9:
+                obs["chain"]["scrap_kg"] = round(_scrap, 1)
         return obs
 
     def dispatch_bot_action(self, ship_id: str, action: Any) -> None:
@@ -2788,6 +2807,11 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             # Э4 (TZ §3.3, Q4 approved): demount the bottom stage into the
             # hold (real mass moves dry -> hold; the hold cap referees).
             self.recycle_stage(ship.id)
+        elif atype == "recycle_scrap":
+            # PHASE 10-3 item 2 (TZ-SIM-DEEPENING section 14): the recycling
+            # PROCESS -- structural scrap -> feedstock, opened by proven
+            # practice (the gate reads the fleet's chain_service_record).
+            self.recycle_scrap(ship.id, action.get("kg"))
         elif atype == "refit":
             # PHYS stage 7 (§10.4): overhaul a spent drive from hold stock.
             self.refit_drive(ship.id)
@@ -3201,6 +3225,8 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         """
         stars_now, gens_now = _living_milestones(self)
         stars_hwm, gens_hwm = fleet_milestones(self)
+        from vnp_sim.engineering.production import recycling_proven
+
         return {
             "tier": tech_level(self),
             "experiments_proven": int(getattr(self, "tech_experiments", 0)),
@@ -3214,6 +3240,17 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             "engine_service_record": dict(
                 getattr(self, "engine_service_record", {}) or {}
             ),
+            # PHASE 10-3 item 2 (TZ-SIM-DEEPENING §14): the production-chain
+            # proven-practice ledger + the PROCESS gates it opens (additive;
+            # legacy consumers see the old keys byte-identical).
+            "chain_service_record": dict(
+                getattr(self, "chain_service_record", {}) or {}
+            ),
+            "processes_proven": {
+                "recycling": recycling_proven(
+                    getattr(self, "chain_service_record", None)
+                ),
+            },
         }
 
     def evolution_report(self) -> dict[str, Any]:
@@ -3232,6 +3269,8 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # existing viewers); the monotone credit lives under `milestones`.
         stars_hwm, gens_hwm = fleet_milestones(self)
         stars_now, gens_now = _living_milestones(self)
+        from vnp_sim.engineering.production import recycling_proven
+
         report = {
             "tick": self.tick,
             "years": round(self.years, 3),
@@ -3246,6 +3285,15 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             "engine_service_record": dict(
                 getattr(self, "engine_service_record", {}) or {}
             ),
+            # PHASE 10-3 item 2 (§14): additive chain ledger + process gates.
+            "chain_service_record": dict(
+                getattr(self, "chain_service_record", {}) or {}
+            ),
+            "processes_proven": {
+                "recycling": recycling_proven(
+                    getattr(self, "chain_service_record", None)
+                ),
+            },
             "generations": max((s.gen for s in self.ships.values()), default=1),
             "stars_reached": sorted({sid for s in self.ships.values() for sid in s.visited_stars}),
             # Э1: historical high-water marks (monotone) vs the living fleet.

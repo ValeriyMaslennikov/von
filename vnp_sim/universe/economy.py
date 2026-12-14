@@ -301,6 +301,24 @@ class EconomyMixin:
         if reactor_bank_chain(ship, self.tick):
             self._announce_module_failures(ship)
 
+    def _record_chain_op(self, op: str) -> None:
+        """PHASE 10-3 item 2 (TZ-SIM-DEEPENING §14): record ONE successful
+        chain operation in the fleet's proven-practice ledger.
+
+        ``sim.chain_service_record[op] += 1`` -- the same single accounting
+        point that stamps ``chain_tick`` and banks the reactor work (3-R):
+        success stamps only, refusals NEVER record. The ledger is the
+        recycling PROCESS gate input (recycling_proven) and the honest
+        "what this industry actually did" observable. getattr-safe
+        normalization: pre-slice pickles read an empty dict (nothing was
+        counted before the slice existed). No RNG draws (pure bookkeeping).
+        """
+        rec = getattr(self, "chain_service_record", None)
+        if not isinstance(rec, dict):
+            rec = {}
+            self.chain_service_record = rec
+        rec[op] = int(rec.get(op, 0)) + 1
+
     def skim_belt(self, ship_id: str) -> bool:
         """PHASE 6 completion (universe/minor.py, owner-gated SMALL_BODIES):
         one pass of belt skimming -- rendezvous with the rubble, collect,
@@ -506,8 +524,12 @@ class EconomyMixin:
         stocks["feedstock"] = float(stocks.get("feedstock", 0.0)) + feed
         ship.hold_kg = max(0.0, ship.hold_kg - slag)
         ship.plant_wear = min(1.0, ship.plant_wear + batch * SMELTER_WEAR_PER_KG)
-        ship.chain_tick = self.tick
+        # V-9 fix (session 10): the reactor banks the SAME elapsed the budget
+        # paced with -- which is the OLD chain_tick. The stamp must land
+        # AFTER the banking (the 3-R single-energy-bookkeeping invariant).
         self._bank_reactor_chain_work(ship)  # PHASE 3-R: the bus worked
+        ship.chain_tick = self.tick
+        self._record_chain_op("refine")  # PHASE 10-3 item 2: proven practice
         self._emit(
             "ORE_REFINED",
             ship_id=ship_id,
@@ -567,8 +589,10 @@ class EconomyMixin:
         )
         ship.hold_kg = max(0.0, ship.hold_kg - slag)
         ship.plant_wear = min(1.0, ship.plant_wear + feed_used * SMELTER_WEAR_PER_KG)
-        ship.chain_tick = self.tick
+        # V-9 fix (see refine_ore): bank BEFORE the stamp.
         self._bank_reactor_chain_work(ship)  # PHASE 3-R: the bus worked
+        ship.chain_tick = self.tick
+        self._record_chain_op("smelt")  # PHASE 10-3 item 2: proven practice
         self._emit(
             "MATERIALS_SMELTED",
             ship_id=ship_id,
@@ -648,8 +672,10 @@ class EconomyMixin:
             return self._fail(ship, "plant_busy")
         ship.hold_kg = max(0.0, ship.hold_kg - waste)
         ship.plant_wear = min(1.0, ship.plant_wear + wear_delta + mass * SMELTER_WEAR_PER_KG)
-        ship.chain_tick = self.tick
+        # V-9 fix (see refine_ore): bank BEFORE the stamp.
         self._bank_reactor_chain_work(ship)  # PHASE 3-R: the bus worked
+        ship.chain_tick = self.tick
+        self._record_chain_op("fabricate")  # PHASE 10-3 item 2: proven practice
         ship.chain_spare_q[kind] = REFINED_PURITY
         if kind == "smelter_rig":
             ship.chain_rigs += 1
@@ -671,6 +697,87 @@ class EconomyMixin:
             mass_kg=round(mass, 1),
             waste_kg=round(waste, 1),
             wear=round(ship.plant_wear, 4),
+        )
+        return True
+
+    def recycle_scrap(self, ship_id: str, kg: float | None = None) -> bool:
+        """PHASE 10-3 item 2 (TZ-SIM-DEEPENING §14): STRUCTURAL SCRAP ->
+        REFINED FEEDSTOCK -- the recycling PROCESS, opened by proven
+        practice (variant A of the program's stage 4: the fleet explores
+        new combinations of the operations it already proved).
+
+        Scrap skips mining and ore beneficiation (it is alloy, not rock):
+        the prep pass costs RECYCLE_PREP_J_PER_KG (0.6 MJ/kg -- an order
+        below the 2.5 MJ/kg ore path) and loses RECYCLE_LOSS_FRACTION
+        (3 %: dross/oxidation, overboard -- the 9.2 ledger closes through
+        the logged event). The output joins the FEEDSTOCK stock at
+        REFINED_PURITY -- the same stock smelt_pass consumes. The price
+        stays honestly CONSERVATIVE: the crustal-fraction dilution still
+        applies to scrap-derived feedstock (the sim does not know the
+        stage's material composition -- TZ-STAGE-OBJECTS gives it; an
+        over-price, never an under-price).
+
+        THE GATE (the PHASE 10-2 pattern): the process is open only when
+        the fleet PROVED the full industrial chain -- refine, smelt and
+        fabricate each at PROC_CHAIN_MIN successful operations in
+        sim.chain_service_record (success stamps only, refusals never
+        record). Until then the action refuses `process_not_proven` -- a
+        probe cannot run a process its industry has not proven, the same
+        philosophy that keeps paper drives out of the catalog.
+
+        Refusals: prod_chain_off, not_in_orbit, process_not_proven,
+        no_scrap, plant_busy.
+        """
+        ship = self.ships[ship_id]
+        from vnp_sim.engineering.production import (
+            PROC_CHAIN_MIN,
+            PROD_CHAIN,
+            RECYCLE_LOSS_FRACTION,
+            RECYCLE_PREP_J_PER_KG,
+            chain_budget_kg,
+            ensure_stocks,
+            recycling_proven,
+        )
+        from vnp_sim.engineering.quality import SMELTER_WEAR_PER_KG
+
+        if not PROD_CHAIN:
+            return self._fail(ship, "prod_chain_off")
+        if ship.state not in ("ORBITING", "LANDED"):
+            return self._fail(ship, "not_in_orbit")
+        if not recycling_proven(getattr(self, "chain_service_record", None)):
+            return self._fail(ship, "process_not_proven")
+        stocks = ensure_stocks(ship)
+        scrap = float(stocks.get("scrap", 0.0))
+        if scrap <= 1e-9:
+            return self._fail(ship, "no_scrap")
+        budget = chain_budget_kg(
+            ship, self.tick, RECYCLE_PREP_J_PER_KG, self._chain_flux(ship)
+        )
+        if budget <= 1e-9:
+            return self._fail(ship, "plant_busy")
+        want = budget if kg is None else min(float(kg), budget)
+        batch = min(want, scrap)
+        if batch <= 1e-9:
+            return self._fail(ship, "no_scrap")
+        feed = batch * (1.0 - RECYCLE_LOSS_FRACTION)
+        loss = batch - feed
+        stocks["scrap"] = scrap - batch
+        stocks["feedstock"] = float(stocks.get("feedstock", 0.0)) + feed
+        ship.hold_kg = max(0.0, ship.hold_kg - loss)
+        ship.plant_wear = min(1.0, ship.plant_wear + batch * SMELTER_WEAR_PER_KG)
+        # V-9 fix (see refine_ore): bank BEFORE the stamp.
+        self._bank_reactor_chain_work(ship)  # PHASE 3-R: the bus worked
+        ship.chain_tick = self.tick
+        self._record_chain_op("recycle")  # the proven process is used
+        self._emit(
+            "SCRAP_RECYCLED",
+            ship_id=ship_id,
+            planet_id=ship.planet_id,
+            scrap_kg=round(batch, 1),
+            feed_kg=round(feed, 1),
+            loss_kg=round(loss, 1),
+            wear=round(ship.plant_wear, 4),
+            proc_min=PROC_CHAIN_MIN,
         )
         return True
 

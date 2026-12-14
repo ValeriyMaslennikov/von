@@ -57,6 +57,10 @@ ACTION_TYPES = (
     "refine_ore",
     "smelt_materials",
     "fabricate_part",
+    # PHASE 10-3 item 2 (TZ-SIM-DEEPENING section 14): the recycling
+    # PROCESS -- structural scrap -> feedstock, opened by proven practice
+    # (refine+smelt+fabricate each >= PROC_CHAIN_MIN).
+    "recycle_scrap",
     "repair_panels",
     "reseal_tank",
     "drone_send",

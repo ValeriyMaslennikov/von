@@ -493,6 +493,16 @@ class FleetMixin:
         ship.dry_kg = max(1.0, ship.dry_kg - share)
         if into_hold:
             ship.hold_kg += share
+            # PHASE 10-3 item 2 (TZ-SIM-DEEPENING section 14, fix V-1): the
+            # demounted structure is structural ALLOY -- it books as SCRAP,
+            # not as generic ore. Gate closed / no split yet: a strict no-op
+            # (every historical path byte-identical); gate open, the booking
+            # restores the partition invariant partitions_total == hold_kg
+            # (before this booking the recycled mass sat OUTSIDE the
+            # partition view and could never be re-smelted).
+            from vnp_sim.engineering.production import add_scrap
+
+            add_scrap(ship, share)
         if ship.stage_families:
             per = max(1, len(ship.module_s) // len(ship.stage_families))
             ship.stage_families = ship.stage_families[1:]

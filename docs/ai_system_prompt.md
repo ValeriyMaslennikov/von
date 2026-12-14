@@ -137,6 +137,7 @@
 | `jettison` | `kg`? | сбросить лишний груз | — |
 | `jettison_stage` | — | ступень свою задачу выполнила и стала балластом: сброс нижней ступени стека облегчает все будущие билеты (масса уходит за борт) | last_stage |
 | `recycle_stage` | — | демонтаж нижней ступени В ТРЮМ: масса конструкции становится запасом производства (лимит трюма) | last_stage, no_hold_space |
+| `recycle_scrap` | `kg`? | есть лом (`chain.scrap_kg`) и процесс ДОКАЗАН: refine+smelt+fabricate по 8 успешных операций каждый (`processes_proven.recycling`) — лом → feedstock без добычи/обогащения (0.6 МДж/кг, потери 3 %) | prod_chain_off, process_not_proven, no_scrap, plant_busy |
 | `skim_belt` | — | TRANSIT; пролёт через пояс астероидов | no_belt_here, not_enough_fuel, belt_mining_off |
 | `drone_send` | `planet_id` (цель из rover.hops) | ровер развёрнут и стоит | rover_not_deployed, drone_in_flight, drone_refused |
 

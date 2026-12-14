@@ -107,6 +107,27 @@ NON_PRODUCIBLE = ("PEEK-polymer",)
 FAB_E_J_PER_KG = 1.5e6  # machining/printing
 WAFER_E_J_PER_KG = 100.0e6  # electronics: crystal pulling + lithography
 
+# --- recycling: structural scrap -> feedstock (PHASE 10-3 item 2) ------------
+# TZ-SIM-DEEPENING section 14 (formulas FIXED BEFORE code, 2026-12-15).
+# Scrap skips MINING and ORE BENEFICIATION entirely (no rock comminution):
+# mechanical prep of structural alloy scrap is an order of magnitude below
+# the ore path (REFINE_J_PER_KG = 2.5 MJ/kg covers beneficiation + melt;
+# aluminium scrap remelt runs ~0.5-0.8 MJ/kg, IAI/EAA data class). One
+# CONSERVATIVE number for every structural alloy -- the sim does not know
+# the stage's material composition yet (TZ-STAGE-OBJECTS will give it; the
+# per-alloy upgrade is the honest next step, never an invented mix).
+RECYCLE_PREP_J_PER_KG = 0.6e6
+# One remelt-prep pass: dross / oxidation / contaminants. Aluminium remelt
+# loss band is 2-5 % -- the conservative middle. The loss leaves the ship
+# overboard (the 9.2 ledger closes through the logged event).
+RECYCLE_LOSS_FRACTION = 0.03
+# The recycling PROCESS gate (the PHASE 10-2 gate pattern): the fleet must
+# have PROVEN the full industrial chain -- successful refine AND smelt AND
+# fabricate operations, each at least PROC_CHAIN_MIN, in
+# sim.chain_service_record. Same threshold class as genome.TECH_EXP_T3 = 8
+# (proven practice); the 8/32 FAMILY thresholds are NOT touched.
+PROC_CHAIN_MIN = 8
+
 # Reference array facts (engineering/probe.py _REF_BUS_KG["solar"]): the
 # fleet's solar farm is 700 m2 at eta 0.32 (~305 kW at 1 AU), scaled with
 # the ship's dry mass and degraded by panel_health (PHYS 8).
@@ -176,7 +197,7 @@ def ensure_stocks(ship: Any) -> dict[str, Any]:
 
     All mass the ship already carries is declared ORE (honest default: mass
     that entered the hold before the chain existed is raw feedstock). The
-    invariant ``ore + feedstock + materials + spares == hold_kg`` is
+    invariant ``ore + feedstock + scrap + materials + spares == hold_kg`` is
     maintained by rebalance_after_take/add_ore around every hold mutation.
     """
     stocks = getattr(ship, "chain_stocks", None)
@@ -195,6 +216,7 @@ def partitions_total(stocks: dict[str, Any]) -> float:
     return (
         float(stocks.get("ore", 0.0))
         + float(stocks.get("feedstock", 0.0))
+        + float(stocks.get("scrap", 0.0))
         + sum(float(v) for v in stocks.get("materials", {}).values())
         + sum(float(v) for v in stocks.get("spares", {}).values())
     )
@@ -223,7 +245,7 @@ def rebalance_after_take(ship: Any, taken_kg: float) -> None:
         }
         ship.chain_stocks = stocks
     left = max(0.0, float(taken_kg))
-    for key in ("ore", "feedstock"):
+    for key in ("ore", "feedstock", "scrap"):
         have = float(stocks.get(key, 0.0))
         take = min(have, left)
         stocks[key] = have - take
@@ -248,6 +270,29 @@ def add_ore(ship: Any, kg: float) -> None:
     Gate open: the split materializes on the first addition (the pre-add
     hold is declared ore; the new mass joins it). Gate closed: no-op.
     """
+    _add_bulk(ship, kg, "ore")
+
+
+def add_scrap(ship: Any, kg: float) -> None:
+    """Book RECYCLED STRUCTURE mass as SCRAP (PHASE 10-3 item 2, fix V-1).
+
+    `recycle_stage` demounts a stack stage into the hold: that mass is
+    structural ALLOY, not rock -- the honest stock TYPE is scrap (a fact,
+    not knowledge: the mass was always alloy; what the fleet must PROVE is
+    the process that USES it -- the recycling gate, TZ section 14 item 5).
+    Before this booking the recycled mass sat OUTSIDE the partition view
+    (the V-1 drift: the invariant ``partitions == hold`` broke and the
+    structure could never be re-smelted).
+
+    Mirror of add_ore: gate open -- the split materializes on the first
+    addition (the PRE-add hold is declared ore, the new mass is scrap);
+    gate closed -- strict no-op (every historical path byte-identical).
+    """
+    _add_bulk(ship, kg, "scrap")
+
+
+def _add_bulk(ship: Any, kg: float, kind: str) -> None:
+    """Common booking of new hold mass as `kind` (add_ore / add_scrap)."""
     stocks = getattr(ship, "chain_stocks", None)
     if not stocks:
         if not PROD_CHAIN:
@@ -260,19 +305,37 @@ def add_ore(ship: Any, kg: float) -> None:
             "spares": {},
         }
         ship.chain_stocks = stocks
-    stocks["ore"] = max(0.0, float(stocks.get("ore", 0.0)) + max(0.0, float(kg)))
+    stocks[kind] = max(0.0, float(stocks.get(kind, 0.0)) + max(0.0, float(kg)))
     _sanitize(stocks)
 
 
 def _sanitize(stocks: dict[str, Any]) -> None:
     """Drop zero entries; keep the dict JSON-stable for the observation."""
-    for key in ("ore", "feedstock"):
+    for key in ("ore", "feedstock", "scrap"):
         if float(stocks.get(key, 0.0)) < 1e-9:
             stocks[key] = 0.0
     for table in ("materials", "spares"):
         tbl = stocks.setdefault(table, {})
         for name in [n for n, v in tbl.items() if float(v) < 1e-9]:
             del tbl[name]
+
+
+def recycling_proven(record: Any) -> bool:
+    """The recycling PROCESS gate (TZ-SIM-DEEPENING section 14, item 5).
+
+    Open only when the fleet has proven the FULL industrial chain: the
+    successful-operation ledger ``chain_service_record`` shows refine,
+    smelt and fabricate EACH at PROC_CHAIN_MIN. Refusals never record
+    (the ledger grows only at the success stamps), so the gate reads what
+    the industry actually did. getattr-safe: pre-slice states (no ledger)
+    read an empty dict -- nothing was counted before the slice existed,
+    the honest resume invents no age.
+    """
+    rec = record if isinstance(record, dict) else {}
+    return all(
+        int(rec.get(op, 0)) >= PROC_CHAIN_MIN
+        for op in ("refine", "smelt", "fabricate")
+    )
 
 
 # --- power pacing -------------------------------------------------------------
@@ -446,7 +509,10 @@ __all__ = [
     "FAB_SPECS",
     "NON_PRODUCIBLE",
     "PANEL_PART_MASS_KG",
+    "PROC_CHAIN_MIN",
     "PROD_CHAIN",
+    "RECYCLE_LOSS_FRACTION",
+    "RECYCLE_PREP_J_PER_KG",
     "REFINED_PURITY",
     "REFINE_J_PER_KG",
     "RIGS_MAX",
@@ -456,6 +522,7 @@ __all__ = [
     "SMELT_SLAG_FRACTION",
     "WAFER_E_J_PER_KG",
     "add_ore",
+    "add_scrap",
     "chain_budget_kg",
     "chain_power_w",
     "consume_materials",
@@ -465,6 +532,7 @@ __all__ = [
     "part_mass",
     "partitions_total",
     "rebalance_after_take",
+    "recycling_proven",
     "refine_split",
     "smelt_energy_j",
     "smelt_pass",
