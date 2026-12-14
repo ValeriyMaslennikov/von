@@ -63,6 +63,7 @@ from vnp_sim.engineering.quality import (
     BUILD_WEAR_PER_CHILD,
     production_waste_factor,
 )
+from vnp_sim.universe.genome import REACTOR_BLOCK_KW
 
 PROD_CHAIN: bool = os.environ.get("VON_PROD_CHAIN", "0") == "1"
 
@@ -277,7 +278,7 @@ def _sanitize(stocks: dict[str, Any]) -> None:
 # --- power pacing -------------------------------------------------------------
 
 def chain_power_w(ship: Any, flux_w_m2: float) -> float:
-    """Array power available to the industrial line at the LOCAL flux.
+    """Array+reactor power available to the industrial line at the LOCAL flux.
 
     PHASE 10-4 (TZ-SIM-DEEPENING §3): a DESIGNED genome mounts its OWN farm
     (`genome.panels_m2` replaces the dry-scaled reference area) and may cap
@@ -286,19 +287,29 @@ def chain_power_w(ship: Any, flux_w_m2: float) -> float:
     above the farm, so the cap binds only at bright flux). LEGACY genomes
     (both fields 0.0 -- every ship the witness ever flew) keep the EXACT
     legacy formula below, byte-identical.
+
+    PHASE 3-E (TZ-SIM-DEEPENING §11): the genome's BOOKED fission blocks
+    (`reactor_blocks`, SP-100 class, 100 kWe each) add CONSTANT power --
+    fission does not scale with the solar flux (no 1/r^2, no panel_health).
+    The supply is the SUM farm + reactor; the bus ceiling cuts the SUM.
+    Zero booked blocks = the EXACT legacy path (witness-pinned).
     """
     genome = getattr(ship, "genome", None)
     panels = float(getattr(genome, "panels_m2", 0.0) or 0.0)
     bus_kw = float(getattr(genome, "bus_kw", 0.0) or 0.0)
+    blocks = int(getattr(genome, "reactor_blocks", 0) or 0)
+    reactor_w = max(0, blocks) * REACTOR_BLOCK_KW * 1000.0
     health = float(getattr(ship, "panel_health", 1.0))
     flux = max(0.0, flux_w_m2)
     if panels > 0.0:
-        w = panels * ARRAY_ETA * flux * health
+        w = panels * ARRAY_ETA * flux * health + reactor_w
         if bus_kw > 0.0:
             w = min(w, bus_kw * 1000.0)
         return w
     scale = max(0.1, float(ship.dry_kg) / SHIP_DRY_REF_KG)
-    legacy = ARRAY_AREA_REF_M2 * scale * ARRAY_ETA * flux * health
+    # The +0.0 for zero booked blocks is bit-identical (IEEE: x + 0.0 = x
+    # for every finite non-negative x the products above can produce).
+    legacy = ARRAY_AREA_REF_M2 * scale * ARRAY_ETA * flux * health + reactor_w
     if bus_kw > 0.0:
         return min(legacy, bus_kw * 1000.0)
     return legacy

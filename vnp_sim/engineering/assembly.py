@@ -230,14 +230,23 @@ class Assembly:
     def _check_power(self) -> list[Violation]:
         """Average generation must cover average draw (battery only smooths)."""
         solar = [c for c in self.components if c.kind == "solar"]
-        if not solar:
+        # PHASE 3-E (TZ-SIM-DEEPENING §11): the BOOKED fission blocks are a
+        # generation source INDEPENDENT of the solar flux -- the honest
+        # all-system electric supply. The bus ledger referees the SUM
+        # (farm + reactor) against both the PMAD rating and the duty draw.
+        reactor_w = sum(
+            float(c.extra.get("reactor_rating_w", 0.0) or 0.0)
+            for c in self.components
+        )
+        if not solar and reactor_w <= 0.0:
             return [Violation("power_deficit", "no solar array")]
-        gen = sum(solar_power_w(c.area_m2, c.efficiency) for c in solar)
+        gen = sum(solar_power_w(c.area_m2, c.efficiency) for c in solar) + reactor_w
         # PHASE 10-4 (TZ-SIM-DEEPENING §3): the bus rating must be BACKED by
-        # the farm -- a PMAD rated above what the array generates at 1 AU is
-        # a fiction (the switchgear cannot route power that never arrives).
-        # The consumers' draw is checked below; the rating is the CEILING of
-        # what the bus may route, so the farm must at least cover it.
+        # the generation -- a PMAD rated above what the farm generates at
+        # 1 AU PLUS what the booked reactor blocks deliver is a fiction (the
+        # switchgear cannot route power that never arrives). The consumers'
+        # draw is checked below; the rating is the CEILING of what the bus
+        # may route, so the sources must at least cover it.
         for c in self.components:
             rating_w = float(c.extra.get("bus_rating_w", 0.0) or 0.0)
             if rating_w > 0.0 and gen + 1e-9 < rating_w:

@@ -99,6 +99,20 @@ TANK_MATERIALS: tuple[str, ...] = (
     "Al-6061-T6",
     "Steel-304",
 )
+# Reactor: the fission power BLOCKS a design BOOKS into the bus ledger
+# (PHASE 3-E, TZ-SIM-DEEPENING §11 -- formulas FIXED BEFORE CODE). A
+# reactor is a DISCRETE unit, not an area: the field counts SP-100-class
+# blocks (0 = none -- the legacy craft, bit-identical; 1..REACTOR_BLOCKS_MAX).
+# One block = 100 kWe / 3600 kg: the CONSERVATIVE end of the SP-100 mass
+# estimate band (2770 kg from the Dean 1985 shield share 790 kg = 28.5% of
+# the system, ~3600 kg from the system-definition study, the 1983 program
+# requirement was < 3000 kg) -- the sim over-prices the block, never under-
+# prices it. Fission power is INDEPENDENT of the solar flux (no 1/r^2, no
+# panel_health): the honest all-system electric supply, ground-demonstrated
+# hardware class (SP-100 GES reports, 1990s; the NERVA-XE rule of 0.2).
+REACTOR_BLOCKS_MAX = 5
+REACTOR_BLOCK_KW = 100.0
+REACTOR_BLOCK_KG = 3600.0
 
 # --- The technology gate's EXPERIMENTAL track record (PHASE 10 slice 2) ------
 # TZ-SIM-DEEPENING §1 / docs/PROPULSION_REALISM.md §5 (single source): a
@@ -149,6 +163,14 @@ class Genome:
     panels_m2: float = 0.0
     bus_kw: float = 0.0
     tank_material: str = TANK_MATERIAL_DEFAULT
+    # PHASE 3-E (TZ-SIM-DEEPENING §11): the REACTOR blocks the design BOOKS
+    # into the bus ledger. 0 = the legacy craft (bit-identical everywhere);
+    # 1..REACTOR_BLOCKS_MAX SP-100-class blocks (100 kWe / 3600 kg each).
+    # A fission block does NOT scale with the solar flux -- the honest
+    # all-system supply the Э8 model lacked. Design-channel only (the blind
+    # mutation ladder never invents hardware, the Э9/10-4 precedent);
+    # pre-3-E pickles read the class default 0.
+    reactor_blocks: int = 0
 
     # ---------------- derived design ----------------
     @property
@@ -164,13 +186,15 @@ class Genome:
     def is_component_designed(self) -> bool:
         """True when the genome carries explicit BUS hardware (PHASE 10-4).
 
-        A design carries a farm area, a bus rating or a non-default tank
-        material. Legacy genomes (and every pickle predating PHASE 10-4)
-        carry the class defaults, so every legacy number is bit-identical.
+        A design carries a farm area, a bus rating, a reactor block count or
+        a non-default tank material. Legacy genomes (and every pickle
+        predating PHASE 10-4 / PHASE 3-E) carry the class defaults, so every
+        legacy number is bit-identical.
         """
         return (
             bool(self.panels_m2)
             or bool(self.bus_kw)
+            or bool(self.reactor_blocks)
             or self.tank_material != TANK_MATERIAL_DEFAULT
         )
 
@@ -269,6 +293,8 @@ class Genome:
                 d["bus_kw"] = round(self.bus_kw, 1)
             if self.tank_material != TANK_MATERIAL_DEFAULT:
                 d["tank_material"] = self.tank_material
+            if self.reactor_blocks:
+                d["reactor_blocks"] = int(self.reactor_blocks)
         return d
 
     # ---------------- evolution ----------------
@@ -504,6 +530,8 @@ def design_fingerprint(g: Genome) -> str:
             payload["bus_kw"] = round(g.bus_kw, 1)
         if g.tank_material != TANK_MATERIAL_DEFAULT:
             payload["tank_material"] = g.tank_material
+        if g.reactor_blocks:
+            payload["reactor_blocks"] = int(g.reactor_blocks)
     return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 
@@ -632,6 +660,9 @@ __all__ = [
     "BUS_KW_MIN",
     "PANELS_M2_MAX",
     "PANELS_M2_MIN",
+    "REACTOR_BLOCKS_MAX",
+    "REACTOR_BLOCK_KG",
+    "REACTOR_BLOCK_KW",
     "TANK_MATERIALS",
     "TANK_MATERIAL_DEFAULT",
     "TECH_EXP_T3",

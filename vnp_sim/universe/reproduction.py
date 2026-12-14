@@ -46,6 +46,7 @@ from vnp_sim.universe.genome import (
     BUS_KW_MIN,
     PANELS_M2_MAX,
     PANELS_M2_MIN,
+    REACTOR_BLOCKS_MAX,
     TANK_MATERIAL_DEFAULT,
     TANK_MATERIALS,
     TRAIT_KEYS,
@@ -407,6 +408,21 @@ class ReproductionMixin:
         if isinstance(raw_mat, str) and raw_mat in TANK_MATERIALS:
             tank_mat = raw_mat
 
+        # --- PHASE 3-E (TZ-SIM-DEEPENING §11): the reactor blocks ---------
+        # A fission block is a DISCRETE unit: the design books a whole
+        # number of SP-100-class blocks (100 kWe / 3600 kg each). Omitting
+        # the field inherits the parent's hardware (the same discipline as
+        # the other component fields); garbage keeps the parent's; the clamp
+        # is the demonstrated-hardware band (0 or 1..REACTOR_BLOCKS_MAX).
+        parent_reactor = int(getattr(g, "reactor_blocks", 0) or 0)
+        reactor = parent_reactor
+        if "reactor_blocks" in design:
+            try:
+                reactor = int(design.get("reactor_blocks"))
+            except (TypeError, ValueError):
+                reactor = parent_reactor
+            reactor = max(0, min(REACTOR_BLOCKS_MAX, reactor))
+
         return replace(
             g,
             engine_name=name,
@@ -421,6 +437,7 @@ class ReproductionMixin:
             panels_m2=panels,
             bus_kw=bus,
             tank_material=tank_mat,
+            reactor_blocks=reactor,
             traits=traits,
         ).clamp_to_tech(tech)
 

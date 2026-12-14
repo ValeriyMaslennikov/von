@@ -827,17 +827,20 @@ class FleetMixin:
         rated-fired unit in this class-C model (real NEXT-C throttles; that
         refinement is a future slice, not this one).
 
-        The SUPPLY is the craft's solar array at the LOCAL flux -- the SAME
-        honest pacing the production chain uses (chain_power_w: 700 m2 x
-        eta 0.32 x the local flux, scaled with dry mass, degraded by
-        panel_health). Class-B simplification, stated in PROPULSION_REALISM
-        §1: the ion module's SP-100-class fission block is part of its
-        reference MASS/TRL story, but the sim's bus-power ledger models the
-        array only -- ignoring a source is the conservative direction (it
-        can only refuse more). A craft far from the star (array ~0) or with
-        a degraded array honestly cannot start an ion burn: the ion family
-        is inner-system orbital class -- the honest consequence the TZ asks
-        the simulation to expose.
+        The SUPPLY is the craft's power system at the LOCAL station -- the
+        SAME honest pacing the production chain uses (chain_power_w: the
+        farm 700 m2 x eta 0.32 x the local flux, scaled with dry mass,
+        degraded by panel_health, PLUS the design's BOOKED fission blocks --
+        PHASE 3-E, TZ-SIM-DEEPENING §11: SP-100-class units, 100 kWe each,
+        a source INDEPENDENT of the solar flux; a booked reactor makes the
+        electric families the honest ALL-SYSTEM class, real NEP hardware).
+        Class-B simplification, stated in PROPULSION_REALISM §1/§6: the ion
+        module's OWN SP-100-class fission block is part of its reference
+        MASS/TRL story, but stays UNBOOKED in the bus ledger -- ignoring an
+        unbooked source is the conservative direction (it can only refuse
+        more; a design that wants nuclear burns BOOKS an explicit reactor
+        component with its full mass). A craft far from the star (array ~0)
+        without a booked reactor honestly cannot start an ion burn.
         """
         demand_w = ship.electric_burn_demand_w(stage)
         if demand_w <= 0.0:

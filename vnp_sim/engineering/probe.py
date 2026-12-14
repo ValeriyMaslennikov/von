@@ -46,6 +46,9 @@ from vnp_sim.engineering.production import ARRAY_AREA_REF_M2
 from vnp_sim.universe.genome import (
     BUS_KW_MAX,
     PANELS_M2_MAX,
+    REACTOR_BLOCK_KG,
+    REACTOR_BLOCK_KW,
+    REACTOR_BLOCKS_MAX,
     TANK_MATERIAL_DEFAULT,
     TANK_MATERIALS,
 )
@@ -126,6 +129,7 @@ def build_vn_probe(
     panels_m2: float = 0.0,
     bus_kw: float = 0.0,
     tank_material: str = TANK_MATERIAL_DEFAULT,
+    reactor_blocks: int = 0,
 ) -> Assembly:
     """Assemble the probe class for a (genome) design point.
 
@@ -157,6 +161,16 @@ def build_vn_probe(
     bus)); `tank_material` prices the hoop-stress wall in the catalog metal
     (the default Ti keeps every legacy number bit-identical). Defaults (0.0
     / Ti) keep the legacy assembly byte-identical.
+
+    PHASE 3-E (TZ-SIM-DEEPENING §11): `reactor_blocks` books the design's
+    FISSION power into the bus ledger -- whole SP-100-class units (100 kWe /
+    3600 kg each, the conservative end of the program's mass band). The
+    block is a COMPONENT: the hull pays its full mass, the validator adds
+    its constant rating to the generation (power_deficit / bus_overrated
+    referee the SUM), and the fleet pacing + Э8 burn supply draw it from
+    the same chain_power_w. Zero blocks = the legacy assembly,
+    byte-identical. A fission source is INDEPENDENT of the solar flux --
+    the honest all-system electric supply (real NEP hardware class).
     """
     rover_total = rover_count * DRONE_TOTAL_DRY_KG
     scale = max(0.0, (dry_kg - rover_total)) / (PROBE_TOTAL_DRY_KG - _REF_ROVER_KG)
@@ -235,12 +249,36 @@ def build_vn_probe(
             temp_min_c=-60.0, temp_max_c=110.0,
             extra={"bus_rating_w": bus_eff * 1000.0},
         )
+    # PHASE 3-E: the BOOKED fission blocks. One component carries the whole
+    # reactor complement (discrete units of the SAME class, one ledger):
+    # the mass is the full SP-100-class hardware (reactor + shield +
+    # conversion + radiators ride the single-source rate), the constant
+    # rating rides in `extra` for the validator (the SUM farm+reactor
+    # referees bus_overrated / power_deficit) and the fleet pacing. Zero
+    # own draw/heat: the conversion losses and rejection ride INSIDE the
+    # block rate (class-B, documented) -- the same pattern as the PMAD.
+    reactor_n = max(0, min(REACTOR_BLOCKS_MAX, int(reactor_blocks)))
+    reactor_c = None
+    if reactor_n > 0:
+        reactor_c = ComponentSpec(
+            cid="p-reactor", kind="reactor",
+            label="SP-100-class fission power block(s), 100 kWe each",
+            material=material("Steel-304"),
+            mass_kg=reactor_n * REACTOR_BLOCK_KG,
+            power_draw_w=0.0, heat_w=0.0,
+            temp_min_c=-80.0, temp_max_c=350.0,
+            extra={
+                "reactor_rating_w": reactor_n * REACTOR_BLOCK_KW * 1000.0,
+                "reactor_blocks": reactor_n,
+            },
+        )
     fixed: list[ComponentSpec] = [
         *engines_c,
         tank,
         solar_c,
         battery_component("p-battery", 2_000.0 * scale, f["battery"] * scale),
         *(() if pmad_c is None else (pmad_c,)),
+        *(() if reactor_c is None else (reactor_c,)),
         radiator_component("p-radiator", 100.0 * scale, f["radiator"] * scale),
         ComponentSpec(
             cid="p-computer", kind="computer", label="avionics + fleet fault mgmt",

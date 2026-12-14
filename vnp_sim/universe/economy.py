@@ -843,6 +843,10 @@ class EconomyMixin:
             panels_m2=float(getattr(child_genome, "panels_m2", 0.0) or 0.0),
             bus_kw=float(getattr(child_genome, "bus_kw", 0.0) or 0.0),
             tank_material=str(getattr(child_genome, "tank_material", "Ti-6Al-4V")),
+            # PHASE 3-E: the design's BOOKED fission blocks ride to the
+            # assembly -- the validator referees the SUM (farm + reactor)
+            # and the hull pays the full block mass; legacy genomes pass 0.
+            reactor_blocks=int(getattr(child_genome, "reactor_blocks", 0) or 0),
         )
         violations = design_build.validate()
         if violations:

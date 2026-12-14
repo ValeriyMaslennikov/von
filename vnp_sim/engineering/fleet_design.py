@@ -96,6 +96,9 @@ def fleet_vehicle(
         panels_m2=float(getattr(genome, "panels_m2", 0.0) or 0.0),
         bus_kw=float(getattr(genome, "bus_kw", 0.0) or 0.0),
         tank_material=str(getattr(genome, "tank_material", "Ti-6Al-4V")),
+        # PHASE 3-E: the booked fission blocks (the SUM farm+reactor is the
+        # generation the hierarchy firewall referees; legacy genomes pass 0).
+        reactor_blocks=int(getattr(genome, "reactor_blocks", 0) or 0),
     )
     return Vehicle(
         name=f"genome-{genome.engine_name}-x{genome.engines}",
