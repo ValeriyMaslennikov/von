@@ -217,6 +217,19 @@ Class-A/B/C model classification and the honest violations ledger is
   The agent sees both gates in `processes_proven` (tech_progress,
   evolution_report, the bot's chain block). See docs/TZ-SIM-DEEPENING.md
   §14–§15.
+- **CORE-1 variant A (2026-12-16): the mixed-stack burn booking is a SET**
+  — the owner delegated the session-11 open questions ("answer them
+  yourself"); variant A "booked-set" chosen with scientific justification
+  (B rejected, C = stage 3). The surface tickets read the BUS stage's own
+  electric demand (a power-starved ion cruise stage no longer gates a
+  chemical landing), the whole-cluster burn books F_eff = Σ F_j·θ_j (a
+  throttled stage no longer books full rated thrust beside a full-throttle
+  chemical stage — the V-2 class-C removed), the hours bank the honest
+  t = dv·m0/F_eff, and the hop ticket + the menu price by the flow-mixture
+  ue_eff = F_eff / Σ(F_j·θ_j/ue_j) (one family's ue no longer draws the
+  propellant two families burn). Uniform stacks are bit-identical (witness
+  `d8e097c9…` byte-stable); the θ=0 refusal stays the owner's revert point.
+  See docs/TZ-SIM-DEEPENING.md §16 and docs/TZ-CORE-1-MIXED-STACK.md.
 - Fleet ceiling: the population limit is **resources, not policy** — sim
   `MAX_SHIPS=None`, bot `FLEET_LIMIT=1000` (owner directive 2026-12-10).
 

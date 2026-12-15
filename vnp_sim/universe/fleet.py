@@ -88,14 +88,18 @@ class FleetMixin:
             return self._fail(ship, "not_in_orbit")
         if ship.engine_worn_out:
             return self._fail(ship, "engine_worn_out")
-        # Э8 -> PHASE 3-T: an electric bus pays the burn's kW before it
-        # prices anything (the array at THIS world's flux -- the honest
-        # first answer, the same discipline as the ascent pricing). A zero
-        # supply refuses outright; a partial supply THROTTLES: the booked
-        # electric descent thrust scales by theta and the honest landing
-        # ticket re-prices (gravity losses rise) -- the TWR answer where
-        # thrust, not power, is the real limit.
-        theta = self._burn_throttle(ship, None)
+        # Э8 -> PHASE 3-T -> CORE-1 variant A (TZ-SIM-DEEPENING §16 п.2):
+        # an electric bus pays the burn's kW before it prices anything (the
+        # array at THIS world's flux -- the honest first answer). The demand
+        # is the BUS stage's own: the landing fires the bus engines only
+        # (the Q1 semantics) -- a power-starved ion cruise stage does not
+        # gate a chemical landing anymore, and an all-electric stack pays
+        # only the firing stage's demand. A zero supply refuses outright; a
+        # partial supply THROTTLES: the booked electric descent thrust scales
+        # by theta and the honest landing ticket re-prices (gravity losses
+        # rise) -- the TWR answer where thrust, not power, is the real limit.
+        # Uniform craft: the demand is index-independent (bit-identical).
+        theta = self._burn_throttle(ship, ship.bus_stage_index)
         if theta <= 0.0:
             return self._fail(ship, "insufficient_power")
         if not ship.rover_available:
@@ -180,10 +184,11 @@ class FleetMixin:
         leak = self._charge_leak(ship, fuel_req)
         self._announce_module_failures(ship)
         ship.state = "LANDED"
-        # Э8 -> 3-T: an electric landing publishes the kW it DREW (theta x
-        # demand when throttled, plus the additive `throttle` field; the
-        # unthrottled event stream is byte-stable).
-        burn_kw = ship.electric_burn_demand_w(None) / 1000.0
+        # Э8 -> 3-T -> CORE-1 variant A (§16 п.2): the landing publishes the
+        # kW it DREW -- the BUS stage's demand (theta x demand when
+        # throttled, plus the additive `throttle` field; the unthrottled
+        # event stream is byte-stable).
+        burn_kw = ship.electric_burn_demand_w(ship.bus_stage_index) / 1000.0
         power_fields: dict[str, Any] = {}
         if burn_kw > 0.0:
             if theta < 1.0:
@@ -248,11 +253,14 @@ class FleetMixin:
             # the depot (nothing was loaded yet) -- the craft mines on and
             # pays for its overhaul (refit) instead.
             return self._fail(ship, "engine_worn_out")
-        # Э8 -> PHASE 3-T: the ascent of an electric bus pays the kW first
-        # (the array at THIS world's flux); a zero supply refuses outright,
-        # a partial supply throttles the booked electric climb thrust (the
-        # fill line and the ticket below honestly re-price with F_eff).
-        theta = self._burn_throttle(ship, None)
+        # Э8 -> PHASE 3-T -> CORE-1 variant A (§16 п.2): the ascent of an
+        # electric bus pays the kW first (the array at THIS world's flux);
+        # the demand is the BUS stage's own (the climb fires the bus engines
+        # only -- a power-starved ion cruise stage does not gate the
+        # ascent). A zero supply refuses outright, a partial supply
+        # throttles the booked electric climb thrust (the fill line and the
+        # ticket below honestly re-price with F_eff).
+        theta = self._burn_throttle(ship, ship.bus_stage_index)
         if theta <= 0.0:
             return self._fail(ship, "insufficient_power")
         surface = self.get_surface(ship.planet_id)
@@ -402,9 +410,10 @@ class FleetMixin:
         leak = self._charge_leak(ship, fuel_req)
         self._announce_module_failures(ship)
         ship.state = "ORBITING"
-        # Э8 -> 3-T: the ascent publishes the kW it DREW (theta x demand
-        # when throttled, plus the additive `throttle` field).
-        burn_kw = ship.electric_burn_demand_w(None) / 1000.0
+        # Э8 -> 3-T -> CORE-1 variant A (§16 п.2): the ascent publishes the
+        # kW it DREW -- the BUS stage's demand (theta x demand when
+        # throttled, plus the additive `throttle` field).
+        burn_kw = ship.electric_burn_demand_w(ship.bus_stage_index) / 1000.0
         power_fields: dict[str, Any] = {}
         if burn_kw > 0.0:
             if theta < 1.0:

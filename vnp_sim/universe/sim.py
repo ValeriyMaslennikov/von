@@ -986,6 +986,88 @@ class Ship:
         spec = ENGINES.get(self.stage_families[j], self.engine)
         return spec.power_kw > 0.0
 
+    # --- CORE-1 variant A: the burn SET booking (TZ-SIM-DEEPENING §16) ----
+
+    def burn_set_stages(self, stage: int | None) -> tuple[int, ...]:
+        """The burn's firing stage indexes (CORE-1 variant A, §16 п.1).
+
+        stage=None (the whole-cluster burn -- hop departures / assists):
+        every ATTACHED stage fires; a uniform craft resolves to () and the
+        callers' legacy cluster paths handle it (the methods below branch on
+        `not self.stage_families` -- the firing semantics of burn_families
+        and bank_burn(None) are UNCHANGED). stage=j (a ticket burn): only
+        stage j. The variant-A change is the BOOKING arithmetic over this
+        set, not the set of firing engines.
+        """
+        if not self.stage_families:
+            return ()
+        if stage is None:
+            return tuple(range(self.attached_stages))
+        return (max(0, min(int(stage), len(self.stage_families) - 1)),)
+
+    def stage_thrust_eff_n(self, stage: int, theta: float) -> float:
+        """Effective thrust of one burn-set stage: F_j * theta_j (§16 п.3-4).
+
+        theta_j = theta for the ELECTRIC families (the proportional share of
+        the shared supply -- CORE-1 §3: every electric stage of the set gets
+        the SAME fraction of its rated power), 1.0 otherwise (chemical /
+        NTR / pulse / fusion / sail never throttle -- the
+        stage_family_electric predicate). A sail stage's 1/r^2 factor is
+        already inside stage_thrust_n.
+        """
+        thr = self.stage_thrust_n(stage)
+        return thr * (theta if self.stage_family_electric(stage) else 1.0)
+
+    def burn_eff_thrust_n(self, stage: int | None, theta: float) -> float:
+        """The booked effective thrust of the whole burn set (§16 п.4).
+
+        F_eff = sum_j F_j * theta_j over the burn set. Uniform craft: the
+        legacy cluster booking `thrust_n * theta` when the family is
+        electric (bit-identical: theta >= 1 and non-electric branches
+        multiply by exactly 1.0 -- IEEE-exact, the same number). Designed
+        whole-cluster burns: the honest SET SUM -- every attached stage's
+        family scales by its own theta_j, so a power-starved electric stage
+        no longer books full rated thrust next to a full-throttle chemical
+        stage (the V-2 removal: the sign of the old error depended on the
+        stack composition).
+
+        Mixed single-stage set (stage=j): degenerates to that stage's
+        F_j * theta_j -- the 3-T booking of the surface tickets.
+        """
+        if not self.stage_families:
+            return self.thrust_n * (theta if self.stage_family_electric(0) else 1.0)
+        return sum(
+            self.stage_thrust_eff_n(j, theta) for j in self.burn_set_stages(stage)
+        )
+
+    def burn_ue_eff_ms(self, stage: int | None, theta: float) -> float:
+        """Flow-mixture effective ue of the burn set (§16 п.5, п.7).
+
+        ue_eff = F_eff / sum_j(F_j * theta_j / ue_j): the thrust-weighted
+        harmonic mean over the ACTUAL propellant flows (a throttled electric
+        stage passes less flow per newton than a full-throttle chemical one,
+        so the mixture's effective exhaust velocity shifts with the throttle
+        pattern -- the CORE-1 §1 flow mixture). Uniform craft: degenerates to
+        `ue_ms` bit-identically (one family: the harmonic mean of identical
+        numbers is the number). Designed stacks: the honest mixture replaces
+        the stage-0-only ue pricing of the hop tickets -- "the ue of ONE
+        family draws the propellant TWO families burn" was the CORE-1 §2.4
+        contradiction; closed PARTIALLY here (the fuel stays one pool --
+        fully with the per-stage tanks, stage 3). An all-electric set is
+        theta-INVARIANT (theta cancels in both numerator and denominator).
+        """
+        if not self.stage_families:
+            return self.ue_ms
+        f_eff = 0.0
+        flow_total = 0.0
+        for j in self.burn_set_stages(stage):
+            f_j = self.stage_thrust_eff_n(j, theta)
+            f_eff += f_j
+            flow_total += f_j / self.stage_ue_ms(j)
+        if flow_total <= 0.0 or f_eff <= 0.0:
+            return self.ue_ms
+        return f_eff / flow_total
+
     def stage_ue_ms(self, stage: int) -> float:
         """Effective ue of one stack stage: its family's nominal ue degraded
         by the mean of ITS modules' hours (the same §6 discipline, per stage)."""
@@ -1647,9 +1729,14 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         from vnp_sim.engineering.fleet_design import local_flux_w_m2
 
         t_star = self.stars.get(target.star_id)
+        # CORE-1 variant A (§16 п.8): the reserve prices the LANDING burn,
+        # which fires the BUS stage -- its throttle reads the BUS stage's own
+        # electric demand (a power-starved ion cruise stage does not gate a
+        # chemical landing). Uniform craft: the demand is index-independent
+        # (bit-identical).
         theta_land = self._burn_throttle_at(
             ship,
-            None,
+            ship.bus_stage_index,
             local_flux_w_m2(
                 t_star.luminosity_solar if t_star else 1.0, target.a_au
             ),
@@ -1682,8 +1769,12 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             # PHYS stage 4: the stack pays by the STAGED inverse -- a designed
             # multi-module probe sheds spent modules instead of hauling them
             # as dead mass. stages == 1 reduces to the textbook equation.
+            # CORE-1 variant A (§16 п.7): the whole-cluster burn prices its
+            # propellant by the FLOW MIXTURE of the firing set (uniform craft:
+            # ue_eff is ue_ms bit-identically; the all-electric set is
+            # theta-invariant -- theta cancels).
             fuel_req = staged_fuel_for_dv(
-                final_mass, dv_ms, ship.ue_ms, ship.stages
+                final_mass, dv_ms, ship.burn_ue_eff_ms(None, theta), ship.stages
             )
             # PHYS stage 12 (§15): a leaking seal passes extra propellant on
             # every burn -- the departure surcharge AND the honest landing
@@ -1700,9 +1791,11 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 if navigation.GRAV_ASSISTS and target.a_au > dep.a_au:
                     route = self._plan_assist_route(dep, target)
                     if route is not None:
+                        # CORE-1 variant A: the assist ticket prices by the
+                        # same flow mixture at the same station's theta.
                         fuel_fb = staged_fuel_for_dv(
-                            final_mass, route.dv_total_ms, ship.ue_ms,
-                            ship.stages,
+                            final_mass, route.dv_total_ms,
+                            ship.burn_ue_eff_ms(None, theta), ship.stages,
                         )
                         leak_fb = self._leak_kg(ship, fuel_fb)
                         if (ship.fuel_kg + 1e-9 >= fuel_fb + leak_fb
@@ -1716,15 +1809,16 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             duration_ticks = max(1, int(total_s / TICK_SECONDS))
             ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
             # PHYS stage 3: the departure burn runs on the ship's own drive.
-            # PHASE 3-T: the throttled electric booking banks the REAL
-            # duration (t = dv*m0/F_eff = t_nominal/theta).
+            # PHASE 3-T -> CORE-1 variant A (§16 п.6): the whole-cluster burn
+            # books the SET thrust F_eff = sum(F_j*theta_j) -- every firing
+            # stage scales by its own theta_j (the V-2 removal). Uniform
+            # craft: the legacy cluster booking bit-identically. The hours
+            # bank into every alive module (bank_burn(None) -- the stages
+            # fire together one real time).
             ship.burn_time_s(
                 dv_ms,
                 fuel_req,
-                ship.thrust_n * theta
-                if theta < 1.0
-                and ship.stage_family_electric(ship.bus_stage_index)
-                else None,
+                ship.burn_eff_thrust_n(None, theta),
             )
             self._note_engine_service(ship)  # Э6: the hop flew (no refusal)
             # PHASE 4 (navigation.py): the burn EXECUTES with a class-B error
@@ -1802,7 +1896,11 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # PHYS stage 4: interstellar ticket priced by the staged inverse too
         # (see the intra-system branch); the landing reserve below stays on
         # the non-staged equation, which is conservative for the bus.
-        fuel_req = staged_fuel_for_dv(final_mass, dv, ship.ue_ms, ship.stages)
+        # CORE-1 variant A (§16 п.7): the whole-cluster burn prices by the
+        # flow mixture of the firing set (uniform: ue_ms bit-identically).
+        fuel_req = staged_fuel_for_dv(
+            final_mass, dv, ship.burn_ue_eff_ms(None, theta), ship.stages
+        )
         # PHYS stage 12 (§15): the leak surcharge rides with the ticket and
         # the landing reserve, exactly like the intra-system branch.
         leak_dep = self._leak_kg(ship, fuel_req)
@@ -1823,13 +1921,13 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         duration_ticks = max(1, int(total_s / TICK_SECONDS))
         ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
         # PHYS stage 3: boost + brake both run this drive (dv = out and back).
-        # PHASE 3-T: the throttled electric booking banks the REAL duration.
+        # PHASE 3-T -> CORE-1 variant A (§16 п.6): the booked thrust is the
+        # SET thrust F_eff (every firing stage scales by its own theta_j;
+        # uniform craft: the legacy cluster booking bit-identically).
         ship.burn_time_s(
             dv,
             fuel_req,
-            ship.thrust_n * theta
-            if theta < 1.0 and ship.stage_family_electric(ship.bus_stage_index)
-            else None,
+            ship.burn_eff_thrust_n(None, theta),
         )
         self._note_engine_service(ship)  # Э6: the interstellar hop flew
         leak = self._charge_leak(ship, fuel_req)
@@ -1927,9 +2025,8 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         ship.burn_time_s(
             route.dv_total_ms,
             fuel_req,
-            ship.thrust_n * theta_a
-            if theta_a < 1.0 and ship.stage_family_electric(ship.bus_stage_index)
-            else None,
+            # CORE-1 variant A (§16 п.6): the SET thrust booking.
+            ship.burn_eff_thrust_n(None, theta_a),
         )
         self._note_engine_service(ship)  # Э6: the assist hop flew
         ship.nav_burn_no += 1
@@ -2449,6 +2546,10 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         """
         here = self.planet(ship.planet_id)
         dry = ship.dry_kg + ship.hold_kg
+        # CORE-1 variant A (§16 п.7): the menu prices the hop fuel with the
+        # same flow mixture the ticket will use at THIS station (the station,
+        # not the target, sets the supply). Uniform craft: ue_eff == ue_ms.
+        theta_menu = self._burn_throttle(ship, None)
         out: list[dict[str, Any]] = []
         for p in self._intel["planets"]:
             pid = str(p["id"])
@@ -2474,9 +2575,11 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     total_s = wait * TICK_SECONDS + t_h_s
                 # PHYS stage 4: menu prices match what travel_to_planet
                 # charges (staged inverse for the hop) -- a menu the wallet
-                # cannot disagree with.
+                # cannot disagree with. CORE-1 variant A (§16 п.7): the same
+                # flow mixture at the same station's theta (computed once --
+                # the station, not the target, sets the supply).
                 fuel_req = staged_fuel_for_dv(
-                    dry, dv_ms, ship.ue_ms, ship.stages
+                    dry, dv_ms, ship.burn_ue_eff_ms(None, theta_menu), ship.stages
                 )
                 # Reserve the deorbit burn at the target: a hop must leave the
                 # ship able to land, not merely to arrive in orbit. PHYS

@@ -255,7 +255,13 @@ def test_throttled_departure_spends_the_exact_ue_ticket():
     assert ev["throttle"] == round(theta, 3)
     demand_kw = ship.electric_burn_demand_w(None) / 1000.0
     assert ev["burn_power_kw"] == round(demand_kw * theta, 1)
-    # the FUEL is the exact ue-priced staged ticket (thrust-independent)
+    # the FUEL is the exact staged ticket priced by the FLOW MIXTURE of the
+    # firing set (CORE-1 variant A re-pin 2026-12-16: the legacy
+    # stage-0-only ue drew the propellant TWO families burn -- the ion+chem
+    # hop paid 4.1 t where the honest mixture costs 41.5 t; the
+    # Tsiolkovsky-with-mixture-ue shape is exact for the constant-thrust-
+    # ratio simultaneous burn). Thrust-independent (theta enters only
+    # through the mixture's flow weights).
     from vnp_sim.universe.orbits import hohmann, star_mu
     from vnp_sim.universe.propulsion import staged_fuel_for_dv
 
@@ -263,7 +269,8 @@ def test_throttled_departure_spends_the_exact_ue_ticket():
     mu = star_mu(sim.stars[dep.star_id])
     dv_ms, _ = hohmann(dep.a_au, planets[0].a_au, mu)
     ticket = staged_fuel_for_dv(
-        ship.dry_kg + ship.hold_kg, dv_ms, ship.ue_ms, ship.stages
+        ship.dry_kg + ship.hold_kg, dv_ms,
+        ship.burn_ue_eff_ms(None, theta), ship.stages,
     )
     assert ev["fuel_spent_kg"] == round(ticket, 1)
 

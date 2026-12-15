@@ -28,6 +28,8 @@ import json
 import math
 import sys
 
+import pytest
+
 sys.path.insert(0, ".")
 
 from vnp_sim.universe.genome import Genome
@@ -210,25 +212,69 @@ def test_design_channel_proposes_the_sail_and_the_child_is_born():
 
 
 def test_sail_cruise_stage_flies_and_spends_the_wings():
-    """The sail cruise buys the hop's dv for ZERO propellant (the ticket
-    prices at the cruise family's ue -- infinite for the photon field; the
-    bus's own landing burn will be priced by ITS family at the actual
-    deploy). The honest class-C cost is thrust TIME: an impulsive-priced
-    burn banks hours far past the membrane's rated life -- the wings are
-    spent (the research result: sails are slow, an impulsive hop burns
-    their whole resource)."""
+    """CORE-1 variant A re-pin (2026-12-16, TZ-SIM-DEEPENING §16): the
+    whole attached cluster fires the hop (the Э6 credit pins below stay) --
+    so the ticket prices by the FLOW MIXTURE of the firing set, not by the
+    cruise family's ue alone. The old zero-propellant result for the MIXED
+    stack was exactly the CORE-1 §2.4 contradiction ("the ue of ONE family
+    draws the propellant TWO families burn"): the chem bus banked hours and
+    took the service credit while paying nothing. The honest physics: the
+    sail stage contributes thrust with ZERO flow (ue = inf -> zero flow
+    weight), the chem bus contributes its real flow -- the mixture ue is
+    ue_chem lifted by the sail's free-thrust share, and the hop costs the
+    bus's honest propellant. The PURE-sail craft keeps the free hop (pinned
+    by test_interstellar_cruise_capped_at_the_demonstrated_band: plan fuel
+    0.0 -- zero flow weight, the ticket is zero). The honest class-C cost
+    of the photon field stays thrust TIME, not other families' fuel."""
     sim = _sim()
     sim.spawn_ship("S-5", "alpha-cen", "alpha-cen-p1", is_bot=False,
                    genome=_sail_bus_genome())
     ship = sim.ships["S-5"]
     ship.fuel_kg = ship.fuel_cap_kg
     fuel_before = ship.fuel_kg
-    assert sim.travel_to_planet("S-5", "alpha-cen-p3") is True
-    # ZERO-PROPELLANT pin: the whole hop costs the tank nothing
-    assert ship.fuel_kg == fuel_before
+    assert sim.travel_to_planet("S-5", "alpha-cen-p2") is True
+    # the sail's free-thrust share lifts the mixture ue above the chem ue:
+    # ue_eff = (F_sail + F_chem) / (F_chem / ue_chem) exactly
+    f_sail = ship.stage_thrust_n(0)
+    f_chem = ship.stage_thrust_n(1)
+    ue_chem = ship.stage_ue_ms(1)
+    assert ship.burn_ue_eff_ms(None, 1.0) == pytest.approx(
+        (f_sail + f_chem) / (f_chem / ue_chem), rel=1e-12
+    )
+    assert ship.burn_ue_eff_ms(None, 1.0) > ue_chem
+    # the fuel spent is the honest mixture-priced staged ticket
+    from vnp_sim.universe.orbits import hohmann, star_mu
+    from vnp_sim.universe.propulsion import staged_fuel_for_dv
+
+    dep = sim.planet("alpha-cen-p1")
+    mu = star_mu(sim.stars[dep.star_id])
+    dv_ms, _ = hohmann(dep.a_au, sim.planet("alpha-cen-p2").a_au, mu)
+    ticket = staged_fuel_for_dv(
+        ship.dry_kg + ship.hold_kg, dv_ms,
+        ship.burn_ue_eff_ms(None, 1.0), ship.stages,
+    )
+    spent = fuel_before - ship.fuel_kg
+    assert spent > 0.0  # the bus's firing is no longer free
+    assert spent == pytest.approx(ticket, rel=1e-9)
     # the whole attached cluster fired the booked burn (Э6 ledger)
     assert sim.engine_service_record.get("chemical", 0) >= 1
     assert sim.engine_service_record.get(SAIL_FAMILY, 0) >= 1
+
+
+def test_sail_mixed_stack_long_hop_refuses_honest_fuel():
+    """The honest counterpart of the old zero-fuel pin: the same sail+chem
+    stack on the LONG route (p1 -> p3, dv 11 km/s) needs the bus's real
+    propellant (1.54 Mt) -- past the tank (0.9 Mt) -- and refuses
+    not_enough_fuel instead of flying free. The photon field does not buy
+    another family's propellant."""
+    sim = _sim()
+    sim.spawn_ship("S-6", "alpha-cen", "alpha-cen-p1", is_bot=False,
+                   genome=_sail_bus_genome())
+    ship = sim.ships["S-6"]
+    ship.fuel_kg = ship.fuel_cap_kg
+    assert sim.travel_to_planet("S-6", "alpha-cen-p3") is False
+    assert ship.last_result == "not_enough_fuel"
+    assert ship.fuel_kg == ship.fuel_cap_kg  # nothing burned on the refusal
 
 
 def test_sail_bus_cannot_land_honest_refusal():
