@@ -46,25 +46,38 @@ def _region_preview(surface, seed, planet_id, cx, cy, name: str) -> None:
     col = base * (0.55 + 0.45 * h_norm[..., None]) * shade[..., None]
     col = np.clip(col, 0.0, 1.0)  # no overexposed white blocks on bright peaks
     rgb = (col * 255).astype(np.uint8)
-    # Ore cells: tint by kind (uint8 scale) so the section shows the dig sites.
-    for dep in patch["deposits"]:
-        lx = (dep["x"] - patch["x0"]) % surface.width
-        ly = dep["y"] - patch["y0"]
-        if not (0 <= lx < patch["span"] and 0 <= ly < patch["span"]):
-            continue
-        i0, j0 = lx * patch["sub"], ly * patch["sub"]
-        kind_rgb = np.array(mapgen._KIND_RGB[dep["kind"]]) * 255.0
-        i1, j1 = min(n, i0 + patch["sub"]), min(n, j0 + patch["sub"])
-        rgb[i0:i1, j0:j1] = (
-            rgb[i0:i1, j0:j1] * 0.45 + kind_rgb[None, None, :] * 0.55
-        ).astype(np.uint8)
+    # Ore cells: tint by the field's kind (uint8 scale) so the section shows
+    # the dig sites. The 2026-12-16 QA night found this script on the OLD
+    # region_patch API (the `deposits`/`x0`/`span` keys are gone -- the
+    # current patch returns the per-subcell `ore` grid of field ids,
+    # -1 = barren). The tint now follows the grid: every ore subcell gets
+    # its field's kind color, the same source the client's stream uses.
+    ore = np.array(patch["ore"], dtype=np.int32)  # (n, n) field ids
+    kind_rgb_by_id = {
+        f.id: np.array(mapgen._KIND_RGB[f.kind]) * 255.0
+        for f in surface.deposit_fields
+    }
+    ore_mask = ore >= 0
+    ore_count = int(ore_mask.sum())
+    if ore_count:
+        # vectorized tint: build a lookup per subcell id and blend once
+        lut = np.zeros((n, n, 3), dtype=np.float32)
+        for oid, krgb in kind_rgb_by_id.items():
+            m = ore == oid
+            if m.any():
+                lut[m] = krgb
+        rgb = np.where(
+            ore_mask[..., None],
+            (rgb.astype(np.float32) * 0.45 + lut * 0.55).astype(np.uint8),
+            rgb,
+        )
     # Transpose to image rows (east = x axis of the image) and upscale x8
-    # (nearest) so the 96x96 section preview stays readable.
+    # (nearest) so the section preview stays readable.
     img = np.transpose(rgb, (1, 0, 2)).repeat(8, axis=0).repeat(8, axis=1)
     _up_png(encode_png_rgb(np.ascontiguousarray(img), level=6), name)
-    print(f"  section: {patch['span']} cells x {patch['sub']} subcells, "
-          f"subcell {sub_km:.1f} km, heights {h_lo:.1f}..{h_hi:.1f} km, "
-          f"deposits={len(patch['deposits'])}")
+    print(f"  section: {patch['patch_km']:.0f} km, subcell {sub_km:.2f} km, "
+          f"heights {h_lo:.1f}..{h_hi:.1f} km, "
+          f"ore subcells={ore_count}/{n * n}")
 
 
 def main() -> int:
