@@ -20,7 +20,7 @@ nearest planet whose total trip cost fits the tank.
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, ClassVar
 
 DEPOT_TARGET_KG = 300_000.0  # one ascent + ISRU margin on an Earth-class body
 BUILD_LOSS = 1.25  # published world rule: child = component sum x production loss
@@ -237,6 +237,33 @@ class Bot:
     SPARE_TARGETS = (
         "seal_kit", "electronics", "panel_set", "drive_module", "smelter_rig",
     )
+    # Spare stockpile targets in UNITS of the kind (QA night 2026-12-16,
+    # finding 1: the old `1.0 kg` literal was unit-confused -- one kg of a
+    # 5-tonne seal kit is "one print ever", so the fleet's proven-practice
+    # ledger stalled at 3 fabricates and the DISCOVERABLE processes
+    # (recycling/electronics/rovers) were unreachable in any live run: the
+    # gates need PROC_CHAIN_MIN = 8 successful prints, the deficit loop
+    # never demanded more. Honest inventory: one unit in service, the
+    # spares on the shelf -- the practice accrues as a SIDE EFFECT of real
+    # stockpiling, the same deficit-driven plan. No physics touched: the
+    # sim re-validates every print; the wear guard still bounds the bench.
+    # While the electronics line is closed the reachable kinds are the
+    # MECHANICAL ones (seal_kit, drive_module): 3 ships x (2 kits + 1
+    # module) = 9 >= 8 -- the gates open through practice, the discovery
+    # loop the reference fleet must demonstrate (chain_e2e's own purpose).
+    SPARE_UNITS: ClassVar[dict[str, int]] = {
+        "seal_kit": 2,
+        # The packaged electronics stock also FEEDS the elec shares of the
+        # other kinds (the sim consumes it as a fabricated good): panel_set
+        # needs 0.30 x 300xscale = 90xscale kg, smelter_rig 0.10 x
+        # 4000xscale = 400xscale kg. One unit (40xscale) could never feed
+        # the rig -- the reference menu was unprintable even with the line
+        # open; 10 units = 400xscale covers the largest share exactly.
+        "electronics": 10,
+        "panel_set": 1,
+        "drive_module": 1,
+        "smelter_rig": 1,
+    }
     FEED_CAP_KG = 25_000.0  # banked refined feedstock before smelting starts
 
     def _part_mass_kg(self, obs: dict, kind: str) -> float:
@@ -315,8 +342,10 @@ class Bot:
                     continue
             elif ELEC_FRACTION.get(k, 0.0) > 1e-9 and not electronics_open:
                 continue
-            target = 1.0 if k != "electronics" else 40.0
-            if spares.get(k, 0.0) + 1e-6 < target:
+            target_kg = self._part_mass_kg(obs, k) * float(
+                self.SPARE_UNITS.get(k, 1)
+            )
+            if spares.get(k, 0.0) + 1e-6 < target_kg:
                 kind = k
                 break
         ore = float(chain.get("ore_kg", 0.0))

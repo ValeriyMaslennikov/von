@@ -295,7 +295,9 @@ def _bot_obs() -> tuple[Bot, dict, dict]:
             "SiC-ceramic": 10_000.0,
             "Steel-304": 10_000.0,
         },
-        "spares_kg": {"seal_kit": 10.0},  # seal_kit at target; no electronics
+        "spares_kg": {
+            "seal_kit": 1500.0,
+        },  # seal_kit at its 2-unit target (2 x 750 kg); no electronics
         "rigs": 1,
         "plant_wear": 0.0,
         "panel_health": 1.0,
@@ -314,10 +316,12 @@ def test_bot_skips_unreachable_kinds_and_prints_mechanics() -> None:
 
 def test_bot_does_not_hammer_the_closed_line() -> None:
     """Line closed with NO mechanical deficit either: the plant rests --
-    it never requests the kind the sim would refuse (no refusal spam)."""
+    it never requests the kind the sim would refuse (no refusal spam).
+    The full reference inventory: 2 seal kits (2 x 750 kg) + one drive
+    module (18 t) -- the UNITS-based targets of the QA-night policy."""
     bot, obs, chain = _bot_obs()
     chain["processes_proven"] = {"recycling": False, "electronics": False}
-    chain["spares_kg"] = {"seal_kit": 10.0, "drive_module": 20_000.0}
+    chain["spares_kg"] = {"seal_kit": 1500.0, "drive_module": 20_000.0}
     assert bot._chain_step(obs, chain) is None
 
 
