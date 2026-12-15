@@ -121,6 +121,74 @@ class EconomyMixin:
             surface.stored_kg["scrap"] = surface.stored_kg.get("scrap", 0.0) + recovered
         return recovered
 
+    def _rover_mass_sources(self, ship: Ship, surface, fab_cost: float, draw: bool):
+        """The rover build's mass sources: hold -> depot -> wrecks.
+
+        ``draw=False``: the PURE sufficiency probe -- no mutation anywhere
+        (the pre-accrual check: never machine material the base cannot pay
+        for). ``draw=True``: the ATOMIC completion book -- nothing is drawn
+        until every source is known sufficient (the 2026-12-08 fix, kept
+        verbatim: a refused build must not vanish drawn mass off the
+        books); the depot draw lands with the hold draw and the surface
+        export. Returns (from_hold, from_depot, from_wrecks) or None when
+        the whole base cannot pay -- the honest dead end (the recovered
+        scrap waits in the depot and feeds the next try).
+        """
+        from_hold = min(max(0.0, ship.hold_kg), fab_cost)
+        need = fab_cost - from_hold
+        from_depot = 0.0
+        from_wrecks = 0.0
+        if need > 1e-9:
+            # Second source: the PLANET DEPOT the bus is parked on -- the
+            # mass the rovers hauled to the base, including salvaged scrap
+            # of the machines this very bay replaces. 2026-12-05 (owner:
+            # "зонды всё же покидают планету"). Without it a landed bus
+            # with an empty hold and a dead rover was a permanent dead
+            # slot.
+            depot_total = sum(float(v) for v in surface.stored_kg.values())
+            from_depot = min(depot_total, need)
+            need_wrecks = need - from_depot
+            if need_wrecks > 1e-9:
+                if not draw:
+                    # Pure probe: the wrecks' recoverable total, no mutation.
+                    wreck_total = sum(
+                        float(w.mass_kg) for w in surface.wrecks.values()
+                    )
+                    if from_depot + wreck_total + 1e-9 < need:
+                        return None
+                    from_wrecks = need_wrecks
+                else:
+                    # Last honest source: strip the dead machines lying on
+                    # this very planet (the bus is a factory; a casualty is
+                    # feedstock). The mass flows through "scrap" into the
+                    # depot, so a partial recovery stays on the books and
+                    # simply feeds the next try.
+                    recovered = self._recover_wreck_mass(
+                        surface, need_wrecks, ship.id, ship.planet_id
+                    )
+                    if recovered + 1e-9 < need_wrecks:
+                        return None
+                    from_wrecks = need_wrecks
+            if draw:
+                # All sources are KNOWN sufficient: draw the depot once
+                # (the recovered scrap is already in it).
+                self._take_stored(surface, from_depot + from_wrecks)
+        if not draw:
+            return (from_hold, from_depot, from_wrecks)
+        if from_hold > 0.0:
+            ship.hold_kg -= from_hold
+            # PHASE 7 deeper: drain the chain's cargo partitions the same
+            # way (ore-first; no-op unless the split exists -- PROD_CHAIN).
+            from vnp_sim.engineering.production import rebalance_after_take
+
+            rebalance_after_take(ship, from_hold)
+        if from_depot + from_wrecks > 0.0:
+            # The feedstock left the planet's books into the ship's bay:
+            # book it as an export, or the conservation residual drifts by
+            # the drawn mass (the rover's own body arrives as an import).
+            surface.export_mass(from_depot + from_wrecks)
+        return (from_hold, from_depot, from_wrecks)
+
     def _fabricate_rover(self, ship: Ship, surface, planet: Planet) -> bool:
         """Put a working rover on `surface` -- the replicator bay at work.
 
@@ -136,6 +204,22 @@ class EconomyMixin:
         whole fleet frozen (diag 2026-12-05: 7 ships, holds 0-6 kg, depot
         6 t of scrap 50 m away, refusals forever). Refusal only when the
         whole base cannot pay either -- the honest dead end.
+
+        TZ-SIM-DEEPENING §19 (PHASE 10-3 item 4, process #3): under the
+        chain the rover line is a DISCOVERABLE PRODUCTION PROCESS --
+        proven machine-building practice opens it (the gate refuses before
+        ANY accounting), the bay's work is power-paced across decision
+        periods (a 6-t machine does not fit one period's ~4.3 t of
+        throughput: the MULTI-PERIOD build accrues rover_build_progress_kg,
+        the mass book executes ATOMICALLY at completion), the plant wears
+        per processed kg, and every accrual stamps the chain window (the
+        bay DID work it: the reactor banks the elapsed V-9-style, the V-8b
+        burn draw resets). The PROVEN PRACTICE records at COMPLETION only
+        (a finished rover is the operation; partial work is not). The
+        SPARE branch above is NOT production work (the factory built the
+        spare) -- ungated, byte-identical; the birth guarantee (owner
+        decision 2026-12-07) is preserved. Chain OFF: the whole contour is
+        the legacy path (the recycle/electronics precedent).
         """
         rid = _sim.rover_unit_id(ship.id)
         if ship.rover_slots > 0:
@@ -143,66 +227,110 @@ class EconomyMixin:
             ship.dry_kg -= BODY_MASS_KG  # the hull budget carried it
         else:
             from vnp_sim.engineering.drone import DRONE_TOTAL_DRY_KG
-
-            fab_cost = DRONE_TOTAL_DRY_KG * BUILD_LOSS_FACTOR
-            from_hold = min(max(0.0, ship.hold_kg), fab_cost)
-            need = fab_cost - from_hold
-            from_depot = 0.0
-            from_wrecks = 0.0
-            if need > 1e-9:
-                # Second source: the PLANET DEPOT the bus is parked on -- the
-                # mass the rovers hauled to the base, including salvaged
-                # scrap of the machines this very bay replaces. 2026-12-05
-                # (owner: "зонды всё же покидают планету"). Without it a
-                # landed bus with an empty hold and a dead rover was a
-                # permanent dead slot.
-                depot_total = sum(float(v) for v in surface.stored_kg.values())
-                from_depot = min(depot_total, need)
-                need_wrecks = need - from_depot
-                # Last honest source: strip the dead machines lying on this
-                # very planet (the bus is a factory; a casualty is feedstock).
-                # The mass flows through "scrap" into the depot, so a partial
-                # recovery stays on the books and simply feeds the next try.
-                if need_wrecks > 1e-9:
-                    recovered = self._recover_wreck_mass(
-                        surface, need_wrecks, ship.id, ship.planet_id
-                    )
-                    if recovered + 1e-9 < need_wrecks:
-                        # Still short: NOTHING has been drawn (the fix
-                        # 2026-12-08: the depot draw used to happen before
-                        # this check, so a refused build vanished the drawn
-                        # depot mass off the books -- found by the P2-T2
-                        # analytic-warp harness, where dead rovers make
-                        # refused builds frequent). The recovered scrap
-                        # waits in the depot and feeds the next try.
-                        return False
-                    from_wrecks = need_wrecks
-                # All sources are now KNOWN sufficient: draw the depot once
-                # (the recovered scrap is already in it).
-                self._take_stored(surface, from_depot + from_wrecks)
-                need = 0.0
-            if from_hold > 0.0:
-                ship.hold_kg -= from_hold
-                # PHASE 7 deeper: drain the chain's cargo partitions the same
-                # way (ore-first; no-op unless the split exists -- PROD_CHAIN).
-                from vnp_sim.engineering.production import rebalance_after_take
-
-                rebalance_after_take(ship, from_hold)
-            if from_depot + from_wrecks > 0.0:
-                # The feedstock left the planet's books into the ship's bay:
-                # book it as an export, or the conservation residual drifts by
-                # the drawn mass (the rover's own body arrives as an import).
-                surface.export_mass(from_depot + from_wrecks)
-            self.production_waste_kg += fab_cost - DRONE_TOTAL_DRY_KG
-            self._emit(
-                "ROVER_FABRICATED",
-                ship_id=ship.id,
-                planet_id=ship.planet_id,
-                cost_kg=round(fab_cost, 1),
-                from_hold_kg=round(from_hold, 1),
-                from_depot_kg=round(from_depot, 1),
-                from_wrecks_kg=round(from_wrecks, 1),
+            from vnp_sim.engineering.production import (
+                PROD_CHAIN,
+                SHIP_DRY_REF_KG,
+                chain_budget_kg,
+                rover_fab_energy_j,
+                rover_process_proven,
             )
+            from vnp_sim.engineering.quality import (
+                BUILD_WEAR_PER_CHILD,
+                SMELTER_WEAR_PER_KG,
+            )
+
+            if PROD_CHAIN and not rover_process_proven(
+                getattr(self, "chain_service_record", None)
+            ):
+                return False  # the gate refuses BEFORE any accounting
+            fab_cost = DRONE_TOTAL_DRY_KG * BUILD_LOSS_FACTOR
+            if PROD_CHAIN:
+                # TZ §19 п.2 (the feasibility correction, session 13): the
+                # MULTI-PERIOD build. A pure sufficiency probe first (no
+                # mutation): never machine material the base cannot pay for.
+                if (
+                    self._rover_mass_sources(ship, surface, fab_cost, draw=False)
+                    is None
+                ):
+                    return False
+                budget = chain_budget_kg(
+                    ship,
+                    self.tick,
+                    rover_fab_energy_j() / DRONE_TOTAL_DRY_KG,
+                    self._chain_flux(ship),
+                )
+                if budget <= 0.0:
+                    # The busy window (after the V-8b slice the budget
+                    # already respects the booked burn draw): no power-time,
+                    # no accrual, no stamp -- the bay waits honestly.
+                    return False
+                progress = float(
+                    getattr(ship, "rover_build_progress_kg", 0.0) or 0.0
+                )
+                kg = min(budget, DRONE_TOTAL_DRY_KG - progress)
+                progress += kg
+                # TZ §19 п.3: the plant wears per PROCESSED kg (the same
+                # two rates the fabricate action pays); at completion the
+                # accrued sum equals the one-shot full-rover formula.
+                ship.plant_wear = min(
+                    1.0,
+                    ship.plant_wear
+                    + kg
+                    * (
+                        BUILD_WEAR_PER_CHILD / SHIP_DRY_REF_KG
+                        + SMELTER_WEAR_PER_KG
+                    ),
+                )
+                # The bay WORKED this window: bank -> stamp -> the V-8b
+                # draw reset (one bookkeeping; skipping the stamp would
+                # double-book the window's budget -- the V-8b class).
+                self._bank_reactor_chain_work(ship)
+                ship.chain_tick = self.tick
+                ship.burn_draw_w_s = 0.0
+                if progress + 1e-9 < DRONE_TOTAL_DRY_KG:
+                    ship.rover_build_progress_kg = progress
+                    return False  # rover_in_build (deploy surfaces; maintain continues)
+                # COMPLETION: the ATOMIC mass book (the 2026-12-08
+                # discipline, kept verbatim), THEN the proven practice.
+                src = self._rover_mass_sources(ship, surface, fab_cost, draw=True)
+                if src is None:
+                    # The honest dead end; the accrued progress KEEPS
+                    # waiting (a half-printed rover is real work).
+                    return False
+                from_hold, from_depot, from_wrecks = src
+                ship.rover_build_progress_kg = 0.0
+                self._record_chain_op("rover")
+                self.production_waste_kg += fab_cost - DRONE_TOTAL_DRY_KG
+                wear_total = DRONE_TOTAL_DRY_KG * (
+                    BUILD_WEAR_PER_CHILD / SHIP_DRY_REF_KG + SMELTER_WEAR_PER_KG
+                )
+                self._emit(
+                    "ROVER_FABRICATED",
+                    ship_id=ship.id,
+                    planet_id=ship.planet_id,
+                    cost_kg=round(fab_cost, 1),
+                    from_hold_kg=round(from_hold, 1),
+                    from_depot_kg=round(from_depot, 1),
+                    from_wrecks_kg=round(from_wrecks, 1),
+                    wear=round(wear_total, 6),
+                    recorded=True,
+                )
+            else:
+                # Chain OFF: the legacy one-shot path (byte-identical).
+                src = self._rover_mass_sources(ship, surface, fab_cost, draw=True)
+                if src is None:
+                    return False
+                from_hold, from_depot, from_wrecks = src
+                self.production_waste_kg += fab_cost - DRONE_TOTAL_DRY_KG
+                self._emit(
+                    "ROVER_FABRICATED",
+                    ship_id=ship.id,
+                    planet_id=ship.planet_id,
+                    cost_kg=round(fab_cost, 1),
+                    from_hold_kg=round(from_hold, 1),
+                    from_depot_kg=round(from_depot, 1),
+                    from_wrecks_kg=round(from_wrecks, 1),
+                )
         surface.spawn_unit(unit_id=rid, source="fleet")
         self._stamp_fresh_surface_event(surface)
         # The bus tops the rover's tank up from its own before landing ops
@@ -529,6 +657,9 @@ class EconomyMixin:
         # AFTER the banking (the 3-R single-energy-bookkeeping invariant).
         self._bank_reactor_chain_work(ship)  # PHASE 3-R: the bus worked
         ship.chain_tick = self.tick
+        # V-8b (TZ-SIM-DEEPENING §18): the new accrual window starts clean
+        # -- the previous window's burn draw is funded.
+        ship.burn_draw_w_s = 0.0
         self._record_chain_op("refine")  # PHASE 10-3 item 2: proven practice
         self._emit(
             "ORE_REFINED",
@@ -592,6 +723,8 @@ class EconomyMixin:
         # V-9 fix (see refine_ore): bank BEFORE the stamp.
         self._bank_reactor_chain_work(ship)  # PHASE 3-R: the bus worked
         ship.chain_tick = self.tick
+        # V-8b (§18): the new window starts clean (one bookkeeping).
+        ship.burn_draw_w_s = 0.0
         self._record_chain_op("smelt")  # PHASE 10-3 item 2: proven practice
         self._emit(
             "MATERIALS_SMELTED",
@@ -695,6 +828,8 @@ class EconomyMixin:
         # V-9 fix (see refine_ore): bank BEFORE the stamp.
         self._bank_reactor_chain_work(ship)  # PHASE 3-R: the bus worked
         ship.chain_tick = self.tick
+        # V-8b (§18): the new window starts clean (one bookkeeping).
+        ship.burn_draw_w_s = 0.0
         self._record_chain_op("fabricate")  # PHASE 10-3 item 2: proven practice
         ship.chain_spare_q[kind] = REFINED_PURITY
         if kind == "smelter_rig":
@@ -788,6 +923,8 @@ class EconomyMixin:
         # V-9 fix (see refine_ore): bank BEFORE the stamp.
         self._bank_reactor_chain_work(ship)  # PHASE 3-R: the bus worked
         ship.chain_tick = self.tick
+        # V-8b (§18): the new window starts clean (one bookkeeping).
+        ship.burn_draw_w_s = 0.0
         self._record_chain_op("recycle")  # the proven process is used
         self._emit(
             "SCRAP_RECYCLED",

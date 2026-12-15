@@ -288,7 +288,11 @@ def test_tech_progress_and_evolution_report_additive(chain_sim) -> None:
     sim, _ship = chain_sim
     tp = sim.tech_progress()
     assert tp["chain_service_record"] == {}
-    assert tp["processes_proven"] == {"recycling": False, "electronics": False}
+    assert tp["processes_proven"] == {
+        "recycling": False,
+        "electronics": False,
+        "rover_builds": 0,  # TZ §19: the third process count (additive)
+    }
     assert tp["engine_service_record"] == {}
     _prove(sim, 3)
     tp = sim.tech_progress()
@@ -297,10 +301,18 @@ def test_tech_progress_and_evolution_report_additive(chain_sim) -> None:
         "smelt": 3,
         "fabricate": 3,
     }
-    assert tp["processes_proven"] == {"recycling": False, "electronics": False}
+    assert tp["processes_proven"] == {
+        "recycling": False,
+        "electronics": False,
+        "rover_builds": 0,  # TZ §19: the third process count (additive)
+    }
     _prove(sim)
     rep = sim.evolution_report()
-    assert rep["processes_proven"] == {"recycling": True, "electronics": True}
+    assert rep["processes_proven"] == {
+        "recycling": True,
+        "electronics": True,
+        "rover_builds": 0,  # TZ §19: the third process count (additive)
+    }
     assert rep["chain_service_record"]["refine"] == PROC_CHAIN_MIN + 3
 
 

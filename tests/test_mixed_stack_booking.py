@@ -41,7 +41,8 @@ import pytest
 
 sys.path.insert(0, ".")
 
-from vnp_sim.engineering.production import chain_power_w
+from vnp_sim.core.si import DECIDE_EVERY_TICKS, TICK_SECONDS
+from vnp_sim.engineering.production import add_ore, chain_power_w
 from vnp_sim.universe.genome import Genome
 from vnp_sim.universe.orbits import hohmann, star_mu
 from vnp_sim.universe.propulsion import (
@@ -377,40 +378,194 @@ def test_zero_supply_refusal_branch_kept():
 
 
 def test_burn_and_chain_read_the_same_supply_in_one_period():
-    """V-8 probe (TZ-CORE-1 §5 п.2, registry TZ-PHYSICS-FIDELITY §6): the
-    burn's theta and the chain's budget pace from the SAME supply value and
-    neither reserves the other's draw -- within one decision period the
-    model lets a craft book chain_budget = P*elapsed/J AND a burn theta =
-    P/demand off one P. The double booking of one power system is CONFIRMED
-    by construction; the direction of the error depends on the period's
-    actions. The class-C stays in the registry; the 'busy power' booking is
-    a separate owner-noted slice."""
+    """V-8b, the busy-power booking (TZ-SIM-DEEPENING §18; the session-12
+    probe pin REWRITTEN HONESTLY -- the slice landed, the probe's old claim
+    'no busy-power reservation exists' is no longer the model).
+
+    The honest one-sided resolution (in favor of THRUST): the burn's theta
+    gate STILL reads the full supply at ignition -- a chain stamp does not
+    throttle a departure (propulsion is mission-critical; the theta=0
+    refusal stays the owner's revert point). What PAYS is the CHAIN: its
+    budget of a window that contains the burn loses the burn's booked
+    energy theta*demand*t -- 'the chain is paced by the supply minus the
+    period's burn draw' (registry TZ-PHYSICS-FIDELITY §6 V-8b, closed).
+    """
     sim = _sim()
     ship = _ion_ship(sim, "M-16", "eps-eri", "eps-eri-p1", bus="chemical")
     flux = sim._chain_flux(ship)
     supply = chain_power_w(ship, flux)
     assert supply > 0.0
-    from vnp_sim.engineering.production import (
-        REFINE_J_PER_KG,
-        chain_budget_kg,
-    )
+    from vnp_sim.engineering.production import REFINE_J_PER_KG, chain_budget_kg
 
-    # the chain's budget for the first decision period paces at the FULL
-    # supply (the elapsed ticks accumulated at power P)
-    budget = chain_budget_kg(ship, sim.tick, REFINE_J_PER_KG, flux)
-    assert budget > 0.0
-    # the burn's theta reads the SAME full supply
+    # the CLEAN window's budget paces at the FULL supply (the legacy
+    # expression, byte-identical)
+    clean_budget = chain_budget_kg(ship, sim.tick, REFINE_J_PER_KG, flux)
+    elapsed = DECIDE_EVERY_TICKS  # a fresh ship: one decision period
+    assert clean_budget == pytest.approx(
+        supply / REFINE_J_PER_KG * elapsed * TICK_SECONDS, rel=1e-12
+    )
+    # the burn's theta reads the SAME full supply and STAYS the same after
+    # a chain stamp (the thrust priority -- unchanged by the slice)
     theta = ship.burn_throttle_factor(None, supply)
     demand = ship.electric_burn_demand_w(None)
     assert demand > 0.0
     assert theta == pytest.approx(min(1.0, supply / demand))
-    # the chain BOOKS its budget (the success stamp points at this tick):
-    # the period's power P is now claimed by the chain...
-    prev_theta = theta
     ship.chain_tick = sim.tick
-    # ...yet the burn's theta still reads the FULL P -- no 'busy power'
-    # reservation exists: both planned draws (P for the chain's pacing,
-    # theta*demand for the burn) ride one supply inside the same period
-    theta_after = ship.burn_throttle_factor(None, supply)
-    assert theta_after == prev_theta
-    assert supply + theta * demand > supply  # the overlap exceeds one P
+    assert ship.burn_throttle_factor(None, supply) == theta
+    # THE HONEST BOOK: a window carrying a booked draw loses exactly that
+    # energy -- one P can no longer fund both the chain's pacing and the burn
+    energy_clean = supply * elapsed * TICK_SECONDS
+    draw_j = theta * demand * 1000.0
+    ship.burn_draw_w_s = draw_j
+    drawn_budget = chain_budget_kg(ship, sim.tick + elapsed, REFINE_J_PER_KG, flux)
+    assert drawn_budget == pytest.approx(
+        (energy_clean - draw_j) / REFINE_J_PER_KG, rel=1e-9
+    )
+    assert drawn_budget < clean_budget  # the busy power is paid, not free
+    # monotone in the draw; the overload clamps to 0 (plant_busy territory)
+    ship.burn_draw_w_s = 2.0 * draw_j
+    assert chain_budget_kg(
+        ship, sim.tick + elapsed, REFINE_J_PER_KG, flux
+    ) == pytest.approx((energy_clean - 2.0 * draw_j) / REFINE_J_PER_KG, rel=1e-9)
+    ship.burn_draw_w_s = energy_clean + 1.0
+    assert chain_budget_kg(ship, sim.tick + elapsed, REFINE_J_PER_KG, flux) == 0.0
+
+
+def test_hop_books_theta_demand_t_into_the_window():
+    """V-8b (§18 п.2): a mixed-stack hop departure books the SET demand at
+    ignition x the gate theta x the honest duration t -- the same numbers
+    the SHIP_DEPARTED event publishes (burn_power_kw = theta*demand)."""
+    sim = _sim()
+    ship = _ion_ship(sim, "B-1", "eps-eri", "eps-eri-p1", bus="chemical")
+    supply = chain_power_w(ship, sim._chain_flux(ship))
+    theta = ship.burn_throttle_factor(None, supply)
+    assert 0.0 < theta < 1.0
+    demand = ship.electric_burn_demand_w(None)
+    assert demand > 0.0
+    assert ship.burn_draw_w_s == 0.0
+    planets = [p for p in sim.planets_by_star["eps-eri"] if p.id != "eps-eri-p1"]
+    assert sim.travel_to_planet(ship.id, planets[0].id) is True
+    # the hours the whole set banked ARE the honest duration t
+    t_dep = ship.module_s[0]
+    assert t_dep > 0.0
+    # the booked draw = theta * demand * t (the hand example)
+    assert ship.burn_draw_w_s == pytest.approx(theta * demand * t_dep, rel=1e-9)
+
+
+def test_landing_books_the_bus_stage_own_demand():
+    """V-8b (§18 п.2, the Q1 semantics): a SURFACE ticket's draw is the BUS
+    stage's own demand -- an ion cruise stage neither fires nor draws kW
+    during a chemical landing (ion+chem books exactly 0.0, the witness
+    anchor); an all-electric stack's landing books the honest bus share."""
+    sim = _sim()
+    ship = _ion_ship(sim, "B-2", "sol", "sol-p1", bus="chemical")
+    assert ship.electric_burn_demand_w(ship.bus_stage_index) == 0.0
+    hours_before = list(ship.module_s)
+    assert sim.deploy(ship.id) is True  # the bus landed
+    # the descent burned the CHEMICAL bus: zero electrical draw booked
+    assert ship.burn_draw_w_s == 0.0
+    # the Q1 DISTINCTION on the SAME craft: the descent DID burn (the bus
+    # stage's modules banked real seconds) yet booked 0.0 -- the zero comes
+    # from the bus demand semantics, not from a skipped burn. The hop (B-1)
+    # books the SET demand (> 0) for the same stack: hop != surface.
+    assert any(
+        ship.module_s[i] - hours_before[i] > 0.0 for i in range(len(hours_before))
+    )
+
+
+def test_nav_correction_books_stage_zero_demand(monkeypatch):
+    """V-8b (§18 п.2): the nav-correction burn books the CRUISE stage's own
+    demand (stage 0) -- the mid-flight draw hits the same window ledger."""
+    import vnp_sim.universe.navigation as navigation
+
+    monkeypatch.setattr(navigation, "NAV_UNCERTAINTY", True)
+    sim = _sim()
+    ship = _ion_ship(sim, "B-4", "eps-eri", "eps-eri-p1", bus="chemical")
+    ship.nav_eps = 0.01
+    ship.nav_dv_ms = 1_000_000.0
+    demand0 = ship.electric_burn_demand_w(0)
+    assert demand0 > 0.0
+    theta_corr = sim._burn_throttle(ship, 0)
+    assert theta_corr > 0.0
+    hours_before = list(ship.module_s)
+    sim._nav_correction_burn(ship)
+    # the cruise stage banked the correction's real seconds
+    lo, _hi = ship._stage_range(0)
+    t_corr = ship.module_s[lo] - hours_before[lo]
+    assert t_corr > 0.0
+    assert ship.burn_draw_w_s == pytest.approx(
+        theta_corr * demand0 * t_corr, rel=1e-9
+    )
+
+
+def test_chem_cycle_books_zero_draw_bit_identical(monkeypatch):
+    """V-8b (§18 anchor): the witness-class craft (chem bus, electric
+    demand 0) passes a full deploy->recall->refine cycle with the draw
+    ledger at EXACTLY 0.0 -- the chain budget rides the legacy expression."""
+    from vnp_sim.engineering import production as prod
+    from vnp_sim.engineering.production import REFINE_J_PER_KG, chain_budget_kg
+
+    monkeypatch.setattr(prod, "PROD_CHAIN", True)
+    sim = _sim()
+    ship = _ion_ship(sim, "B-5", "sol", "sol-p1", bus="chemical")
+    assert sim.deploy(ship.id) is True
+    assert sim.recall(ship.id) is True
+    add_ore(ship, 1000.0)
+    assert sim.refine_ore(ship.id) is True
+    assert ship.burn_draw_w_s == 0.0  # exact
+    # the NEXT window (one decision period later) paces at the full supply
+    # (the legacy expression; the same tick as the stamp paces 0 elapsed)
+    flux = sim._chain_flux(ship)
+    assert chain_budget_kg(
+        ship, sim.tick + DECIDE_EVERY_TICKS, REFINE_J_PER_KG, flux
+    ) == pytest.approx(
+        chain_power_w(ship, flux) / REFINE_J_PER_KG
+        * DECIDE_EVERY_TICKS
+        * TICK_SECONDS,
+        rel=1e-12,
+    )
+
+
+def test_chain_stamp_resets_the_draw(monkeypatch):
+    """V-8b (§18 п.4): a successful chain stamp funds the window's burn
+    draw -- the next window starts clean (bank -> stamp -> reset)."""
+    from vnp_sim.engineering import production as prod
+
+    monkeypatch.setattr(prod, "PROD_CHAIN", True)
+    sim = _sim()
+    ship = _ion_ship(sim, "B-6", "sol", "sol-p1", bus="chemical")
+    ship.burn_draw_w_s = 123456.0
+    add_ore(ship, 1000.0)
+    assert sim.refine_ore(ship.id) is True
+    assert ship.burn_draw_w_s == 0.0
+    assert ship.chain_tick == sim.tick
+
+
+def test_overloaded_window_refuses_plant_busy_end_to_end(monkeypatch):
+    """V-8b (§18 п.3 clamp, e2e through the public protocol): a window whose
+    booked burn draw exceeds its bus energy leaves the line honestly WITHOUT
+    budget -- refine refuses plant_busy (the bus funded the burn, not the
+    line)."""
+    from vnp_sim.engineering import production as prod
+
+    monkeypatch.setattr(prod, "PROD_CHAIN", True)
+    sim = _sim()
+    ship = _ion_ship(sim, "B-7", "sol", "sol-p1", bus="chemical")
+    supply = chain_power_w(ship, sim._chain_flux(ship))
+    ship.burn_draw_w_s = supply * DECIDE_EVERY_TICKS * TICK_SECONDS + 1.0
+    add_ore(ship, 1000.0)
+    assert sim.refine_ore(ship.id) is False
+    assert ship.last_result == "plant_busy"
+
+
+def test_burn_draw_kwh_telemetry_additive(monkeypatch):
+    """V-8b (§18 telemetry): the chain block publishes the CURRENT window's
+    booked draw in kWh (additive; the chain-off observation is untouched)."""
+    from vnp_sim.engineering import production as prod
+
+    monkeypatch.setattr(prod, "PROD_CHAIN", True)
+    sim = _sim()
+    ship = _ion_ship(sim, "B-8", "sol", "sol-p1", bus="chemical")
+    ship.burn_draw_w_s = 3.6e9  # exactly 1000 kWh
+    obs = sim._bot_observation(ship)
+    assert (obs.get("chain") or {}).get("burn_draw_kwh") == 1000.0

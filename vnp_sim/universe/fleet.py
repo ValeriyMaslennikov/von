@@ -173,13 +173,19 @@ class FleetMixin:
         ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
         # PHASE 3-T: the throttled electric booking banks the REAL duration
         # (t = dv*m0/F_eff = t_nominal/theta -- the 1/theta engine hours).
-        ship.burn_time_s(
+        # V-8b (TZ-SIM-DEEPENING §18): the descent draws the BUS stage's OWN
+        # demand at ignition (the Q1 semantics -- the same number the
+        # LANDING_BURN event publishes below); a chemical bus books exactly
+        # 0.0 (the witness anchor).
+        draw_demand_w = ship.electric_burn_demand_w(ship.bus_stage_index)
+        t_land = ship.burn_time_s(
             dv_ms,
             fuel_req,
             thrust_sur
             if theta < 1.0 and ship.stage_family_electric(ship.bus_stage_index)
             else None,
         )  # PHYS stage 3: landing-burn hours
+        ship.book_burn_draw(theta, draw_demand_w, t_land)
         self._note_engine_service(ship)  # Э6: the landing flew (no refusal)
         leak = self._charge_leak(ship, fuel_req)
         self._announce_module_failures(ship)
@@ -225,7 +231,40 @@ class FleetMixin:
                 # is already in the wreck, the corpse carries nothing).
                 del surface.units[rid]
             ship.rover_planet_id = ship.planet_id
+            # TZ-SIM-DEEPENING §19 п.6: the rover line's GATE refusal
+            # surfaces with its REASON (process_not_proven -- the same
+            # string the recycling/wafer gates publish): the pilot learns
+            # WHY the bay cannot build (proven machine-building practice
+            # missing), not just that no rover appeared. The gate covers
+            # ONLY the fabrication branch (no hull spare left -- a spare
+            # deployment is not production work, the birth guarantee);
+            # the other build refusals (mass sources, plant_busy) keep
+            # no_rover_aboard.
+            from vnp_sim.engineering.production import (
+                PROD_CHAIN,
+                rover_process_proven,
+            )
+
+            if (
+                ship.rover_slots <= 0
+                and PROD_CHAIN
+                and not rover_process_proven(
+                    getattr(self, "chain_service_record", None)
+                )
+            ):
+                return self._fail(ship, "process_not_proven")
             if not self._fabricate_rover(ship, surface, planet):
+                # TZ §19 п.6: an ACCRUED build is a machine under
+                # construction -- the honest "wait" verdict (the maintain
+                # loop finishes it without pilot actions); the other build
+                # refusals keep the legacy no_rover_aboard.
+                if PROD_CHAIN and (
+                    float(
+                        getattr(ship, "rover_build_progress_kg", 0.0) or 0.0
+                    )
+                    > 1e-9
+                ):
+                    return self._fail(ship, "rover_in_build")
                 return self._fail(ship, "no_rover_aboard")
         self._emit("SHIP_LANDED", ship_id=ship_id, planet_id=ship.planet_id)
         return True
@@ -399,13 +438,17 @@ class FleetMixin:
         ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
         # PHASE 3-T: the throttled booking banks the REAL duration
         # (t = dv*m0/F_eff = t_nominal/theta -- the 1/theta engine hours).
-        ship.burn_time_s(
+        # V-8b (TZ-SIM-DEEPENING §18): the ascent draws the BUS stage's OWN
+        # demand at ignition (the Q1 semantics; chemical bus = 0.0 exactly).
+        draw_demand_w = ship.electric_burn_demand_w(ship.bus_stage_index)
+        t_lift = ship.burn_time_s(
             dv_ms,
             fuel_req,
             thrust_sur
             if theta < 1.0 and ship.stage_family_electric(ship.bus_stage_index)
             else None,
         )  # PHYS stage 3: ascent-burn hours
+        ship.book_burn_draw(theta, draw_demand_w, t_lift)
         self._note_engine_service(ship)  # Э6: the ascent flew (no refusal)
         leak = self._charge_leak(ship, fuel_req)
         self._announce_module_failures(ship)
@@ -1061,16 +1104,22 @@ class FleetMixin:
         ):
             ship.fuel_kg = max(0.0, ship.fuel_kg - corr_fuel)
             corr_thrust = ship.cruise_thrust_n
+            # V-8b (§18): the correction draws the CRUISE stage's demand at
+            # ignition (stage 0); both branches book theta_corr x demand x t
+            # (the unthrottled branch's theta_corr is exactly 1.0 -- or the
+            # stage is non-electric and the demand is 0.0 anyway).
+            draw_demand_w = ship.electric_burn_demand_w(0)
             if (
                 theta_corr < 1.0
                 and ship.stage_family_electric(0)
             ):
                 corr_thrust *= theta_corr
-                ship.burn_time_s(corr_dv, corr_fuel, corr_thrust, stage=0)
+                t_corr = ship.burn_time_s(corr_dv, corr_fuel, corr_thrust, stage=0)
             else:
-                ship.burn_time_s(
+                t_corr = ship.burn_time_s(
                     corr_dv, corr_fuel, ship.cruise_thrust_n, stage=0
                 )
+            ship.book_burn_draw(theta_corr, draw_demand_w, t_corr)
             self._note_engine_service(ship, 0)  # Э6: the correction flew
             leak = self._charge_leak(ship, corr_fuel)
             corr_kw = ship.electric_burn_demand_w(0) / 1000.0

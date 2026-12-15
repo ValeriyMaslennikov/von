@@ -621,6 +621,23 @@ class Ship:
     # production capacity is itself a production act). Starts with the one
     # onboard replicator line.
     chain_rigs: int = 1
+    # V-8b (TZ-SIM-DEEPENING §18): the electrical energy (W*s = J) the
+    # craft's burns BOOKED from the shared bus inside the CURRENT chain
+    # accrual window (since the last chain stamp). Read by
+    # production.chain_budget_kg (the chain cannot spend joules the bus
+    # already promised to a burn) and reset by every successful chain
+    # stamp. getattr-guard: a pre-slice pickle resumes without the
+    # attribute (zeros -- the honest resume, the 3-R pattern).
+    burn_draw_w_s: float = 0.0
+    # TZ-SIM-DEEPENING §19 (PHASE 10-3 item 4): the rover line's
+    # MULTI-PERIOD build progress (kg of bay-throughput accrued toward
+    # DRONE_TOTAL_DRY_KG). A 6-t machine does not fit one decision's
+    # power-time budget (~4.3 t/period at the reference fleet) -- the bay
+    # machines it across shifts, the mass book executes ATOMICALLY at
+    # completion (the 2026-12-08 discipline). getattr-guard: a pre-slice
+    # pickle resumes without the attribute (zeros -- nothing was accrued
+    # before the slice existed, the honest resume).
+    rover_build_progress_kg: float = 0.0
     # PHASE 8 (vnp_sim/ai, owner gate VON_AI_RUNTIME): the agent's thought
     # ring (64 records), long-term memory and effectiveness counters.
     # Written ONLY by the AI runtime under the gate; the kernel never reads
@@ -647,6 +664,15 @@ class Ship:
         ledger = getattr(self, "reactor_s", None)
         if not isinstance(ledger, list) or len(ledger) != max(0, blocks):
             self.reactor_s = [0.0] * max(0, blocks)
+        # V-8b: the draw ledger is a non-negative scalar (a corrupt/negative
+        # resume normalizes to the honest zero).
+        draw = getattr(self, "burn_draw_w_s", 0.0)
+        if not isinstance(draw, (int, float)) or draw < 0.0:
+            self.burn_draw_w_s = 0.0
+        # §19: the build progress is a non-negative scalar (same pattern).
+        prog = getattr(self, "rover_build_progress_kg", 0.0)
+        if not isinstance(prog, (int, float)) or prog < 0.0:
+            self.rover_build_progress_kg = 0.0
 
     @property
     def engine(self) -> EngineSpec:
@@ -780,6 +806,29 @@ class Ship:
             self.bank_reactor_s(t)
         self.bus_wear += BUS_WEAR_PER_DV_KMS * (dv_ms / 1000.0)
         return t
+
+    def book_burn_draw(self, theta: float, demand_w: float, t_s: float) -> None:
+        """V-8b (TZ-SIM-DEEPENING §18): book the electrical energy this burn
+        drew from the shared bus into the CURRENT chain accrual window.
+
+        E = theta * demand_w * t_s (Joules = W*s): the electric modules
+        fired at the fraction theta of their rated demand D for the honest
+        duration t (the 1/theta stretch through the reduced booked thrust).
+        Called at the EXECUTION points only -- after the fuel was priced and
+        paid and the hours banked -- with the AT-IGNITION demand (read
+        before bank_burn retires a module, the 3-R discipline): a refused
+        burn never reaches a booking line. Non-electric burns (D = 0) book
+        exactly 0.0 -- the witness path bit-identical. The ledger feeds
+        production.chain_budget_kg (the chain cannot spend joules the bus
+        already promised to a burn) and every successful chain stamp resets
+        it -- ONE energy bookkeeping, no second clock. Pure arithmetic:
+        no RNG draws, no events; the numbers match the events'
+        burn_power_kw = theta * demand by construction.
+        """
+        if demand_w > 0.0 and theta > 0.0 and t_s > 0.0:
+            self.burn_draw_w_s = float(getattr(self, "burn_draw_w_s", 0.0)) + (
+                float(theta) * float(demand_w) * float(t_s)
+            )
 
     def bank_reactor_s(self, seconds: float) -> list[int]:
         """PHASE 3-R: bank operating seconds into every ALIVE reactor block.
@@ -1815,11 +1864,17 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             # craft: the legacy cluster booking bit-identically. The hours
             # bank into every alive module (bank_burn(None) -- the stages
             # fire together one real time).
-            ship.burn_time_s(
+            # V-8b (§18): the SET demand is read AT IGNITION (the 3-R
+            # discipline) and the burn books theta x demand x t from the
+            # shared bus -- the same numbers the departure event publishes
+            # (burn_power_kw = theta*demand).
+            draw_demand_w = ship.electric_burn_demand_w(None)
+            t_dep = ship.burn_time_s(
                 dv_ms,
                 fuel_req,
                 ship.burn_eff_thrust_n(None, theta),
             )
+            ship.book_burn_draw(theta, draw_demand_w, t_dep)
             self._note_engine_service(ship)  # Э6: the hop flew (no refusal)
             # PHASE 4 (navigation.py): the burn EXECUTES with a class-B error
             # (owner-gated; no draw while NAV_UNCERTAINTY is False). The
@@ -1924,11 +1979,15 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # PHASE 3-T -> CORE-1 variant A (§16 п.6): the booked thrust is the
         # SET thrust F_eff (every firing stage scales by its own theta_j;
         # uniform craft: the legacy cluster booking bit-identically).
-        ship.burn_time_s(
+        # V-8b (§18): the SET demand at ignition; the draw books
+        # theta x demand x t (the honest boost+brake bus load).
+        draw_demand_w = ship.electric_burn_demand_w(None)
+        t_dep = ship.burn_time_s(
             dv,
             fuel_req,
             ship.burn_eff_thrust_n(None, theta),
         )
+        ship.book_burn_draw(theta, draw_demand_w, t_dep)
         self._note_engine_service(ship)  # Э6: the interstellar hop flew
         leak = self._charge_leak(ship, fuel_req)
         self._announce_module_failures(ship)
@@ -2022,12 +2081,16 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # (theta recomputed at the same station -- the same deterministic
         # value the travel gate used).
         theta_a = self._burn_throttle(ship, None)
-        ship.burn_time_s(
+        # V-8b (§18): the SET demand at ignition; the assist departure
+        # books theta_a x demand x t like every other hop.
+        draw_demand_w = ship.electric_burn_demand_w(None)
+        t_dep = ship.burn_time_s(
             route.dv_total_ms,
             fuel_req,
             # CORE-1 variant A (§16 п.6): the SET thrust booking.
             ship.burn_eff_thrust_n(None, theta_a),
         )
+        ship.book_burn_draw(theta_a, draw_demand_w, t_dep)
         self._note_engine_service(ship)  # Э6: the assist hop flew
         ship.nav_burn_no += 1
         ship.nav_eps = navigation.draw_burn_error(
@@ -2835,6 +2898,14 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     for k, v in sorted(ship.chain_stocks.get("spares", {}).items())
                 },
                 "rigs": ship.chain_rigs,
+                # V-8b (TZ-SIM-DEEPENING §18): the CURRENT window's booked
+                # burn draw (kWh) -- the burn/chain power contention is
+                # visible to the pilot and the owner (additive field; the
+                # legacy chain-off observation stays byte-identical by
+                # construction).
+                "burn_draw_kwh": round(
+                    float(getattr(ship, "burn_draw_w_s", 0.0) or 0.0) / 3.6e6, 2
+                ),
                 "plant_wear": round(ship.plant_wear, 4),
                 "panel_health": round(ship.panel_health, 4),
                 # PHASE 10-3 item 3 (§15): the pilot reads the SAME published
@@ -2849,6 +2920,15 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     "electronics": _electronics_proven(
                         getattr(self, "chain_service_record", None)
                     ),
+                    # PHASE 10-3 item 4 (TZ-SIM-DEEPENING §19): the rover
+                    # line's OWN proven-practice count (the third
+                    # discoverable process; additive key -- the pilot sees
+                    # what the bay actually built, refusals never record).
+                    "rover_builds": int(
+                        (getattr(self, "chain_service_record", None) or {}).get(
+                            "rover", 0
+                        )
+                    ),
                 },
             }
             # PHASE 10-3 item 2 (§14): the scrap partition is published ONLY
@@ -2858,6 +2938,15 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             _scrap = float(_st.get("scrap", 0.0))
             if _scrap > 1e-9:
                 obs["chain"]["scrap_kg"] = round(_scrap, 1)
+            # PHASE 10-3 item 4 (TZ-SIM-DEEPENING §19): the rover line's
+            # ACTIVE build progress, published ONLY while a build is
+            # underway (the same additive-when-nonzero pattern) -- the
+            # pilot sees the machine taking shape across shifts.
+            _rbuild = float(
+                getattr(ship, "rover_build_progress_kg", 0.0) or 0.0
+            )
+            if _rbuild > 1e-9:
+                obs["chain"]["rover_build_kg"] = round(_rbuild, 1)
         return obs
 
     def dispatch_bot_action(self, ship_id: str, action: Any) -> None:
@@ -3379,6 +3468,13 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 "electronics": electronics_proven(
                     getattr(self, "chain_service_record", None)
                 ),
+                # PHASE 10-3 item 4 (§19): the rover line's own count
+                # (additive key).
+                "rover_builds": int(
+                    (getattr(self, "chain_service_record", None) or {}).get(
+                        "rover", 0
+                    )
+                ),
             },
         }
 
@@ -3428,6 +3524,13 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 # PHASE 10-3 item 3 (§15): the wafer line gate (additive).
                 "electronics": electronics_proven(
                     getattr(self, "chain_service_record", None)
+                ),
+                # PHASE 10-3 item 4 (§19): the rover line's own count
+                # (additive key).
+                "rover_builds": int(
+                    (getattr(self, "chain_service_record", None) or {}).get(
+                        "rover", 0
+                    )
                 ),
             },
             "generations": max((s.gen for s in self.ships.values()), default=1),

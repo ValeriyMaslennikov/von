@@ -359,6 +359,45 @@ def electronics_proven(record: Any) -> bool:
     return int(rec.get("fabricate", 0)) >= PROC_CHAIN_MIN
 
 
+def rover_process_proven(record: Any) -> bool:
+    """The ROVER (machine-building line) PROCESS gate (TZ-SIM-DEEPENING §19).
+
+    The third discoverable production process (variant A, program stage 4,
+    after the recycling gate of section 14 and the wafer line of section
+    15): the replicator bay assembles a 6-t ROVER -- the heaviest machine
+    the bay can build -- only when the fleet PROVED machine-building
+    practice: ``chain_service_record["fabricate"] >= PROC_CHAIN_MIN``
+    successful fabricate operations (the SAME threshold class as the
+    recycling and wafer-line gates; no new numbers, the 8/32 FAMILY
+    thresholds untouched). Precision machining precedes machine-building:
+    the bay that never printed a drive module does not print a rover.
+    Refusals never record. getattr-safe: pre-slice states (no ledger) read
+    an empty dict -- the line closed, the honest resume invents no age.
+    The gate covers ONLY the fabrication branch of the rover path (no hull
+    spare left): deploying a hull-budget spare is NOT production work (the
+    factory's practice at the probe's assembly) -- the birth guarantee
+    (owner decision 2026-12-07) is preserved word-for-word.
+    """
+    rec = record if isinstance(record, dict) else {}
+    return int(rec.get("fabricate", 0)) >= PROC_CHAIN_MIN
+
+
+def rover_fab_energy_j() -> float:
+    """Machine energy of ONE rover build (TZ-SIM-DEEPENING §19 п.2).
+
+    Class-B anchor WITHOUT invented numbers: the heavy-machinery reference
+    ``fab_energy_j("drive_module", DRONE_TOTAL_DRY_KG)`` -- machining at
+    FAB_E_J_PER_KG plus the drive_module's packaged-electronics share at
+    WAFER_E_J_PER_KG, taken over the rover's whole dry mass (the rover is
+    a machine of the same class as the drive module: motors, a computer,
+    a manipulator). The bay-throughput pacing divides by the same mass
+    (J/kg), so the budget check is mass-shaped like every other action.
+    """
+    from vnp_sim.engineering.drone import DRONE_TOTAL_DRY_KG
+
+    return fab_energy_j("drive_module", DRONE_TOTAL_DRY_KG)
+
+
 # --- power pacing -------------------------------------------------------------
 
 def chain_power_w(ship: Any, flux_w_m2: float) -> float:
@@ -412,6 +451,19 @@ def chain_budget_kg(ship: Any, tick: int, j_per_kg: float, flux_w_m2: float) -> 
     rate x the rig count. The FIRST call of a fresh ship sees one decision
     period of accumulation (the rig was idle while the ship flew). Consumes
     nothing: the action stamps ship.chain_tick = tick itself.
+
+    V-8b (TZ-SIM-DEEPENING §18): the window's BURN DRAW is honored -- the
+    chain cannot spend joules the bus already promised to a burn inside the
+    same accrual window: budget = max(0, P*E - burn_draw_w_s)/J*rigs (the
+    registry wording "the chain is paced by the supply minus the period's
+    burn draw"; the burn's own theta gate is UNCHANGED -- the one-sided
+    resolution in favor of thrust). A clean window (no electric burn since
+    the last stamp -- every chem/sail craft the witness ever flew books
+    exactly 0.0) keeps the EXACT legacy expression below, byte-identical.
+    The rigs factor stays the throughput multiplier ON TOP of the energy
+    budget (the legacy semantics; the draw is subtracted ONCE -- the bus is
+    one). The 3-R reactor banking is UNCHANGED: the reactor produced power
+    all E seconds; the burn drew FROM its output, the chain got the rest.
     """
     prev = int(getattr(ship, "chain_tick", -1))
     elapsed_ticks = DECIDE_EVERY_TICKS if prev < 0 else max(0, int(tick) - prev)
@@ -419,6 +471,15 @@ def chain_budget_kg(ship: Any, tick: int, j_per_kg: float, flux_w_m2: float) -> 
     power = chain_power_w(ship, flux_w_m2)
     if power <= 0.0 or j_per_kg <= 0.0:
         return 0.0
+    draw_j = float(getattr(ship, "burn_draw_w_s", 0.0) or 0.0)
+    if draw_j > 0.0:
+        energy_j = power * elapsed_ticks * TICK_SECONDS - draw_j
+        if energy_j <= 0.0:
+            # The window's bus energy went to the burns (impulsive surface
+            # tickets do not move the clock -- an overloaded window): the
+            # honest answer is plant_busy, the line waits.
+            return 0.0
+        return energy_j / float(j_per_kg) * rigs
     rate_kg_s = power / float(j_per_kg)
     return rate_kg_s * elapsed_ticks * TICK_SECONDS * rigs
 
@@ -556,6 +617,8 @@ __all__ = [
     "rebalance_after_take",
     "recycling_proven",
     "refine_split",
+    "rover_fab_energy_j",
+    "rover_process_proven",
     "smelt_energy_j",
     "smelt_pass",
 ]

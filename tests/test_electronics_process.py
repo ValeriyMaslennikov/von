@@ -186,22 +186,32 @@ def test_telemetry_publishes_the_gate_to_every_consumer(chain_sim) -> None:
     gate; the chain-off observation has no chain key (byte-identity)."""
     sim, ship = chain_sim
     tp = sim.tech_progress()
-    assert tp["processes_proven"] == {"recycling": False, "electronics": False}
+    assert tp["processes_proven"] == {
+        "recycling": False,
+        "electronics": False,
+        "rover_builds": 0,  # TZ §19: the third process count (additive)
+    }
     obs = sim._bot_observation(ship)
     assert obs["chain"]["processes_proven"] == {
         "recycling": False,
         "electronics": False,
+        "rover_builds": 0,  # TZ §19: the third process count (additive)
     }
     _stamp_fabricate(sim, PROC_CHAIN_MIN)
     tp = sim.tech_progress()
     assert tp["processes_proven"]["electronics"] is True
     assert tp["processes_proven"]["recycling"] is False  # chain incomplete
     rep = sim.evolution_report()
-    assert rep["processes_proven"] == {"recycling": False, "electronics": True}
+    assert rep["processes_proven"] == {
+        "recycling": False,
+        "electronics": True,
+        "rover_builds": 0,  # TZ §19: the third process count (additive)
+    }
     obs = sim._bot_observation(ship)
     assert obs["chain"]["processes_proven"] == {
         "recycling": False,
         "electronics": True,
+        "rover_builds": 0,  # TZ §19: the third process count (additive)
     }
 
 
