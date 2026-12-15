@@ -294,9 +294,27 @@ class Bot:
             return {"type": "reseal_tank"}
         if float(chain.get("panel_health", 1.0)) < 0.7 and spares.get("panel_set", 0.0) > 0.0:
             return {"type": "repair_panels"}
-        # 2) The first spare kind short of its target drives the plan.
+        # 2) The first spare kind short of its target drives the plan. A kind
+        #    whose production process is not yet proven (the PUBLISHED fleet
+        #    facts -- obs["chain"]["processes_proven"], the same gate the sim
+        #    enforces) is skipped this period: the wafer line itself
+        #    ("electronics") refuses process_not_proven, and every kind with
+        #    an electronics share cannot print either (its required stock
+        #    cannot exist while the line is closed). Skipping lets the
+        #    MECHANICAL kinds print, accrue proven fabricate practice and
+        #    OPEN the line honestly (PHASE 10-3 item 3, variant A: the agent
+        #    finds the new combination of the operations it proved).
+        #    Without the skip the plan would hammer the closed line's refusal
+        #    forever and never reach the mechanical prints.
+        processes = chain.get("processes_proven", {})
+        electronics_open = bool(processes.get("electronics", False))
         kind = None
         for k in self.SPARE_TARGETS:
+            if k == "electronics":
+                if not electronics_open:
+                    continue
+            elif ELEC_FRACTION.get(k, 0.0) > 1e-9 and not electronics_open:
+                continue
             target = 1.0 if k != "electronics" else 40.0
             if spares.get(k, 0.0) + 1e-6 < target:
                 kind = k

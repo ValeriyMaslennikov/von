@@ -338,6 +338,27 @@ def recycling_proven(record: Any) -> bool:
     )
 
 
+def electronics_proven(record: Any) -> bool:
+    """The ELECTRONICS (wafer line) PROCESS gate (TZ-SIM-DEEPENING §15).
+
+    The second discoverable production process (variant A, program stage 4,
+    after the recycling gate of section 14): the wafer line -- crystal
+    pulling + lithography, 100 MJ/kg, the most demanding industrial pass
+    aboard -- opens only when the fleet PROVED precision-fabrication
+    practice: ``chain_service_record["fabricate"] >= PROC_CHAIN_MIN``
+    successful fabricate operations (the same proven-practice threshold
+    class as the recycling gate; the 8/32 FAMILY thresholds are NOT
+    touched). Successful prints of the MECHANICAL kinds (seal_kit,
+    drive_module -- no electronics share) accrue the same ledger: precision
+    machining is the predecessor of precision electronics, the same bench
+    practice. Refusals never record. getattr-safe: pre-slice states (no
+    ledger) read an empty dict -- the line closed, the honest resume
+    invents no age.
+    """
+    rec = record if isinstance(record, dict) else {}
+    return int(rec.get("fabricate", 0)) >= PROC_CHAIN_MIN
+
+
 # --- power pacing -------------------------------------------------------------
 
 def chain_power_w(ship: Any, flux_w_m2: float) -> float:
@@ -526,6 +547,7 @@ __all__ = [
     "chain_budget_kg",
     "chain_power_w",
     "consume_materials",
+    "electronics_proven",
     "ensure_stocks",
     "fab_energy_j",
     "fab_needs",

@@ -616,7 +616,11 @@ class EconomyMixin:
         part needs the line to itself for a while (or more rigs). Kinds:
         drive_module (engine-family module), panel_set, seal_kit,
         electronics, smelter_rig (INSTALLS a parallel line, RIGS_MAX cap).
-        Refusals: prod_chain_off, not_in_orbit, unknown_part, short_materials,
+        The "electronics" kind IS the wafer line -- a DISCOVERABLE process
+        (PHASE 10-3 item 3, TZ-SIM-DEEPENING §15): it refuses
+        process_not_proven until the fleet proved fabricate >= PROC_CHAIN_MIN
+        (mechanical prints accrue the same ledger). Refusals: prod_chain_off,
+        not_in_orbit, unknown_part, process_not_proven, short_materials,
         plant_busy, rigs_max.
         """
         ship = self.ships[ship_id]
@@ -627,6 +631,7 @@ class EconomyMixin:
             RIGS_MAX,
             chain_budget_kg,
             consume_materials,
+            electronics_proven,
             ensure_stocks,
             fab_energy_j,
             fab_needs,
@@ -640,6 +645,21 @@ class EconomyMixin:
             return self._fail(ship, "not_in_orbit")
         if kind not in FAB_SPECS:
             return self._fail(ship, "unknown_part")
+        # PHASE 10-3 item 3 (TZ-SIM-DEEPENING §15): the WAFER LINE (the
+        # packaged-electronics process) is a DISCOVERABLE process -- it opens
+        # only on PROVEN precision-fabrication practice (the fleet ledger
+        # shows fabricate >= PROC_CHAIN_MIN; mechanical prints accrue the
+        # same ledger). The refusal lands BEFORE any bookkeeping: no
+        # materials move, no energy is budgeted, no wear accrues, nothing is
+        # stamped -- the same gate-before-accounting order as recycle_scrap.
+        # Every OTHER kind is NOT gated: consuming an EXISTING electronics
+        # stock (panel_set/rig shares, panel repair) is inventory -- a fact,
+        # not knowledge; the discoverable knowledge is the PRODUCTION
+        # process (the V-1 scrap principle, §14 item 1).
+        if kind == "electronics" and not electronics_proven(
+            getattr(self, "chain_service_record", None)
+        ):
+            return self._fail(ship, "process_not_proven")
         if kind == "smelter_rig" and ship.chain_rigs >= RIGS_MAX:
             return self._fail(ship, "rigs_max")
         stocks = ensure_stocks(ship)

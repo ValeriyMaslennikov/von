@@ -280,11 +280,15 @@ def test_scrap_published_only_when_nonzero(chain_sim) -> None:
 
 def test_tech_progress_and_evolution_report_additive(chain_sim) -> None:
     """The ledger + the process gates are additive keys; the legacy keys
-    keep their values (the E6/Э1 consumers are untouched)."""
+    keep their values (the E6/Э1 consumers are untouched).
+
+    PHASE 10-3 item 3 (TZ-SIM-DEEPENING §15): the slice-10 processes_proven
+    dict is extended with the 'electronics' key -- the honest pin rewrite
+    (an additive dict gaining an additive key, CHANGELOG-logged)."""
     sim, _ship = chain_sim
     tp = sim.tech_progress()
     assert tp["chain_service_record"] == {}
-    assert tp["processes_proven"] == {"recycling": False}
+    assert tp["processes_proven"] == {"recycling": False, "electronics": False}
     assert tp["engine_service_record"] == {}
     _prove(sim, 3)
     tp = sim.tech_progress()
@@ -293,10 +297,10 @@ def test_tech_progress_and_evolution_report_additive(chain_sim) -> None:
         "smelt": 3,
         "fabricate": 3,
     }
-    assert tp["processes_proven"] == {"recycling": False}
+    assert tp["processes_proven"] == {"recycling": False, "electronics": False}
     _prove(sim)
     rep = sim.evolution_report()
-    assert rep["processes_proven"] == {"recycling": True}
+    assert rep["processes_proven"] == {"recycling": True, "electronics": True}
     assert rep["chain_service_record"]["refine"] == PROC_CHAIN_MIN + 3
 
 

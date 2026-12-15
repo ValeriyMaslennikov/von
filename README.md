@@ -206,6 +206,17 @@ Class-A/B/C model classification and the honest violations ledger is
   power: the chain paces slower, the burn θ deepens. Refit restores the
   DRIVE, never the reactor; pre-3-R pickles read zeros. See
   docs/TZ-SIM-DEEPENING.md §13 and docs/PROPULSION_REALISM.md §6.
+- **PHASE 10-3 items 2–3 (2026-12-15): production PROCESSES as discoverable
+  technologies** — variant A of the research program's stage 4: the fleet
+  unlocks new combinations of the operations it already proved. Recycling
+  first (demounted stages book as `scrap`; the process opens on refine +
+  smelt + fabricate each ≥ 8 proven operations — PROC_CHAIN_MIN), then the
+  wafer line (packaged electronics opens on fabricate ≥ 8 — mechanical
+  prints accrue the same ledger; the refusal lands before any bookkeeping;
+  consuming an EXISTING electronics stock is inventory, not knowledge).
+  The agent sees both gates in `processes_proven` (tech_progress,
+  evolution_report, the bot's chain block). See docs/TZ-SIM-DEEPENING.md
+  §14–§15.
 - Fleet ceiling: the population limit is **resources, not policy** — sim
   `MAX_SHIPS=None`, bot `FLEET_LIMIT=1000` (owner directive 2026-12-10).
 

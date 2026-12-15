@@ -129,7 +129,7 @@
 | `build` | `design`? (проект потомка; иначе текущий genome) | ORBITING/LANDED; завод свободен | not_enough_mass, fleet_limit |
 | `refine_ore` | `kg`? | PHASE 7: руда → обогащённый концентрат (feedstock) | no_feedstock→(нет руды), plant_busy |
 | `smelt_materials` | `material`, `kg`? | есть feedstock | unknown_material, no_feedstock, plant_busy |
-| `fabricate_part` | `kind` | есть материалы | unknown_part, short_materials, short_electronics, plant_busy, rigs_max |
+| `fabricate_part` | `kind` | есть материалы; для `kind="electronics"` процесс ДОКАЗАН: fabricate ≥ 8 успешных операций (`processes_proven.electronics`) — вафельная линия открывается доказанной точной практикой (механика копит тот же реестр) | unknown_part, process_not_proven, short_materials, short_electronics, plant_busy, rigs_max |
 | `repair_panels` | — | в spares есть panel_set + electronics | no_spare_panel, panels_healthy |
 | `reseal_tank` | — | в spares есть seal_kit; течь есть | no_spare_seal_kit, tank_sealed |
 | `overhaul_plant` | — | plant_wear высокий; платит рудой из трюма | plant_fresh |

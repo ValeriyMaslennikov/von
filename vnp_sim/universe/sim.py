@@ -2706,6 +2706,12 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # sees its own industrial stock. Gated: the closed-gate observation
         # is byte-identical (the golden slice digests it).
         from vnp_sim.engineering.production import PROD_CHAIN
+        from vnp_sim.engineering.production import (
+            electronics_proven as _electronics_proven,
+        )
+        from vnp_sim.engineering.production import (
+            recycling_proven as _recycling_proven,
+        )
 
         if PROD_CHAIN:
             # No split yet = the legacy all-ore hold (production.py
@@ -2728,6 +2734,19 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 "rigs": ship.chain_rigs,
                 "plant_wear": round(ship.plant_wear, 4),
                 "panel_health": round(ship.panel_health, 4),
+                # PHASE 10-3 item 3 (§15): the pilot reads the SAME published
+                # fleet facts the AI design_guide sees (one source): which
+                # production processes are proven. Inside the chain block --
+                # the legacy (chain-off) observation stays byte-identical by
+                # construction.
+                "processes_proven": {
+                    "recycling": _recycling_proven(
+                        getattr(self, "chain_service_record", None)
+                    ),
+                    "electronics": _electronics_proven(
+                        getattr(self, "chain_service_record", None)
+                    ),
+                },
             }
             # PHASE 10-3 item 2 (§14): the scrap partition is published ONLY
             # when the craft actually carries recycled structure (the
@@ -3225,7 +3244,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         """
         stars_now, gens_now = _living_milestones(self)
         stars_hwm, gens_hwm = fleet_milestones(self)
-        from vnp_sim.engineering.production import recycling_proven
+        from vnp_sim.engineering.production import electronics_proven, recycling_proven
 
         return {
             "tier": tech_level(self),
@@ -3250,6 +3269,13 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 "recycling": recycling_proven(
                     getattr(self, "chain_service_record", None)
                 ),
+                # PHASE 10-3 item 3 (TZ-SIM-DEEPENING §15): the SECOND
+                # discoverable process -- the wafer line. Additive key in
+                # the additive dict (the §14 consumers read "recycling"
+                # unchanged).
+                "electronics": electronics_proven(
+                    getattr(self, "chain_service_record", None)
+                ),
             },
         }
 
@@ -3269,7 +3295,10 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # existing viewers); the monotone credit lives under `milestones`.
         stars_hwm, gens_hwm = fleet_milestones(self)
         stars_now, gens_now = _living_milestones(self)
-        from vnp_sim.engineering.production import recycling_proven
+        from vnp_sim.engineering.production import (
+            electronics_proven,
+            recycling_proven,
+        )
 
         report = {
             "tick": self.tick,
@@ -3291,6 +3320,10 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             ),
             "processes_proven": {
                 "recycling": recycling_proven(
+                    getattr(self, "chain_service_record", None)
+                ),
+                # PHASE 10-3 item 3 (§15): the wafer line gate (additive).
+                "electronics": electronics_proven(
                     getattr(self, "chain_service_record", None)
                 ),
             },
