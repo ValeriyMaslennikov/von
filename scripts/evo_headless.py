@@ -8,6 +8,9 @@ processes. The sim state is pickled between invocations:
 
     argv: [wall_s] [stride] [year_cap] [seed]
 
+    EVO_STATE=/path/evo.pkl ...   # distinct state file: PARALLEL seeds
+                                  # (each seed needs its own file)
+
 Reports: bot errors (first 200 logged), failure reasons, fleet lifecycle
 (SHIP_LOST / ENGINE_REFIT counters -- PHYS stage 7 mortality), transits,
 arrivals (incl. interstellar), builds, visited stars and evolution_report.
@@ -34,7 +37,7 @@ STRIDE = 2_000_000  # ~3.8 sim-years per stride
 YEAR_CAP = 120_000.0
 WALL_BUDGET_S = 470.0
 SEED = 42
-STATE = "/tmp/evo_headless.pkl"
+STATE = os.environ.get("EVO_STATE", "/tmp/evo_headless.pkl")
 
 BOT_ERR_SAMPLE = 200
 

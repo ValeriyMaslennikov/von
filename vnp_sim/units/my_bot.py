@@ -894,16 +894,17 @@ class Bot:
 
     # --- В орбите ---
 
-    def _endowment_ok(self, o):
-        """Хватит ли топлива, которое уйдёт потомку (40%), чтобы он жил.
+    def _endowment_need(self, o):
+        """(need, parent_keep) гарантии рождения — ровно те числа, которыми
+        судит _endowment_ok (одно место: ветка мобилизации бака читает ту же
+        алгебру, а не свою копию).
 
-        Ребёнок рождается в орбите и должен хотя бы сесть, чтобы копать и
-        заправиться. Если 40% бака родителя не покрывают посадку+взлёт его
-        чертежа, стройка производит мёртвый груз — сначала копим топливо.
+        need = dry чертежа × 2 × k_child × 1.25 — посадка+взлёт потомка СВОИМ
+        стеком и СВОИМ топливом (мир рождения — те же открытые формулы
+        фикспойнта, что у среды; fallback — пульс-калибровка по системе).
+        parent_keep — посадочный билет самой матери (0, если её стек физически
+        не садится: честный NTP на тяжёлом мире, реализм 2026-12-12).
         """
-        fuel = o["ship"]["fuel"]
-        if fuel <= 0.0:
-            return False
         design = self._child_design(o)
         ue_child = _ue_of(design["engine"])
         landing = o["ship"].get("landing_fuel")
@@ -950,8 +951,47 @@ class Bot:
         # родитель, чей текущий стек физически не садится (heavy world, честный
         # NTP), получает keep = 0 — его единственное осмысленное действие всё
         # равно стройка с орбиты, а не пульс-билет перелёта по системе.
-        endowment = CHILD_FUEL_SHARE * fuel
         parent_keep = landing if landing and landing > 0 else 0.0
+        return need, parent_keep
+
+    def _build_fuel_need(self, o):
+        """Минимальный бак родителя F, при котором гарантия рождения пропускает
+        стройку: та же алгебра, что у _endowment_ok, решённая относительно F.
+
+        Предикат КОНЪЮНКТИВЕН: endowment = 0.4·F >= need И
+        F − max(0, need − 0.4·F) >= 1.5·L. Первая конъюнкция требует
+        F >= need/0.4 (в этом режиме max(0,...) = 0), вторая — F >= 1.5·L.
+        Итого F = max(need/0.4, 1.5·L); «случай B» (endowment<need при
+        длинном keep) предикат отвергает первым же членом — его не существует.
+        Возвращает None, если предикат на этом F всё ещё против (алгебра
+        точна; защита от дрейфа формул — честный отказ мобилизации).
+
+        Диагностика ночи 17 (evo-сид 2026, y=1583): три матки стоят с
+        decide=None вечно — can_build, но need 169.6 т против endowment
+        154.9 т (не хватает 14.7 т топлива), трюм полон рудой (280 т),
+        depot_target=0 (руды хватает), hop нет, аварийная refine-ветка
+        требует fuel<MIN. Мобилизация трюма в бак разблокирует стройку.
+        """
+        need, parent_keep = self._endowment_need(o)
+        l15 = 1.5 * parent_keep
+        f_min = max(need / CHILD_FUEL_SHARE, l15)
+        endow = CHILD_FUEL_SHARE * f_min
+        if endow >= need and (f_min - max(0.0, need - endow)) >= l15:
+            return f_min
+        return None
+
+    def _endowment_ok(self, o):
+        """Хватит ли топлива, которое уйдёт потомку (40%), чтобы он жил.
+
+        Ребёнок рождается в орбите и должен хотя бы сесть, чтобы копать и
+        заправиться. Если 40% бака родителя не покрывают посадку+взлёт его
+        чертежа, стройка производит мёртвый груз — сначала копим топливо.
+        """
+        fuel = o["ship"]["fuel"]
+        if fuel <= 0.0:
+            return False
+        need, parent_keep = self._endowment_need(o)
+        endowment = CHILD_FUEL_SHARE * fuel
         # Safety factor: the parent must keep enough to land AND ascend (or at
         # least land + margin) after all top-ups. A mother that can't even land
         # is a wasted fleet slot.
@@ -1103,6 +1143,18 @@ class Bot:
         hop = self._hop_candidate(o)
         if hop is not None and fuel >= self._hop_budget(hold, rover):
             return {"type": "travel_to_planet", "planet_id": hop["id"]}
+        # Гарантия рождения блокирует стройку ТОПЛИВОМ, а не рудой (ночь 17):
+        # матка с достаточным трюмом мобилизует его в бак (ISRU 1:1) — та же
+        # дисциплина, что у пионера (pioneer_stuck refine), иначе вечный
+        # decide=None: depot_target=0 (руды хватает), hop нет, аварийная
+        # refine-ветка требует fuel<MIN (не про стройку). Цифры случая:
+        # need 169.6 т против endowment 154.9 т при 280 т руды в трюме и
+        # баке 900 т — перегонка ~37 т разблокирует копию.
+        if can_build and hold > 0.0 and not self._endowment_ok(o):
+            f_need = self._build_fuel_need(o)
+            if (f_need is not None and ship["fuel_cap"] + EPS_KG >= f_need
+                    and fuel + hold + EPS_KG >= f_need and fuel < f_need):
+                return {"type": "refine", "kg": min(hold, f_need - fuel)}
         if rover and ship["planet"] != self.bored and self._depot_target(o) > 0.0:
             return {"type": "deploy"}
         # PHYS stage 7b: трюм с рудой и голодный бак — мобилизуем трюм в
@@ -1757,7 +1809,19 @@ class Bot:
             return {"type": "refit"} if due else None
         if kind == "refine":
             # Переработка трюма в топливо: пустому трюму нечего перерабатывать.
-            return {"type": "refine"} if ship["hold"] > 0.0 else None
+            # Целевой «kg» ветки-инициатора СОХРАНЯЕТСЯ (ночь 17): ветка
+            # мобилизации под стройку считает точную перегонку до потребности
+            # гарантии рождения — обнулять её до «всего трюма» значило жечь
+            # руду, которая нужна самой стройке (держатель kg — pioneer_stuck
+            # с той же потерей намерения). Симулятор сам клампит kg в
+            # [0, min(hold, tank space)] — валидатору остаётся проверить
+            # непустой трюм.
+            if ship["hold"] <= 0.0:
+                return None
+            kg = action.get("kg")
+            if isinstance(kg, (int, float)) and kg > 0.0:
+                return {"type": "refine", "kg": float(kg)}
+            return {"type": "refine"}
         if kind == "travel_to_planet" and state == "ORBITING":
             pid = action.get("planet_id")
             if not (isinstance(pid, str) and pid in self.planet_ids and pid != ship["planet"]):

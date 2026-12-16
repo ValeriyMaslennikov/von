@@ -46,33 +46,50 @@ func _run() -> void:
         main.set("view_level", "system")
         main.call("_fit_system_camera")
         await _wait(1.0)
-        var fleet: Dictionary = main.get("ships")
+        # The system view builds asynchronously (the gateway streams stars/
+        # planets first): wait for a valid host with a BUILT node, else the
+        # dict access below races the client (the Invalid-key crash 2026-12-17).
         var host := ""
-        for k in fleet:
-                var sd: Dictionary = fleet[k]["data"]
-                if str(sd.get("state", "")) in ["ORBITING", "LANDED"]:
-                        host = str(sd.get("planet_id", ""))
-                        if main.get("planets").has(host):
+        var host_wait := 0.0
+        while host_wait < 20.0:
+                var fleet: Dictionary = main.get("ships")
+                var planets: Dictionary = main.get("planets")
+                for k in fleet:
+                        var sd: Dictionary = fleet[k].get("data", {})
+                        var pid := str(sd.get("planet_id", ""))
+                        if (str(sd.get("state", "")) in ["ORBITING", "LANDED"]
+                                        and planets.has(pid)
+                                        and planets[pid].get("node") != null):
+                                host = pid
                                 break
-        if host == "" and main.get("planets").size() > 0:
-                host = main.get("planets").keys()[0]
+                if host != "":
+                        break
+                if planets.size() > 0:
+                        for pid0 in planets:
+                                if planets[pid0].get("node") != null:
+                                        host = str(pid0)
+                                        break
+                        if host != "":
+                                break
+                await _wait(0.5)
+                host_wait += 0.5
+        if host == "":
+                print("shot: system view never built, skipping chart shots")
+                print("done")
+                get_tree().quit(1)
+                return
         var scr: Vector2 = main.call("_screen_pos_of", main.get("planets")[host]["node"].position)
-        main.set("selected_planet", "")
-        # Same retry as verify: clustered planets can swallow one double-click.
+        # Select the host planet and open its map through the UI BUTTON
+        # (_on_map_btn sends view_planet): pixel double-clicks race the ship
+        # labels parked on the planet (the probes cover their host -- the
+        # 2026-12-17 evidence run never left the system view). The button
+        # path is the same one the pilot uses, deterministic.
+        main.set("selected_planet", host)
+        main.call("_on_map_btn")
         var waited := 0.0
-        var attempts := 0
-        while main.get("mode") != "planet_map" and waited < 25.0 and attempts < 8:
-                scr = main.call("_screen_pos_of", main.get("planets")[host]["node"].position)
-                main.call("_pick_at", scr)
-                await _wait(0.2)
-                main.call("_pick_at", scr)
-                attempts += 1
-                waited += 0.2
-                var inner := 0.0
-                while main.get("mode") != "planet_map" and inner < 0.8:
-                        await _wait(0.2)
-                        inner += 0.2
-                        waited += 0.2
+        while main.get("mode") != "planet_map" and waited < 15.0:
+                await _wait(0.5)
+                waited += 0.5
         await _wait(0.5)
         await _shot("von_chart_live")
 

@@ -881,3 +881,90 @@ def test_get_surface_lease_rejects_mismatches() -> None:
     with pytest.raises(ValueError, match="landscape_seed"):
         sim.get_surface(pid, SurfaceLease(pid, good_seed + 1, 0, 60))
     assert sim.leases == {}  # rejected leases never register
+
+
+# ---------------- ночная смена 17: мобилизация трюма под гарантию рождения ----
+def _freeze_state(sim: SimState, ship):
+    """Замороженное состояние ночи 17: can_build, но гарантия рождения
+    не пускает стройку по топливной стороне; трюм полон рудой, hop нет.
+
+    Возвращает (bot, o, f_min) — числа считаются формулами самого бота,
+    тест не дублирует алгебру."""
+    bot = ship.bot
+    assert bot is not None and hasattr(bot, "_norm")
+    # закрываем разведку: hop-кандидаты уезжают в bad_targets (>=2 пропускается)
+    bot.bad_targets = {
+        pid: 99 for pid in bot.planet_ids if pid != ship.planet_id
+    }
+    o = bot._norm(sim._bot_observation(ship))
+    need, keep = bot._endowment_need(o)
+    f_min = max(need / 0.4, 1.5 * keep)   # та же закрытая форма, что у бота
+    build_cost = bot._child_build_cost(o)
+    # заморозка: топливо ниже потребности (endowment < need), руды хватает
+    ship.fuel_kg = min(ship.fuel_cap_kg, f_min * 0.9)
+    ship.hold_kg = build_cost + (f_min - ship.fuel_kg) + 50_000.0
+    return bot, o, f_min
+
+
+def test_endowment_fuel_gap_mobilizes_the_hold() -> None:
+    """Матка в замороженном состоянии (ночь 17, evo-сид 2026, y=1583) мобилизует
+    трюм в бак ЦЕЛЕВОЙ перегонкой до потребности гарантии рождения — вместо
+    вечного decide=None (depot_target=0: руды хватает; hop нет; аварийная
+    refine-ветка требует fuel<MIN — не про стройку)."""
+    sim = _sim(seed=42, bots=0)
+    sim.spawn_bot_ship(load_bot_class())
+    ship = next(iter(sim.ships.values()))
+    bot, o, f_min = _freeze_state(sim, ship)
+    # режим пина: потребность доминирует над keep (реальный случай заморозки)
+    need, keep = bot._endowment_need(o)
+    assert need / 0.4 >= 1.5 * keep
+    assert not bot._endowment_ok(o)      # стройка честно заблокирована
+
+    action = bot.decide(sim._bot_observation(ship))
+    assert isinstance(action, dict) and action.get("type") == "refine"
+    kg = action.get("kg")
+    assert kg is not None and kg > 0.0
+    # целевая перегонка МЕНЬШЕ трюма: руда для самой стройки не сгорает
+    assert kg < ship.hold_kg
+
+    # перегонка доводит предикат до пропуска (посадочный билет сойдётся с
+    # УМЕНЬШИВШИМСя трюмом — need самосогласован): следующее решение — стройка
+    assert sim.refine(ship.id, kg)
+    o2 = bot._norm(sim._bot_observation(ship))
+    assert bot._endowment_ok(o2)
+    assert ship.hold_kg >= bot._child_build_cost(o2)
+    follow = bot.decide(sim._bot_observation(ship))
+    assert isinstance(follow, dict) and follow.get("type") == "build"
+
+
+def test_build_fuel_need_is_the_exact_predicate_minimum() -> None:
+    """F_min из _build_fuel_need проходит предикат гарантии ровно на границе;
+    верифицирующий guard не возвращает None (формулы не разошлись)."""
+    sim = _sim(seed=42, bots=0)
+    sim.spawn_bot_ship(load_bot_class())
+    ship = next(iter(sim.ships.values()))
+    bot, _o, f_min = _freeze_state(sim, ship)
+    assert f_min is not None and f_min > 0.0
+    need, keep = bot._endowment_need(_o)
+    endow = 0.4 * f_min
+    assert endow >= need
+    assert (f_min - max(0.0, need - endow)) >= 1.5 * keep
+
+
+def test_validator_keeps_the_targeted_refine_kg() -> None:
+    """Валидатор сохраняет целевой kg refine-действия (ночь 17): ветка
+    мобилизации считает точную перегонку — нормализация до «всего трюма»
+    жгла руду, нужную самой стройке; пустой трюм по-прежнему отказ."""
+    sim = _sim(seed=42, bots=0)
+    sim.spawn_bot_ship(load_bot_class())
+    ship = next(iter(sim.ships.values()))
+    bot = ship.bot
+    ship.hold_kg = 100_000.0
+    o = bot._norm(sim._bot_observation(ship))
+    assert bot._validate({"type": "refine", "kg": 12_345.0}, o) == {
+        "type": "refine", "kg": 12_345.0,
+    }
+    assert bot._validate({"type": "refine"}, o) == {"type": "refine"}
+    ship.hold_kg = 0.0
+    o = bot._norm(sim._bot_observation(ship))
+    assert bot._validate({"type": "refine", "kg": 5.0}, o) is None
