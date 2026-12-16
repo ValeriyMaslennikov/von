@@ -548,7 +548,12 @@ class FleetMixin:
         # structural mass (the stage object's own books); the abstract equal
         # division stays only for the uniform legacy ships (byte-identical).
         structs = getattr(ship, "stage_structs", ())
-        if structs and len(structs) == attached:
+        has_books = (
+            bool(structs)
+            and bool(ship.stage_families)
+            and len(structs) == attached
+        )
+        if has_books:
             share = structs[0].dry_kg
         else:
             share = ship.dry_kg / attached
@@ -569,17 +574,22 @@ class FleetMixin:
 
             add_scrap(ship, share)
         if ship.stage_families:
-            per = max(1, len(ship.module_s) // len(ship.stage_families))
+            if not has_books:
+                per = max(1, len(ship.module_s) // len(ship.stage_families))
+                ship.module_s = ship.module_s[per:]
+            # has_books (slice 3): NO flat book to slice -- a designed ship
+            # keeps its hours in the objects only; a pre-slice-3 pickle's
+            # flat bytes are dead legacy data, never read again.
             ship.stage_families = ship.stage_families[1:]
-            ship.module_s = ship.module_s[per:]
             ship.stages = len(ship.stage_families)
             ship.engine_name = ship.stage_families[0]
         else:
             ship.stages = attached - 1
         ship.stages_attached = ship.stages
         # The structure object leaves the tuple in step with the family
-        # tuples (its finality is the STAGE_JETTISONED/STAGE_RECYCLED event;
-        # the detached-state enum is slice 5 of the TZ).
+        # tuples -- slice 3: WITH its hours book (its finality is the
+        # STAGE_JETTISONED/STAGE_RECYCLED event; the detached-state enum is
+        # slice 5 of the TZ).
         if structs:
             ship.stage_structs = structs[1:]
         return share, family
@@ -662,19 +672,47 @@ class FleetMixin:
         engine hours bank there): the scan is threshold + announced-set, so
         the combined call is safe and keeps one announcement point per event
         origin.
+
+        Slice 3 (TZ-STAGE-OBJECTS §6.2 п.3): a DESIGNED stack is scanned
+        over the stages' OWN books -- each module is judged by ITS family's
+        rating (the flat scan applied the stage-0 family threshold to every
+        module, the wrong-threshold class the move closed). The event keeps
+        the FLAT module index (stage j, local i -> j*engines_n + i, viewer
+        compatibility) and adds the stage index ADDITIVELY. Uniform ships:
+        the flat scan (byte-identical).
         """
-        thr = ship._module_fail_s()
-        for i, s in enumerate(ship.module_s):
-            if s >= thr and i not in ship.modules_announced:
-                ship.modules_announced.add(i)
-                self._emit(
-                    "ENGINE_MODULE_FAILED",
-                    ship_id=ship.id,
-                    module_idx=i,
-                    hours=round(s / 3600.0, 2),
-                    alive_left=ship.alive_module_count(),
-                    thrust_kn=round(ship.thrust_n / 1000.0, 1),
-                )
+        if ship._has_stage_books():
+            for j in range(
+                min(len(ship.stage_structs), len(ship.stage_families))
+            ):
+                st = ship.stage_structs[j]
+                thr = ship._module_fail_s(ship.stage_families[j])
+                book = ship._stage_ledger(j)
+                for i, s in enumerate(book):
+                    if s >= thr and i not in st.modules_announced:
+                        st.modules_announced.add(i)
+                        self._emit(
+                            "ENGINE_MODULE_FAILED",
+                            ship_id=ship.id,
+                            module_idx=j * max(1, int(st.engines_n)) + i,
+                            stage=j,
+                            hours=round(s / 3600.0, 2),
+                            alive_left=ship.alive_module_count(),
+                            thrust_kn=round(ship.thrust_n / 1000.0, 1),
+                        )
+        else:
+            thr = ship._module_fail_s()
+            for i, s in enumerate(ship.module_s):
+                if s >= thr and i not in ship.modules_announced:
+                    ship.modules_announced.add(i)
+                    self._emit(
+                        "ENGINE_MODULE_FAILED",
+                        ship_id=ship.id,
+                        module_idx=i,
+                        hours=round(s / 3600.0, 2),
+                        alive_left=ship.alive_module_count(),
+                        thrust_kn=round(ship.thrust_n / 1000.0, 1),
+                    )
         # PHASE 3-R: the reactor blocks' own failure book (additive: a craft
         # without booked fission blocks carries an empty ledger -- no events,
         # the legacy event stream stays byte-identical).
@@ -726,7 +764,33 @@ class FleetMixin:
         §16 planned overhaul) or dead (1.5x) is replaced at ITS module mass;
         a leaking tank adds the seal kit. All prices carry the §9.2
         production loss -- the same ledger a child's build pays.
+
+        Slice 3 (TZ-STAGE-OBJECTS §6.2 п.7): a DESIGNED stack prices per
+        stage -- each stage's worn modules cost THEIR family's module mass
+        (the catalog table the assembly pays), judged by THEIR family's
+        service limit. Uniform ships: the flat pricing (byte-identical).
         """
+        if ship._has_stage_books():
+            from vnp_sim.engineering.probe import ENGINE_MODULE_KG
+
+            cost = 0.0
+            for j in range(
+                min(len(ship.stage_structs), len(ship.stage_families))
+            ):
+                fam = ship.stage_families[j]
+                fam_service = (
+                    ENGINE_SERVICE_FRACTION
+                    * ENGINE_ROSTER.get(fam, ship.engine).rated_burn_s
+                )
+                k = sum(1 for s in ship._stage_ledger(j) if s >= fam_service)
+                cost += (
+                    k
+                    * float(ENGINE_MODULE_KG.get(fam, 18_000.0))
+                    * BUILD_LOSS_FACTOR
+                )
+            if ship.tank_leak_frac > 1e-12:
+                cost += self._tank_seal_kit_kg(ship) * BUILD_LOSS_FACTOR
+            return cost
         module_mass = _sim._engine_module_kg().get(ship.engine_name, 0.0)
         rated = ship.engine.rated_burn_s
         service = ENGINE_SERVICE_FRACTION * rated
@@ -766,11 +830,54 @@ class FleetMixin:
             return self._fail(ship, "not_in_orbit")
         rated = ship.engine.rated_burn_s
         service_s = ENGINE_SERVICE_FRACTION * rated
-        replace = [i for i, s in enumerate(ship.module_s) if s >= service_s]
+        # TZ-STAGE-OBJECTS slice 3 (§6.2 п.7): a DESIGNED stack scans its
+        # stages' OWN books -- each stage's modules are due at THEIR
+        # family's service limit; the replacement plan is per stage and the
+        # bench fires per family. Uniform ships: the flat scan (the exact
+        # legacy path below).
+        stage_books: list[tuple[int, str, list[int]]] = []
+        if ship._has_stage_books():
+            for j in range(
+                min(len(ship.stage_structs), len(ship.stage_families))
+            ):
+                fam = ship.stage_families[j]
+                fam_service = (
+                    ENGINE_SERVICE_FRACTION
+                    * ENGINE_ROSTER.get(fam, ship.engine).rated_burn_s
+                )
+                idxs = [
+                    i for i, s in enumerate(ship._stage_ledger(j))
+                    if s >= fam_service
+                ]
+                if idxs:
+                    stage_books.append((j, fam, idxs))
+            replace: list[int] = []  # a designed ship keeps NO flat book
+        else:
+            replace = [i for i, s in enumerate(ship.module_s) if s >= service_s]
+        replace_count = (
+            sum(len(idxs) for _, _, idxs in stage_books)
+            if stage_books
+            else len(replace)
+        )
         leaky = ship.tank_leak_frac > 1e-12
-        if not replace and not leaky:
+        if not replace_count and not leaky:
             return self._fail(ship, "drive_serviceable")
         cost = self._refit_cost_kg(ship)
+        # The replacement mass the drive spares must cover: a designed stack
+        # mixes families, so the need is the sum over the plan's families at
+        # THEIR catalog module masses (uniform: one family, the same
+        # len(replace) x module_mass number).
+        if stage_books:
+            from vnp_sim.engineering.probe import ENGINE_MODULE_KG
+
+            need_modules_kg = sum(
+                len(idxs) * float(ENGINE_MODULE_KG.get(fam, 18_000.0))
+                for _, fam, idxs in stage_books
+            )
+        else:
+            need_modules_kg = len(replace) * _sim._engine_module_kg().get(
+                ship.engine_name, 0.0
+            )
         # PHASE 7 deeper (engineering/production.py, owner gate PROD_CHAIN):
         # the bay prefers a FABRICATED spare over emergency machining from
         # raw ore. A fabricated part is a FINISHED GOOD (no BUILD_LOSS swarf;
@@ -792,20 +899,19 @@ class FleetMixin:
 
         effective_cost = cost
         if PROD_CHAIN:
-            module_mass = _sim._engine_module_kg().get(ship.engine_name, 0.0)
             kit_kg = self._tank_seal_kit_kg(ship)
             spare_take_preview: dict[str, float] = {}
             stocks_preview = ensure_stocks(ship)
             spares_tbl = stocks_preview.get("spares", {})
-            has_drive = (not replace) or float(
+            has_drive = (not replace_count) or float(
                 spares_tbl.get("drive_module", 0.0)
-            ) + 1e-9 >= len(replace) * module_mass
+            ) + 1e-9 >= need_modules_kg
             has_kit = (not leaky) or (
                 float(spares_tbl.get("seal_kit", 0.0)) + 1e-9 >= kit_kg
             )
-            if has_drive and has_kit and (replace or leaky):
-                if replace:
-                    spare_take_preview["drive_module"] = len(replace) * module_mass
+            if has_drive and has_kit and (replace_count or leaky):
+                if replace_count:
+                    spare_take_preview["drive_module"] = need_modules_kg
                 if leaky:
                     spare_take_preview["seal_kit"] = kit_kg
                 effective_cost = sum(spare_take_preview.values())
@@ -821,18 +927,17 @@ class FleetMixin:
 
             stocks = ensure_stocks(ship)
             spares_tbl = stocks.get("spares", {})
-            module_mass = _sim._engine_module_kg().get(ship.engine_name, 0.0)
             kit_kg = self._tank_seal_kit_kg(ship)
-            need_modules = len(replace) * module_mass
-            has_drive = (not replace) or float(
+            need_modules = need_modules_kg
+            has_drive = (not replace_count) or float(
                 spares_tbl.get("drive_module", 0.0)
             ) + 1e-9 >= need_modules
             has_kit = (not leaky) or (
                 float(spares_tbl.get("seal_kit", 0.0)) + 1e-9 >= kit_kg
             )
-            if has_drive and has_kit and (replace or leaky):
+            if has_drive and has_kit and (replace_count or leaky):
                 source = "spare"
-                if replace:
+                if replace_count:
                     spare_take["drive_module"] = need_modules
                     lot_q = ship.chain_spare_q.get("drive_module", REFINED_PURITY)
                 if leaky:
@@ -863,11 +968,46 @@ class FleetMixin:
         # exactly the old whole-cluster fire). Propellant from own tank. The
         # lot quality scales the defect odds (failure_rate_factor): a scrap
         # emergency lot doubles them, a refined spare keeps the baseline.
+        # Slice 3 (§6.2 п.7): a DESIGNED stack benches PER FAMILY -- each
+        # family's batch fires at ITS thrust and ue from its own
+        # deterministic stream (`...:<fam>`); the bench samples ONE unit per
+        # batch (the defect hours go to that batch's first replaced module).
+        # The event aggregates: burn sum, worst new-module hours, all
+        # batches complete, any defect. Uniform craft: the single-batch
+        # fire, byte-identical.
         bench_burn_kg = 0.0
         bench_hours_s = 0.0
         bench_complete = False
         bench_defect = False
-        if replace:
+        if stage_books:
+            completes: list[bool] = []
+            defects: list[bool] = []
+            for j, fam, idxs in stage_books:
+                st = ship.stage_structs[j]
+                bench, hours_s = self._bench_new_drive(
+                    stream=f"bench-refit:{ship_id}:{self.tick}:{fam}",
+                    thrust_n=(
+                        ENGINE_ROSTER.get(fam, ship.engine).thrust_n * len(idxs)
+                    ),
+                    engine_name=fam,
+                    novelty=0,
+                    fuel_available_kg=ship.fuel_kg,
+                    quality=lot_q,
+                )
+                bench_burn_kg += bench["burn_kg"]
+                bench_hours_s = max(bench_hours_s, hours_s)
+                completes.append(bool(bench["complete"]))
+                defects.append(bool(bench["defect"]))
+                ship.fuel_kg = max(0.0, ship.fuel_kg - bench["burn_kg"])
+                # The bench samples ONE unit of the batch: the defect hours
+                # go to the batch's first replaced module, the rest start
+                # pristine (the flat book's semantics, per stage object).
+                for k, local in enumerate(idxs):
+                    st.module_s[local] = hours_s if k == 0 else 0.0
+                    st.modules_announced.discard(local)
+            bench_complete = all(completes)
+            bench_defect = any(defects)
+        elif replace:
             bench, bench_hours_s = self._bench_new_drive(
                 stream=f"bench-refit:{ship_id}:{self.tick}",
                 thrust_n=ship.engine.thrust_n * len(replace),
@@ -901,7 +1041,7 @@ class FleetMixin:
             ship_id=ship_id,
             engine=ship.engine_name,
             cost_kg=round(cost, 1),
-            modules_replaced=len(replace),
+            modules_replaced=replace_count,
             resealed_tank=leaky,
             bench_burn_kg=round(bench_burn_kg, 1),
             bench_complete=bench_complete,

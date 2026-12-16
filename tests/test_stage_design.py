@@ -166,7 +166,13 @@ def test_designed_build_is_honest_end_to_end() -> None:
     assert built, "the mixed architecture must be honestly buildable"
     child = sim.ships["X-1-c1"]
     assert child.stage_families == (ION, NTP)
-    assert len(child.module_s) == 2 * child.engines  # blocks of `engines`
+    # TZ-STAGE-OBJECTS slice 3: the hours books live IN the stage objects --
+    # engines_n modules per stage; the flat list of a designed ship stays
+    # empty (one book, not two).
+    assert child.module_s == []
+    assert all(
+        len(st.module_s) == child.engines for st in child.stage_structs
+    )
     assert child.ue_ms == pytest.approx(41_100.0, rel=0.01)  # cruise ue
     assert child.surface_ue_ms == pytest.approx(8_720.0, rel=0.01)  # bus ue
     assert child.thrust_n == pytest.approx(8.88e6, rel=0.01)  # 2 NERVA pods
@@ -189,7 +195,10 @@ def test_designed_build_is_honest_end_to_end() -> None:
     loaded = pickle.loads(blob)
     c2 = loaded.ships["X-1-c1"]
     assert c2.stage_families == (ION, NTP)
-    assert c2.module_s == child.module_s
+    # The per-stage hours books round-trip bit-for-bit (slice 3).
+    assert [list(st.module_s) for st in c2.stage_structs] == [
+        list(st.module_s) for st in child.stage_structs
+    ]
 
 
 def test_chemical_bus_honestly_refuses_a_heavy_stack_on_a_heavy_world() -> None:

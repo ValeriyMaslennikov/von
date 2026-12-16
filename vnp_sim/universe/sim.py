@@ -700,14 +700,32 @@ class Ship:
         decision read. Derived, never stale: banking grows the live modules,
         refit resets the replaced ones, and this follows.
         """
+        if self._has_stage_books():
+            hours = [
+                s
+                for j in range(
+                    min(len(self.stage_structs), len(self.stage_families))
+                )
+                for s in self._stage_ledger(j)
+            ]
+            return max(hours) if hours else 0.0
         return max(self.module_s) if self.module_s else 0.0
 
     @engine_s.setter
     def engine_s(self, value: float) -> None:
         # Legacy/test shim: sets EVERY module (a real ledger edit goes
-        # through bank_burn/replace). With the seed's 1-module cluster this
-        # is exactly the old single-counter semantics.
+        # through bank_burn/replace). Designed stacks (slice 3): every
+        # module of every attached stage's OWN book. With the seed's
+        # 1-module cluster this is exactly the old single-counter semantics.
         v = max(0.0, float(value))
+        if self._has_stage_books():
+            for j in range(
+                min(len(self.stage_structs), len(self.stage_families))
+            ):
+                book = self._stage_ledger(j)
+                for i in range(len(book)):
+                    book[i] = v
+            return
         if len(self.module_s) != max(1, self.engines):
             self.module_s = [v] * max(1, self.engines)
         else:
@@ -718,8 +736,85 @@ class Ship:
             return ENGINE_FAIL_FRACTION * self.engine.rated_burn_s
         return ENGINE_FAIL_FRACTION * ENGINES.get(family, self.engine).rated_burn_s
 
+    # --- TZ-STAGE-OBJECTS slice 3: the per-stage hours books -------------
+    def _has_stage_books(self) -> bool:
+        """Whether the stage OBJECTS are the craft's hours book (designed).
+
+        Designed stacks carry one hours book per stage object (TZ §6.2);
+        uniform ships keep the flat `module_s` (byte-identical legacy).
+        getattr-safe: a pre-slice pickle reads as "no books".
+        """
+        structs = getattr(self, "stage_structs", ())
+        return bool(structs) and bool(self.stage_families)
+
+    def _stage_ledger(self, j: int) -> list[float]:
+        """THE hours book of attached stage j (designed stacks, slice 3).
+
+        Lazy migration (the 3-R pattern, TZ §6.2 п.4): a pre-slice-3 pickle
+        carries the hours in the FLAT `module_s` (blocks of `engines` per
+        stage) and the structs WITHOUT per-stage ledgers (the class default
+        reads empty). The first read seeds stage j's book from its flat
+        block -- the hours move with NO invented age -- and maps the flat
+        announced indexes onto local ones. After the transfer the flat list
+        of a designed ship is dead legacy bytes, never read again (one
+        book). Fresh slice-3 spawn writes the books directly, so the
+        migration fires only on genuine pre-slice pickles.
+        """
+        st = self.stage_structs[j]
+        # getattr-safe (the 3-R pattern): a pre-slice-3 pickle carries NO
+        # module_s attribute at all -- a dataclass field with a default
+        # FACTORY has no class attribute to fall back to, so the read must
+        # not assume one (AttributeError, not the empty list).
+        book = getattr(st, "module_s", None)
+        if not isinstance(book, list) or len(book) != st.engines_n:
+            n = max(1, int(st.engines_n))
+            per = max(1, int(self.engines))
+            flat = list(getattr(self, "module_s", ()) or ())
+            lo = j * per
+            block = [max(0.0, float(s)) for s in flat[lo:lo + per]]
+            if len(block) < n:
+                block += [0.0] * (n - len(block))
+            st.module_s = block[:n]
+            # Best-effort event-book migration: the flat announced indexes
+            # of THIS stage's block map to local ones (a pre-slice shed
+            # shifted the flat indexes without re-mapping the set -- the
+            # legacy bookkeeping; announced is dedup only, the live truth
+            # is the hours vs the threshold).
+            ann = getattr(self, "modules_announced", None) or set()
+            st.modules_announced = {
+                f - lo for f in ann if lo <= f < lo + per and 0 <= f - lo < n
+            }
+        return st.module_s
+
+    def _stage_alive_n(self, j: int) -> int:
+        """Alive modules of stage j: hours under ITS OWN family's fail point."""
+        thr = self._module_fail_s(self.stage_families[j])
+        return sum(1 for s in self._stage_ledger(j) if s < thr)
+
+    def _stage_bank(self, j: int, t: float) -> None:
+        """Bank t thrust-seconds into stage j's ALIVE modules (its own book)."""
+        thr = self._module_fail_s(self.stage_families[j])
+        book = self._stage_ledger(j)
+        for i, s in enumerate(book):
+            if s < thr:
+                book[i] = s + max(0.0, float(t))
+
     def alive_module_count(self) -> int:
-        """Modules still under the hard-failure threshold (they fire)."""
+        """Modules still under the hard-failure threshold (they fire).
+
+        Designed stacks (slice 3): the sum over the attached stages' OWN
+        books -- each module judged by ITS family's rating (the flat scan
+        applied the stage-0 family threshold to every module, the
+        wrong-threshold class the move closed). Uniform ships: the flat
+        book (byte-identical).
+        """
+        if self._has_stage_books():
+            return sum(
+                self._stage_alive_n(j)
+                for j in range(
+                    min(len(self.stage_structs), len(self.stage_families))
+                )
+            )
         thr = self._module_fail_s()
         return sum(1 for s in self.module_s if s < thr)
 
@@ -736,7 +831,18 @@ class Ship:
         Э3: `stage` attributes the burn to one stack stage (its modules
         bank the hours; the others did not fire). None = the whole cluster
         (the uniform legacy path).
+
+        Slice 3 (TZ §6.2): a DESIGNED stack banks into the firing stages'
+        OWN books -- each stage's modules alive by their OWN family rating
+        (the flat book applied the stage-0 family threshold to every
+        module, the wrong-threshold class the move closed). The firing set
+        is exactly burn_set_stages(stage): None -> every attached stage,
+        j -> stage j. Uniform ships: the flat book (byte-identical).
         """
+        if self._has_stage_books():
+            for j in self.burn_set_stages(stage):
+                self._stage_bank(j, t)
+            return
         if stage is None or not self.stage_families:
             thr = self._module_fail_s()
             for i, s in enumerate(self.module_s):
@@ -938,6 +1044,10 @@ class Ship:
         / AI-protocol wiring is slice 8; until then this is the pinned
         observation surface for tests and manual inspection. getattr-safe:
         a pre-slice pickle reads as "no structures" (the honest legacy).
+
+        Slice 3 adds the stage's own resource snapshot ADDITIVELY
+        (modules_alive / hours_max_s) -- the per-stage hours books the
+        objects carry since slice 3 (TZ §6.2 п.8).
         """
         return tuple(
             {
@@ -946,8 +1056,11 @@ class Ship:
                 "tank_shell_kg": round(s.tank_shell_kg, 1),
                 "propellant_cap_kg": round(s.propellant_cap_kg, 1),
                 "engines_n": s.engines_n,
+                # Slice 3 (additive): the stage's own resource snapshot.
+                "modules_alive": self._stage_alive_n(j),
+                "hours_max_s": round(max(self._stage_ledger(j), default=0.0), 1),
             }
-            for s in getattr(self, "stage_structs", ())
+            for j, s in enumerate(getattr(self, "stage_structs", ()))
         )
 
     def burn_families(self, stage: int | None) -> tuple[str, ...]:
@@ -984,9 +1097,12 @@ class Ship:
             thr = self.engine.thrust_n * self.alive_module_count()
             return thr * self.thrust_flux_factor()
         fam = self.stage_families[stage]
-        lo, hi = self._stage_range(stage)
-        thr = self._module_fail_s(fam)
-        alive = sum(1 for s in self.module_s[lo:hi] if s < thr)
+        if self._has_stage_books():
+            alive = self._stage_alive_n(stage)
+        else:
+            lo, hi = self._stage_range(stage)
+            thr = self._module_fail_s(fam)
+            alive = sum(1 for s in self.module_s[lo:hi] if s < thr)
         base = ENGINES.get(fam, self.engine).thrust_n * alive
         return base * (self.thrust_flux_factor() if fam == SAIL_FAMILY else 1.0)
 
@@ -998,6 +1114,8 @@ class Ship:
         if not self.stage_families:
             return self.alive_module_count()
         j = max(0, min(int(stage), len(self.stage_families) - 1))
+        if self._has_stage_books():
+            return self._stage_alive_n(j)
         lo, hi = self._stage_range(j)
         thr = self._module_fail_s(self.stage_families[j])
         return sum(1 for s in self.module_s[lo:hi] if s < thr)
@@ -1155,9 +1273,12 @@ class Ship:
         if not self.stage_families:
             return self.ue_ms
         spec = ENGINES.get(self.stage_families[stage], self.engine)
-        lo, hi = self._stage_range(stage)
         thr = self._module_fail_s(spec.name)
-        hours = list(self.module_s[lo:hi])
+        if self._has_stage_books():
+            hours = list(self._stage_ledger(stage))
+        else:
+            lo, hi = self._stage_range(stage)
+            hours = list(self.module_s[lo:hi])
         alive = [s for s in hours if s < thr]
         if not alive:
             alive = hours or [0.0]
@@ -1264,9 +1385,22 @@ class Ship:
             "engine_rated_hours": round(self.engine.rated_burn_s / 3600.0, 1),
             "engine_worn": self.engine_worn_out,
             # PHYS stage 12 (§15): the drive is a cluster of individual
-            # modules -- the viewer/pilot see how many still fire.
+            # modules -- the viewer/pilot see how many still fire. Slice 3:
+            # a designed stack's mounted count is the SUM of its stages'
+            # clusters (today it printed ONE stage's cluster -- telemetry
+            # below the live truth); uniform ships print the same number
+            # as before (one stage = the whole mounted cluster).
             "modules_ok": self.alive_module_count(),
-            "modules_mounted": max(1, self.engines),
+            "modules_mounted": (
+                sum(
+                    s.engines_n
+                    for s in getattr(self, "stage_structs", ())[
+                        : self.attached_stages
+                    ]
+                )
+                if self._has_stage_books()
+                else max(1, self.engines)
+            ),
             "tank_leak_pct": round(self.tank_leak_frac * 100.0, 1),
             "leaked_kg": round(self.leaked_kg, 1),
             "bus_wear": round(self.bus_wear, 4),

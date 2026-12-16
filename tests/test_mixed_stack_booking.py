@@ -280,10 +280,11 @@ def test_hop_books_the_set_thrust_and_the_honest_hours():
     )
     assert sim.travel_to_planet(ship.id, planets[0].id) is True
     # every alive module banked the SAME real seconds: t = dv*m0/F_eff
+    # (slice 3: the books live in the stage objects).
     t_expected = dv_ms * (ship.dry_kg + ship.hold_kg + fuel_req) / f_eff
-    hours = list(ship.module_s)
-    assert hours[0] == pytest.approx(t_expected, rel=1e-9)
-    assert hours[1] == pytest.approx(t_expected, rel=1e-9)
+    for st in ship.stage_structs:
+        for s in st.module_s:
+            assert s == pytest.approx(t_expected, rel=1e-9)
 
 
 def test_hop_ticket_is_the_flow_mixture_price():
@@ -446,7 +447,8 @@ def test_hop_books_theta_demand_t_into_the_window():
     planets = [p for p in sim.planets_by_star["eps-eri"] if p.id != "eps-eri-p1"]
     assert sim.travel_to_planet(ship.id, planets[0].id) is True
     # the hours the whole set banked ARE the honest duration t
-    t_dep = ship.module_s[0]
+    # (slice 3: stage 0's own book)
+    t_dep = ship.stage_structs[0].module_s[0]
     assert t_dep > 0.0
     # the booked draw = theta * demand * t (the hand example)
     assert ship.burn_draw_w_s == pytest.approx(theta * demand * t_dep, rel=1e-9)
@@ -460,7 +462,7 @@ def test_landing_books_the_bus_stage_own_demand():
     sim = _sim()
     ship = _ion_ship(sim, "B-2", "sol", "sol-p1", bus="chemical")
     assert ship.electric_burn_demand_w(ship.bus_stage_index) == 0.0
-    hours_before = list(ship.module_s)
+    hours_before = [list(st.module_s) for st in ship.stage_structs]
     assert sim.deploy(ship.id) is True  # the bus landed
     # the descent burned the CHEMICAL bus: zero electrical draw booked
     assert ship.burn_draw_w_s == 0.0
@@ -469,7 +471,9 @@ def test_landing_books_the_bus_stage_own_demand():
     # from the bus demand semantics, not from a skipped burn. The hop (B-1)
     # books the SET demand (> 0) for the same stack: hop != surface.
     assert any(
-        ship.module_s[i] - hours_before[i] > 0.0 for i in range(len(hours_before))
+        s2 - s1 > 0.0
+        for st, before in zip(ship.stage_structs, hours_before, strict=True)
+        for s1, s2 in zip(before, st.module_s, strict=True)
     )
 
 
@@ -487,11 +491,10 @@ def test_nav_correction_books_stage_zero_demand(monkeypatch):
     assert demand0 > 0.0
     theta_corr = sim._burn_throttle(ship, 0)
     assert theta_corr > 0.0
-    hours_before = list(ship.module_s)
+    # slice 3: the cruise stage's OWN book banks the correction's seconds
+    hours_before = list(ship.stage_structs[0].module_s)
     sim._nav_correction_burn(ship)
-    # the cruise stage banked the correction's real seconds
-    lo, _hi = ship._stage_range(0)
-    t_corr = ship.module_s[lo] - hours_before[lo]
+    t_corr = ship.stage_structs[0].module_s[0] - hours_before[0]
     assert t_corr > 0.0
     assert ship.burn_draw_w_s == pytest.approx(
         theta_corr * demand0 * t_corr, rel=1e-9

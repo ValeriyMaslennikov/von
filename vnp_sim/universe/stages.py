@@ -1,12 +1,19 @@
 """Stage structures: the stage as an explicit engineering object (TZ-STAGE-OBJECTS
-slice 2, program stage 3, owner-agreed architecture R2 2026-12-16).
+slices 2-3, program stage 3, owner-agreed architecture R2 2026-12-16).
 
-Until this slice a stage existed only as a SHARE: the runtime stack carried
+Until slice 2 a stage existed only as a SHARE: the runtime stack carried
 families/hour-blocks (Э3/Э4) and the structure divided `dry_kg / attached`
-equally at shed time -- an abstract mass with no composition. Here every
-DESIGNED stage carries its own explicit structural mass, its tank shell and
+equally at shed time -- an abstract mass with no composition. Slice 2 gave
+every DESIGNED stage its own explicit structural mass, its tank shell and
 its propellant share; the sum of the attached stages' masses IS the craft's
 dry mass (the mass invariant is pinned per operation).
+
+Slice 3 (§6.2) gave the object ITS RESOURCES: `StageStructure.module_s` is
+the per-module hours book of the stage's OWN cluster and the structs tuple
+is THE hours book of a DESIGNED ship (each module judged by ITS family's
+rating -- the flat book applied the stage-0 family threshold to every
+module, the wrong-threshold class the move closed). Uniform ships keep the
+flat `Ship.module_s` byte-identically.
 
 The attribution decomposes mass the design ALREADY pays -- no new constants
 (the program's rule: every coefficient has a source, §2 п.4):
@@ -50,7 +57,7 @@ uniform children only).
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from vnp_sim.universe.genome import TANK_MATERIAL_DEFAULT, TANK_MATERIALS
@@ -64,12 +71,22 @@ class StageStructure:
     """One attached stage as a physical object (TZ-STAGE-OBJECTS §2 п.1-п.4).
 
     `dry_kg` is the stage's explicit structural mass (structure + the bus
-    components' share riding the bus stage). The engine-hours are NOT
-    duplicated here: `module_s` stays the ONE hours book until slice 3
-    moves them into the object; the per-object state enum (attached /
-    jettisoned-debris / recycled-to-stock / ...) arrives with slice 5 when
-    detached states exist -- until then a shed stage leaves the tuple and
-    its finality lives in the STAGE_JETTISONED/STAGE_RECYCLED event.
+    components' share riding the bus stage).
+
+    Slice 3 (§6.2): the stage owns ITS engine-hours book -- `module_s` is
+    the per-module thrust-seconds ledger of THIS stage's own cluster
+    (len == engines_n), and `modules_announced` holds the LOCAL indexes
+    whose ENGINE_MODULE_FAILED event was emitted already (the same event
+    bookkeeping pattern as the ship-level set of a uniform ship). For a
+    DESIGNED ship the structs tuple is THE hours book (the flat
+    `Ship.module_s` stays the one book only on uniform ships); a pre-slice-3
+    pickle reads the class defaults (empty ledger) and the ship-level lazy
+    migration seeds the books from the legacy flat blocks -- the hours move
+    with NO invented age (Ship._stage_ledger). The per-object state enum
+    (attached / jettisoned-debris / recycled-to-stock / ...) arrives with
+    slice 5 when detached states exist -- until then a shed stage leaves
+    the tuple WITH its hours and its finality lives in the
+    STAGE_JETTISONED/STAGE_RECYCLED event.
     """
 
     family: str  # the stage's engine family (== stage_families[j])
@@ -77,6 +94,11 @@ class StageStructure:
     tank_shell_kg: float  # t_j = f_j * T (the attribution above)
     propellant_cap_kg: float  # the stage's fuel share f_j * fuel_cap_kg
     engines_n: int  # modules mounted on this stage (the genome's cluster)
+    # Slice 3: the stage's OWN engine-hours book (§6.2 п.1). Empty on a
+    # pre-slice-3 pickle (the class default) -- the ship migrates lazily.
+    module_s: list[float] = field(default_factory=list)
+    # Local module indexes whose ENGINE_MODULE_FAILED was emitted already.
+    modules_announced: set[int] = field(default_factory=set)
 
 
 def stage_structures(genome: Genome) -> tuple[StageStructure, ...]:

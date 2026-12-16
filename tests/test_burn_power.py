@@ -292,7 +292,7 @@ def test_throttled_correction_banks_one_over_theta_hours():
             0, chain_power_w(ship, sim._chain_flux(ship))
         )
         assert 0.0 < theta < 1.0
-        hours_before = list(ship.module_s)
+        hours_before = list(ship.stage_structs[0].module_s)
         fuel_before = ship.fuel_kg
         sim._nav_correction_burn(ship)
         # the fuel is the unchanged ue-priced correction
@@ -300,7 +300,8 @@ def test_throttled_correction_banks_one_over_theta_hours():
         corr_fuel = ship.staged_fuel(ship.dry_kg + ship.hold_kg, corr_dv)
         assert fuel_before - ship.fuel_kg == pytest.approx(corr_fuel)
         # the cruise-stage hours banked the REAL (throttled) duration
-        booked = ship.module_s[0] - hours_before[0]
+        # (slice 3: stage 0's own book)
+        booked = ship.stage_structs[0].module_s[0] - hours_before[0]
         t_expected = corr_dv * (ship.dry_kg + ship.hold_kg + corr_fuel) / (
             ship.stage_thrust_n(0) * theta
         )

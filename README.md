@@ -188,6 +188,21 @@ Class-A/B/C model classification and the honest violations ledger is
   (a golden mismatch is an environment check BEFORE a model suspicion —
   numpy 2.1.3 vs the locked 2.5.5 drifted the surface heights a last
   ulp). See docs/TZ-STAGE-OBJECTS.md §6.1 and reports/night-2026-12-17.md.
+- **STAGE-OBJECTS slice 3 (2026-12-17, program stage 3)**: the stage owns
+  ITS RESOURCES — `StageStructure.module_s` is the per-module hours book
+  of the stage's OWN cluster (`engines_n` modules) and the structs tuple
+  is THE hours book of a DESIGNED ship (uniform ships keep the flat
+  book byte-identically). Every module is judged by ITS OWN family's
+  rating (the flat scan applied the stage-0 family threshold to ALL
+  modules — on a mixed stack the ion endurance judged NERVA modules
+  whose own resource is 1400x shorter; the closed consequences: banking,
+  failure announcements, refit — the per-stage scan sees a spent NTP bus
+  the flat scan refused as `drive_serviceable`). Refit benches fire PER
+  FAMILY from their own deterministic streams; shed/jettison/recycle
+  move the stage WITH its hours; a pre-slice pickle migrates lazily
+  (hours move with NO invented age). Telemetry honesty: modules_mounted
+  of a designed stack = the sum of the attached stages' clusters. See
+  docs/TZ-STAGE-OBJECTS.md §6.2 and reports/night-2026-12-17-2.md.
 - **PHASE 3-E (2026-12-15): the booked fission power** — the bus ledger's
   missing source closes honestly: `reactor_blocks` (0..5) books SP-100-class
   units (100 kWe / 3600 kg each — the conservative end of the program's

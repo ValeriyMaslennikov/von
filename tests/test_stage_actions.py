@@ -118,8 +118,12 @@ def test_designed_stack_sheds_its_stage_family_and_block() -> None:
     assert built
     child = sim.ships["X-2-c1"]
     assert child.stage_families == (ION, NTP)
-    per = child.engines
-    hours_before = list(child.module_s)
+    # TZ-STAGE-OBJECTS slice 3: the hours books live IN the stage objects
+    # (the flat list of a designed ship stays empty -- one book).
+    assert child.module_s == []
+    ion_book = list(child.stage_structs[0].module_s)
+    bus_book = list(child.stage_structs[1].module_s)
+    assert len(ion_book) == child.engines and len(bus_book) == child.engines
     dry_before = child.dry_kg
     # TZ-STAGE-OBJECTS slice 2: the stage is an explicit OBJECT -- the shed
     # moves the stage's OWN structural mass (tank shell by fuel share + the
@@ -134,8 +138,11 @@ def test_designed_stack_sheds_its_stage_family_and_block() -> None:
     assert child.engine_name == NTP
     assert child.attached_stages == 1
     assert child.stages == 1
-    assert len(child.module_s) == per  # the ion block left with the stage
-    assert child.module_s == hours_before[per:]
+    # The ion stage object left WITH its hours book: one structure remains,
+    # the bus's book untouched (the ion book left with the jettisoned
+    # stage, exactly the §6.2 п.6 semantics).
+    assert len(child.stage_structs) == 1
+    assert child.stage_structs[0].module_s == bus_book
     assert child.dry_kg == pytest.approx(dry_before - share)
     # The sum-of-structures invariant after the operation (slice 2).
     assert sum(s.dry_kg for s in child.stage_structs) == pytest.approx(

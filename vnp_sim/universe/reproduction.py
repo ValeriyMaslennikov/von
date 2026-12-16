@@ -136,19 +136,25 @@ class ReproductionMixin:
         # acceptance hours (Э5: every stage passes ITS family's bench).
         if ship.genome.is_stage_designed:
             ship.stage_families = ship.genome.stage_families()
-            per = max(1, ship.engines)
-            ship.module_s = [0.0] * (len(ship.stage_families) * per)
-            wears = engine_s_stages or []
-            for j in range(len(ship.stage_families)):
-                w = float(wears[j]) if j < len(wears) else 0.0
-                if w > 0.0:
-                    ship.module_s[j * per] = w
             # TZ-STAGE-OBJECTS slice 2: the stage's EXPLICIT structure rides
             # with the family truth -- per-stage tank shell by fuel share,
             # engine cluster by the catalog masses, the hull remainder on the
             # bus stage. Pure function of the genome (no RNG). Uniform ships
             # (and this else-branch) keep the legacy abstract share untouched.
             ship.stage_structs = stage_structures(ship.genome)
+            # TZ-STAGE-OBJECTS slice 3 (§6.2 п.5): the hours book lives IN
+            # the stage objects -- ONE book. Stage j's FIRST module keeps
+            # its Э5 bench acceptance hours (its own family's bench), the
+            # exact legacy seeding, per object. The flat list is NOT
+            # written for designed ships (uniform keeps it flat below).
+            wears = engine_s_stages or []
+            for j, st in enumerate(ship.stage_structs):
+                w = float(wears[j]) if j < len(wears) else 0.0
+                st.module_s = [0.0] * max(1, int(st.engines_n))
+                if w > 0.0:
+                    st.module_s[0] = w
+                st.modules_announced = set()
+            ship.module_s = []
         else:
             ship.stage_families = ()
             # PHYS stage 11: a bench-tested module starts with the hours its
