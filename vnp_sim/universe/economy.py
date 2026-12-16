@@ -225,6 +225,12 @@ class EconomyMixin:
         if ship.rover_slots > 0:
             ship.rover_slots -= 1
             ship.dry_kg -= BODY_MASS_KG  # the hull budget carried it
+            # TZ-STAGE-OBJECTS slice 2: the rover rode the BUS stage's books
+            # (the hull's component bay, R2) -- the spare rolls off the same
+            # stage, the sum-of-structures invariant holds.
+            structs = getattr(ship, "stage_structs", ())
+            if structs:
+                structs[-1].dry_kg -= BODY_MASS_KG
         else:
             from vnp_sim.engineering.drone import DRONE_TOTAL_DRY_KG
             from vnp_sim.engineering.production import (

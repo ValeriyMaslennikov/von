@@ -174,6 +174,20 @@ Class-A/B/C model classification and the honest violations ledger is
   mars-analog constants); the science platform's repeat package
   (`scripts/batch_runs.py`: seeds × gate-configs grid, medians/quartiles
   over RUNS, byte-identical package replay).
+- **STAGE-OBJECTS slice 2 (2026-12-17, program stage 3)**: a DESIGNED
+  stage is an explicit engineering OBJECT (`universe/stages.py`:
+  `StageStructure` + `Ship.stage_structs`, empty tuple = the uniform
+  legacy ship) — per-stage structural mass = tank shell by fuel share
+  (the sphere shell is LINEAR in propellant mass; Σ = the whole-tank
+  mass the design already pays) + the engine cluster by the catalog
+  masses, the hull remainder rides the bus stage; shed/jettison/recycle
+  move the stage's OWN mass with the sum-of-structures invariant pinned
+  per operation (the old abstract `dry/attached` division stays only for
+  uniform ships and pre-slice pickles). Witness `d8e097c9…` and golden
+  `ee5fdcf4…` byte-identical; acceptance runs on a uv.lock-synced venv
+  (a golden mismatch is an environment check BEFORE a model suspicion —
+  numpy 2.1.3 vs the locked 2.5.5 drifted the surface heights a last
+  ulp). See docs/TZ-STAGE-OBJECTS.md §6.1 and reports/night-2026-12-17.md.
 - **PHASE 3-E (2026-12-15): the booked fission power** — the bus ledger's
   missing source closes honestly: `reactor_blocks` (0..5) books SP-100-class
   units (100 kWe / 3600 kg each — the conservative end of the program's

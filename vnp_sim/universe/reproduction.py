@@ -58,6 +58,7 @@ from vnp_sim.universe.propulsion import (
     engine,
     normalize_fuel_fracs,
 )
+from vnp_sim.universe.stages import stage_structures
 
 if TYPE_CHECKING:  # hints only: a runtime sim import here would be a cycle
     from vnp_sim.universe.sim import Ship
@@ -142,6 +143,12 @@ class ReproductionMixin:
                 w = float(wears[j]) if j < len(wears) else 0.0
                 if w > 0.0:
                     ship.module_s[j * per] = w
+            # TZ-STAGE-OBJECTS slice 2: the stage's EXPLICIT structure rides
+            # with the family truth -- per-stage tank shell by fuel share,
+            # engine cluster by the catalog masses, the hull remainder on the
+            # bus stage. Pure function of the genome (no RNG). Uniform ships
+            # (and this else-branch) keep the legacy abstract share untouched.
+            ship.stage_structs = stage_structures(ship.genome)
         else:
             ship.stage_families = ()
             # PHYS stage 11: a bench-tested module starts with the hours its

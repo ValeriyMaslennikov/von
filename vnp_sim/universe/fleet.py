@@ -328,6 +328,12 @@ class FleetMixin:
             # 2026-12-04: the boarding rover is hardware AGAIN — its mass
             # returns to the ship's dry books (it left them at deploy).
             ship.dry_kg += boarded.body_mass_kg
+            # TZ-STAGE-OBJECTS slice 2: on a DESIGNED ship the rover rides the
+            # BUS stage (the hull's component bay lives there per R2) -- the
+            # sum-of-structures invariant holds to the gram.
+            structs = getattr(ship, "stage_structs", ())
+            if structs:
+                structs[-1].dry_kg += boarded.body_mass_kg
             ship.rover_slots += 1
             ship.rover_planet_id = ""  # the rover is aboard again
             self._emit("ROVER_RECALLED", ship_id=ship_id, unit_id=rid)
@@ -538,7 +544,14 @@ class FleetMixin:
             return None  # the bus is the craft: nothing left to shed
         if ship.stage_families and len(ship.stage_families) <= 1:
             return None
-        share = ship.dry_kg / attached
+        # TZ-STAGE-OBJECTS slice 2: a DESIGNED ship sheds its stage's EXPLICIT
+        # structural mass (the stage object's own books); the abstract equal
+        # division stays only for the uniform legacy ships (byte-identical).
+        structs = getattr(ship, "stage_structs", ())
+        if structs and len(structs) == attached:
+            share = structs[0].dry_kg
+        else:
+            share = ship.dry_kg / attached
         if into_hold and ship.hold_kg + share > ship.hold_cap_kg + 1e-9:
             return None
         family = ship.stage_families[0] if ship.stage_families else ship.engine_name
@@ -564,6 +577,11 @@ class FleetMixin:
         else:
             ship.stages = attached - 1
         ship.stages_attached = ship.stages
+        # The structure object leaves the tuple in step with the family
+        # tuples (its finality is the STAGE_JETTISONED/STAGE_RECYCLED event;
+        # the detached-state enum is slice 5 of the TZ).
+        if structs:
+            ship.stage_structs = structs[1:]
         return share, family
 
     def jettison_stage(self, ship_id: str) -> bool:

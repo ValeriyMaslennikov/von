@@ -2,9 +2,12 @@
 
 Pinned here:
 - `jettison_stage` sheds the BOTTOM (spent-first) stage: the structural
-  share leaves the books (debris, the event logs the kg -- §9.2 closed),
+  mass leaves the books (debris, the event logs the kg -- §9.2 closed),
   the runtime stack shrinks, and every later ticket prices the lighter
   stack with one fewer stage; the bus never sheds (last_stage refusal);
+  a DESIGNED ship sheds its stage's EXPLICIT structural mass
+  (TZ-STAGE-OBJECTS slice 2), a uniform ship keeps the abstract equal
+  division;
 - `recycle_stage` (approved Q4) demounts the stage INTO the hold: dry down,
   hold up the same kg -- mass conservation INSIDE the ship; the hold cap
   referees (no_hold_space);
@@ -118,7 +121,13 @@ def test_designed_stack_sheds_its_stage_family_and_block() -> None:
     per = child.engines
     hours_before = list(child.module_s)
     dry_before = child.dry_kg
-    share = dry_before / child.attached_stages
+    # TZ-STAGE-OBJECTS slice 2: the stage is an explicit OBJECT -- the shed
+    # moves the stage's OWN structural mass (tank shell by fuel share + the
+    # engine cluster), not the abstract equal division (the old division
+    # gave away bus mass when shedding an upper stage -- physically
+    # dishonest; the honest numbers are pinned in test_stage_structures.py).
+    share = child.stage_structs[0].dry_kg
+    assert share != pytest.approx(dry_before / child.attached_stages, rel=1e-3)
     assert sim.jettison_stage(child.id) is True
     # The cruise stage left: the NTP bus became the primary.
     assert child.stage_families == (NTP,)
@@ -128,6 +137,10 @@ def test_designed_stack_sheds_its_stage_family_and_block() -> None:
     assert len(child.module_s) == per  # the ion block left with the stage
     assert child.module_s == hours_before[per:]
     assert child.dry_kg == pytest.approx(dry_before - share)
+    # The sum-of-structures invariant after the operation (slice 2).
+    assert sum(s.dry_kg for s in child.stage_structs) == pytest.approx(
+        child.dry_kg, abs=1e-6
+    )
     # The stage's surface ue now keys the bus family everywhere.
     assert child.surface_ue_ms == pytest.approx(8_720.0, rel=0.01)
 

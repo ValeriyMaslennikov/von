@@ -145,6 +145,7 @@ from vnp_sim.universe.propulsion import (
 )
 from vnp_sim.universe.propulsion import ENGINES as ENGINE_ROSTER
 from vnp_sim.universe.reproduction import ReproductionMixin
+from vnp_sim.universe.stages import StageStructure
 from vnp_sim.world import terrain as terrain_mod
 
 # --- Physical constants (SI) ---
@@ -522,6 +523,18 @@ class Ship:
     # burns; stage 0 (the primary/interstellar family) performs the cruise
     # burns -- the honest mission-stage split of the approved TZ.
     stage_families: tuple[str, ...] = ()
+    # TZ-STAGE-OBJECTS slice 2 (program stage 3): the stage as an explicit
+    # engineering OBJECT. Empty tuple = the UNIFORM legacy ship (the genome's
+    # own EMPTY-TUPLES pattern): every legacy number keeps the byte-identical
+    # path, the structural share stays the abstract `dry_kg / attached`.
+    # Non-empty (designed genomes only): one StageStructure per stage with
+    # its EXPLICIT structural mass (tank shell by fuel share + engine cluster
+    # by the catalog masses + the bus remainder on the LAST stage); the sum
+    # of the attached structures' masses IS the craft's dry_kg (invariant
+    # pinned per operation). Hours are NOT duplicated (module_s stays the one
+    # book); the state enum arrives with slice 5; getattr-safe reads keep
+    # pre-slice pickles on the legacy path (the 3-R migration pattern).
+    stage_structs: tuple[StageStructure, ...] = ()
     # Э4 (TZ-MULTISTAGE-TECH §3.3): the RUNTIME stack length -- how many
     # stages are still attached to the hull. 0 = "all attached" (the lazy
     # legacy default: every pre-Э4 pickle and every fresh spawn reads
@@ -917,6 +930,25 @@ class Ship:
         if self.stages_attached <= 0:
             return max(1, int(self.stages))
         return min(max(1, int(self.stages)), int(self.stages_attached))
+
+    def stage_struct_view(self) -> tuple[dict[str, Any], ...]:
+        """Read-only per-stage structure view (TZ-STAGE-OBJECTS slice 2).
+
+        Empty for a uniform ship (no explicit structures exist). The gateway
+        / AI-protocol wiring is slice 8; until then this is the pinned
+        observation surface for tests and manual inspection. getattr-safe:
+        a pre-slice pickle reads as "no structures" (the honest legacy).
+        """
+        return tuple(
+            {
+                "family": s.family,
+                "dry_kg": round(s.dry_kg, 1),
+                "tank_shell_kg": round(s.tank_shell_kg, 1),
+                "propellant_cap_kg": round(s.propellant_cap_kg, 1),
+                "engines_n": s.engines_n,
+            }
+            for s in getattr(self, "stage_structs", ())
+        )
 
     def burn_families(self, stage: int | None) -> tuple[str, ...]:
         """Families whose engines actually fire this burn (Э6 service credit).
