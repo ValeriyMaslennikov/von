@@ -203,6 +203,19 @@ Class-A/B/C model classification and the honest violations ledger is
   (hours move with NO invented age). Telemetry honesty: modules_mounted
   of a designed stack = the sum of the attached stages' clusters. See
   docs/TZ-STAGE-OBJECTS.md §6.2 and reports/night-2026-12-17-2.md.
+- **FLEET FREEZE CLOSED (2026-12-17, night 17)**: the long evolution runs
+  (3 seeds x ~1500 y) exposed a permanent `decide=None` stall — mothers
+  with can_build holds, the birth guarantee refusing on the FUEL side by
+  a hair (need 169.6 t vs endowment 154.9 t), and every exit branch
+  closed (depot_target=0: the ore is sufficient; hop=None; the emergency
+  refine demands fuel < MIN_FUEL). The fix adds the honest mobilization
+  path: `_endowment_need` (factored bit-identically), `_build_fuel_need`
+  (the closed-form minimum tank of the CONJUNCTIVE predicate with a
+  verifying guard), the targeted refine `min(hold, F - fuel)` in
+  `_when_orbiting`, and the validator keeping the targeted kg. Proof of
+  life: seed 2026 — 2 SHIP_BUILT, fleet 5, generation 2, the first
+  transit (an honest 294-kyr NTP cruise to wolf-359), reproduction 100%.
+  See reports/night-2026-12-17-3.md.
 - **PHASE 3-E (2026-12-15): the booked fission power** — the bus ledger's
   missing source closes honestly: `reactor_blocks` (0..5) books SP-100-class
   units (100 kWe / 3600 kg each — the conservative end of the program's
