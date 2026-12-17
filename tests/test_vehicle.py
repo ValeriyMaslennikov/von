@@ -159,11 +159,9 @@ def test_burn_past_drive_resource_is_refused(vehicle: Vehicle) -> None:
 
 def test_unreliable_design_is_refused(vehicle: Vehicle) -> None:
     """A stack stuffed with failure-prone machinery misses the R floor."""
-    drill = ComponentSpec(
-        cid="d1", kind="drill", label="heavy drill",
-        material=material("Steel-304"),
-        mass_kg=1.0, power_draw_w=10.0, heat_w=5.0,
-    )
+    # (Cleanup 2026-12-17: a dead `drill = ComponentSpec(...)` used to live
+    # here with a `del drill` silencer -- the loop below appends fresh specs;
+    # both removed.)
     # Fifteen extra mechanisms: lambda grows by 15 x 0.01/yr over 5 years
     # -> R = exp(-(lam0 + 0.15) x 5) < 0.85 for any sane base lambda.
     for i in range(15):
@@ -174,7 +172,6 @@ def test_unreliable_design_is_refused(vehicle: Vehicle) -> None:
                 mass_kg=0.001, power_draw_w=0.1, heat_w=0.05,
             )
         )
-    del drill
     codes = [v.code for v in vehicle.validate()]
     assert "reliability_low" in codes
 

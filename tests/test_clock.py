@@ -48,6 +48,9 @@ def test_realtime_pacer_rejects_bad_rate() -> None:
 
 def test_realtime_pacer_smoke() -> None:
     # High rate, few ticks: pacing must complete without error and stay fast.
+    # (Cleanup 2026-12-17: this used to be a pure smoke -- it now PINS the
+    # period formula 1/tps as a number: 1000 tps -> exactly 0.001 s.)
     pacer = RealtimePacer(1000.0)
+    assert pacer._period == pytest.approx(0.001)
     pacer.pace(1)
     pacer.pace(2)

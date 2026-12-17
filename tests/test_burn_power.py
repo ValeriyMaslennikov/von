@@ -223,8 +223,10 @@ def test_throttle_branches_are_pinned():
     assert ship.burn_throttle_factor(None, half) == 0.5
     # zero supply -> the kept Э8 refusal branch
     assert ship.burn_throttle_factor(None, 0.0) == 0.0
-    # non-electric demand never even reads the supply
-    assert ship.burn_throttle_factor(None, 0.0) == 0.0
+    # (Cleanup 2026-12-17: a duplicate of the refusal assert used to follow
+    # here under a "non-electric demand" comment -- the REAL non-electric
+    # pin is the T-2 NTR pair at the end of this test: demand 0 -> theta 1.0
+    # regardless of the zero supply.)
     sim.spawn_ship("T-2", "sol", "sol-p1", is_bot=False)  # the NTR default
     craft = sim.ships["T-2"]
     assert craft.electric_burn_demand_w(None) == 0.0

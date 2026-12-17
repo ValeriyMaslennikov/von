@@ -86,7 +86,8 @@ def test_bots_price_unknown_worlds_with_the_neutral_prior(fog) -> None:
     sim.spawn_ship("O-7", "sol", "sol-p1", is_bot=False)
     rows = sim.intel["planets"]
     priors = [r.get("resource_rich", 1.0) for r in rows]
-    assert priors == [r.get("resource_rich", 1.0) for r in rows]  # shape
+    # (Cleanup 2026-12-17: the old first line compared the list against a
+    # fresh comprehension over the same rows -- a tautology; removed.)
     assert any(p == 1.0 for p in priors)
 
 

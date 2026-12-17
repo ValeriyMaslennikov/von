@@ -97,10 +97,6 @@ def test_map_has_real_geographic_scale() -> None:
     assert 2.0 <= meta["km_per_px"] <= 25.0
 
 
-def pytest_approx(value: float) -> float:
-    return float(value)
-
-
 def test_map_shows_the_planets_own_craters() -> None:
     """A heavily cratered world renders craters on the chart (rings in the
     heights): splatting the shared list must change the field measurably."""

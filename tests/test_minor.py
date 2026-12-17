@@ -147,9 +147,21 @@ def test_skim_without_a_belt_refuses(monkeypatch) -> None:
     assert ship.last_result == "no_belt_here"
 
 
-def test_belt_generation_respects_gate_module(monkeypatch) -> None:
-    """The gate module constant is the ONLY switch (no hidden env reads at
-    call time): monkeypatching flips behavior for the same process."""
-    assert minor_mod.SMALL_BODIES in (True, False)
-    monkeypatch.setattr(minor_mod, "SMALL_BODIES", not minor_mod.SMALL_BODIES)
-    assert minor_mod.SMALL_BODIES in (True, False)
+def test_skim_gate_module_constant_is_the_only_switch(monkeypatch) -> None:
+    """The gate module constant is the ONLY switch for the INTERACTION (no
+    hidden env reads at call time): monkeypatching flips behavior for the
+    same process. The old version of this test asserted `bool in (True,
+    False)` twice -- a pure tautology that could never fail (cleanup
+    2026-12-17). Real pin now: gate OFF + a REAL belt next door -> the skim
+    refuses with the gate reason (belt_mining_off). Belt ASTROMETRY is
+    public either way (generation is NOT gated -- README PHASE 6)."""
+    from vnp_sim.universe.sim import SimState
+
+    monkeypatch.setattr(minor_mod, "SMALL_BODIES", False)
+    sim = SimState.create(seed=20261207)
+    ship = sim.spawn_ship("S-5", "sol", "sol-p1", is_bot=False)
+    belt = _with_belt(sim, mass_kg=1000.0)  # a live belt RIGHT THERE
+    assert sim.belt_mass_left[belt.id] == 1000.0
+    assert sim.skim_belt(ship.id) is False
+    assert ship.last_result == "belt_mining_off"
+    assert "BELT_SKIMMED" not in [e["event"] for e in sim.drain_events()]
