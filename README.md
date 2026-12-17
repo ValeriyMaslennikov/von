@@ -340,20 +340,32 @@ hops are the damaging ones.
 ```
 vnp_sim/            simulator core (config, core: clock/events/rng/engine, world, …)
 tests/              unit + property + determinism tests
-docs/               spec_ru.md (domain truth), survey, adr/
+docs/               registered documents (map: instructions.md §3.8);
+                    spec_ru.md (domain truth), survey, adr/, TZ-* specs
                     (prereg/ appears at P6 per PLAN.md §7)
-reports/            stage reports (STAGE-P<N>.md)
+reports/            night journals, stage reports, REVIEW packages, pinned PNGs
 scripts/            dev utilities
 runs/               git-ignored: JSONL event archives + manifests
-client_godot/       Godot 4 viewer (Phase 7)
-zoo/                local model zoo (Phase 4)
+client_godot/       Godot 4 viewer (view-only, invariant I-8)
 ```
+
+(The `zoo/` line is gone: the local model zoo appears at Phase 4 with its
+own directory; today nothing references it. The `prereg/` set appears at
+P6 per PLAN.md §7.) Full canonical map with per-directory rules:
+[docs/PROJECT_STRUCTURE.md](docs/PROJECT_STRUCTURE.md).
 
 ## Docs
 
+- [instructions.md](instructions.md) — the constitution: philosophy,
+  invariants, agent protocol (§27–§57), bundle delivery (§51); the complete
+  document registry lives in its §3.8
+- [docs/PROJECT_STRUCTURE.md](docs/PROJECT_STRUCTURE.md) — the canonical repo
+  map, junk/duplicate classification, commit checklist, determinism anchors
 - [docs/spec_ru.md](docs/spec_ru.md) — the owner's technical project (domain truth)
 - [PLAN.md](PLAN.md) — phases, tickets, stage gates (§10: invariants I-1…I-11)
 - [RESEARCH.md](RESEARCH.md) — hypotheses H1–H4, metrics, sources
 - [docs/survey_2026-11.md](docs/survey_2026-11.md) — ready-made solutions survey (2026-11-29)
-- [docs/adr/](docs/adr/) — decision records · [CHANGELOG.md](CHANGELOG.md) ·
+- [docs/adr/](docs/adr/) — decision records · [CHANGELOG.md](CHANGELOG.md)
+  (current era; pre-2026-12-12 epochs verbatim in
+  [docs/CHANGELOG-archive-2026-11-29_2026-12-12.md](docs/CHANGELOG-archive-2026-11-29_2026-12-12.md)) ·
   [docs/VERSIONING.md](docs/VERSIONING.md)

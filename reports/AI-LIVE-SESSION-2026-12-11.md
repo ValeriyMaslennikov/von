@@ -1,5 +1,7 @@
 # Живая MANUAL-сессия: persistent сим + файловая очередь (ИИ — агент-разработчик)
 
+> Raw session evidence for the "2 сессии, 20 циклов" figures below: `reports/ai-sessions/` (4 files: two realtime/warp60d session logs + two summary JSONs) -- registered in docs/PROJECT_STRUCTURE.md §1 (cleanup 2026-12-17).
+
 Дата: 11 декабря 2026 (ночь 7). Основание: остаток приёмки PHASE 8 —
 §58.8.2 (RULE-режим, живой флет) и устранение задокументированного в ночи 6
 ограничения харнесса («режим decide не сохраняет состояние сима между

@@ -1,0 +1,182 @@
+"""Repo-hygiene guards: the MECHANICAL junk-prevention gate (night 19, 2026-12-17).
+
+docs/PROJECT_STRUCTURE.md §3 codifies the cleanliness rules in prose; this
+module pins them so a violation FAILS CI instead of waiting for the next
+nightly sweep. The rules guarded here (each test names its rule):
+
+1. Every file in docs/ is REGISTERED in the instructions.md §3.8 document
+   map ("an unregistered file in docs/ is a duplicate candidate").
+2. Every ruff.toml per-file-ignore points at a file that EXISTS (the
+   rover_brain_live.py stale-ignore class).
+3. No TODO/FIXME/XXX/HACK markers in vnp_sim/ (the repo carries zero; a
+   task belongs on the PLAN board or a night journal, not in code).
+4. Every committed PNG in reports/ is REFERENCED by some markdown (the
+   night-14 screenshot-duplicate rule: unreferenced + reproducible = junk).
+5. No script sets the phantom WARP_MAX_SURFACE_STEPS/TICKS knobs (the
+   night-19 dead-knob class; the real budget knobs are WARP_SURFACE_*).
+6. The design-channel dry bound mirrors the CANONICAL genome bounds
+   (DRY_MIN/DRY_MAX) in the bot's default limits -- the five-copy hand-
+   written bound drifted to 400 t once; pinned so it cannot drift again.
+7. The bot's stdlib-only engine tables SYNC with the sim's ENGINES roster
+   (LESSONS_LEARNED §7: the tables were a drift channel once).
+
+These guards are deliberately conservative: they only pin things that are
+REGISTRY/STRUCTURE facts, not style.
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, ".")
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+def _section(markdown: str, start: str, end: str) -> str:
+    i = markdown.find(start)
+    assert i >= 0, f"section marker {start!r} missing"
+    j = markdown.find(end, i + len(start))
+    assert j >= 0, f"end marker {end!r} missing after {start!r}"
+    return markdown[i:j]
+
+
+# ---------------- 1. the docs/ registry (instructions.md §3.8) ---------------
+def test_every_docs_file_is_registered_in_the_document_map() -> None:
+    instructions = (REPO / "instructions.md").read_text(encoding="utf-8")
+    the_map = _section(instructions, "## 3.8.", "### 3.9.")
+    unregistered = []
+    for f in sorted((REPO / "docs").rglob("*")):
+        if not f.is_file():
+            continue
+        rel = f.relative_to(REPO).as_posix()
+        if rel.startswith("docs/adr/"):
+            if "docs/adr/" not in the_map:
+                unregistered.append(rel)
+            continue
+        if rel not in the_map:
+            unregistered.append(rel)
+    assert not unregistered, (
+        "docs/ files missing from the instructions.md §3.8 document map "
+        f"(register them or move them to reports/): {unregistered}"
+    )
+
+
+# ---------------- 2. ruff per-file-ignores reference real files ------------
+def test_ruff_per_file_ignores_target_existing_files() -> None:
+    import re
+
+    ruff = (REPO / "ruff.toml").read_text(encoding="utf-8")
+    missing = []
+    for m in re.finditer(r'^"([^"]+)"\s*=\s*\[', ruff, re.M):
+        target = m.group(1)
+        # glob patterns from ruff are respected; repo uses plain paths
+        if "*" in target:
+            continue
+        if not (REPO / target).exists():
+            missing.append(target)
+    assert not missing, (
+        f"ruff.toml per-file-ignores target files that do not exist: {missing}"
+    )
+
+
+# ---------------- 3. no TODO/FIXME markers in the sim source ---------------
+def test_no_todo_fixme_markers_in_vnp_sim() -> None:
+    offenders = []
+    for f in sorted((REPO / "vnp_sim").rglob("*.py")):
+        for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+            for marker in ("TODO", "FIXME", "XXX:", "HACK:"):
+                if marker in line:
+                    offenders.append(f"{f.relative_to(REPO)}:{n}: {marker}")
+    assert not offenders, (
+        "TODO/FIXME-style markers found (put the task on the PLAN board "
+        f"or in the night journal instead): {offenders}"
+    )
+
+
+# ---------------- 4. committed PNGs are referenced by markdown --------------
+def test_reports_pngs_are_referenced_by_markdown() -> None:
+    pngs = sorted((REPO / "reports").glob("*.png"))
+    assert pngs, "expected the pinned evidence PNGs to exist"
+    haystack_files = [REPO / "README.md", REPO / "CHANGELOG.md",
+                      REPO / "PLAN.md", REPO / "RESEARCH.md",
+                      REPO / "instructions.md"]
+    haystack_files += sorted((REPO / "docs").rglob("*.md"))
+    haystack_files += sorted((REPO / "reports").rglob("*.md"))
+    haystack = "\n".join(f.read_text(encoding="utf-8") for f in haystack_files)
+    unreferenced = [
+        p.name for p in pngs if p.name not in haystack
+    ]
+    assert not unreferenced, (
+        "reports/ carries PNGs no markdown references (night-14 rule: "
+        "unreferenced + reproducible screenshots are junk -- either "
+        f"reference the PNG or delete it): {unreferenced}"
+    )
+
+
+# ---------------- 5. the phantom warp knobs stay dead ------------------------
+def test_no_script_sets_the_phantom_warp_knobs() -> None:
+    """The guarded class is the ASSIGNMENT `simmod.WARP_MAX_SURFACE_* = ...`
+    (an attribute the sim never read). Honest NOTE comments MENTIONING the
+    dead knobs are fine -- they are the tombstones."""
+    import re
+
+    offenders = []
+    pat = re.compile(r"WARP_MAX_SURFACE_(STEPS|TICKS)\s*=\s*[^=]")
+    for f in sorted((REPO / "scripts").glob("*.py")):
+        for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+            if pat.search(line):
+                offenders.append(f"{f.name}:{n}: {line.strip()}")
+    assert not offenders, (
+        "scripts/ assigns WARP_MAX_SURFACE_STEPS/TICKS -- attributes the sim "
+        "never reads (the real budget knobs are WARP_SURFACE_WINDOW/BUDGET/"
+        f"DUTY + WARP_MAX_DECIDE_ROUNDS): {offenders}"
+    )
+
+
+# ---------------- 6. the design bounds mirror the canonical genome bounds ---
+def test_bot_default_design_limits_mirror_the_canonical_genome_bounds() -> None:
+    from vnp_sim.units.my_bot import Bot
+    from vnp_sim.universe.genome import DRY_MAX, DRY_MIN
+
+    bot = Bot(
+        ship_id="probe-01",
+        intel={"stars": [], "planets": []},
+        rng=None,
+    )
+    assert bot.design_limits["dry_kg"] == [DRY_MIN, DRY_MAX], (
+        "the bot's conservative default dry bound must equal the canonical "
+        "genome bound (DRY_MIN/DRY_MAX) -- the hand-copied 400 t drift class"
+    )
+    assert (DRY_MIN, DRY_MAX) == (100_000.0, 320_000.0)  # the derivation holds
+
+
+# ---------------- 7. the bot's engine tables sync with the sim roster -------
+def test_bot_engine_tables_sync_with_the_sim_roster() -> None:
+    """LESSONS_LEARNED §7: the stdlib-only bot CARRIES COPIES of the roster
+    (its contract forbids imports); the copies must not drift from the sim's
+    single source (universe/propulsion.ENGINES). The solar-sail family is
+    INTENTIONALLY absent from the bot's km/s tables (ue = inf; the sail is
+    never a blind-mutation ladder run, only a per-stage proposal) -- pinned
+    here so the exclusion stays explicit."""
+    import vnp_sim.units.my_bot as mb
+    from vnp_sim.universe.propulsion import ENGINES
+
+    for table in (mb.UE_BY_ENGINE, mb.ENGINE_THRUST_KN, mb.ENGINE_MODULE_MASS_KG):
+        assert "solar-sail" not in table, (
+            "the bot's finite numeric tables must not carry the ue=inf sail"
+        )
+    for name, engine in ENGINES.items():
+        if name == "solar-sail":
+            continue
+        assert mb.UE_BY_ENGINE[name] == pytest.approx(engine.ue_kms, rel=1e-9), (
+            f"bot UE_BY_ENGINE[{name}] drifted from the roster"
+        )
+        assert mb.ENGINE_THRUST_KN[name] == pytest.approx(
+            engine.thrust_kn, rel=1e-9
+        ), f"bot ENGINE_THRUST_KN[{name}] drifted from the roster"
+        assert mb.ENGINE_MODULE_MASS_KG[name] == pytest.approx(
+            engine.engine_mass_kg, rel=1e-9
+        ), f"bot ENGINE_MODULE_MASS_KG[{name}] drifted from the roster"

@@ -6,7 +6,9 @@ This file applies to `client_godot/`. Read it **before** touching any `.gd` file
 
 1. **Spaces, 8 per level. Never introduce a tab.**
    Every `.gd` file in this directory is indented with **spaces** (verified:
-   `main.gd` = 3617 space-indented lines, `verify.gd` = 546, and **zero** tab
+   `main.gd` = 6177 space-indented lines, `verify.gd` = 766 — counts updated
+   2026-12-17; recheck with the command below before trusting the number —
+   and **zero** tab
    characters in any `.gd` file). Indentation depth must be a multiple of 8.
    A single tab-indented line inside a space-indented file is a **parse error**
    that kills the entire file, and the viewer then keeps running the previous

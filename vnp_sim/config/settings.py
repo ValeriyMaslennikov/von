@@ -48,6 +48,11 @@ class Settings(BaseSettings):
     WORLD_SIZE: int = 256  # whole-sphere equirect grid width (height = width/2)
 
     # --- Agent decision cadence (PLAN.md 4.2, primary cost-control lever) ---
+    # NOTE (cleanup 2026-12-17): these two knobs are the P4 brain-layer design
+    # surface (PLAN.md 5: the future LLM cadence config). They are NOT read by
+    # the live sim today: the LIVE cadence constant is core/si.py
+    # DECIDE_EVERY_TICKS = 60 (1 sim-hour polls, BOT_AGENT_BRIEF §2); the
+    # same-name constants are NOT the same knob -- do not "sync" them blindly.
     DECIDE_EVERY_TICKS: int = 20
     REFLECTION_EVERY_TICKS: int = 200
 
