@@ -598,7 +598,23 @@ class FleetMixin:
             # flat bytes are dead legacy data, never read again.
             ship.stage_families = ship.stage_families[1:]
             ship.stages = len(ship.stage_families)
-            ship.engine_name = ship.stage_families[0]
+            ship.stage_structs = getattr(ship, "stage_structs", ())[1:] \
+                if getattr(ship, "stage_structs", ()) else ()
+            # Slices 5+6: the primary is the FIRST FIRING stage (a carried
+            # bottom stage never fires -- engine_name keys the cruise
+            # pricing fallbacks; plain stacks: stage_families[0], unchanged).
+            ship.engine_name = next(
+                (
+                    fam
+                    for fam, st in zip(
+                        ship.stage_families,
+                        getattr(ship, "stage_structs", ()),
+                        strict=False,
+                    )
+                    if getattr(st, "state", "attached") == "attached"
+                ),
+                ship.stage_families[0],
+            )
         else:
             ship.stages = attached - 1
         ship.stages_attached = ship.stages
@@ -606,8 +622,6 @@ class FleetMixin:
         # tuples -- slice 3: WITH its hours book (its finality is the
         # STAGE_JETTISONED/STAGE_RECYCLED event; the detached-state enum is
         # slice 5 of the TZ).
-        if structs:
-            ship.stage_structs = structs[1:]
         return share, family
 
     def jettison_stage(self, ship_id: str) -> bool:
@@ -665,6 +679,102 @@ class FleetMixin:
             recycled_kg=round(share, 1),
             stages_attached=ship.attached_stages,
             hold_kg=round(ship.hold_kg, 1),
+            state=ship.state,
+        )
+        return True
+
+    # ---------------- TZ-STAGE-OBJECTS slices 5+6: the carried state ----
+
+    def detach_stage(self, ship_id: str) -> bool:
+        """Demount the BOTTOM attached stage WITHOUT dropping it (§6.5 п.3).
+
+        The stage keeps its index, its books and its mass (passive mass in
+        the stack, §2 п.8) but never fires again until re-attached: the
+        firing set, the hours banking, the E6 credit and the demand all
+        skip it (the night-18 wrong-books class, closed). The serial chain
+        rules: only the BOTTOM attached stage can detach; the bus never
+        detaches (the last stage is the craft itself).
+        """
+        ship = self.ships[ship_id]
+        if ship.state not in ("ORBITING", "TRANSIT", "LANDED"):
+            return self._fail(ship, "not_in_orbit")
+        structs = getattr(ship, "stage_structs", ())
+        if not ship._has_stage_books() or not structs:
+            return self._fail(ship, "not_designed")  # uniform stacks carry none
+        bottom = None
+        for j, st in enumerate(structs[: ship.attached_stages]):
+            if getattr(st, "state", "attached") == "attached":
+                bottom = j
+                break
+        if bottom is None or bottom == len(structs) - 1:
+            return self._fail(ship, "last_stage")  # only the bus attached
+        st = structs[bottom]
+        st.state = "carried"
+        # The primary re-keys to the first FIRING stage (the cruise pricing
+        # fallbacks read engine_name; a carried bottom never fires).
+        ship.engine_name = next(
+            (
+                fam
+                for fam, stx in zip(ship.stage_families, structs, strict=False)
+                if getattr(stx, "state", "attached") == "attached"
+            ),
+            ship.engine_name,
+        )
+        carried = ship._carried_n()
+        self._emit(
+            "STAGE_DETACHED",
+            ship_id=ship_id,
+            stage_family=st.family,
+            stage_kg=round(st.dry_kg, 1),
+            mechanism_kg=round(st.mechanism_kg, 1),
+            stages_attached=ship.attached_stages - carried,
+            stages_carried=carried,
+            state=ship.state,
+        )
+        return True
+
+    def reattach_stage(self, ship_id: str) -> bool:
+        """Re-mount the TOP carried stage (LIFO -- the detach mirror, п.6.5 п.3).
+
+        Re-use is the pilot's engineering choice (§2 п.11): the object
+        returns to the firing set with its hours, its modules and its mass
+        exactly as they were. Refusals: nothing carried; the bus must never
+        be carried (the chain invariant holds by construction).
+        """
+        ship = self.ships[ship_id]
+        if ship.state not in ("ORBITING", "TRANSIT", "LANDED"):
+            return self._fail(ship, "not_in_orbit")
+        structs = getattr(ship, "stage_structs", ())
+        if not structs or ship._carried_n() == 0:
+            return self._fail(ship, "nothing_carried")
+        # LIFO: the highest carried stage directly under the attached prefix
+        top = None
+        for j, st in enumerate(structs[: ship.attached_stages]):
+            if getattr(st, "state", "attached") == "carried":
+                top = j
+        if top is None:
+            return self._fail(ship, "nothing_carried")
+        st = structs[top]
+        st.state = "attached"
+        ship.engine_name = ship.stage_families[
+            next(
+                (
+                    j
+                    for j, stx in enumerate(structs)
+                    if getattr(stx, "state", "attached") == "attached"
+                ),
+                0,
+            )
+        ]
+        carried = ship._carried_n()
+        self._emit(
+            "STAGE_REATTACHED",
+            ship_id=ship_id,
+            stage_family=st.family,
+            stage_kg=round(st.dry_kg, 1),
+            mechanism_kg=round(st.mechanism_kg, 1),
+            stages_attached=ship.attached_stages - carried,
+            stages_carried=carried,
             state=ship.state,
         )
         return True

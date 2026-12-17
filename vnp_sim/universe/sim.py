@@ -742,6 +742,30 @@ class Ship:
         return ENGINE_FAIL_FRACTION * ENGINES.get(family, self.engine).rated_burn_s
 
     # --- TZ-STAGE-OBJECTS slice 3: the per-stage hours books -------------
+    def _carried_n(self) -> int:
+        """In-tuple CARRIED stages (the detached-but-kept prefix, §6.5 p.3).
+
+        getattr-safe (3-R): a pre-slice pickle's structs read "attached",
+        uniform ships have no structs -- both resolve to 0.
+        """
+        structs = getattr(self, "stage_structs", ())
+        n = 0
+        for st in structs[: self.attached_stages]:
+            if getattr(st, "state", "attached") == "carried":
+                n += 1
+        return n
+
+    def _firing_stages_n(self) -> int:
+        """The rocket-equation stage count: ATTACHED stages only (§6.5 p.6).
+
+        A carried stage is payload mass inside dry_kg, not a stage: the
+        sequential shedding during a burn includes the firing stages only.
+        Uniform ships: the legacy `stages` bit-identically.
+        """
+        if not self._has_stage_books():
+            return self.stages
+        return max(1, len(self.stage_families) - self._carried_n())
+
     def _has_stage_books(self) -> bool:
         """Whether the stage OBJECTS are the craft's hours book (designed).
 
@@ -1064,6 +1088,10 @@ class Ship:
                 # Slice 3 (additive): the stage's own resource snapshot.
                 "modules_alive": self._stage_alive_n(j),
                 "hours_max_s": round(max(self._stage_ledger(j), default=0.0), 1),
+                # Slices 5+6 (§6.5 п.8, additive): the carried state and the
+                # separation mechanism's attributed mass.
+                "state": getattr(s, "state", "attached"),
+                "mechanism_kg": round(s.mechanism_kg, 1),
             }
             for j, s in enumerate(getattr(self, "stage_structs", ()))
         )
@@ -1079,7 +1107,11 @@ class Ship:
         if not self.stage_families:
             return (self.engine_name,)
         if stage is None:
-            fams = self.stage_families[: self.attached_stages]
+            # Slices 5+6: the E6 credit follows the FIRING set (carried
+            # stages did not burn -- no service credit; §6.5 p.4).
+            fams = tuple(
+                self.stage_families[j] for j in self.burn_set_stages(None)
+            )
         else:
             j = max(0, min(int(stage), len(self.stage_families) - 1))
             fams = (self.stage_families[j],)
@@ -1206,7 +1238,17 @@ class Ship:
         if not self.stage_families:
             return ()
         if stage is None:
-            return tuple(range(self.attached_stages))
+            # Slices 5+6 (§6.5 p.4): only ATTACHED stages fire. A carried
+            # stage rides as passive mass -- never banks hours, never joins
+            # the demand, never earns the E6 credit (the night-18
+            # wrong-books class). Pre-slice pickles read "attached" (3-R),
+            # legacy stacks resolve to the full range -- bit-identical.
+            structs = getattr(self, "stage_structs", ())
+            return tuple(
+                j for j in range(self.attached_stages)
+                if j >= len(structs)
+                or getattr(structs[j], "state", "attached") == "attached"
+            )
         return (max(0, min(int(stage), len(self.stage_families) - 1)),)
 
     def stage_thrust_eff_n(self, stage: int, theta: float) -> float:
@@ -1314,8 +1356,19 @@ class Ship:
         inverse over each stage's EFFECTIVE ue and the genome's fuel shares.
         """
         if self.stage_families:
-            ue_seq = tuple(self.stage_ue_ms(j) for j in range(len(self.stage_families)))
-            fracs = self.genome.stage_fractions() if self.genome else None
+            # Slices 5+6 (§6.5 p.6): the firing sequence is the ATTACHED
+            # suffix; the genome shares of the FIRING stages renormalize to
+            # their sum (the firing sequence divides the shared pool -- the
+            # per-stage tanks arrive after CORE-1 per the owner's R2).
+            firing = self.burn_set_stages(None)
+            all_fracs = self.genome.stage_fractions() if self.genome else None
+            ue_seq = tuple(self.stage_ue_ms(j) for j in firing)
+            fracs = None
+            if all_fracs:
+                picked = [all_fracs[j] for j in firing if j < len(all_fracs)]
+                total = sum(picked)
+                if total > 0.0:
+                    fracs = tuple(f / total for f in picked)
             return staged_fuel_for_dv_seq(final_mass_kg, dv_ms, ue_seq, fracs)
         return staged_fuel_for_dv(
             final_mass_kg, dv_ms, self.ue_ms, self.attached_stages
@@ -1324,10 +1377,19 @@ class Ship:
     def dv_budget_kms(self) -> float:
         """Staged Δv the ship could spend with everything it carries now."""
         if self.stage_families:
+            # Slices 5+6: the dv budget prices the FIRING suffix only
+            # (renormalized shares, the same renormalization as staged_fuel).
+            firing = self.burn_set_stages(None)
+            all_fracs = self.genome.stage_fractions() if self.genome else None
             ue_seq = tuple(
-                self.stage_ue_ms(j) / 1_000.0 for j in range(len(self.stage_families))
+                self.stage_ue_ms(j) / 1_000.0 for j in firing
             )
-            fracs = self.genome.stage_fractions() if self.genome else None
+            fracs = None
+            if all_fracs:
+                picked = [all_fracs[j] for j in firing if j < len(all_fracs)]
+                total = sum(picked)
+                if total > 0.0:
+                    fracs = tuple(f / total for f in picked)
             return staged_delta_v_seq_kms(
                 self.dry_kg + self.hold_kg, self.fuel_kg, ue_seq, fracs
             )
@@ -1405,6 +1467,13 @@ class Ship:
                 )
                 if self._has_stage_books()
                 else max(1, self.engines)
+            ),
+            # Slices 5+6 (§6.5 п.8): the carried prefix count -- designed
+            # stacks only (uniform ships gain NO key, byte-identical).
+            **(
+                {"stages_carried": self._carried_n()}
+                if self._has_stage_books() and self._carried_n() > 0
+                else {}
             ),
             "tank_leak_pct": round(self.tank_leak_frac * 100.0, 1),
             "leaked_kg": round(self.leaked_kg, 1),
@@ -1972,7 +2041,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             reserve_thrust,
             surface_gravity_ms2(target),
             ship.ue_ms,
-            ship.stages,
+            ship._firing_stages_n(),
             phase="landing",
         )
         if landing_ticket is None:
@@ -1994,7 +2063,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             # ue_eff is ue_ms bit-identically; the all-electric set is
             # theta-invariant -- theta cancels).
             fuel_req = staged_fuel_for_dv(
-                final_mass, dv_ms, ship.burn_ue_eff_ms(None, theta), ship.stages
+                final_mass, dv_ms, ship.burn_ue_eff_ms(None, theta), ship._firing_stages_n()
             )
             # PHYS stage 12 (§15): a leaking seal passes extra propellant on
             # every burn -- the departure surcharge AND the honest landing
@@ -2015,7 +2084,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                         # same flow mixture at the same station's theta.
                         fuel_fb = staged_fuel_for_dv(
                             final_mass, route.dv_total_ms,
-                            ship.burn_ue_eff_ms(None, theta), ship.stages,
+                            ship.burn_ue_eff_ms(None, theta), ship._firing_stages_n(),
                         )
                         leak_fb = self._leak_kg(ship, fuel_fb)
                         if (ship.fuel_kg + 1e-9 >= fuel_fb + leak_fb
@@ -2125,7 +2194,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # CORE-1 variant A (§16 п.7): the whole-cluster burn prices by the
         # flow mixture of the firing set (uniform: ue_ms bit-identically).
         fuel_req = staged_fuel_for_dv(
-            final_mass, dv, ship.burn_ue_eff_ms(None, theta), ship.stages
+            final_mass, dv, ship.burn_ue_eff_ms(None, theta), ship._firing_stages_n()
         )
         # PHYS stage 12 (§15): the leak surcharge rides with the ticket and
         # the landing reserve, exactly like the intra-system branch.
@@ -2813,7 +2882,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 # flow mixture at the same station's theta (computed once --
                 # the station, not the target, sets the supply).
                 fuel_req = staged_fuel_for_dv(
-                    dry, dv_ms, ship.burn_ue_eff_ms(None, theta_menu), ship.stages
+                    dry, dv_ms, ship.burn_ue_eff_ms(None, theta_menu), ship._firing_stages_n()
                 )
                 # Reserve the deorbit burn at the target: a hop must leave the
                 # ship able to land, not merely to arrive in orbit. PHYS
@@ -2827,7 +2896,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     ship.thrust_n,
                     surface_gravity_ms2(tgt),
                     ship.ue_ms,
-                    ship.stages,
+                    ship._firing_stages_n(),
                     phase="landing",
                 )
                 land_ok = landing_ticket is not None
@@ -2982,6 +3051,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                         "stage_books": [
                             {
                                 "family": fam,
+                                "state": getattr(st, "state", "attached"),
                                 "modules_mounted": int(st.engines_n),
                                 "modules_alive": ship._stage_alive_n(j),
                                 "hours_max_h": round(
@@ -3245,6 +3315,14 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             # Э4 (TZ §3.3, Q4 approved): demount the bottom stage into the
             # hold (real mass moves dry -> hold; the hold cap referees).
             self.recycle_stage(ship.id)
+        elif atype == "detach_stage":
+            # TZ-STAGE-OBJECTS slices 5+6 (§6.5 п.7): demount the bottom
+            # attached stage into the CARRIED state -- passive mass, its
+            # books and its mass stay aboard, it stops firing.
+            self.detach_stage(ship.id)
+        elif atype == "reattach_stage":
+            # The LIFO mirror: the top carried stage returns to firing.
+            self.reattach_stage(ship.id)
         elif atype == "recycle_scrap":
             # PHASE 10-3 item 2 (TZ-SIM-DEEPENING section 14): the recycling
             # PROCESS -- structural scrap -> feedstock, opened by proven

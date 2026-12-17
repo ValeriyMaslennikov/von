@@ -51,6 +51,11 @@ ACTION_TYPES = (
     # bottom stage overboard, or demount it into the hold (reusable stock).
     "jettison_stage",
     "recycle_stage",
+    # TZ-STAGE-OBJECTS slices 5+6: the carried state -- detach keeps the
+    # stage aboard as passive mass (it stops firing); reattach is the
+    # LIFO mirror (the pilot's re-use choice, TZ §2 п.11).
+    "detach_stage",
+    "reattach_stage",
     "refit",
     "skim_belt",
     "overhaul_plant",

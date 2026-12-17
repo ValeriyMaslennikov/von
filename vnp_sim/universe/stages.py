@@ -99,6 +99,33 @@ class StageStructure:
     module_s: list[float] = field(default_factory=list)
     # Local module indexes whose ENGINE_MODULE_FAILED was emitted already.
     modules_announced: set[int] = field(default_factory=set)
+    # Slices 5+6 (§6.5 п.1): the in-tuple state enum. "attached" = fires,
+    # ages, demands; "carried" = demounted, riding as PASSIVE mass (never
+    # fires -- the bottom of the chain detached without jettison). The
+    # terminal states (jettisoned-debris / recycled-to-stock) are EVENTS:
+    # the object leaves the tuple, its finality lives in the event (one
+    # book -- dead objects are not kept). 3-R: a pre-slice pickle reads
+    # the dataclass default "attached" -- legacy stacks stay all-attached.
+    state: str = "attached"
+
+    @property
+    def mechanism_kg(self) -> float:
+        """The separation mechanism's attributed mass (§6.5 п.2).
+
+        A property, NOT a stored field: computed from dry_kg, so pre-slice
+        pickles read it without any migration (zero new stored state).
+        """
+        return SEPARATION_MECHANISM_FRACTION * float(self.dry_kg)
+
+
+# §6.5 п.2 (R3: Class-B upper bound, conservative): the separation
+# mechanism's share of the stage's OWN structural mass. Clamp-band (Marman)
+# separation systems hold ~50-100x their own mass; 2% as an upper bound
+# covers the clamps + actuators + separation springs. An ATTRIBUTION of
+# mass the design already pays (the §6.1 p.1 pattern -- it decomposes, it
+# does not add); conservative in that the mechanism is NOT clean
+# structural alloy (the per-alloy composition accounts for it in slice 7).
+SEPARATION_MECHANISM_FRACTION = 0.02
 
 
 def stage_structures(genome: Genome) -> tuple[StageStructure, ...]:
