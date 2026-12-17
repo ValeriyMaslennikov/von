@@ -140,7 +140,7 @@ def test_drone_hop_plan_matches_tsiolkovsky_on_total_dv() -> None:
 def test_drone_hop_budget_fits_the_tank_in_sol() -> None:
     """An unloaded drone affords a CLOSE-pair hop; a loaded one does not.
 
-    Honest physics, not a gameplay dial: propellant scales with the residual
+    Honest physics, not a tuning dial: propellant scales with the residual
     mass, so a drone with a full bay (18 t residual) needs ~30.9 t for the
     seed-100 p1->p2 hop and its 24 t tank cannot carry it. The craft must fly
     LIGHT (unload at the base first) — the G0 loop and the bot dispatch both

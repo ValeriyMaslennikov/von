@@ -19,6 +19,10 @@ nightly sweep. The rules guarded here (each test names its rule):
    written bound drifted to 400 t once; pinned so it cannot drift again.
 7. The bot's stdlib-only engine tables SYNC with the sim's ENGINES roster
    (LESSONS_LEARNED §7: the tables were a drift channel once).
+8. No POSITIVE game framing in living code/client/scripts/tests and
+   the root documents («геймплей/игрок/player», «ядро игры/core of the
+   game"): LESSONS §10, night 23 (negations like «не игра» stay legal;
+   dated reports and changelog archives are immutable history).
 
 These guards are deliberately conservative: they only pin things that are
 REGISTRY/STRUCTURE facts, not style.
@@ -180,3 +184,54 @@ def test_bot_engine_tables_sync_with_the_sim_roster() -> None:
         assert mb.ENGINE_MODULE_MASS_KG[name] == pytest.approx(
             engine.engine_mass_kg, rel=1e-9
         ), f"bot ENGINE_MODULE_MASS_KG[{name}] drifted from the roster"
+
+
+# ---------------- 8. the game-wording gate (LESSONS §10) --------------------
+def test_no_game_wording_in_living_code_and_docs() -> None:
+    """LESSONS_LEARNED §10 / VON-NEUMANN-RESEARCH-PROGRAM §1: VON is a
+    SIMULATION, not a game. The ban is on POSITIVE game framing:
+    «геймплей/gameplay», «игрок» (and Russian inflections carrying the
+    stem), standalone English "player", and the «ядро игры / core of the
+    game» class the constitution itself carried until night 23
+    (instructions.md:427, fixed together with the galaxy_conquest_* ->
+    galaxy_reach_* script renames). NEGATIONS stay legal and are the
+    rule's own text («не игра», «not a game pickup», «no game logic in
+    client»), so the patterns are deliberately narrow. History is never
+    rewritten: reports/, docs/CHANGELOG-archive-*, the append-only
+    CHANGELOG.md and the owner's file «улучшение физики.md» are out of
+    scope; root documents are gated only on the «core of the game» class
+    because PLAN/RESEARCH quote the ban itself."""
+    import re
+
+    offenders = []
+    cyrillic = re.compile(r"геймплей|игрок|ядро игры", re.I)
+    latin = re.compile(r"gameplay|core of the game|\bplayer\b", re.I)
+    text_suffixes = {".py", ".gd", ".tscn", ".json", ".toml", ".cfg",
+                     ".godot", ".uid", ".bat", ".sh", ".yml", ".md", ".txt"}
+    for d in ("vnp_sim", "client_godot", "scripts", "tests"):
+        for f in sorted((REPO / d).rglob("*")):
+            if not f.is_file() or f.suffix not in text_suffixes:
+                continue
+            if f.name == "test_repo_hygiene.py":
+                # the gate PINS the banned vocabulary in its own docstring
+                # and patterns (a quote of the ban, not a violation)
+                continue
+            for n, line in enumerate(
+                f.read_text(encoding="utf-8").splitlines(), 1
+            ):
+                if cyrillic.search(line) or latin.search(line):
+                    offenders.append(
+                        f"{f.relative_to(REPO).as_posix()}:{n}: {line.strip()[:80]}"
+                    )
+    for name in ("README.md", "PLAN.md", "RESEARCH.md", "instructions.md"):
+        f = REPO / name
+        for n, line in enumerate(
+            f.read_text(encoding="utf-8").splitlines(), 1
+        ):
+            if re.search(r"ядро игры|core of the game", line, re.I):
+                offenders.append(f"{name}:{n}: {line.strip()[:80]}")
+    assert not offenders, (
+        "game-framing wording found in living files (LESSONS §10: VON is a "
+        "simulation, not a game -- reword; history in reports/ and the "
+        f"changelog archives stays untouched): {offenders}"
+    )

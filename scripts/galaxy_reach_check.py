@@ -1,13 +1,13 @@
-"""Long headless run: can the bot fleet capture the whole 10-star neighborhood?
+"""Long headless run: can the bot fleet reach every star of the 10-star neighborhood?
 
-Owner directive (2026-12-03): run until the ships have captured the whole
-multi-star system (a probe ARRIVED at every catalog star) — or until it turns
-out to be impossible, and then say WHY.
+Owner directive (2026-12-03): run until every catalog star has been reached
+(a probe ARRIVED at each one) — or until it turns out to be impossible,
+and then say WHY.
 
-Capture = the union of `visited_stars` over all ships covers all 10 stars
+Reach = the union of `visited_stars` over all ships covers all 10 stars
 (the probe reached the system; settling is tracked as landings/builds).
 
-Run:  .venv/bin/python scripts/galaxy_conquest_check.py [strides] [stride_ticks] [year_cap]
+Run:  .venv/bin/python scripts/galaxy_reach_check.py [strides] [stride_ticks] [year_cap]
 
 Cleanup 2026-12-17: the docstring used to claim the warp bounded-work knobs
 (WARP_MAX_SURFACE_STEPS/TICKS) were "tightened" here — those were dead
@@ -70,7 +70,7 @@ def main() -> int:
             out.update(s.visited_stars)
         return out
 
-    captured_at: float | None = None
+    reached_at: float | None = None
     for n in range(strides):
         t0 = time.time()
         sim.step(ticks=STRIDE)
@@ -104,9 +104,9 @@ def main() -> int:
                 if tgt != dep:
                     inter_departed[tgt] += 0  # destination seen marker
         vis = visited_union()
-        if captured_at is None and len(vis) >= len(ALL_STARS):
-            captured_at = sim.years
-        if n % 10 == 0 or captured_at is not None:
+        if reached_at is None and len(vis) >= len(ALL_STARS):
+            reached_at = sim.years
+        if n % 10 == 0 or reached_at is not None:
             transits = sum(1 for s in sim.ships.values() if s.state == "TRANSIT")
             print(
                 f"stride {n+1:4d} y={sim.years:8.0f} ships={len(sim.ships):2d} "
@@ -114,7 +114,7 @@ def main() -> int:
                 f"({dt:.2f}s/stride, wall={time.time()-started:.0f}s)",
                 flush=True,
             )
-        if captured_at is not None:
+        if reached_at is not None:
             break
         if sim.years >= YEAR_CAP:
             print(f"STOP: year cap {YEAR_CAP:.0f} reached", flush=True)
@@ -129,7 +129,7 @@ def main() -> int:
     print(f"sim years: {sim.years:.0f}  wall: {time.time()-started:.0f}s")
     print(f"ships: {len(sim.ships)}  visited: {len(vis)}/10")
     print(
-        f"CAPTURE: {'YES at year ' + format(captured_at, '.0f') if captured_at else 'NOT ACHIEVED'}"
+        f"REACH: {'YES at year ' + format(reached_at, '.0f') if reached_at else 'NOT ACHIEVED'}"
     )
     print("\nPer-star status:")
     for star in ALL_STARS:
@@ -168,7 +168,7 @@ def main() -> int:
         print(f"distinct assigned target stars: {sorted(x for x in assigned if x)}")
         print(f"stars never assigned to any pioneer: "
               f"{[st for st in ALL_STARS if st != 'sol' and st not in assigned]}")
-    print("\nRESULT:", "CAPTURED" if captured_at else "NOT CAPTURED (see reasons above)")
+    print("\nRESULT:", "REACHED" if reached_at else "NOT REACHED (see reasons above)")
     return 0
 
 

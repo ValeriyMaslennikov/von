@@ -1,14 +1,14 @@
-"""Chunked galaxy-conquest run: survives the sandbox killing long processes.
+"""Chunked galaxy-reach run: survives the sandbox killing long processes.
 
-Same scenario as scripts/galaxy_conquest_check.py, but the sim state is
+Same scenario as scripts/galaxy_reach_check.py, but the sim state is
 pickled between chunks, so the run can continue across separate process
 invocations:
 
-    uv run python scripts/galaxy_conquest_chunk.py            # keep going
-    rm -f /tmp/conquest_state.pkl                             # restart
+    uv run python scripts/galaxy_reach_chunk.py            # keep going
+    rm -f /tmp/galaxy_reach_state.pkl                       # restart
 
-Each invocation steps until WALL_BUDGET_S is exhausted (or capture / the
-year cap), then saves /tmp/conquest_state.pkl and prints the report when
+Each invocation steps until WALL_BUDGET_S is exhausted (or full reach / the
+year cap), then saves /tmp/galaxy_reach_state.pkl and prints the report when
 the run is finished.
 
 Optional argv (positional): [fresh] [stride_ticks] [year_cap].
@@ -34,12 +34,12 @@ from vnp_sim.universe.sim import SimState
 # untouched: no pace tuning, the honest duty cycle applies.
 simmod.WARP_MAX_DECIDE_ROUNDS = 4
 
-from scripts.galaxy_conquest_check import ALL_STARS  # noqa: E402
+from scripts.galaxy_reach_check import ALL_STARS  # noqa: E402
 
 STRIDE = 192_000_000  # ~364 sim-years per stride
 YEAR_CAP = 200_000.0
 WALL_BUDGET_S = 470.0
-STATE = "/tmp/conquest_state.pkl"
+STATE = "/tmp/galaxy_reach_state.pkl"
 
 
 def main() -> int:
@@ -78,7 +78,7 @@ def main() -> int:
             out.update(s.visited_stars)
         return out
 
-    captured_at: float | None = None
+    reached_at: float | None = None
     n = 0
     t0 = time.time()
     while time.time() - t0 < WALL_BUDGET_S:
@@ -103,17 +103,17 @@ def main() -> int:
             elif kind == "ACTION_FAILED":
                 fails[str(ev.get("reason"))] += 1
         vis = visited_union()
-        if captured_at is None and len(vis) >= len(ALL_STARS):
-            captured_at = sim.years
+        if reached_at is None and len(vis) >= len(ALL_STARS):
+            reached_at = sim.years
             break
         if sim.years >= YEAR_CAP:
             break
 
     vis = visited_union()
-    done = captured_at is not None or sim.years >= YEAR_CAP
+    done = reached_at is not None or sim.years >= YEAR_CAP
     print(
         f"chunk: +{n} strides y={sim.years:.0f} ships={len(sim.ships)} "
-        f"visited={len(vis)}/10 {'CAPTURED y=%.0f' % captured_at if captured_at else ''} "
+        f"visited={len(vis)}/10 {'REACHED y=%.0f' % reached_at if reached_at else ''} "
         f"(wall={time.time() - t_all:.0f}s)",
         flush=True,
     )
@@ -142,7 +142,7 @@ def main() -> int:
     print(f"sim years: {sim.years:.0f}", flush=True)
     print(f"ships: {len(sim.ships)}  visited: {len(vis)}/10", flush=True)
     print(
-        f"CAPTURE: {'YES at year ' + format(captured_at, '.0f') if captured_at else 'NOT ACHIEVED'}",
+        f"REACH: {'YES at year ' + format(reached_at, '.0f') if reached_at else 'NOT ACHIEVED'}",
         flush=True,
     )
     print("\nPer-star status:", flush=True)
@@ -179,9 +179,9 @@ def main() -> int:
             if getattr(s.bot, "role", "") == "pioneer"
         ]
         print(f"pioneers and their assigned stars: {pioneers}", flush=True)
-    print("\nRESULT:", "CAPTURED" if captured_at else "NOT CAPTURED (see reasons above)", flush=True)
+    print("\nRESULT:", "REACHED" if reached_at else "NOT REACHED (see reasons above)", flush=True)
     with open("/tmp/conquest_report.txt", "w") as f:
-        f.write(f"captured_at={captured_at}\nyears={sim.years}\nvisited={sorted(vis)}\n")
+        f.write(f"reached_at={reached_at}\nyears={sim.years}\nvisited={sorted(vis)}\n")
         f.write(f"arrivals={arrivals}\nlandings={dict(landings)}\nbuilds={dict(builds)}\n")
         f.write(f"fails={dict(fails)}\nships={len(sim.ships)}\ntech={rep['tech_level']}\n")
         f.write(f"gens={rep['generations']}\n")

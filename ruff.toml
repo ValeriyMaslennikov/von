@@ -43,6 +43,6 @@ known-first-party = ["vnp_sim"]
 # line-length discipline. Kept alive (capture_scenarios has tests) -- the
 # noise is scoped here instead of polluting the main codebase.
 "scripts/capture_scenarios.py" = ["RUF001", "RUF002", "RUF003", "E501"]
-"scripts/galaxy_conquest_chunk.py" = ["E501", "RUF001", "UP031"]
+"scripts/galaxy_reach_chunk.py" = ["E501", "RUF001", "UP031"]
 "scripts/e2e_gateway_check.py" = ["E501", "I001", "RUF100"]
 "scripts/profile_sim.py" = ["E501", "F841"]

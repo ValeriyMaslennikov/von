@@ -1,6 +1,6 @@
 """Headless evolution run with my_bot: collect errors, check colonization.
 
-Chunked like galaxy_conquest_chunk.py -- survives the sandbox killing long
+Chunked like galaxy_reach_chunk.py -- survives the sandbox killing long
 processes. The sim state is pickled between invocations:
 
     uv run python scripts/evo_headless.py                 # keep going

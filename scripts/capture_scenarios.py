@@ -11,7 +11,7 @@ ARRIVED. Колонизация tracked as landings/builds; топливные �
 ACTION_FAILED reasons объясняют, почему сценарий не долетел.
 
 Each scenario is a CHUNKED headless run: состояние пиклится между
-invocations (как galaxy_conquest_chunk.py), так что sandbox может убить
+invocations (как galaxy_reach_chunk.py), так что sandbox может убить
 процесс в любой момент — прогон продолжается следующим вызовом.
 
   uv run python scripts/capture_scenarios.py list
