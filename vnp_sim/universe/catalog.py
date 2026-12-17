@@ -343,16 +343,19 @@ def _draw_size_class(rng, a_au: float, snow_line_au: float) -> tuple[str, float,
     return "rocky", r_e, float(rng.uniform(900.0, 2000.0))
 
 
-def generate_planets_v2(rngs: RngRegistry) -> dict[str, tuple[Planet, ...]]:
-    """Seeded exoplanets for the REAL neighbor stars, by occurrence.
+def generate_exo_planets(
+    rngs: RngRegistry, stars: tuple[Star, ...]
+) -> dict[str, tuple[Planet, ...]]:
+    """Seeded exoplanets for the GIVEN stars, by occurrence.
 
     Counts: FGK hosts draw 1..5 (Kunimoto+2020: 0.89-2.56 planets/star
     by spectral class), M dwarfs 1..3 (Sabotta+2021: 1.32 of 1-10 M_E,
     P<100 d, giants rare). The count simplification is Class-C and
-    registered in the TZ.
+    registered in the TZ. Shared by the real-neighbor generation and
+    the seeded galaxy mode (galaxy.py).
     """
     by_star: dict[str, tuple[Planet, ...]] = {}
-    for star in STARS:
+    for star in stars:
         if star.id == "sol":
             continue  # the real bodies own Sol
         rng = rngs.get(f"planets:{star.id}")
@@ -405,6 +408,11 @@ def generate_planets_v2(rngs: RngRegistry) -> dict[str, tuple[Planet, ...]]:
             )
         by_star[star.id] = tuple(planets)
     return by_star
+
+
+def generate_planets_v2(rngs: RngRegistry) -> dict[str, tuple[Planet, ...]]:
+    """Seeded exoplanets for the REAL neighbor stars (the v2 default path)."""
+    return generate_exo_planets(rngs, STARS)
 
 
 # ------------------------------ legacy path ------------------------------
@@ -466,6 +474,16 @@ def build_universe(seed: int) -> tuple[dict[str, Star], dict[str, tuple[Planet, 
     worlds for the neighbors. VON_SOLAR_LEGACY=1 restores the pre-N24
     generation byte-identically (the differential anchor of the slice).
     """
+    # N24-G (galaxy.py, owner opt-in): a seeded generated field replaces
+    # the real neighbors when VON_GALAXY_SEED is set (Sol stays real).
+    if not _solar_legacy():
+        from vnp_sim.universe.galaxy import galaxy_settings
+
+        gseed, n_stars = galaxy_settings()
+        if gseed is not None:
+            from vnp_sim.universe.galaxy import build_galaxy
+
+            return build_galaxy(gseed, n_stars)
     stars = {s.id: s for s in STARS}
     if _solar_legacy():
         by_star = generate_planets(RngRegistry(stream_seed(seed, "universe")))
@@ -505,6 +523,7 @@ __all__ = [
     "build_universe",
     "distance_ly",
     "equilibrium_temp_c",
+    "generate_exo_planets",
     "generate_planets",
     "generate_planets_v2",
     "kepler_period_years",

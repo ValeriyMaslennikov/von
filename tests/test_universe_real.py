@@ -275,3 +275,103 @@ def test_fleet_anchors_at_earth_and_bootstraps_the_mining_cycle(real_env) -> Non
         s.state == "TRANSIT" for s in sim.ships.values()
     )
     assert active, "the anchored fleet must bootstrap (mine or fly)"
+
+
+# ---------------- the seeded galaxy mode (galaxy.py) ----------------
+
+
+def _galaxy_env(monkeypatch, seed="777", stars="32"):
+    monkeypatch.setenv("VON_GALAXY_SEED", seed)
+    monkeypatch.setenv("VON_GALAXY_STARS", stars)
+
+
+def test_galaxy_field_is_deterministic_per_seed(real_env) -> None:
+    from vnp_sim.universe.galaxy import build_galaxy
+
+    a_stars, a_planets = build_galaxy(555, 16)
+    b_stars, b_planets = build_galaxy(555, 16)
+    assert a_stars == b_stars and a_planets == b_planets
+    c_stars, _c_planets = build_galaxy(556, 16)
+    assert a_stars != c_stars
+
+
+def test_galaxy_classes_follow_the_galactic_frequencies(real_env) -> None:
+    """Ledrew 2001: ~76% M, K ~12%, G ~7.6%, F ~3%; O essentially never."""
+    from collections import Counter
+
+    from vnp_sim.core.rng import RngRegistry, stream_seed
+    from vnp_sim.universe.galaxy import generate_star_field
+
+    for seed in range(4):
+        field = generate_star_field(
+            RngRegistry(stream_seed(seed, "universe")), 600
+        )
+        counts = Counter(s.spectral for s in field)
+        m_frac = counts["M"] / 600.0
+        assert 0.65 <= m_frac <= 0.85, m_frac  # binomial noise band
+        assert counts["K"] + counts["G"] + counts["F"] >= 60
+        assert "O" not in counts  # 3e-7: essentially never in 600 draws
+
+
+def test_galaxy_luminosities_stay_in_the_published_bands(real_env) -> None:
+    from vnp_sim.core.rng import RngRegistry, stream_seed
+    from vnp_sim.universe.galaxy import MS_BAND, generate_star_field
+
+    field = generate_star_field(
+        RngRegistry(stream_seed(9, "universe")), 200
+    )
+    for s in field:
+        (m_lo, m_hi), (l_lo, l_hi) = MS_BAND[s.spectral]
+        assert m_lo <= s.mass_solar <= m_hi, (s.id, s.mass_solar)
+        assert l_lo <= s.luminosity_solar <= l_hi, (s.id, s.luminosity_solar)
+        assert s.distance_ly > 0.0
+        # positions are honest 3D directions (dec within +-90 deg)
+        assert -90.0 <= s.dec_deg <= 90.0
+
+
+def test_galaxy_density_derives_the_field_radius(real_env) -> None:
+    """0.004 stars/ly^3 fixes the radius: R = (3n/(4*pi*rho))^(1/3)."""
+    from vnp_sim.core.rng import RngRegistry, stream_seed
+    from vnp_sim.universe.galaxy import (
+        LOCAL_DENSITY_PER_LY3,
+        generate_star_field,
+    )
+
+    n = 64
+    field = generate_star_field(RngRegistry(stream_seed(3, "universe")), n)
+    radius = (3.0 * n / LOCAL_DENSITY_PER_LY3 / (4.0 * math.pi)) ** (1.0 / 3.0)
+    assert all(s.distance_ly <= radius * 1.01 for s in field)
+
+
+def test_galaxy_mode_wires_through_build_universe(real_env, monkeypatch) -> None:
+    _galaxy_env(monkeypatch, "777", "12")
+    stars, by_star = build_universe(42)
+    assert len(stars) == 13  # 12 generated + the REAL Sol
+    assert by_star["sol"][0].id == "sol-mercury"  # Sol stays measured
+    # every generated system has at least one planet (occurrence draws)
+    assert all(len(ps) >= 1 for sid, ps in by_star.items() if sid != "sol")
+    # the real neighbors are REPLACED by the field in this mode
+    assert "alpha-cen" not in stars
+
+
+def test_galaxy_mode_end_to_end_sim(real_env, monkeypatch) -> None:
+    """A full SimState in the generated field: spawn, decide, no crash."""
+    _galaxy_env(monkeypatch, "31337", "24")
+    from vnp_sim.universe.bots import load_bot_class
+
+    sim = SimState.create(seed=42)
+    assert sim.best_planet_of("sol").name == "Earth"
+    Bot = load_bot_class()
+    ship = sim.spawn_bot_ship(Bot)
+    sim.step(60 * 24 * 10)  # ten sols of decisions in the generated field
+    assert ship.id in sim.ships
+    assert len(sim.intel["stars"]) == 25
+    assert len(sim.intel["planets"]) >= 25
+
+
+def test_galaxy_mode_off_by_default(real_env, monkeypatch) -> None:
+    monkeypatch.delenv("VON_GALAXY_SEED", raising=False)
+    monkeypatch.delenv("VON_GALAXY_STARS", raising=False)
+    stars, _by_star = build_universe(42)
+    assert "alpha-cen" in stars  # the real neighborhood
+    assert len(stars) == 10

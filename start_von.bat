@@ -16,6 +16,14 @@ rem owner choice per run (§58.5): remove this line to fly the fleet with
 rem the AI layer fully OFF (byte-identical kernel, no thoughts).
 set "VON_AI_RUNTIME=1"
 
+rem ---- Seeded galaxy mode (N24, opt-in): a generated star field ----
+rem Uncomment BOTH lines to launch the fleet in a seeded generated galaxy
+rem (dozens of star systems by galactic occurrence statistics; Sol stays
+rem real). Same seed = same field, byte-identical (docs/TZ-UNIVERSE-REALISM
+rem section 4). VON_GALAXY_STARS: how many systems to generate (4..200).
+rem set "VON_GALAXY_SEED=777"
+rem set "VON_GALAXY_STARS=32"
+
 rem ---- 1) gateway: reuse if already running ----
 powershell -NoProfile -Command "try { Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8765/api/health -TimeoutSec 2 | Out-Null; exit 0 } catch { exit 1 }" >nul 2>&1
 if errorlevel 1 (
