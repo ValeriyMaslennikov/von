@@ -193,3 +193,24 @@ def test_travel_rejected_without_fuel() -> None:
     assert ship.last_result == "not_enough_fuel"  # feedback (spec 9.2)
     events = sim.drain_events()
     assert any(e["event"] == "ACTION_FAILED" and e["reason"] == "not_enough_fuel" for e in events)
+
+
+def test_staged_budget_of_the_reference_stack() -> None:
+    """PROPULSION_REALISM §2: the staged ln-budgets the cruise-cap table
+    derives from (night 23, audit N23-9: the doc's "2.06 for 5 stages"
+    was the TWO-stage budget; the caps are derived from the 2-stage budget
+    and stay conservative vs the honest 5-stage stack). Pinned so the
+    "derived, not assigned" derivation stays reproducible."""
+    from vnp_sim.universe.propulsion import staged_delta_v_kms
+
+    # the reference stack: dry 120 t, fuel 450 t, ue = 1 km/s (the budget
+    # factor -- multiply by the family's ue for real dv).
+    assert staged_delta_v_kms(120_000.0, 450_000.0, 1, 1.0) == pytest.approx(
+        1.5581, abs=2e-4
+    )
+    assert staged_delta_v_kms(120_000.0, 450_000.0, 2, 1.0) == pytest.approx(
+        2.0602, abs=2e-4
+    )
+    assert staged_delta_v_kms(120_000.0, 450_000.0, 5, 1.0) == pytest.approx(
+        2.7573, abs=2e-4
+    )

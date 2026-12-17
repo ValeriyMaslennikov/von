@@ -119,6 +119,11 @@ BUS_KG_PER_KW = SOLAR_KG_PER_M2 / (0.32 * 1361.0) * 1000.0
 
 def build_vn_probe(
     dry_kg: float = PROBE_TOTAL_DRY_KG,
+    # NOTE (night 23, TZ-PHYSICS-FIDELITY §6.1): this DEFAULT is the
+    # design-reference family for the assembly-level tests
+    # (test_thermal/test_component_design pin a network calibrated around
+    # it). Every RUNTIME caller passes the family explicitly (genome);
+    # do NOT rely on this default in new code paths.
     engine_name: str = "nuclear-pulse",
     rover_count: int = PROBE_ROVER_COUNT,
     propellant_kg: float = PROBE_PROPELLANT_KG,

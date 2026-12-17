@@ -72,7 +72,9 @@ DRONE_UE_LOSS_MAX = 0.10
 # dearest intra-Sol departure burn is ~9 t of propellant on a 4.2 MJ/K bus,
 # so ~32 kJ/kg keeps the reference craft in the same ~69 K soak regime).
 DRONE_BURN_SOAK_J_PER_KG = 32_000.0
-DRONE_BUS_CP_J_K = BODY_MASS_KG * 700.0  # 210 kJ/K: Al/Ti structural mix
+DRONE_BUS_CP_J_K = BODY_MASS_KG * 700.0  # 4.2 MJ/K: Al/Ti structural mix
+# (night 23: the old "210 kJ/K" comment survived the 2026-12-04 tonnage
+# rework -- it belonged to the 300 kg rover; the VALUE was always right)
 # Radiators of the reference assembly reject (Stefan-Boltzmann, both sides):
 REF_DRONE = build_research_drone()
 REF_RAD_AREA_M2 = sum(
