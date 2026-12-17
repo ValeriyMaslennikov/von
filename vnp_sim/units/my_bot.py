@@ -176,15 +176,6 @@ REF_ROVER_KG = 12_000.0
 TANK_KG_PER_PROP_KG = 23_786.0795 / 450_000.0  # обечайка на кг топлива (линейный фит)
 
 
-def _worse_engine(engine_name):
-    """Двигатель на одну ступень ниже по у (не ниже chemical)."""
-    name = str(engine_name)
-    if name not in _ENGINE_BY_UE:
-        return "chemical"
-    i = _ENGINE_BY_UE.index(name)
-    return _ENGINE_BY_UE[max(0, i - 1)]
-
-
 FAILURES = ("not_in_orbit", "not_landed", "already_there", "invalid_target",
             "not_enough_fuel", "not_enough_mass", "fleet_limit", "no_rover_aboard",
             "drone_refused", "rover_not_deployed", "nothing_to_jettison",
@@ -204,21 +195,6 @@ def _num(value, default=0.0):
     if v != v or v in (float("inf"), float("-inf")):
         return default
     return v
-
-
-def hop_cost(hold_kg):
-    """Топливо на перелёт внутри системы (разгон + торможение), кг."""
-    return (DRY_KG + max(0.0, hold_kg)) * _K_SYS
-
-
-def star_cost(hold_kg):
-    """Топливо на межзвёздный перелёт (разгон + торможение), кг."""
-    return (DRY_KG + max(0.0, hold_kg)) * _K_STAR
-
-
-def max_cargo_for_star(margin):
-    """Максимальный груз, с которым межзвёздный перелёт влезает в полный бак, кг."""
-    return FUEL_CAP_KG / (margin * _K_STAR) - DRY_KG
 
 
 class Bot:
@@ -292,9 +268,11 @@ class Bot:
     # --- Карта и идентификаторы ---
 
     # --- Стоимость перелёта для ЭТОГО корабля (EVO-V1) ---
-    # hop_cost/star_cost выше описывают зонд поколения 1. Реальный зонд может
-    # унаследовать другой двигатель, число ступеней и массу, поэтому класс
-    # считает множители по бортовому чертежу, а не по константам модуля.
+    # Формулы поколения 1 (разгон+торможение: (сухая+груз)·K) — здесь, в
+    # методах класса: реальный зонд может унаследовать другой двигатель,
+    # число ступеней и массу, поэтому множители считаются по бортовому
+    # чертежу, а не по константам модуля (мёртвые модульные копии удалены
+    # в ночь 19; git history хранит их).
     def _k_sys(self):
         return _k_cost(2.0 * CRUISE_SYS_KMS, self.ue)
 
@@ -1935,16 +1913,6 @@ class Bot:
                 if isinstance(d, dict):
                     out["design"] = d
                 return out
-        if kind == "refine":
-            # ISRU: hold ore -> tank propellant. The simulator clamps kg to
-            # the hold and the tank space; the bot only needs a non-empty
-            # hold and a valid state. (This branch was MISSING: every refine
-            # proposal fell through to `return None`, so the 2026-12-05
-            # "stuck with a full hold and a dry tank" fix never actually ran
-            # through the bot path.)
-            if state in ("ORBITING", "LANDED") and ship["hold"] > 0.0:
-                return {"type": "refine", "kg": action.get("kg")}
-            return None
         if kind == "load_depot":
             # LANDED housekeeping: depot -> hold (no rocket attached).
             if state == "LANDED" and ship["hold"] + 1e-9 < ship.get("hold_cap", 0.0):

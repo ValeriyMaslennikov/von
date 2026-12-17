@@ -178,14 +178,6 @@ def lon_of_row(x: int, width: int) -> float:
     return ((x + 0.5) / width * 360.0) - 180.0
 
 
-def row_of_lat(lat_deg: float, height: int) -> int:
-    return int(min(height - 1, max(0, (90.0 - lat_deg) / 180.0 * height)))
-
-
-def col_of_lon(lon_deg: float, width: int) -> int:
-    return int((lon_deg + 180.0) / 360.0 * width) % width
-
-
 def _fade(t: np.ndarray) -> np.ndarray:
     """Smoothstep fade (Perlin) for trilinear interpolation."""
     return t * t * (3.0 - 2.0 * t)

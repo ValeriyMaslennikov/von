@@ -164,10 +164,11 @@ TICK_SECONDS = 60.0  # 1 tick = 1 sim minute (PLAN.md 4.2)
 # The old constants below were blind multipliers: LOSS_LANDING = 1.0 was the
 # T->infinity ideal (optimistic -- real descents pay gravity losses, Apollo LM
 # paid ~1.16x), LOSS_ASCENT = 1.3 was a guess that MASKED an unlaunchable
-# stack (T = 0.55-0.84, reports/STAGE-LAUNCH-PHYS9.md). They are kept only as
-# legacy references for tests/telemetry comparisons.
+# stack (T = 0.55-0.84, reports/STAGE-LAUNCH-PHYS9.md). LOSS_LANDING stays:
+# tests/test_engine_wear.py and tests/test_honest_launch.py pin telemetry
+# against it. LOSS_ASCENT had zero consumers and was removed (cleanup
+# 2026-12-17; demo_bot keeps its own stdlib-only copy).
 LOSS_LANDING = 1.0
-LOSS_ASCENT = 1.3
 
 
 def _engine_module_kg() -> dict[str, float]:
@@ -324,7 +325,9 @@ DRONE_TRANSIT_ARRIVAL = "DRONE_TRANSIT_ARRIVAL"
 # fixed at launch (cancellable=False), exactly like the arrival horizon.
 SHIP_FLYBY = "SHIP_FLYBY"
 
-ROVER_BODY_MASS_KG = 300.0  # must equal units.unit.BODY_MASS_KG
+# NOTE (cleanup 2026-12-17): a dead `ROVER_BODY_MASS_KG = 300.0` constant
+# lived here with a false comment ("must equal units.unit.BODY_MASS_KG" --
+# that one is 6_000.0). Zero consumers; removed. Git history keeps it.
 
 # SHIP_COLORS moved to reproduction.py with P3-T3 (spawn is its only
 # consumer; nothing else imported it from sim).

@@ -118,14 +118,6 @@ def remember_experiment(ship: Any, design: dict, verdict: Any, tick: int = 0) ->
     del mem["experiments"][: max(0, len(mem["experiments"]) - EXPERIMENTS_LIMIT)]
 
 
-def set_goal(ship: Any, goal: str) -> None:
-    mem = ensure_memory(ship)
-    goal = str(goal).strip()[:120]
-    if goal:
-        mem["goals"].append(goal)
-        del mem["goals"][: len(mem["goals"]) - GOALS_LIMIT]
-
-
 def add_note(ship: Any, note: str) -> None:
     mem = ensure_memory(ship)
     note = str(note).strip()[:160]
@@ -286,5 +278,4 @@ __all__ = [
     "remember_experiment",
     "remember_refusal",
     "remember_visit",
-    "set_goal",
 ]

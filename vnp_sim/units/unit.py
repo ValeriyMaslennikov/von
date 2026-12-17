@@ -265,13 +265,9 @@ class Unit:
     def cargo_kg(self) -> float:
         return sum(self.cargo.values())
 
-    def charge(self, kwh: float) -> None:
-        """Store solar energy (overflow is wasted, not stored) — spec 5.1/5.2."""
-        added = min(BATTERY_KWH - self.energy_kwh, kwh)
-        if added > 0:
-            self.energy_kwh += added
-            self.energy_in_kwh += added
-
+    # NOTE (cleanup 2026-12-17): a `Unit.charge()` method used to live here;
+    # it was dead code -- the solar top-up is inlined in world/state.py:~810
+    # (the hot loop), no caller remained. Git history keeps it.
     def consume(self, kwh: float) -> bool:
         """Draw energy; False = brownout (action cannot run) — spec 5.2."""
         if self.energy_kwh < kwh:

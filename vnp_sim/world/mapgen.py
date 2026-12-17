@@ -169,11 +169,6 @@ def merc_y(lat_deg: float) -> float:
     return float(np.log(np.tan(np.pi / 4.0 + rad / 2.0)))
 
 
-def lat_of_merc_y(my: float) -> float:
-    """Inverse web-Mercator: ordinate -> latitude in degrees."""
-    return float(np.degrees(2.0 * np.arctan(np.exp(my)) - np.pi / 2.0))
-
-
 # ---------------- PNG encoding (stdlib zlib; no new dependencies) ------------
 def encode_png_rgb(rgb: np.ndarray, level: int = 9) -> bytes:
     """Minimal RGB8 PNG writer: Up-filtered scanlines (compresses smooth

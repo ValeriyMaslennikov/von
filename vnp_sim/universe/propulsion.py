@@ -1141,11 +1141,6 @@ def hop_duration_s(dist_m: float, v_ms: float, accel_ms2: float) -> float:
     return 2.0 * (v_ms / accel_ms2) + (dist_m - 2.0 * d_boost) / v_ms
 
 
-def hop_dv_ms(v_ms: float) -> float:
-    """Out-and-back Δv of a boost-cruise-brake hop (accelerate then stop)."""
-    return 2.0 * v_ms
-
-
 __all__ = [
     "ASCENT_DV_MAX_MULT",
     "ASCENT_K_BASE",
@@ -1181,7 +1176,6 @@ __all__ = [
     "fuel_for_dv",
     "gravity_loss_dv_ms",
     "hop_duration_s",
-    "hop_dv_ms",
     "landing_dv_ms",
     "normalize_fuel_fracs",
     "reactor_alive_blocks",

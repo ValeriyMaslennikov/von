@@ -215,10 +215,6 @@ class Genome:
         """Exhaust velocity (km/s) of each stage's family."""
         return tuple(engine(f).ue_kms for f in self.stage_families())
 
-    def stage_ue_ms_seq(self) -> tuple[float, ...]:
-        """Exhaust velocity (m/s) of each stage's family."""
-        return tuple(engine(f).exhaust_velocity_ms for f in self.stage_families())
-
     @property
     def thrust_kn(self) -> float:
         """Cluster thrust: the family thrust times the module count (stage 10).
@@ -253,9 +249,6 @@ class Genome:
     @property
     def tier(self) -> int:
         return engine(self.engine_name).tier
-
-    def trait(self, name: str, default: float = 0.5) -> float:
-        return float(self.traits.get(name, default))
 
     def as_dict(self) -> dict[str, Any]:
         d = {
@@ -673,6 +666,5 @@ __all__ = [
     "design_fingerprint",
     "fitness",
     "fleet_milestones",
-    "math",
     "tech_level",
 ]
