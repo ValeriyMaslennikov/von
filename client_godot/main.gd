@@ -251,7 +251,6 @@ var hud_box: PanelContainer
 var fleet_box: PanelContainer
 var fleet_rows: VBoxContainer
 var hud_time: Label
-var hud_rate: Label
 var hud_warp: Label
 var hud_status: Label
 var hud_info: Label
@@ -312,7 +311,6 @@ var cam_dist := 30.0
 var cam_target := Vector3.ZERO
 var orbiting := false
 var panning := false
-var _cam_dirty := false
 var cam_anim := {
         "active": false, "t": 0.0, "dur": 0.7,
         "ft": Vector3.ZERO, "tt": Vector3.ZERO, "fd": 30.0, "td": 30.0,
@@ -640,10 +638,6 @@ func _measure_honest_rate(tick: float) -> void:
                         )
         _rate_last_wall = now
         _rate_last_tick = tick
-
-
-func _days_per_sec() -> float:
-        return tps * multiplier / 1440.0
 
 
 ## Surface day/night animation gate (owner rule: OFF above 1.4 days/s —
