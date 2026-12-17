@@ -26,34 +26,60 @@ import json
 from pathlib import Path
 from typing import Any
 
-# The marker in docs/ai_system_prompt.md: everything below it is the
-# exportable prompt; everything above it is repo commentary.
-PROMPT_MARKER = "СИСТЕМНЫЙ ПРОМПТ: КОПИРУЙ ВСЁ НИЖЕ ЭТОЙ ЛИНИИ"
+# The markers in docs/ai_system_prompt.md: everything below a marker is
+# the exportable prompt of that VARIANT; everything above it is repo
+# commentary. N24 (TZ-AI-MULTIAGENT section 2): the file now carries TWO
+# versions -- the full operational contract and the COMPACT one for
+# narrow-context/weak models (the same vocabulary, the same format).
+PROMPT_MARKER = "СИСТЕМНЫЙ ПРОМПТ (ПОЛНАЯ ВЕРСИЯ): КОПИРУЙ ВСЁ НИЖЕ ЭТОЙ ЛИНИИ"
+PROMPT_MARKER_COMPACT = "СИСТЕМНЫЙ ПРОМПТ (КОМПАКТНАЯ ВЕРСИЯ): КОПИРУЙ ВСЁ НИЖЕ ЭТОЙ ЛИНИИ"
+PROMPT_VARIANTS = ("full", "compact")
+# Pre-N24 alias (the historical marker); old files that carry ONLY this
+# line still load as the full prompt (backward-compatible reads).
+PROMPT_MARKER_LEGACY = "СИСТЕМНЫЙ ПРОМПТ: КОПИРУЙ ВСЁ НИЖЕ ЭТОЙ ЛИНИИ"
 
 # Default prompt location: <repo>/docs/ai_system_prompt.md, resolved from
 # this module's file (vnp_sim/ai/manual.py -> parents[2] is the repo root).
 DEFAULT_PROMPT_PATH = Path(__file__).resolve().parents[2] / "docs" / "ai_system_prompt.md"
 
 
-def load_system_prompt(path: str | Path | None = None) -> str:
-    """The §58.3.4 prompt text: everything below the marker line.
+def load_system_prompt(
+    path: str | Path | None = None, variant: str = "full"
+) -> str:
+    """The §58.3.4 prompt text of the requested VARIANT (full | compact).
 
-    Raises ValueError with a human-readable message when the file or the
-    marker is missing -- a broken prompt file must fail loudly, not ship
-    an empty contract to an external network.
+    The full prompt = everything below the FULL marker up to the compact
+    marker; the compact prompt = everything below the COMPACT marker to
+    EOF. A file carrying only the historical marker still loads (the
+    pre-N24 layout). Raises ValueError with a human-readable message when
+    the file or the marker is missing -- a broken prompt file must fail
+    loudly, not ship an empty contract to an external network.
     """
+    if variant not in PROMPT_VARIANTS:
+        raise ValueError(f"вариант промпта должен быть {PROMPT_VARIANTS}: {variant!r}")
     p = Path(path) if path else DEFAULT_PROMPT_PATH
     try:
         raw = p.read_text(encoding="utf-8")
     except OSError as exc:
         raise ValueError(f"системный промпт не найден: {p} ({exc})") from exc
-    idx = raw.find(PROMPT_MARKER)
+    stop_marker = None
+    if variant == "compact":
+        idx = raw.find(PROMPT_MARKER_COMPACT)
+    else:
+        idx = raw.find(PROMPT_MARKER)
+        stop_marker = PROMPT_MARKER_COMPACT
+    if idx < 0 and variant == "full":
+        idx = raw.find(PROMPT_MARKER_LEGACY)  # pre-N24 layout
+        stop_marker = None
     if idx < 0:
-        raise ValueError(
-            f"в {p} нет маркера «{PROMPT_MARKER}» — структура файла нарушена"
-        )
+        want = PROMPT_MARKER if variant == "full" else PROMPT_MARKER_COMPACT
+        raise ValueError(f"в {p} нет маркера «{want}» — структура файла нарушена")
     line_end = raw.find("\n", idx)
     text = raw[line_end + 1:] if line_end >= 0 else ""
+    if stop_marker is not None:
+        stop = text.find(stop_marker)
+        if stop >= 0:
+            text = text[:stop]
     text = text.strip()
     if not text:
         raise ValueError(f"под маркером в {p} нет текста промпта")
@@ -150,6 +176,9 @@ def extract_envelope(text: str) -> dict[str, Any]:
 __all__ = [
     "DEFAULT_PROMPT_PATH",
     "PROMPT_MARKER",
+    "PROMPT_MARKER_COMPACT",
+    "PROMPT_MARKER_LEGACY",
+    "PROMPT_VARIANTS",
     "build_prompt_package",
     "extract_envelope",
     "load_system_prompt",
