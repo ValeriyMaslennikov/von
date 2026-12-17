@@ -52,6 +52,13 @@ func _ready() -> void:
         fixtures = parsed
         main = load("res://main.tscn").instantiate()
         add_child(main)
+        # HERMETIC (night 24): a live gateway on :8765 (a dev session's)
+        # races the fixture feeds with REAL snapshots and flips modes
+        # under the check's feet -- the step-9 mode switch failed non-
+        # deterministically on exactly that (debugged 2026-12-18:
+        # print_stack pointed at _process parsing a REAL packet).
+        # peer == null parks the websocket branch forever.
+        main.peer = null
         _run()
 
 func _wait(sec: float) -> void:
@@ -152,6 +159,80 @@ func _run() -> void:
                 ok("mode switch back to space")
         else:
                 bad("mode switch back to space", "mode=%s" % main.mode)
+        # 9b) N24 (TZ-PROBE-BLUEPRINT): the engineering card renders the
+        # published stack. Inject a DESIGNED 2-stage block into a snapshot
+        # copy (the shipped fixtures predate the block), feed, open the
+        # card, assert the blocks and the bus budget lines exist.
+        var bp_snap: Dictionary = (fixtures["space_snapshot"] as Dictionary).duplicate(true)
+        var bp_ships: Array = bp_snap.get("ships", [])
+        if bp_ships.size() == 0:
+                bad("blueprint card rendered the stack", "no ships in fixture")
+        else:
+                var bp_ship: Dictionary = bp_ships[0]
+                bp_ship["blueprint"] = {
+                        "stages": [
+                                {
+                                        "index": 0, "role": "booster",
+                                        "family": "electric-ion",
+                                        "engines_n": 2,
+                                        "cluster_mass_kg": 12000.0,
+                                        "tank_shell_kg": 30000.0,
+                                        "propellant_cap_kg": 600000.0,
+                                        "structure_kg": 58000.0,
+                                        "mechanism_kg": 2000.0,
+                                        "engine_hours_avg": 0.0,
+                                        "state": "attached",
+                                },
+                                {
+                                        "index": 1, "role": "bus",
+                                        "family": "nuclear-thermal",
+                                        "engines_n": 1,
+                                        "cluster_mass_kg": 32000.0,
+                                        "tank_shell_kg": 10000.0,
+                                        "propellant_cap_kg": 150000.0,
+                                        "structure_kg": 98000.0,
+                                        "mechanism_kg": 2800.0,
+                                        "engine_hours_avg": 1.5,
+                                        "state": "attached",
+                                },
+                        ],
+                        "bus": {
+                                "panels_m2": 400.0, "bus_kw": 120.0,
+                                "tank_material": "Ti-6Al-4V",
+                                "rover_count": 2, "reactor_blocks": 1,
+                                "comms": {"dish_m": 3.66, "tx_w": 23.0,
+                                        "band": "X",
+                                        "note": "телем-стек (Voyager-class)"},
+                        },
+                        "totals": {
+                                "dry_kg": 240000.0, "fuel_cap_kg": 750000.0,
+                                "hold_cap_kg": 200000.0, "stages": 2,
+                                "stages_attached": 2,
+                                "modules_mounted": 3, "decomposed": true,
+                        },
+                }
+                main.call("_on_message", bp_snap)
+                await _frames(5)
+                main.call("_on_blueprint_btn", str(bp_ship.get("id", "")))
+                await _frames(3)
+                if main.blueprint_panel.visible \
+                                and main.blueprint_stack_v.get_child_count() == 2 \
+                                and main.blueprint_bus_v.get_child_count() >= 5:
+                        ok("blueprint card rendered the stack",
+                                "%d stages, %d bus rows" % [
+                                        main.blueprint_stack_v.get_child_count(),
+                                        main.blueprint_bus_v.get_child_count()])
+                else:
+                        bad("blueprint card rendered the stack",
+                                "vis=%s stages=%d bus=%d" % [
+                                        main.blueprint_panel.visible,
+                                        main.blueprint_stack_v.get_child_count(),
+                                        main.blueprint_bus_v.get_child_count()])
+                main.call("_on_blueprint_close")
+                if not main.blueprint_panel.visible:
+                        ok("blueprint card closes")
+                else:
+                        bad("blueprint card closes")
         # 10) the soak: FRAMES_OF_SOAK idle frames with periodic re-feeds
         # (interpolation, honest-rate EMA, the _process machinery).
         var f := 0

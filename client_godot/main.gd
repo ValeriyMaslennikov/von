@@ -236,6 +236,15 @@ var _ai_chat_force_scroll := false       # snap to bottom once after open
 var _ai_chat_wait_deadline_ms := 0       # ai_mode watchdog: when the gateway
                                          # must have answered by (0 = none)
 var _ai_chat_wait_warned := false        # one honest diagnostic per open
+# N24 (TZ-PROBE-BLUEPRINT): the engineering schematic overlay -- the stage
+# stack of the pinned probe, strictly from the snapshot's `blueprint` block
+# (zero client physics; every number is the sim's own ledger).
+var blueprint_panel: PanelContainer
+var blueprint_ship := ""
+var blueprint_stack_v: VBoxContainer
+var blueprint_head_l: Label
+var blueprint_bus_v: VBoxContainer
+var blueprint_totals_l: Label
 var _lineage: Array = []                # lineage_info.ships (все юниты эпохи)
 var _lineage_tick := 0                  # тик среза lineage_info
 var _lineage_by_id := {}
@@ -1038,6 +1047,47 @@ func _build_hud() -> void:
         fleet_rows.size_flags_horizontal = Control.SIZE_EXPAND_FILL
         fleet_rows.add_theme_constant_override("separation", 2)
         scroll.add_child(fleet_rows)
+
+        # N24: the blueprint overlay (center, above the HUD, under the
+        # summary). Built once; content re-renders per snapshot.
+        blueprint_panel = PanelContainer.new()
+        blueprint_panel.anchor_left = 0.30
+        blueprint_panel.anchor_right = 0.70
+        blueprint_panel.anchor_top = 0.05
+        blueprint_panel.anchor_bottom = 0.92
+        blueprint_panel.add_theme_stylebox_override("panel", _chat_style(
+                Color(0.055, 0.062, 0.10, 0.985),
+                Color(0.34, 0.42, 0.62, 0.5), 14, 12))
+        blueprint_panel.visible = false
+        hud_root.add_child(blueprint_panel)
+        var bp_v := VBoxContainer.new()
+        bp_v.add_theme_constant_override("separation", 6)
+        blueprint_panel.add_child(bp_v)
+        var bp_head := HBoxContainer.new()
+        bp_head.add_theme_constant_override("separation", 8)
+        bp_v.add_child(bp_head)
+        blueprint_head_l = Label.new()
+        blueprint_head_l.add_theme_font_size_override("font_size", 15)
+        blueprint_head_l.add_theme_color_override("font_color", COL_TEXT)
+        blueprint_head_l.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+        bp_head.add_child(blueprint_head_l)
+        var bp_close := _mk_button("X", _on_blueprint_close)
+        bp_close.add_theme_font_size_override("font_size", 13)
+        bp_head.add_child(bp_close)
+        _mk_label(bp_v, "СТЕК СТУПЕНЕЙ (снизу вверх — как реальный носитель)", 12, COL_SEC)
+        var bp_scroll := ScrollContainer.new()
+        bp_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+        bp_v.add_child(bp_scroll)
+        blueprint_stack_v = VBoxContainer.new()
+        blueprint_stack_v.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+        blueprint_stack_v.add_theme_constant_override("separation", 4)
+        bp_scroll.add_child(blueprint_stack_v)
+        _mk_label(bp_v, "БОРТ (шина/энергетика/телем/роверы)", 12, COL_SEC)
+        blueprint_bus_v = VBoxContainer.new()
+        blueprint_bus_v.add_theme_constant_override("separation", 2)
+        bp_v.add_child(blueprint_bus_v)
+        blueprint_totals_l = _mk_label(bp_v, "", 12, COL_TEXT)
+        blueprint_totals_l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 
         hud_hint = Label.new()
         hud_hint.add_theme_font_size_override("font_size", 12)
@@ -1892,6 +1942,9 @@ func _sync_fleet(fleet: Array) -> void:
                 if not seen.has(sid):
                         ships[sid]["node"].queue_free()
                         ships.erase(sid)
+        # N24: an open blueprint card rides every snapshot (live masses).
+        if blueprint_panel != null and blueprint_panel.visible:
+                _render_blueprint()
 
 
 
@@ -2763,6 +2816,162 @@ func fmt_eta(ticks_left: float) -> String:
 
 
 ## Fleet panel: grouped by location, collapsible, bars, human names (req 5.1).
+func _on_blueprint_btn(sid: String) -> void:
+        # Open (or re-pin) the schematic of the clicked probe.
+        blueprint_ship = sid
+        blueprint_panel.visible = true
+        _render_blueprint()
+
+func _on_blueprint_close() -> void:
+        blueprint_panel.visible = false
+        blueprint_ship = ""
+
+func _bp_f(v) -> float:
+        # A null-safe float read (a uniform ship publishes null tank_shell).
+        if v is float or v is int:
+                return float(v)
+        return 0.0
+
+func _fmt_kg(v) -> String:
+        if not (v is float or v is int):
+                return "—"
+        var f := float(v)
+        if f >= 1000.0:
+                return "%.1f т" % (f / 1000.0)
+        return "%.0f кг" % f
+
+func _bp_kv(parent: VBoxContainer, key: String, val: String) -> void:
+        var row := HBoxContainer.new()
+        row.add_theme_constant_override("separation", 10)
+        var k := _mk_label(row, key, 12, COL_SEC)
+        k.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+        _mk_label(row, val, 12, COL_TEXT)
+        parent.add_child(row)
+
+func _render_blueprint() -> void:
+        if blueprint_stack_v == null:
+                return
+        for c in blueprint_stack_v.get_children():
+                c.queue_free()
+        for c in blueprint_bus_v.get_children():
+                c.queue_free()
+        var model: Dictionary = ships.get(blueprint_ship, {}).get("data", {})
+        var bp: Dictionary = model.get("blueprint", {})
+        if bp.is_empty():
+                blueprint_head_l.text = "%s — нет данных чертежа" % [
+                        _human_name(blueprint_ship)]
+                blueprint_head_l.add_theme_color_override(
+                        "font_color", Color(0.9, 0.6, 0.3))
+                _mk_label(blueprint_stack_v,
+                        "Снимок шлюза старее блока blueprint — дождитесь "
+                        + "space-снапшота или перезапустите шлюз.",
+                        12, COL_SEC)
+                blueprint_totals_l.text = ""
+                return
+        blueprint_head_l.add_theme_color_override("font_color", COL_TEXT)
+        blueprint_head_l.text = "%s · G%s · %s" % [
+                _human_name(blueprint_ship),
+                str(model.get("gen", 1)),
+                str(model.get("engine", "")),
+        ]
+        # --- the stage stack, drawn BOTTOM-UP (boosters low, bus on top) ---
+        var stages: Array = bp.get("stages", [])
+        var totals: Dictionary = bp.get("totals", {})
+        var mass_list: Array = []
+        var sum_mass := 0.0
+        for st in stages:
+                var m := _bp_f(st.get("cluster_mass_kg")) \
+                        + _bp_f(st.get("tank_shell_kg")) \
+                        + _bp_f(st.get("structure_kg"))
+                mass_list.append(m)
+                sum_mass += m
+        for i in range(stages.size() - 1, -1, -1):
+                var st: Dictionary = stages[i]
+                var block := PanelContainer.new()
+                block.add_theme_stylebox_override("panel", _chat_style(
+                        Color(0.09, 0.11, 0.17, 0.98),
+                        Color(0.30, 0.38, 0.56, 0.55), 8, 6))
+                var share := 0.33
+                if sum_mass > 0.0:
+                        share = mass_list[i] / sum_mass
+                block.custom_minimum_size = Vector2(
+                        0.0, 64.0 + 160.0 * share)
+                blueprint_stack_v.add_child(block)
+                var sv := VBoxContainer.new()
+                sv.add_theme_constant_override("separation", 2)
+                block.add_child(sv)
+                var role := str(st.get("role", "booster"))
+                var role_ru := "СТУПЕНЬ"
+                if role == "bus":
+                        role_ru = "БУС"
+                if str(st.get("state", "attached")) == "carried":
+                        role_ru += " (в перевозке — не жжёт)"
+                var hdr := HBoxContainer.new()
+                sv.add_child(hdr)
+                var title := _mk_label(hdr,
+                        "%d · %s · %s ×%d" % [
+                                int(st.get("index", i)), role_ru,
+                                str(st.get("family", "")),
+                                int(st.get("engines_n", 1)),
+                        ], 13, Color(0.35, 0.62, 0.95))
+                title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+                var glyphs := Label.new()
+                glyphs.text = "▼".repeat(maxi(1, int(st.get("engines_n", 1))))
+                glyphs.add_theme_font_size_override("font_size", 9)
+                glyphs.add_theme_color_override("font_color",
+                        Color(0.75, 0.55, 0.35))
+                hdr.add_child(glyphs)
+                _bp_kv(sv, "Кластер двигателей",
+                        _fmt_kg(st.get("cluster_mass_kg", null)))
+                _bp_kv(sv, "Бак (конструкция)",
+                        _fmt_kg(st.get("tank_shell_kg", null)))
+                _bp_kv(sv, "Рабочее тело (ёмкость)",
+                        _fmt_kg(st.get("propellant_cap_kg", null)))
+                _bp_kv(sv, "Конструкция",
+                        _fmt_kg(st.get("structure_kg", null)))
+                if _bp_f(st.get("mechanism_kg")) > 0.0:
+                        _bp_kv(sv, "Механизм отделения",
+                                _fmt_kg(st.get("mechanism_kg", null)))
+                _bp_kv(sv, "Часы двигателей (средн.)",
+                        "%.1f ч" % _bp_f(st.get("engine_hours_avg")))
+                if st.has("attribution"):
+                        _mk_label(sv, str(st["attribution"]), 11, COL_SEC)
+        # --- the bus budget ---
+        var bus: Dictionary = bp.get("bus", {})
+        var pm := _bp_f(bus.get("panels_m2"))
+        var pm_s := "%s м²" % str(pm)
+        if pm <= 0.0:
+                pm_s += " (референсная)"
+        _bp_kv(blueprint_bus_v, "Солнечная ферма", pm_s)
+        var bw := _bp_f(bus.get("bus_kw"))
+        var bw_s := "%s кВт" % str(bw)
+        if bw <= 0.0:
+                bw_s += " (без лимита)"
+        _bp_kv(blueprint_bus_v, "Шина PMAD", bw_s)
+        _bp_kv(blueprint_bus_v, "Материал бака", str(
+                bus.get("tank_material", "—")))
+        _bp_kv(blueprint_bus_v, "Реакторные блоки", "%d шт." % int(
+                _bp_f(bus.get("reactor_blocks"))))
+        _bp_kv(blueprint_bus_v, "Роверы (проект)", "%d шт." % int(
+                _bp_f(bus.get("rover_count"))))
+        var comms: Dictionary = bus.get("comms", {})
+        if not comms.is_empty():
+                _bp_kv(blueprint_bus_v, "Телем/антенна",
+                        "HGA %.2f м, %s Вт (%s-диапазон)" % [
+                                _bp_f(comms.get("dish_m")),
+                                str(int(_bp_f(comms.get("tx_w")))),
+                                str(comms.get("band", "")),
+                        ])
+        # --- the totals ---
+        blueprint_totals_l.text = "СУХАЯ %s · БАК %s · ТРЮМ %s · dv %.1f км/с · модулей %d/%d" % [
+                _fmt_kg(totals.get("dry_kg", null)),
+                _fmt_kg(totals.get("fuel_cap_kg", null)),
+                _fmt_kg(totals.get("hold_cap_kg", null)),
+                _bp_f(model.get("dv_budget_kms")),
+                int(_bp_f(model.get("modules_ok"))),
+                int(_bp_f(totals.get("modules_mounted"))),
+        ]
+
 func _update_fleet_panel(fleet: Array) -> void:
         _last_fleet = fleet
         var sig := ""
@@ -2856,6 +3065,14 @@ func _update_fleet_panel(fleet: Array) -> void:
                         pct.add_theme_font_size_override("font_size", 11)
                         pct.add_theme_color_override("font_color", COL_SEC)
                         row.add_child(pct)
+                        # N24: the engineering schematic of THIS probe.
+                        var bp_btn := Button.new()
+                        bp_btn.text = "▤"
+                        bp_btn.tooltip_text = "Чертёж зонда (ступени и массы)"
+                        bp_btn.add_theme_font_size_override("font_size", 11)
+                        bp_btn.pressed.connect(
+                                func(): _on_blueprint_btn(sid))
+                        row.add_child(bp_btn)
 
 
 # ===================== surface: mercator + 3D =====================
@@ -4979,6 +5196,8 @@ func _set_summary_open(open: bool) -> void:
                 return
         summary_open = open
         summary_panel.visible = open
+        if open and blueprint_panel != null:
+                blueprint_panel.visible = false
         if open:
                 # HUD прячется целиком: сводка ЗАМЕЩАЕТ весь экран, счётчик
                 # годов и инфо-панели не должны пробивать её фон (владелец
