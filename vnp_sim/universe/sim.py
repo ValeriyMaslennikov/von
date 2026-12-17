@@ -155,8 +155,12 @@ from vnp_sim.world import terrain as terrain_mod
 # universe/orbits.py (P3-T1, move-don't-rewrite) and are re-imported above:
 # orbits.py is their single home now. Time-frame constants stay here.
 LIGHT_YEAR_M = 9.4607e15
-YEAR_S = 3600.0 * 24.0 * 365.25
 TICK_SECONDS = 60.0  # 1 tick = 1 sim minute (PLAN.md 4.2)
+# M5 (night 23): ONE calendar for the whole sim. The old 365.25-day
+# constant published event duration_years in a year the snapshot clock
+# does not run (tick / TICKS_PER_YEAR is the 365-day convention of
+# core/si.py). Derived from the single source -- never retyped.
+YEAR_S = TICKS_PER_YEAR * TICK_SECONDS
 # --- Surface-burn loss models (PHYS stage 9/10) -----------------------------
 # PHYS stage 10 (2026-12-07, honesty audit): BOTH surface burns are priced by
 # the honest Meshchersky model with the craft's REAL stack (mass at ignition,
@@ -1524,7 +1528,6 @@ class Ship:
 
     def _speed_kms(self, tick: int, sim: SimState) -> tuple[float, str, str]:
         """Physical speed for the info card, with its reference frame."""
-        engine = self.engine
         if self.state == "TRANSIT":
             try:
                 dep_star = sim.planet(self.depart_planet_id).star_id
@@ -1572,7 +1575,13 @@ class Ship:
                 phase = "boost" if f < 0.02 else ("braking" if f > 0.98 else "coast")
                 return spd / 1000.0, "star frame (Hohmann)", phase
             v = hop_cruise_ms(dep_star, tgt_star, self.engine_name)
-            a = engine.thrust_n / max(1.0, self.dry_kg + self.hold_kg + self.fuel_kg)
+            # M7a (night 23): the boost/brake legs fly on the craft's REAL
+            # cruise thrust (alive modules, Э9 flux for sails) -- the card no
+            # longer reports a healthy single module's acceleration for a
+            # degraded cluster; the phase boundary v/a tracks the booked set.
+            a = self.cruise_thrust_n / max(
+                1.0, self.dry_kg + self.hold_kg + self.fuel_kg
+            )
             spd = speed_at(t_since, total_s, v, a)
             t_boost = v / a
             if t_since < t_boost:
@@ -2009,7 +2018,6 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         if planet_id == ship.planet_id:
             return self._fail(ship, "already_there")
         dep = self._ship_planet(ship)
-        engine = ship.engine
         # Э8 -> PHASE 3-T: the departure burn of an electric craft pays its kW
         # BEFORE anything is priced (the array at the departure world's flux
         # -- the honest first answer, like the TWR refusals below). A zero
@@ -2045,7 +2053,17 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 t_star.luminosity_solar if t_star else 1.0, target.a_au
             ),
         )
-        reserve_thrust = ship.thrust_n
+        # N23-2 (night 23): the reserve is priced by the SAME basis the
+        # deploy gate actually flies (Q1 semantics, surface_burn_params):
+        # the BUS stage's ue, the BUS stage's thrust, NON-staged (stages=1)
+        # on the full attached stack. The old code priced the descent with
+        # the stage-0 CRUISE ue and the FIRING stage count -- an ion-cruise
+        # designed stack priced its own landing at the ion's ue, and a
+        # sail-cruise stack at ue=inf priced it at ZERO fuel, exactly the
+        # stranding the reserve exists to prevent. Uniform craft without
+        # shedding: surface_burn_params is the legacy triple bit-identically.
+        ue_land, thrust_land, stages_land = ship.surface_burn_params()
+        reserve_thrust = thrust_land
         if theta_land < 1.0 and ship.stage_family_electric(
             ship.bus_stage_index
         ):
@@ -2055,8 +2073,8 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             low_orbit_speed_ms(target),
             reserve_thrust,
             surface_gravity_ms2(target),
-            ship.ue_ms,
-            ship._firing_stages_n(),
+            ue_land,
+            stages_land,
             phase="landing",
         )
         if landing_ticket is None:
@@ -2217,16 +2235,15 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         leak_land = self._leak_kg(ship, landing_fuel)
         if ship.fuel_kg + 1e-9 < fuel_req + leak_dep + landing_fuel + leak_land:
             return self._fail(ship, "not_enough_fuel")
-        accel_fam = engine.thrust_n
-        if engine.name == SAIL_FAMILY:
-            # Э9: the sail boosts at the DEPARTURE station's photon pressure
-            # (the class-C impulsive model books the whole burn there).
-            accel_fam *= ship.thrust_flux_factor()
-        elif theta < 1.0 and ship.stage_family_electric(0):
-            # PHASE 3-T: the boost/brake legs run at the throttled electric
-            # thrust -- the hop honestly takes longer (hop_duration_s).
-            accel_fam *= theta
-        accel = accel_fam / (final_mass + fuel_req)
+        # N23-1 (night 23): the calendar acceleration is the SAME booked
+        # thrust the engine-hours ledger banks -- the firing SET's F_eff
+        # (every attached stage's own theta_j; uniform craft: the whole
+        # ALIVE cluster). The old calendar priced the boost leg on ONE
+        # module's thrust while the same burn's hours banked the cluster:
+        # a 2-module ship dated its own arrival 2x late (calendar, menu and
+        # books disagreed with each other). Sails: burn_eff_thrust_n already
+        # carries the departure-station flux via the thrust_n property.
+        accel = ship.burn_eff_thrust_n(None, theta) / (final_mass + fuel_req)
         total_s = hop_duration_s(dist_m, v, accel)
         duration_ticks = max(1, int(total_s / TICK_SECONDS))
         ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
@@ -2895,9 +2912,21 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 if inter:
                     dv_ms = 2.0 * v
                     wait = 0
-                    total_s = hop_duration_s(
-                        dist_m, v, ship.thrust_n / (dry + ship.fuel_kg)
+                    # N23-1 companion (night 23): the menu's years fly on the
+                    # same basis the ticket books -- the firing SET's F_eff at
+                    # this station's theta over the departure mass plus the
+                    # trip fuel (the gate's own accel denominator). The old
+                    # menu priced designed stacks' interstellar legs on the
+                    # BUS stage's thrust -- the landing engines.
+                    menu_fuel = staged_fuel_for_dv(
+                        dry, dv_ms,
+                        ship.burn_ue_eff_ms(None, theta_menu),
+                        ship._firing_stages_n(),
                     )
+                    menu_accel = ship.burn_eff_thrust_n(None, theta_menu) / (
+                        dry + menu_fuel
+                    )
+                    total_s = hop_duration_s(dist_m, v, menu_accel)
                 else:
                     mu = star_mu(self.stars[here.star_id])
                     dv_ms, t_h_s = hohmann(here.a_au, tgt.a_au, mu)
@@ -2917,13 +2946,35 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 # (its gravity, this ship's cluster thrust); a craft that
                 # physically cannot land there is marked land_ok=False and
                 # never counted affordable.
+                # N23-12 (night 23): the menu's landing ticket mirrors the
+                # gate EXACTLY -- the bus-stage basis (surface_burn_params)
+                # at the throttle the craft will actually face at the
+                # TARGET's flux. The old menu priced the reserve at the
+                # cruise ue with unthrottled full thrust, so a power-starved
+                # electric bus showed affordable hops the gate refused
+                # (the menu the wallet cannot disagree with, restored).
+                m_star = self.stars.get(tgt.star_id)
+                from vnp_sim.engineering.fleet_design import local_flux_w_m2
+
+                m_theta = self._burn_throttle_at(
+                    ship,
+                    ship.bus_stage_index,
+                    local_flux_w_m2(
+                        m_star.luminosity_solar if m_star else 1.0, tgt.a_au
+                    ),
+                )
+                m_ue, m_thrust, m_stages = ship.surface_burn_params()
+                if m_theta < 1.0 and ship.stage_family_electric(
+                    ship.bus_stage_index
+                ):
+                    m_thrust *= m_theta
                 landing_ticket = surface_burn_ticket(
                     dry,
                     low_orbit_speed_ms(tgt),
-                    ship.thrust_n,
+                    m_thrust,
                     surface_gravity_ms2(tgt),
-                    ship.ue_ms,
-                    ship._firing_stages_n(),
+                    m_ue,
+                    m_stages,
                     phase="landing",
                 )
                 land_ok = landing_ticket is not None

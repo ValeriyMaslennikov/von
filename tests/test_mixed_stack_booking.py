@@ -263,8 +263,14 @@ def test_landing_reserve_reads_the_bus_demand_at_the_target():
 
 
 def test_hop_books_the_set_thrust_and_the_honest_hours():
+    # Night 23 (N23-2): the landing reserve is the BUS stage's ticket now.
+    # A CHEMICAL bus cannot deorbit a probe-mass stack on eps-eri-p2
+    # (g = 9.03 m/s2) -- the old cruise-ue reserve waved these hops through
+    # and pinned a stranding scenario as success. The honest bus for a 9-g
+    # world is NTP; the mixed-flow substance of this test is unchanged (the
+    # ion cruise still throttles, the flow mixture still prices the hop).
     sim = _sim()
-    ship = _ion_ship(sim, "M-11", "eps-eri", "eps-eri-p1", bus="chemical")
+    ship = _ion_ship(sim, "M-11", "eps-eri", "eps-eri-p1", bus="nuclear-thermal")
     supply = chain_power_w(ship, sim._chain_flux(ship))
     theta = ship.burn_throttle_factor(None, supply)
     assert 0.0 < theta < 1.0
@@ -289,7 +295,7 @@ def test_hop_books_the_set_thrust_and_the_honest_hours():
 
 def test_hop_ticket_is_the_flow_mixture_price():
     sim = _sim()
-    ship = _ion_ship(sim, "M-12", "eps-eri", "eps-eri-p1", bus="chemical")
+    ship = _ion_ship(sim, "M-12", "eps-eri", "eps-eri-p1", bus="nuclear-thermal")
     supply = chain_power_w(ship, sim._chain_flux(ship))
     theta = ship.burn_throttle_factor(None, supply)
     planets = [p for p in sim.planets_by_star["eps-eri"] if p.id != "eps-eri-p1"]
@@ -311,8 +317,14 @@ def test_hop_ticket_is_the_flow_mixture_price():
 
 
 def test_menu_prices_the_same_mixture():
+    # Night 23 (N23-2/N23-12): the landing ticket the menu carries is the
+    # BUS stage's basis now (surface_burn_params + the throttle at the
+    # target's flux); a CHEMICAL bus cannot deorbit a probe-mass stack on
+    # eps-eri-p2 (g = 9.03) and the old cruise-ue reserve hid that. The
+    # honest bus for the 9-g world is NTP; the mixture substance (the hop
+    # part) is unchanged.
     sim = _sim()
-    ship = _ion_ship(sim, "M-13", "eps-eri", "eps-eri-p1", bus="chemical")
+    ship = _ion_ship(sim, "M-13", "eps-eri", "eps-eri-p1", bus="nuclear-thermal")
     theta_menu = sim._burn_throttle(ship, None)
     ue_eff = ship.burn_ue_eff_ms(None, theta_menu)
     planets = [p for p in sim.planets_by_star["eps-eri"] if p.id != "eps-eri-p1"]
@@ -326,16 +338,29 @@ def test_menu_prices_the_same_mixture():
     menu = sim.reachable_targets(ship)
     entry = next(e for e in menu if e["planet_id"] == tgt.id)
     # the menu's fuel = (hop mixture price + the landing reserve) x the seal
-    # surcharge -- the mixture ue is inside the hop part
+    # surcharge -- the mixture ue is inside the hop part; the landing part
+    # is the BUS stage's ticket at the target's throttle (night 23: the
+    # same basis travel_to_planet gates -- the mirror rule)
+    from vnp_sim.engineering.fleet_design import local_flux_w_m2
+
+    ue_bus, thrust_bus, st_bus = ship.surface_burn_params()
+    t_star = sim.stars.get(tgt.star_id)
+    theta_tgt = sim._burn_throttle_at(
+        ship, ship.bus_stage_index,
+        local_flux_w_m2(t_star.luminosity_solar if t_star else 1.0, tgt.a_au),
+    )
+    if theta_tgt < 1.0 and ship.stage_family_electric(ship.bus_stage_index):
+        thrust_bus *= theta_tgt
     land_ticket = surface_burn_ticket(
         ship.dry_kg + ship.hold_kg,
         low_orbit_speed_ms(tgt),
-        ship.thrust_n,
+        thrust_bus,
         surface_gravity_ms2(tgt),
-        ship.ue_ms,
-        ship.stages,
+        ue_bus,
+        st_bus,
         phase="landing",
     )
+    assert land_ticket is not None
     expected = (hop_fuel + land_ticket[1]) * (1.0 + ship.tank_leak_frac)
     assert entry["fuel_kg"] == round(expected, 1)
 
@@ -344,7 +369,7 @@ def test_reactor_banks_the_set_seconds_once():
     sim = _sim()
     sim.spawn_ship(
         "M-14", "eps-eri", "eps-eri-p1", is_bot=False,
-        genome=_ion_genome(2, bus="chemical", reactor_blocks=1),
+        genome=_ion_genome(2, bus="nuclear-thermal", reactor_blocks=1),
     )
     ship = sim.ships["M-14"]
     ship.fuel_kg = ship.fuel_cap_kg
@@ -437,7 +462,7 @@ def test_hop_books_theta_demand_t_into_the_window():
     ignition x the gate theta x the honest duration t -- the same numbers
     the SHIP_DEPARTED event publishes (burn_power_kw = theta*demand)."""
     sim = _sim()
-    ship = _ion_ship(sim, "B-1", "eps-eri", "eps-eri-p1", bus="chemical")
+    ship = _ion_ship(sim, "B-1", "eps-eri", "eps-eri-p1", bus="nuclear-thermal")
     supply = chain_power_w(ship, sim._chain_flux(ship))
     theta = ship.burn_throttle_factor(None, supply)
     assert 0.0 < theta < 1.0
@@ -484,7 +509,7 @@ def test_nav_correction_books_stage_zero_demand(monkeypatch):
 
     monkeypatch.setattr(navigation, "NAV_UNCERTAINTY", True)
     sim = _sim()
-    ship = _ion_ship(sim, "B-4", "eps-eri", "eps-eri-p1", bus="chemical")
+    ship = _ion_ship(sim, "B-4", "eps-eri", "eps-eri-p1", bus="nuclear-thermal")
     ship.nav_eps = 0.01
     ship.nav_dv_ms = 1_000_000.0
     demand0 = ship.electric_burn_demand_w(0)
