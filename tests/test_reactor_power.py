@@ -377,19 +377,11 @@ _E2E = {
 }
 
 
-def test_designed_child_books_its_reactor_end_to_end():
+def test_designed_child_books_its_reactor_end_to_end(designed_child):
     sim = _sim()
-    ship = sim.ships["X-1"]
-    ship.state = "ORBITING"
-    built = False
-    for _ in range(400):
-        ship.hold_kg = 2_000_000.0
-        ship.fuel_kg = ship.fuel_cap_kg
-        if sim.build_child(ship.id, design=dict(_E2E)):
-            built = True
-            break
-    assert built, "the coherent reactor design must be buildable"
-    child = sim.ships["X-1-c1"]
+    child = designed_child(
+        sim, "X-1", panels_m2=2000.0, bus_kw=700.0, reactor_blocks=2
+    )
     assert child.genome.reactor_blocks == 2
     assert child.genome.panels_m2 == pytest.approx(2000.0)
     # at the BRIGHT home station the farm alone saturates the PMAD: the bus

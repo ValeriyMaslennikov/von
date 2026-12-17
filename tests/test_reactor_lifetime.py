@@ -411,25 +411,12 @@ def test_pre_3r_ship_object_loads_honestly():
 # --- the end-to-end observable on the child ----------------------------------------
 
 
-def test_born_child_starts_with_a_fresh_ledger():
+def test_born_child_starts_with_a_fresh_ledger(designed_child):
     sim = _sim()
-    ship = sim.ships["X-1"]
-    ship.state = "ORBITING"
     # the PROVEN coherent NEP design of test_reactor_power.py (buildable)
-    design = {
-        "engine": ION, "stages": 2, "dry_kg": 300_000.0, "engines": 2,
-        "stage_engines": [ION, NTP], "stage_fuel_frac": [0.85, 0.15],
-        "panels_m2": 2000.0, "bus_kw": 700.0, "reactor_blocks": 2,
-    }
-    built = False
-    for _ in range(400):
-        ship.hold_kg = 2_000_000.0
-        ship.fuel_kg = ship.fuel_cap_kg
-        if sim.build_child(ship.id, design=dict(design)):
-            built = True
-            break
-    assert built, "the coherent reactor design must be buildable"
-    child = sim.ships["X-1-c1"]
+    child = designed_child(
+        sim, "X-1", panels_m2=2000.0, bus_kw=700.0, reactor_blocks=2
+    )
     assert child.genome.reactor_blocks == 2
     # new hardware: zero hours, full output, nothing announced
     assert child.reactor_s == [0.0, 0.0]

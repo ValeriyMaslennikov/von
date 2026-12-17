@@ -97,26 +97,13 @@ def test_recycle_refuses_on_hold_overflow() -> None:
     assert ship.stages_attached == ship.stages  # nothing shed
 
 
-def test_designed_stack_sheds_its_stage_family_and_block() -> None:
+def test_designed_stack_sheds_its_stage_family_and_block(designed_child) -> None:
     sim = _sim()
     ship = sim.ships["X-1"]
     ship.state = "ORBITING"
     # Spawn a DESIGNED ship through the honest birth channel.
-    ship2 = sim.spawn_ship("X-2", "sol", "sol-p1", is_bot=False)
-    ship2.state = "ORBITING"
-    design = {
-        "engine": ION, "stages": 2, "dry_kg": 300_000.0, "engines": 2,
-        "stage_engines": [ION, NTP], "stage_fuel_frac": [0.85, 0.15],
-    }
-    built = False
-    for _ in range(400):
-        ship2.hold_kg = 2_000_000.0
-        ship2.fuel_kg = ship2.fuel_cap_kg
-        if sim.build_child(ship2.id, design=dict(design)):
-            built = True
-            break
-    assert built
-    child = sim.ships["X-2-c1"]
+    sim.spawn_ship("X-2", "sol", "sol-p1", is_bot=False)
+    child = designed_child(sim, "X-2")
     assert child.stage_families == (ION, NTP)
     # TZ-STAGE-OBJECTS slice 3: the hours books live IN the stage objects
     # (the flat list of a designed ship stays empty -- one book).

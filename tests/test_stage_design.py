@@ -146,25 +146,11 @@ def test_designed_mutation_stays_designed_and_uniform_mutation_stays_uniform() -
     assert not child_u.is_stage_designed
 
 
-def test_designed_build_is_honest_end_to_end() -> None:
+def test_designed_build_is_honest_end_to_end(designed_child) -> None:
     """ion cruise + NTP bus: builds, carries the stage plan, prices 40 km/s
     class capacity, keys the maturity of BOTH families, and round-trips."""
     sim = _sim()
-    ship = sim.ships["X-1"]
-    ship.state = "ORBITING"
-    design = {
-        "engine": ION, "stages": 2, "dry_kg": 300_000.0, "engines": 2,
-        "stage_engines": [ION, NTP], "stage_fuel_frac": [0.85, 0.15],
-    }
-    built = False
-    for _ in range(400):
-        ship.hold_kg = 2_000_000.0
-        ship.fuel_kg = ship.fuel_cap_kg
-        if sim.build_child(ship.id, design=dict(design)):
-            built = True
-            break
-    assert built, "the mixed architecture must be honestly buildable"
-    child = sim.ships["X-1-c1"]
+    child = designed_child(sim, "X-1")
     assert child.stage_families == (ION, NTP)
     # TZ-STAGE-OBJECTS slice 3: the hours books live IN the stage objects --
     # engines_n modules per stage; the flat list of a designed ship stays

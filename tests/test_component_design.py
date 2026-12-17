@@ -318,19 +318,9 @@ _E2E = {
 }
 
 
-def test_designed_build_flies_its_farm_end_to_end():
+def test_designed_build_flies_its_farm_end_to_end(designed_child):
     sim = _sim()
-    ship = sim.ships["X-1"]
-    ship.state = "ORBITING"
-    built = False
-    for _ in range(400):
-        ship.hold_kg = 2_000_000.0
-        ship.fuel_kg = ship.fuel_cap_kg
-        if sim.build_child(ship.id, design=dict(_E2E)):
-            built = True
-            break
-    assert built, "the coherent component design must be buildable"
-    child = sim.ships["X-1-c1"]
+    child = designed_child(sim, "X-1", panels_m2=2000.0, bus_kw=700.0)
     assert child.genome.panels_m2 == pytest.approx(2000.0)
     assert child.genome.bus_kw == pytest.approx(700.0)
     # the observable: the child's plant paces at ITS OWN hardware -- at the

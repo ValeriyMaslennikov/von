@@ -54,32 +54,12 @@ def _sim() -> SimState:
     return sim
 
 
-def _designed_child(sim: SimState, parent_id: str = "S-1") -> object:
-    """A DESIGNED ion+NTP child through the honest birth channel."""
-    parent = sim.ships[parent_id]
-    parent.state = "ORBITING"
-    design = {
-        "engine": ION,
-        "stages": 2,
-        "dry_kg": 300_000.0,
-        "engines": 2,
-        "stage_engines": [ION, NTP],
-        "stage_fuel_frac": [0.85, 0.15],
-    }
-    for _ in range(400):
-        parent.hold_kg = 2_000_000.0
-        parent.fuel_kg = parent.fuel_cap_kg
-        if sim.build_child(parent.id, design=dict(design)):
-            return sim.ships[f"{parent_id}-c1"]
-    pytest.fail("the designed child never built (acceptance changed?)")
-
-
 # --- the book lives IN the object ----------------------------------------
 
 
-def test_designed_spawn_builds_per_stage_books() -> None:
+def test_designed_spawn_builds_per_stage_books(designed_child) -> None:
     sim = _sim()
-    ship = _designed_child(sim)
+    ship = designed_child(sim)
     # One book: the objects carry the hours, the flat list stays empty.
     assert ship.module_s == []
     assert len(ship.stage_structs) == 2
@@ -117,9 +97,9 @@ def test_uniform_ship_keeps_the_flat_book_byte_identically() -> None:
 # --- banking: the firing set banks its own books -------------------------
 
 
-def test_bank_burn_banks_every_attached_stage_own_book() -> None:
+def test_bank_burn_banks_every_attached_stage_own_book(designed_child) -> None:
     sim = _sim()
-    ship = _designed_child(sim)
+    ship = designed_child(sim)
     before = [list(st.module_s) for st in ship.stage_structs]
     ship.bank_burn(100.0, None)  # the whole-cluster burn: every stage fires
     for st, pre in zip(ship.stage_structs, before, strict=True):
@@ -136,7 +116,7 @@ def test_bank_burn_banks_every_attached_stage_own_book() -> None:
         assert s == pytest.approx(s0 + 150.0)
 
 
-def test_module_is_judged_by_its_own_family_rating() -> None:
+def test_module_is_judged_by_its_own_family_rating(designed_child) -> None:
     """The wrong-threshold class the move closed: on the flat book a mixed
     stack judged EVERY module by the stage-0 family's rating. The catalog
     ratings differ by 1400x -- NEXT-C (ion) is rated 1.5e8 s (~41,700 h,
@@ -145,7 +125,7 @@ def test_module_is_judged_by_its_own_family_rating() -> None:
     module alive at ANY realistic age; the object book judges it by ITS
     family -- the module dies honestly at its own hardware's limit."""
     sim = _sim()
-    ship = _designed_child(sim)
+    ship = designed_child(sim)
     ion_rated = 150_000_000.0
     ntp_rated = 108_000.0
     assert ion_rated / ntp_rated > 1000.0
@@ -177,9 +157,9 @@ def test_module_is_judged_by_its_own_family_rating() -> None:
 # --- thrust / ue read the stage's own book -------------------------------
 
 
-def test_stage_thrust_and_ue_read_the_object_book() -> None:
+def test_stage_thrust_and_ue_read_the_object_book(designed_child) -> None:
     sim = _sim()
-    ship = _designed_child(sim)
+    ship = designed_child(sim)
     base_thrust = ship.stage_thrust_n(0)
     base_ue = ship.stage_ue_ms(0)
     assert base_thrust > 0.0 and base_ue > 0.0
@@ -202,9 +182,9 @@ def test_stage_thrust_and_ue_read_the_object_book() -> None:
 # --- the shed moves the stage WITH its hours -----------------------------
 
 
-def test_shed_moves_the_stage_object_with_its_hours() -> None:
+def test_shed_moves_the_stage_object_with_its_hours(designed_child) -> None:
     sim = _sim()
-    ship = _designed_child(sim)
+    ship = designed_child(sim)
     ship.state = "ORBITING"
     before = [list(st.module_s) for st in ship.stage_structs]
     ship.bank_burn(777.0, None)
@@ -227,9 +207,9 @@ def test_shed_moves_the_stage_object_with_its_hours() -> None:
 # --- refit per-stage ------------------------------------------------------
 
 
-def test_refit_replaces_only_the_family_that_is_due() -> None:
+def test_refit_replaces_only_the_family_that_is_due(designed_child) -> None:
     sim = _sim()
-    ship = _designed_child(sim)
+    ship = designed_child(sim)
     ship.state = "ORBITING"
     ion_rated = 150_000_000.0
     ntp_rated = 108_000.0
@@ -262,14 +242,14 @@ def test_refit_replaces_only_the_family_that_is_due() -> None:
     )
 
 
-def test_refit_sees_the_ntp_due_the_flat_scan_missed() -> None:
+def test_refit_sees_the_ntp_due_the_flat_scan_missed(designed_child) -> None:
     """The honest closure of the wrong-threshold class: an NTP bus at ITS
     service limit (108,000 s) was INVISIBLE to the flat scan keyed on the
     ion family's 1.5e8 s limit -- the craft was refused as
     `drive_serviceable` with a genuinely spent bus. The per-stage scan sees
     it and overhauls the NERVA batch."""
     sim = _sim()
-    ship = _designed_child(sim)
+    ship = designed_child(sim)
     ship.state = "ORBITING"
     ntp_rated = 108_000.0
     ship.stage_structs[1].module_s[0] = (
@@ -289,9 +269,9 @@ def test_refit_sees_the_ntp_due_the_flat_scan_missed() -> None:
     assert list(ship.stage_structs[0].module_s) == ion_before
 
 
-def test_refit_prices_per_family_and_benches_per_family() -> None:
+def test_refit_prices_per_family_and_benches_per_family(designed_child) -> None:
     sim = _sim()
-    ship = _designed_child(sim)
+    ship = designed_child(sim)
     ship.state = "ORBITING"
     ion_rated = 150_000_000.0
     ntp_rated = 108_000.0
@@ -330,14 +310,14 @@ def test_refit_prices_per_family_and_benches_per_family() -> None:
     assert refits and refits[-1]["modules_replaced"] == 3
 
 
-def test_refit_event_names_the_refitted_families() -> None:
+def test_refit_event_names_the_refitted_families(designed_child) -> None:
     """Night 18 (the TZ honest remainder): the benches fire PER FAMILY on a
     designed stack, but the event's `engine` field prints only the stage-0
     family -- the actually-refitted families were invisible in telemetry.
     Additive: the designed payload carries the family -> replaced-modules
     map; the legacy `engine` field is untouched (consumer compatibility)."""
     sim = _sim()
-    ship = _designed_child(sim)
+    ship = designed_child(sim)
     ship.state = "ORBITING"
     ion_rated = 150_000_000.0
     ntp_rated = 108_000.0
@@ -381,9 +361,9 @@ def test_refit_event_uniform_stays_byte_identical() -> None:
 # --- the pre-slice pickle migration (3-R) ---------------------------------
 
 
-def test_pre_slice_pickle_migrates_the_books_without_inventing_age() -> None:
+def test_pre_slice_pickle_migrates_the_books_without_inventing_age(designed_child) -> None:
     sim = _sim()
-    ship = _designed_child(sim)
+    ship = designed_child(sim)
     ship.bank_burn(1000.0, None)
     # Build the TRUE pre-slice-3 state: the structs lose the slice-3 fields
     # (the class defaults read empty -- exactly a slice-2 pickle) and the
@@ -416,11 +396,11 @@ def test_pre_slice_pickle_migrates_the_books_without_inventing_age() -> None:
     ] == [flat[0:per], flat[per:2 * per]]
 
 
-def test_pre_slice_migration_survives_a_shed_pickle() -> None:
+def test_pre_slice_migration_survives_a_shed_pickle(designed_child) -> None:
     """A pre-slice-3 pickle of a ship that ALREADY shed its bottom stage:
     the flat blocks start at the CURRENT stage count's indexing."""
     sim = _sim()
-    ship = _designed_child(sim)
+    ship = designed_child(sim)
     ship.state = "ORBITING"
     ship.bank_burn(500.0, None)
     assert sim.jettison_stage(ship.id) is True  # slice-3 shed: structs[1:]
@@ -440,9 +420,9 @@ def test_pre_slice_migration_survives_a_shed_pickle() -> None:
 # --- telemetry honesty ----------------------------------------------------
 
 
-def test_telemetry_reports_the_whole_mounted_cluster() -> None:
+def test_telemetry_reports_the_whole_mounted_cluster(designed_child) -> None:
     sim = _sim()
-    ship = _designed_child(sim)
+    ship = designed_child(sim)
     # modules_mounted = the SUM of the attached stages' clusters (today it
     # printed ONE stage's cluster -- below the live truth); modules_ok
     # aggregates the books.
@@ -469,9 +449,9 @@ def test_telemetry_reports_the_whole_mounted_cluster() -> None:
     assert uni.to_view(sim.tick, sim)["modules_mounted"] == max(1, uni.engines)
 
 
-def test_module_failure_event_carries_the_stage_additively() -> None:
+def test_module_failure_event_carries_the_stage_additively(designed_child) -> None:
     sim = _sim()
-    ship = _designed_child(sim)
+    ship = designed_child(sim)
     ion_rated = 150_000_000.0
     ship.stage_structs[0].module_s[1] = ENGINE_FAIL_FRACTION * ion_rated + 1.0
     sim._announce_module_failures(ship)

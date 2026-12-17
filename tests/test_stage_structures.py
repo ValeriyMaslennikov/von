@@ -58,29 +58,9 @@ def _sim() -> SimState:
     return sim
 
 
-def _designed_child(sim: SimState, parent_id: str = "S-1") -> object:
-    """A DESIGNED child through the honest birth channel (build_child)."""
-    parent = sim.ships[parent_id]
-    parent.state = "ORBITING"
-    design = {
-        "engine": ION,
-        "stages": 2,
-        "dry_kg": 300_000.0,
-        "engines": 2,
-        "stage_engines": [ION, NTP],
-        "stage_fuel_frac": [0.85, 0.15],
-    }
-    for _ in range(400):
-        parent.hold_kg = 2_000_000.0
-        parent.fuel_kg = parent.fuel_cap_kg
-        if sim.build_child(parent.id, design=dict(design)):
-            return sim.ships[f"{parent_id}-c1"]
-    pytest.fail("the designed child never built (acceptance changed?)")
-
-
-def test_designed_child_carries_explicit_stage_structures() -> None:
+def test_designed_child_carries_explicit_stage_structures(designed_child) -> None:
     sim = _sim()
-    child = _designed_child(sim)
+    child = designed_child(sim)
     structs = child.stage_structs
     assert len(structs) == child.stages == 2
     assert [s.family for s in structs] == list(child.stage_families)
@@ -88,9 +68,9 @@ def test_designed_child_carries_explicit_stage_structures() -> None:
     assert structs_dry_kg(structs) == pytest.approx(child.dry_kg, abs=1e-6)
 
 
-def test_tank_shell_attribution_is_linear_in_propellant_mass() -> None:
+def test_tank_shell_attribution_is_linear_in_propellant_mass(designed_child) -> None:
     sim = _sim()
-    child = _designed_child(sim)
+    child = designed_child(sim)
     g = child.genome
     structs = child.stage_structs
     tank_total = tank_component(
@@ -106,9 +86,9 @@ def test_tank_shell_attribution_is_linear_in_propellant_mass() -> None:
         assert s.propellant_cap_kg == pytest.approx(f * g.fuel_cap_kg, rel=1e-12)
 
 
-def test_cluster_masses_come_from_the_catalog_table() -> None:
+def test_cluster_masses_come_from_the_catalog_table(designed_child) -> None:
     sim = _sim()
-    child = _designed_child(sim)
+    child = designed_child(sim)
     g = child.genome
     fracs = g.stage_fractions()
     tank_total = tank_component(
@@ -132,9 +112,9 @@ def test_cluster_masses_come_from_the_catalog_table() -> None:
     assert all(s.engines_n == g.engines for s in child.stage_structs)
 
 
-def test_shed_moves_the_explicit_stage_mass_and_keeps_the_invariant() -> None:
+def test_shed_moves_the_explicit_stage_mass_and_keeps_the_invariant(designed_child) -> None:
     sim = _sim()
-    child = _designed_child(sim)
+    child = designed_child(sim)
     child.state = "ORBITING"
     dry0 = child.dry_kg
     structs0 = child.stage_structs
@@ -156,9 +136,9 @@ def test_shed_moves_the_explicit_stage_mass_and_keeps_the_invariant() -> None:
     )
 
 
-def test_recycle_books_the_explicit_stage_mass_into_the_hold() -> None:
+def test_recycle_books_the_explicit_stage_mass_into_the_hold(designed_child) -> None:
     sim = _sim()
-    child = _designed_child(sim)
+    child = designed_child(sim)
     child.state = "ORBITING"
     child.hold_kg = 10_000.0
     dry0 = child.dry_kg
@@ -216,9 +196,9 @@ def test_pre_slice_pickle_reads_the_legacy_path() -> None:
     assert loaded.ships["S-1"].dry_kg == pytest.approx(dry0 - share, rel=1e-12)
 
 
-def test_rover_mass_rides_the_bus_stage_books() -> None:
+def test_rover_mass_rides_the_bus_stage_books(designed_child) -> None:
     sim = _sim()
-    child = _designed_child(sim)
+    child = designed_child(sim)
     bus0 = child.stage_structs[-1].dry_kg
     sum0 = structs_dry_kg(child.stage_structs)
     # The spare deployment rolls BODY_MASS_KG off the bus stage's books.
@@ -268,9 +248,9 @@ def test_r_negative_fallback_is_proportional() -> None:
     assert structs_dry_kg(structs) == pytest.approx(50_000.0, abs=1e-9)
 
 
-def test_stage_struct_view_exposes_the_structures() -> None:
+def test_stage_struct_view_exposes_the_structures(designed_child) -> None:
     sim = _sim()
-    child = _designed_child(sim)
+    child = designed_child(sim)
     view = child.stage_struct_view()
     assert len(view) == 2
     assert view[0]["family"] == ION and view[1]["family"] == NTP
