@@ -1,0 +1,644 @@
+"""TZ-DESIGN-CHANNEL (night 22): the pilot's design channel -- the
+night-17 "design wall" (remainder 2) closed.
+
+The formulas were fixed BEFORE the code (docs/TZ-DESIGN-CHANNEL.md,
+commits c8671aa/6a50afb; rev.2 folds in the parallel subagent
+validation). Pinned here (the scenes were MEASURED on HEAD, the
+constants recomputed in-test wherever possible):
+
+- the pulse-wall rescue: sol-p1/M-1 (ff=1.6) -- the legacy pulse gate
+  refuses the birth (326 t vs the 288 t endowment) while the exact
+  environment algebra accepts it (252 t); decide() proposes the build
+  and the ENVIRONMENT ACCEPTS (the pulse approximation was the only
+  blocker -- rev.2 section 1a);
+- the designed-mother endowment now prices the blueprint by the
+  environment's exact algebra: need 168,895 vs the environment-derived
+  168,894 (the pre-fix primary-family pulse decode inflated it 82.6x);
+- the mother-keep wall (1.5*keep > tank) and every empty search space
+  stay HONEST None -- no design conjured, the freeze preserved;
+- V1/V3/V4/V6 predicates as unit contracts (no tickets / tank geometry
+  / the sigma-chevron / the 20 km/s assembly gate mirrored from
+  probe.py -- the live sol-p2 delta_v_short wall of the validation);
+- the staged-dv mirror == the environment's staged_delta_v_kms;
+- the legacy default calls are byte-identical (witness/golden live in
+  the legacy path; both digests verified byte-identical after the
+  slice: d8e097c9 / 807b32a3);
+- determinism/replay/pickle: the search is a pure function of the
+  observation, zero RNG, no new bot state.
+"""
+
+from __future__ import annotations
+
+import pickle
+import sys
+
+import pytest
+
+sys.path.insert(0, ".")
+
+from vnp_sim.engineering.probe import PROBE_MISSION_DV_KMS
+from vnp_sim.universe.bots import DeterministicRng
+from vnp_sim.universe.genome import Genome
+from vnp_sim.universe.orbits import low_orbit_speed_ms, surface_gravity_ms2
+from vnp_sim.universe.propulsion import (
+    engine as engine_spec,
+)
+from vnp_sim.universe.propulsion import (
+    staged_delta_v_kms,
+    surface_burn_ticket,
+)
+from vnp_sim.universe.sim import SimState
+
+NTP = "nuclear-thermal"
+ION = "electric-ion"
+TRAITS = {"boldness": 0.5, "drive": 0.5, "patience": 0.5, "curiosity": 0.5}
+SEED = 42
+
+
+def _sim() -> SimState:
+    return SimState.create(seed=SEED)
+
+
+def _mother(
+    sim: SimState,
+    pid: str = "sol-p1",
+    *,
+    ship_id: str = "M-1",
+    engine: str = NTP,
+    stages: int = 4,
+    dry_kg: float = 260_000.0,
+    fuel_frac: float = 1.6,
+    hold_frac: float = 2.0,
+    engines: int = 2,
+    stage_engines: tuple = (),
+    stage_fuel_frac: tuple = (),
+    hold_kg: float = 0.0,
+):
+    genome = Genome(
+        engine_name=engine,
+        stages=stages,
+        dry_kg=dry_kg,
+        rover_count=2,
+        fuel_frac=fuel_frac,
+        hold_frac=hold_frac,
+        engines=engines,
+        stage_engines=stage_engines,
+        stage_fuel_frac=stage_fuel_frac,
+        traits=dict(TRAITS),
+    )
+    sim.spawn_ship(ship_id, "sol", pid, is_bot=False, genome=genome)
+    ship = sim.ships[ship_id]
+    ship.state = "ORBITING"
+    ship.fuel_kg = ship.fuel_cap_kg
+    ship.hold_kg = hold_kg
+    return ship
+
+
+def _bot(sim: SimState, ship):
+    from vnp_sim.units.my_bot import Bot
+
+    return Bot(
+        ship_id=ship.id, intel=sim._intel, rng=DeterministicRng(None),
+        genome=None,
+    )
+
+
+def _env_accepts(sim: SimState, ship, design, attempts: int = 80) -> bool:
+    """The honest channel: the environment referees every attempt; ore is
+    refunded on refusal, so the retry is the mutation redraw (E8)."""
+    for _ in range(attempts):
+        if sim.build_child(ship.id, design=dict(design)):
+            return True
+    return False
+
+
+# --- the pulse-wall rescue (the night-17 class 1a wall) ---------------------
+
+
+def test_pulse_wall_rescued_and_environment_accepts() -> None:
+    """sol-p1, ff=1.6: the legacy pulse gate says no (its k-transfer
+    overestimates the staged child by 1.29x), the exact environment
+    algebra says yes -- the channel mirrors the ENVIRONMENT, the build
+    goes through the full honest acceptance."""
+    sim = _sim()
+    mom = _mother(sim, hold_kg=350_000.0)
+    bot = _bot(sim, mom)
+    o = bot._norm(sim._bot_observation(mom))
+    d0 = bot._child_design(o)
+    pulse_need, keep = bot._endowment_need(o)
+    exact_need, _ = bot._endowment_need(o, d0)
+    # The wall is real: the pulse bar over the exact endowment...
+    assert pulse_need > 0.4 * mom.fuel_kg >= exact_need
+    # ...and the keep reserve is inside the tank (this is NOT a
+    # mother-keep wall -- the child side is the only blocker).
+    assert 1.5 * keep <= mom.fuel_cap_kg
+    assert not bot._endowment_ok(o)
+    assert bot._endowment_ok(o, d0)
+    # The search certifies D0 itself (the exact judgment, rev.2.1)...
+    assert bot._viable_design(o, d0) == d0
+    # ...decide() proposes the build...
+    action = bot.decide(sim._bot_observation(mom))
+    assert isinstance(action, dict) and action["type"] == "build"
+    assert action["design"] == d0
+    # ...and the environment ACCEPTS it (the birth guarantee + the
+    # assembly gates all pass; mutations redraw until one lands).
+    assert _env_accepts(sim, mom, d0)
+    child = sim.ships["M-1-c1"]
+    assert child.engine_name == d0["engine"]
+    assert child.state == "ORBITING"
+
+
+def test_mother_keep_wall_stays_honest_none() -> None:
+    """The MOTHER wall (found by the night-22 probes): 1.5*her own
+    landing ticket exceeds the tank (ff=0.8) -- no child design can fix
+    the mother's reserve; the channel returns None and decide() does not
+    propose a build. The environment would have accepted (the base
+    endowment is not keep-guarded) -- the bot refuses to strand itself;
+    the night-17 conservatism is preserved, not 'fixed'."""
+    sim = _sim()
+    mom = _mother(sim, fuel_frac=0.8, hold_kg=350_000.0)
+    bot = _bot(sim, mom)
+    o = bot._norm(sim._bot_observation(mom))
+    d0 = bot._child_design(o)
+    _need, keep = bot._endowment_need(o)
+    assert 1.5 * keep > mom.fuel_cap_kg
+    assert bot._viable_design(o, d0) is None
+    for _ in range(6):
+        action = bot.decide(sim._bot_observation(mom))
+        assert not (isinstance(action, dict) and action.get("type") == "build")
+
+
+def test_empty_search_space_returns_honest_none() -> None:
+    """ff=0.35/hf=0.35: the tank (157.5 t) cannot fund any candidate the
+    ladders can produce -- the whole space fails V, the channel honestly
+    freezes (no design is conjured out of an empty space)."""
+    sim = _sim()
+    mom = _mother(sim, fuel_frac=0.35, hold_frac=0.35, hold_kg=200_000.0)
+    bot = _bot(sim, mom)
+    o = bot._norm(sim._bot_observation(mom))
+    d0 = bot._child_design(o)
+    assert bot._viable_design(o, d0) is None
+
+
+def test_unknown_birth_world_skips_the_search() -> None:
+    """No telemetry for the birth world -> no tickets can be computed ->
+    the search must not guess (no _k_sys fallback): None, and the legacy
+    D0 path stands (the environment still referees every build)."""
+    sim = _sim()
+    mom = _mother(sim, fuel_frac=0.35, hold_frac=0.35, hold_kg=200_000.0)
+    bot = _bot(sim, mom)
+    o = bot._norm(sim._bot_observation(mom))
+    saved = dict(bot.by_id)
+    bot.by_id = {k: v for k, v in saved.items() if k != mom.planet_id}
+    d0 = bot._child_design(o)
+    assert bot._viable_design(o, d0) is None
+    bot.by_id = saved
+
+
+def test_decoupled_heavy_world_v1_space_is_empty() -> None:
+    """The decoupled V1 probe (bot-side contract only): a world with
+    g=25 / v_orb=12 km/s kills the tickets of every family the tech can
+    offer -- the whole space is V1-empty, the channel returns None (no
+    invented tickets, no _k_sys garbage)."""
+    sim = _sim()
+    mom = _mother(sim, fuel_frac=0.35, hold_frac=0.35, hold_kg=200_000.0)
+    from vnp_sim.units.my_bot import Bot
+
+    intel = {
+        "planets": [dict(p) for p in sim._intel["planets"]],
+    }
+    for p in intel["planets"]:
+        if p["id"] == mom.planet_id:
+            p["g"] = 25.0
+            p["v_orb"] = 12_000.0
+    bot = Bot(ship_id=mom.id, intel=intel, rng=DeterministicRng(None),
+              genome=None)
+    o = bot._norm(sim._bot_observation(mom))
+    d0 = bot._child_design(o)
+    assert bot._viable_design(o, d0) is None
+
+
+# --- the designed-mother exact mirror (the D1 defect) -----------------------
+
+
+def test_designed_mother_endowment_prices_exact_tickets() -> None:
+    """The designed mother (ION cruise + NTP bus): her landing telemetry
+    is priced by the BUS (Q1: non-staged on the full stack), her child
+    lands with its OWN staged stack -- the pulse k-transfer cannot
+    bridge those. Pre-fix: 82.6x inflation (13,949,749 kg). Now the
+    legacy gate itself prices the blueprint by the environment's exact
+    algebra: need 168,895 vs the environment-derived 168,894 (the
+    1.25x-margin closed form on the child's own tickets)."""
+    sim = _sim()
+    mom = _mother(
+        sim, engine=ION, stages=2,
+        stage_engines=(ION, NTP), stage_fuel_frac=(0.5, 0.5),
+        fuel_frac=2.0, hold_frac=1.7,
+    )
+    bot = _bot(sim, mom)
+    o = bot._norm(sim._bot_observation(mom))
+    need, _keep = bot._endowment_need(o)
+    d0 = bot._child_design(o)
+    # The environment's own tickets for the same (uniform, primary-family)
+    # child -- the closed form the birth guarantee runs.
+    from vnp_sim.universe.propulsion import (
+        engine as engine_spec,
+    )
+
+    planet = sim.planet(mom.planet_id)
+    v_orb = low_orbit_speed_ms(planet)
+    g = surface_gravity_ms2(planet)
+    spec = engine_spec(d0["engine"])
+    thrust = spec.thrust_kn * 1000.0 * d0["engines"]
+    ue = spec.ue_kms * 1000.0
+    land = surface_burn_ticket(
+        d0["dry_kg"], v_orb, thrust, g, ue, int(d0["stages"]), "landing"
+    )
+    asc = surface_burn_ticket(
+        d0["dry_kg"], v_orb, thrust, g, ue, int(d0["stages"]), "ascent"
+    )
+    assert land is not None and asc is not None
+    env_need = 1.25 * (land[1] + asc[1])
+    # The mirror converges to its documented 1.0 kg fixed-point tolerance
+    # (the environment iterates to 1e-6): the residue is ~1.6 kg on 169 t
+    # -- far inside the 1.25 margin; the exactness is asserted tightly.
+    assert need == pytest.approx(env_need, abs=5.0)
+    # And nowhere near the pre-fix pulse garbage.
+    assert need < 10.0 * env_need
+
+
+def test_uniform_mother_pulse_path_is_byte_identical() -> None:
+    """The UNIFORM mother keeps the pulse path verbatim: the k-transfer
+    formula reproduced in-test matches _endowment_need bit-for-bit (the
+    designed-mother fix must not leak into the uniform legacy path --
+    witness d8e097c9 lives here)."""
+    import math
+
+    from vnp_sim.units.my_bot import _ue_of
+
+    sim = _sim()
+    mom = _mother(sim, hold_kg=350_000.0)
+    bot = _bot(sim, mom)
+    o = bot._norm(sim._bot_observation(mom))
+    need, keep = bot._endowment_need(o)
+    d0 = bot._child_design(o)
+    landing = o["ship"]["landing_fuel"]
+    assert landing is not None and landing > 0.0
+    k_land = landing / (bot.dry + o["ship"]["hold"])
+    ue_child = _ue_of(d0["engine"])
+    k_child = math.expm1(math.log1p(k_land) * (bot.ue) / ue_child)
+    assert need == pytest.approx(
+        d0["dry_kg"] * 2.0 * k_child * 1.25, rel=1e-12
+    )
+    assert keep == pytest.approx(landing, rel=1e-12)
+
+
+def test_design_basis_primary_for_bot_designs_bus_for_stage_designs() -> None:
+    """E1/E7 bases: a bot design (no stage_engines) -> the child is
+    UNIFORM on the primary family with design.stages (verified
+    semantics: apply_design zeroes the omitted stage design); a design
+    WITH stage_engines -> the BUS family, non-staged (stages=1)."""
+    from vnp_sim.units import my_bot as mb
+
+    sim = _sim()
+    mom = _mother(sim, hold_kg=350_000.0)
+    bot = _bot(sim, mom)
+    plain = {"engine": ION, "stages": 5, "engines": 3, "dry_kg": 200_000.0}
+    ue, thrust, stages = bot._design_basis(plain)
+    spec = engine_spec(ION)
+    assert ue == pytest.approx(spec.ue_kms, rel=1e-12)
+    assert thrust == pytest.approx(spec.thrust_kn * 1000.0 * 3, rel=1e-9)
+    assert stages == 5
+    staged = dict(plain, stage_engines=[ION, NTP])
+    ue2, thrust2, stages2 = bot._design_basis(staged)
+    spec_bus = engine_spec(NTP)
+    assert ue2 == pytest.approx(spec_bus.ue_kms, rel=1e-12)
+    assert thrust2 == pytest.approx(spec_bus.thrust_kn * 1000.0 * 3, rel=1e-9)
+    assert stages2 == 1
+    # The environment prices the built children the same way.
+    child_genome = sim.apply_design(mom, plain)
+    assert not child_genome.is_stage_designed
+    assert child_genome.stage_families() == (ION,) * 5
+    staged_genome = sim.apply_design(mom, staged)
+    assert staged_genome.is_stage_designed
+    assert staged_genome.stage_families()[-1] == NTP
+    assert mb.Bot._design_basis is not None
+
+
+def test_staged_dv_mirror_matches_the_environment() -> None:
+    """The V6 mirror is the environment's staged_delta_v_kms to the bit
+    (the sequential model with at-velocity sheds), on a grid spanning
+    the whole design space: 1..5 stages, thin/fat tanks, three ues."""
+    sim = _sim()
+    mom = _mother(sim, hold_kg=350_000.0)
+    bot = _bot(sim, mom)
+    for stages in (1, 2, 3, 5):
+        for dry, fuel in (
+            (100_000.0, 157_500.0),
+            (254_020.0, 643_500.0),
+            (150_000.0, 675_000.0),
+        ):
+            for ue in (4.42, 8.72, 41.1):
+                assert bot._staged_dv_kms(dry, fuel, ue, stages) == (
+                    pytest.approx(
+                        staged_delta_v_kms(dry, fuel, stages, ue), rel=1e-12
+                    )
+                )
+
+
+def test_v6_gate_excludes_short_dv_candidates() -> None:
+    """A candidate whose assembled stack misses PROBE_MISSION_DV_KMS is
+    design_invalid:delta_v_short forever (the live sol-p2 wall of the
+    validation): the predicate must refuse it -- and accept the same
+    candidate once the tank rung carries it over the gate."""
+    sim = _sim()
+    mom = _mother(sim, hold_kg=350_000.0)
+    bot = _bot(sim, mom)
+    g, v_orb = 6.246, 5920.1
+    keep, fuel_cap, dry_hi, rover = 0.0, 900_000.0, 320_000.0, 2
+    ctx = (g, v_orb, keep, fuel_cap, dry_hi, rover, 5)
+    ue = 8.72
+    # dv(d=134_600, phi=0.73) = 19.98 < 20: refused (measured).
+    assert bot._staged_dv_kms(
+        134_600.0, 0.73 * 450_000.0, ue, 5
+    ) < PROBE_MISSION_DV_KMS
+    assert not bot._design_v(None, (NTP, 1, 0.73, 134_600.0), ctx)
+    # The same dry at phi=0.92 clears 20 km/s (measured) -> V6 passes
+    # (V1-V4 hold for this candidate on sol-p1 geometry).
+    assert bot._staged_dv_kms(
+        145_699.0, 0.92 * 450_000.0, ue, 5
+    ) >= PROBE_MISSION_DV_KMS
+    assert bot._design_v(None, (NTP, 1, 0.92, 145_699.0), ctx)
+
+
+def test_v4_chevron_rejects_the_mutation_border() -> None:
+    """need fits the child's tank but leaves less than the sigma-chevron
+    (the +-10% mutation can shrink the tank below the guarantee): the
+    candidate is refused at the border and accepted below it. V4 is
+    isolated: a giant mother tank in ctx (V3 off), the ion family (V6 at
+    59 km/s -- far above the gate), crafted tickets (V1 off), the floor
+    checked as a precondition."""
+    from vnp_sim.units import my_bot as mb
+
+    cand = (ION, 1, 0.35, 150_000.0)
+    ctx = (6.246, 5920.1, 0.0, 1e9, 320_000.0, 2, 5)
+    ue_ion = 41.1
+
+    def make_bot(land_asc: float):
+        # The crafted closed form: both tickets return land_asc/2 each,
+        # so need = 1.25*land_asc exactly (the predicate's V2).
+        sim = _sim()
+        mom = _mother(sim, hold_kg=350_000.0)
+        bot = _bot(sim, mom)
+
+        def ticket(final_mass, v_orb, thrust, g, ue, stages, phase):
+            return (v_orb, land_asc / 2.0)
+
+        bot._surface_ticket = ticket
+        return bot
+
+    bot = make_bot(0.0)
+    # Preconditions: the candidate passes every OTHER gate -- V5 floor,
+    # V6 dv (the ion family), the chevron arithmetic itself.
+    floor = (
+        bot._cluster_floor_dry(ION, 1, 0.35 * 450_000.0, 2) * 1.12
+    )
+    assert cand[3] >= floor
+    dv = bot._staged_dv_kms(cand[3], 0.35 * 450_000.0, ue_ion, 5)
+    assert dv >= PROBE_MISSION_DV_KMS
+    # need above the chevron (0.9 * 0.35 * 450_000 = 141_750): refused.
+    assert not make_bot(150_000.0 / 1.25)._design_v(None, cand, ctx)
+    # need below the chevron: accepted.
+    assert make_bot(135_000.0 / 1.25)._design_v(None, cand, ctx)
+    assert mb.DESIGN_MUTATION_SIGMA == pytest.approx(0.10)
+
+
+def test_v3_tank_geometry_and_keep_walls() -> None:
+    """V3: the mother's tank must be able to fund the guarantee at all
+    (need/0.4) and keep 1.5*her own landing reserve inside -- candidates
+    failing either side are refused (the honest walls of the probes)."""
+    sim = _sim()
+    mom = _mother(sim, hold_kg=350_000.0)
+    bot = _bot(sim, mom)
+    g, v_orb = 6.246, 5920.1
+    rover = 2
+    # A candidate whose need/0.4 exceeds a 200 t tank: refused.
+    ctx_small = (g, v_orb, 0.0, 200_000.0, 320_000.0, rover, 5)
+    assert not bot._design_v(None, (NTP, 1, 1.43, 254_020.0), ctx_small)
+    # The same candidate with keep pushing 1.5*keep over a 500 t tank:
+    # refused on the keep side (the light candidate's need/0.4 sits
+    # below 1.5*keep -- the mother wall binds).
+    ctx_keep = (g, v_orb, 350_000.0, 500_000.0, 320_000.0, rover, 5)
+    assert not bot._design_v(None, (NTP, 1, 0.92, 145_699.0), ctx_keep)
+    # A tank that funds both sides: accepted (sol-p1 geometry).
+    ctx_ok = (g, v_orb, 314_073.0, 720_000.0, 320_000.0, rover, 5)
+    assert bot._design_v(None, (NTP, 2, 1.43, 254_020.0), ctx_ok)
+    # And the light candidate under a 600 t tank (keep 525 t fits):
+    ctx_ok2 = (g, v_orb, 350_000.0, 600_000.0, 320_000.0, rover, 5)
+    assert bot._design_v(None, (NTP, 1, 0.92, 145_699.0), ctx_ok2)
+
+
+# --- byte-identity of the legacy calls ---------------------------------------
+
+
+def test_legacy_default_calls_are_byte_identical() -> None:
+    """design=None is the EXACT legacy call: every instrumented method
+    returns the same numbers with and without the explicit None."""
+    sim = _sim()
+    mom = _mother(sim, hold_kg=350_000.0)
+    bot = _bot(sim, mom)
+    o = bot._norm(sim._bot_observation(mom))
+    assert bot._endowment_need(o) == bot._endowment_need(o, None)
+    assert bot._endowment_ok(o) == bot._endowment_ok(o, None)
+    assert bot._build_fuel_need(o) == bot._build_fuel_need(o, None)
+    assert bot._child_build_cost(o) == bot._child_build_cost(o, None)
+    # The pulse formula is the only path for a uniform mother with
+    # landing telemetry (see test_uniform_mother_pulse_path...), and the
+    # search parameter routes to the exact algebra.
+    d0 = bot._child_design(o)
+    need_exact, keep = bot._endowment_need(o, d0)
+    assert need_exact == pytest.approx(252_136.0, rel=1e-3)
+    assert keep == pytest.approx(314_073.0, rel=1e-3)
+
+
+# --- determinism / replay / no-new-state ------------------------------------
+
+
+def test_search_is_deterministic_and_replays() -> None:
+    """Zero RNG, pure function of the observation: two fresh runs of the
+    pulse-wall scene produce the SAME search result and the SAME decide
+    sequence; a pickle round-trip replays the same action; the search
+    leaves NO new state on the bot."""
+    runs = []
+    for _ in range(2):
+        sim = _sim()
+        mom = _mother(sim, hold_kg=350_000.0)
+        bot = _bot(sim, mom)
+        o = bot._norm(sim._bot_observation(mom))
+        d0 = bot._child_design(o)
+        ds = bot._viable_design(o, d0)
+        actions = [bot.decide(sim._bot_observation(mom)) for _ in range(3)]
+        runs.append((d0, ds, actions, sorted(bot.__dict__)))
+    (d0a, dsa, acta, keysa), (d0b, dsb, actb, keysb) = runs
+    assert d0a == d0b
+    assert dsa == dsb
+    assert acta == actb
+    assert keysa == keysb
+
+    sim = _sim()
+    mom = _mother(sim, hold_kg=350_000.0)
+    bot = _bot(sim, mom)
+    o = bot._norm(sim._bot_observation(mom))
+    d0 = bot._child_design(o)
+    before = sorted(bot.__dict__)
+    bot._viable_design(o, d0)
+    bot.decide(sim._bot_observation(mom))
+    assert sorted(bot.__dict__) == before
+    clone = pickle.loads(pickle.dumps(bot))
+    assert clone.decide(sim._bot_observation(mom)) == bot.decide(
+        sim._bot_observation(mom)
+    )
+
+
+# --- branch coherence: the build and the tank-mobilization judge one design --
+
+
+def test_build_and_mobilization_judge_the_same_design() -> None:
+    """The night-17 tank mobilization re-aims at the design the build
+    branch will actually propose: in the pulse-wall scene at 350 t of
+    fuel (above her own landing ticket, below the guarantee) the bot
+    refines toward f_need(D0-exact) -- NOT toward the dead pulse figure
+    (815 t > the tank: the old bot had no reachable target); after the
+    tank-up the build goes through the honest acceptance."""
+    sim = _sim()
+    mom = _mother(sim, hold_kg=350_000.0)
+    mom.fuel_kg = 350_000.0
+    bot = _bot(sim, mom)
+    o = bot._norm(sim._bot_observation(mom))
+    d0 = bot._child_design(o)
+    f_need = bot._build_fuel_need(o, d0)
+    assert f_need is not None and 350_000.0 < f_need <= mom.fuel_cap_kg
+    action = bot.decide(sim._bot_observation(mom))
+    assert isinstance(action, dict) and action["type"] == "refine"
+    assert action["kg"] == pytest.approx(
+        min(mom.hold_kg, f_need - 350_000.0), rel=1e-6
+    )
+    # Tank up (the honest ISRU the refine would do) and re-feed the hold:
+    mom.fuel_kg = max(mom.fuel_kg, f_need)
+    mom.hold_kg = 350_000.0
+    action2 = bot.decide(sim._bot_observation(mom))
+    assert isinstance(action2, dict) and action2["type"] == "build"
+    assert _env_accepts(sim, mom, action2["design"])
+
+
+def test_no_discount_on_the_rescued_design() -> None:
+    """Anti-amplification: the exact-need certification carries the full
+    1.25 margin over the environment's own tickets (never below), the
+    build pays the full dry*1.25 ore price -- a hold one kilo short is
+    honestly refused (ANY refusal code: the assembly gates run before
+    the cost check and the mutation may redraw; the ore comes back), and
+    the fed parent builds within the honest retries."""
+    sim = _sim()
+    mom = _mother(sim, hold_kg=350_000.0)
+    bot = _bot(sim, mom)
+    o = bot._norm(sim._bot_observation(mom))
+    d0 = bot._child_design(o)
+    need_exact, _ = bot._endowment_need(o, d0)
+    ue, thrust, stages = bot._design_basis(d0)
+    birth = bot.by_id[mom.planet_id]
+    land = bot._surface_ticket(
+        d0["dry_kg"], birth["v_orb"], thrust, birth["g"], ue, stages,
+        "landing",
+    )
+    asc = bot._surface_ticket(
+        d0["dry_kg"], birth["v_orb"], thrust, birth["g"], ue, stages,
+        "ascent",
+    )
+    assert need_exact == pytest.approx(1.25 * (land[1] + asc[1]), rel=1e-12)
+    cost = bot._child_build_cost(o, d0)
+    assert cost == pytest.approx(d0["dry_kg"] * 1.25, rel=1e-9)
+    # A hold one kilo short: honestly refused, the ore is not conjured.
+    children_before = mom.children
+    mom.hold_kg = cost - 1.0
+    assert not sim.build_child(mom.id, design=dict(d0))
+    assert mom.children == children_before
+    assert mom.hold_kg == pytest.approx(cost - 1.0)
+    # The fed parent builds through the honest channel (mutation redraws).
+    mom.hold_kg = cost + 10_000.0
+    assert _env_accepts(sim, mom, d0)
+
+
+def test_refusal_learning_semantics_unchanged() -> None:
+    """too_heavy_to_lift and design_invalid:* stay UNLEARNED (the honest
+    redraw: V1/V6 never propose the physically dead, the residue is the
+    mutation drift; mining would not fix a TWR wall); child_stranded
+    keeps its night-17 mine response verbatim."""
+    sim = _sim()
+    mom = _mother(sim, hold_kg=350_000.0)
+    bot = _bot(sim, mom)
+    o = bot._norm(sim._bot_observation(mom))
+    margin_before = bot.margin
+    bot._register_failure("too_heavy_to_lift", o)
+    bot._register_failure("design_invalid:delta_v_short", o)
+    assert bot.fuel_blocked is False
+    assert bot.margin == pytest.approx(margin_before)
+    bot._register_failure("child_stranded", o)
+    assert bot.fuel_blocked is True
+    assert bot.margin == pytest.approx(min(1.6, margin_before + 0.05))
+
+
+def test_search_order_bounds_and_tech_gate() -> None:
+    """The §4.3 order: D0's own (family, cluster, tank) runs FIRST, the
+    family stays f0 while a d-rung survives; the returned design
+    respects the cluster/tank/floor bounds and the tech gate; and
+    apply_design passes it through without clamps."""
+    sim = _sim()
+    mom = _mother(sim, hold_kg=350_000.0)
+    bot = _bot(sim, mom)
+    o = bot._norm(sim._bot_observation(mom))
+    d0 = bot._child_design(o)
+    seen: list = []
+
+    orig_v = type(bot)._design_v
+
+    def recorder(self, o_arg, cand, ctx):
+        seen.append(cand)
+        return orig_v(self, o_arg, cand, ctx)
+
+    type(bot)._design_v = recorder
+    try:
+        ds = bot._viable_design(o, d0)
+    finally:
+        type(bot)._design_v = orig_v
+    assert ds == d0  # the exact-judged D0 wins before any ladder rung
+    assert seen[0] == (
+        d0["engine"], d0["engines"], pytest.approx(d0["fuel_frac"]),
+        d0["dry_kg"],
+    ) or seen[0][:2] == (d0["engine"], d0["engines"])
+    families = [c[0] for c in seen]
+    assert families[0] == d0["engine"]
+    assert set(families) <= {d0["engine"], NTP, ION, "chemical"}
+    # Bounds on the returned design.
+    assert 1 <= ds["engines"] <= 3
+    assert ds["fuel_frac"] >= 0.35
+    floor = bot._cluster_floor_dry(
+        ds["engine"], ds["engines"], ds["fuel_frac"] * 450_000.0,
+        bot._design_rover_count(),
+    ) * 1.12
+    assert ds["dry_kg"] + 1.0 >= floor
+    genome = sim.apply_design(mom, dict(ds))
+    assert genome.dry_kg == pytest.approx(ds["dry_kg"])
+    assert genome.fuel_frac == pytest.approx(ds["fuel_frac"])
+    assert genome.engines == ds["engines"]
+    # The tech gate: with NTP locked the ladder never proposes it.
+    bot.tech_unlocked = {k: v for k, v in bot.tech_unlocked.items()
+                         if k != NTP}
+    seen.clear()
+    d0b = dict(d0, engine="chemical")
+    try:
+        type(bot)._design_v = recorder
+        ds2 = bot._viable_design(o, d0b)
+    finally:
+        type(bot)._design_v = orig_v
+    assert ds2 is None or ds2["engine"] != NTP
+    assert all(c[0] != NTP for c in seen)

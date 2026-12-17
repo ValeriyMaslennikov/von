@@ -34,7 +34,7 @@ known-first-party = ["vnp_sim"]
 # Night 20: the pins moved verbatim out of test_universe.py into
 # tests/test_birth_mobilization.py (the one-file-per-contour split);
 # the RUF003 ignore follows the pins (test_universe.py no longer exists).
-"tests/test_birth_mobilization.py" = ["RUF003"]
+"tests/test_birth_mobilization.py" = ["RUF002", "RUF003"]
 # §58.9: the gateway SPEAKS RUSSIAN now -- the AI-chat diagnostics are
 # rendered for the owner (same precedent as the AI layer above).
 "vnp_sim/gateway/server.py" = ["RUF001"]
