@@ -631,7 +631,15 @@ class Bot:
             )
         leaky = ship.get("tank_leak_pct", 0.0) > 0.0
         module_dead = ship.get("modules_ok", 1) < ship.get("modules_mounted", 1)
-        if ship.get("engine_worn") or proactive or leaky or module_dead:
+        # Night-18 remainder #3 (TRANSIT loop): the environment accepts an
+        # overhaul only in ORBITING/LANDED (fleet.refit_drive: not_in_orbit);
+        # a due-overhaul craft in TRANSIT burned every poll on the honest
+        # refusal. The proposal guard is the environment's own state rule --
+        # in flight the branch falls through to the state handlers (a ship
+        # in TRANSIT waits, same as before) and the poll is not wasted.
+        if (
+            ship.get("engine_worn") or proactive or leaky or module_dead
+        ) and ship["state"] in ("ORBITING", "LANDED"):
             cost = ship.get("refit_cost")
             if cost is not None and ship["hold"] >= cost:
                 return {"type": "refit"}
@@ -639,7 +647,9 @@ class Bot:
         # сначала переработка (p-smelter на борту, ISRU 1:1), и только потом
         # поход за рудой: руда уже поднята, топливо из неё близко. Сброс
         # флага — по факту успеха (fuel вырос), не по честному слову.
-        if self.fuel_blocked and ship["hold"] > 0.0:
+        # The same state rule as the overhaul above: economy.refine refuses
+        # not_in_orbit -- the onboard smelter works parked, not in flight.
+        if self.fuel_blocked and ship["hold"] > 0.0 and ship["state"] in ("ORBITING", "LANDED"):
             return {"type": "refine"}
         if ship["state"] == "LANDED":
             action = self._when_landed(o, prev)
@@ -1839,7 +1849,15 @@ class Bot:
                 or ship.get("tank_leak_pct", 0.0) > 0.0
                 or ship.get("modules_ok", 1) < ship.get("modules_mounted", 1)
             )
-            return {"type": "refit"} if due else None
+            # Night-18 remainder #3: the state rule is part of "the simulator
+            # will accept" -- fleet.refit_drive refuses not_in_orbit, so a
+            # due-overhaul craft in TRANSIT validates to None (no wasted
+            # polls; the mirror must carry the same predicate as _decide).
+            return (
+                {"type": "refit"}
+                if due and state in ("ORBITING", "LANDED")
+                else None
+            )
         if kind == "refine":
             # Переработка трюма в топливо: пустому трюму нечего перерабатывать.
             # Целевой «kg» ветки-инициатора СОХРАНЯЕТСЯ (ночь 17): ветка
@@ -1848,8 +1866,11 @@ class Bot:
             # руду, которая нужна самой стройке (держатель kg — pioneer_stuck
             # с той же потерей намерения). Симулятор сам клампит kg в
             # [0, min(hold, tank space)] — валидатору остаётся проверить
-            # непустой трюм.
+            # непустой трюм и состояние: economy.refine отказывает
+            # not_in_orbit в полёте (тот же гард, что у переборки выше).
             if ship["hold"] <= 0.0:
+                return None
+            if state not in ("ORBITING", "LANDED"):
                 return None
             kg = action.get("kg")
             if isinstance(kg, (int, float)) and kg > 0.0:

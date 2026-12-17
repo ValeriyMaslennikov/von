@@ -173,3 +173,95 @@ def test_protocol_packet_carries_the_stage_books() -> None:
     blk = packet["ship"]
     assert blk["stage_families"] == [ION, NTP]
     assert len(blk["stage_books"]) == 2
+
+
+# --- night-22: the TRANSIT state guard (night-18 remainder 3) --------------
+
+
+def test_due_refit_is_not_proposed_in_transit() -> None:
+    """Night-18 remainder 3 (the TRANSIT loop): the environment accepts an
+    overhaul only in ORBITING/LANDED (fleet.refit_drive -> not_in_orbit);
+    a due-overhaul craft in TRANSIT burned every poll on the honest
+    refusal. Pinned: the same worn bus that yields {"type": "refit"} in
+    orbit yields NO refit proposal mid-flight (the poll is not wasted);
+    the honest parked decision is untouched."""
+    sim = _sim()
+    ship = _designed_ship(sim, "M-36")
+    ntp_rated_s = ENGINE_ROSTER[NTP].rated_burn_s
+    ship.stage_structs[1].module_s[0] = ENGINE_SERVICE_FRACTION * ntp_rated_s
+    cost = sim._refit_cost_kg(ship)
+    ship.hold_kg = max(ship.hold_kg, cost + 10_000.0)
+    bot = _bot(sim, "M-36")
+    # Orbiting (honest due-overhaul): the planned refit fires -- unchanged.
+    assert ship.state == "ORBITING"
+    action_orbit = bot.decide(sim._bot_observation(ship))
+    assert isinstance(action_orbit, dict) and action_orbit.get("type") == "refit"
+    # In flight the SAME state asks for nothing (the environment would
+    # refuse not_in_orbit every poll until arrival).
+    ship.state = "TRANSIT"
+    action_transit = bot.decide(sim._bot_observation(ship))
+    assert not (isinstance(action_transit, dict) and action_transit.get("type") == "refit")
+    assert action_transit is None
+    # Back in orbit: the overhaul is proposed again (the guard is the
+    # state rule only, not a sticky flag).
+    ship.state = "ORBITING"
+    action_back = bot.decide(sim._bot_observation(ship))
+    assert isinstance(action_back, dict) and action_back.get("type") == "refit"
+
+
+def test_uniform_due_refit_transit_guard() -> None:
+    """The same state rule on the FLAT book path: hours over the passport
+    in TRANSIT -> no refit proposal; in orbit -> the legacy refit."""
+    sim = _sim()
+    ship = sim.spawn_ship("M-37", "eps-eri", "eps-eri-p1", is_bot=False)
+    ship.fuel_kg = ship.fuel_cap_kg
+    ship.module_s[0] = 1.01 * ENGINE_SERVICE_FRACTION * ship.engine.rated_burn_s
+    cost = sim._refit_cost_kg(ship)
+    ship.hold_kg = max(ship.hold_kg, cost + 10_000.0)
+    bot = _bot(sim, "M-37")
+    ship.state = "TRANSIT"
+    action_transit = bot.decide(sim._bot_observation(ship))
+    assert action_transit is None
+    ship.state = "ORBITING"
+    action_orbit = bot.decide(sim._bot_observation(ship))
+    assert isinstance(action_orbit, dict) and action_orbit.get("type") == "refit"
+
+
+def test_fuel_blocked_refine_is_not_proposed_in_transit() -> None:
+    """The onboard smelter works parked (economy.refine refuses
+    not_in_orbit): a fuel-blocked craft with ore aboard does not propose
+    refine mid-flight -- the poll waits; parked it re-runs ISRU."""
+    sim = _sim()
+    ship = sim.spawn_ship("M-38", "eps-eri", "eps-eri-p1", is_bot=False)
+    ship.fuel_kg = ship.fuel_cap_kg
+    ship.hold_kg = max(ship.hold_kg, 5_000.0)
+    bot = _bot(sim, "M-38")
+    bot.fuel_blocked = True
+    ship.state = "TRANSIT"
+    action_transit = bot.decide(sim._bot_observation(ship))
+    assert action_transit is None
+    ship.state = "ORBITING"
+    action_orbit = bot.decide(sim._bot_observation(ship))
+    assert isinstance(action_orbit, dict) and action_orbit.get("type") == "refine"
+
+
+def test_validate_refit_and_refine_mirrors_carry_the_state_rule() -> None:
+    """The _validate mirror's contract is "the simulator will accept":
+    not_in_orbit is a real refusal, so the mirror must carry the SAME
+    state predicate as _decide (the night-18 slice-8 lesson -- a stale
+    second copy of a predicate is how the two sides drift)."""
+    sim = _sim()
+    ship = _designed_ship(sim, "M-39")
+    ntp_rated_s = ENGINE_ROSTER[NTP].rated_burn_s
+    ship.stage_structs[1].module_s[0] = ENGINE_SERVICE_FRACTION * ntp_rated_s
+    cost = sim._refit_cost_kg(ship)
+    ship.hold_kg = max(ship.hold_kg, cost + 10_000.0)
+    bot = _bot(sim, "M-39")
+    ship.state = "TRANSIT"
+    obs_t = bot._norm(sim._bot_observation(ship))
+    assert bot._validate({"type": "refit"}, obs_t) is None
+    assert bot._validate({"type": "refine"}, obs_t) is None
+    ship.state = "ORBITING"
+    obs_o = bot._norm(sim._bot_observation(ship))
+    assert bot._validate({"type": "refit"}, obs_o) == {"type": "refit"}
+    assert bot._validate({"type": "refine"}, obs_o) == {"type": "refine"}
