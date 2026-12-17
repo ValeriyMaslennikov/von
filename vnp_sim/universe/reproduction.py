@@ -49,6 +49,8 @@ from vnp_sim.universe.genome import (
     PANELS_M2_MAX,
     PANELS_M2_MIN,
     REACTOR_BLOCKS_MAX,
+    STAGES_MAX,
+    STAGES_MIN,
     TANK_MATERIAL_DEFAULT,
     TANK_MATERIALS,
     TRAIT_KEYS,
@@ -366,8 +368,17 @@ class ReproductionMixin:
         # checked against the SAME legality rule as the primary (catalog
         # member with tier <= tech); an illegal family clamps to the
         # parent's family at that stage (the same discipline, per stage).
-        # Omitting the fields inherits the parent's stage design (uniform
-        # parents raise uniform children).
+        # Omission (night 23, the contract this block always declared): the
+        # stage fields follow the COMPONENT discipline below -- an omitted
+        # `stage_engines` (absent, not a list/tuple, or an empty one)
+        # INHERITS the parent's stage design, and a provided stack with an
+        # omitted `stage_fuel_frac` inherits the parent's fuel shares. A
+        # designed stack cannot map 1:1 onto a changed stage count, so the
+        # inheritance resizes the way mutate() does (grow with the bus/last
+        # entry, trim the tail) and renormalizes the shares; stage 0 stays
+        # the primary (the invariant). A UNIFORM parent carries EMPTY tuples
+        # -- its children stay uniform and the shares degrade to equal, so
+        # the legacy path is bit-identical.
         stage_fams: tuple[str, ...] = ()
         stage_fracs: tuple[float, ...] = ()
         proposed = design.get("stage_engines")
@@ -393,6 +404,34 @@ class ReproductionMixin:
                     except (TypeError, ValueError):
                         vals.append(1.0 / stages)
                 stage_fracs = normalize_fuel_fracs(vals)
+            elif g.stage_fuel_frac:
+                # Provided stack, omitted shares: the parent's shares carry
+                # over (the component discipline), resized to the stage
+                # count this block just built the families for and
+                # renormalized; a uniform parent's empty shares keep () --
+                # equal shares downstream, exactly today's default.
+                inherited = list(g.stage_fuel_frac)
+                while len(inherited) < stages:
+                    inherited.append(inherited[-1])
+                stage_fracs = normalize_fuel_fracs(inherited[:stages])
+        elif g.is_stage_designed:
+            # Omitted stack: the parent's stage design carries over. The
+            # resize target is the clamp the genome itself enforces below,
+            # so a garbage `stages` proposal still yields a VALID designed
+            # stack (len == stages; the provided path above shares only the
+            # raw count, as it always has).
+            n_stages = max(STAGES_MIN, min(STAGES_MAX, stages))
+            fams = list(g.stage_engines)
+            while len(fams) < n_stages:
+                fams.append(fams[-1])
+            fams = fams[:n_stages]
+            fams[0] = name  # the primary invariant: stage 0 == engine_name
+            stage_fams = tuple(fams)
+            if g.stage_fuel_frac:
+                inherited = list(g.stage_fuel_frac)
+                while len(inherited) < n_stages:
+                    inherited.append(inherited[-1])
+                stage_fracs = normalize_fuel_fracs(inherited[:n_stages])
 
         # --- PHASE 10-4 (TZ-SIM-DEEPENING §3): the component fields --------
         # The bus hardware: the farm area, the PMAD rating and the tank

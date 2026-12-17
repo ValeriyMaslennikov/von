@@ -225,10 +225,17 @@ def test_designed_mother_endowment_prices_exact_tickets() -> None:
     """The designed mother (ION cruise + NTP bus): her landing telemetry
     is priced by the BUS (Q1: non-staged on the full stack), her child
     lands with its OWN staged stack -- the pulse k-transfer cannot
-    bridge those. Pre-fix: 82.6x inflation (13,949,749 kg). Now the
-    legacy gate itself prices the blueprint by the environment's exact
-    algebra: need 168,895 vs the environment-derived 168,894 (the
-    1.25x-margin closed form on the child's own tickets)."""
+    bridge those. Pre-fix: 82.6x inflation (13,949,749 kg). The legacy
+    gate prices the blueprint by the exact algebra of its own
+    (uniform, primary-family) basis: need 168,895 vs 168,894 recomputed
+    in-test (the 1.25x-margin closed form on the blueprint's tickets).
+    Night-23 premise shift, pinned honestly: the environment no longer
+    BUILDS that uniform child -- apply_design now inherits the designed
+    mother's stack into a plain-design child, so the birth guarantee
+    prices the born child by the inherited bus (stages=1); the bot
+    mirror keeps the primary basis and the designed-mother bot-channel
+    counterpart is the queued follow-up (my_bot.py is out of this
+    slice's scope)."""
     sim = _sim()
     mom = _mother(
         sim, engine=ION, stages=2,
@@ -239,8 +246,10 @@ def test_designed_mother_endowment_prices_exact_tickets() -> None:
     o = bot._norm(sim._bot_observation(mom))
     need, _keep = bot._endowment_need(o)
     d0 = bot._child_design(o)
-    # The environment's own tickets for the same (uniform, primary-family)
-    # child -- the closed form the birth guarantee runs.
+    # The blueprint's own tickets on its (uniform, primary-family) basis
+    # -- the closed form of the bot's D1 exact path. (Night 23: the birth
+    # guarantee prices a designed mother's BORN child by the inherited bus
+    # instead; the bot-channel mirror is the queued follow-up.)
     from vnp_sim.universe.propulsion import (
         engine as engine_spec,
     )
@@ -294,10 +303,13 @@ def test_uniform_mother_pulse_path_is_byte_identical() -> None:
 
 
 def test_design_basis_primary_for_bot_designs_bus_for_stage_designs() -> None:
-    """E1/E7 bases: a bot design (no stage_engines) -> the child is
-    UNIFORM on the primary family with design.stages (verified
-    semantics: apply_design zeroes the omitted stage design); a design
-    WITH stage_engines -> the BUS family, non-staged (stages=1)."""
+    """E1/E7 bases: a bot design (no stage_engines) on a UNIFORM parent
+    (this scene) -> the child is UNIFORM on the primary family with
+    design.stages -- the parent's empty stage tuples inherit as empty;
+    since night 23 apply_design INHERITS an omitted stage design, so a
+    DESIGNED mother's plain blueprints raise designed children (the
+    omission pins live in test_stage_design.py); a design WITH
+    stage_engines -> the BUS family, non-staged (stages=1)."""
     from vnp_sim.units import my_bot as mb
 
     sim = _sim()
