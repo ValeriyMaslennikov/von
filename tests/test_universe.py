@@ -917,6 +917,7 @@ def test_endowment_fuel_gap_mobilizes_the_hold() -> None:
     bot, o, f_min = _freeze_state(sim, ship)
     # режим пина: потребность доминирует над keep (реальный случай заморозки)
     need, keep = bot._endowment_need(o)
+    assert ship.fuel_kg < f_min   # топливо ниже потребности гарантии рождения
     assert need / 0.4 >= 1.5 * keep
     assert not bot._endowment_ok(o)      # стройка честно заблокирована
 

@@ -461,6 +461,25 @@ class Bot:
             "modules_ok": max(0, int(_num(s.get("modules_ok"), 0.0))),
             "modules_mounted": max(1, int(_num(s.get("modules_mounted"), 1.0))),
             "tank_leak_pct": max(0.0, _num(s.get("tank_leak_pct"), 0.0)),
+            # TZ-STAGE-OBJECTS slice 8: per-stage books of a DESIGNED stack
+            # (family, cluster, alive modules, the book's max hours and the
+            # family's passport). Uniform craft: the key is absent -- the
+            # empty list keeps the legacy predicates byte-identical.
+            "stage_books": (
+                [
+                    {
+                        "family": str(b.get("family", "")),
+                        "modules_mounted": max(0, int(_num(b.get("modules_mounted"), 0.0))),
+                        "modules_alive": max(0, int(_num(b.get("modules_alive"), 0.0))),
+                        "hours_max_h": max(0.0, _num(b.get("hours_max_h"), -1.0)),
+                        "rated_hours_h": max(0.0, _num(b.get("rated_hours_h"), -1.0)),
+                    }
+                    for b in s.get("stage_books", [])
+                    if isinstance(b, dict)
+                ]
+                if isinstance(s.get("stage_books"), list)
+                else []
+            ),
         }
         # EVO-V1: чертёж приходит в каждом опросе — обновляем физику, чтобы
         # стоимость перелёта считалась по фактическому двигателю и ступеням,
@@ -608,10 +627,26 @@ class Bot:
         # решить» замкнут с обеих сторон.
         rated = ship.get("engine_rated_hours")
         hours = ship.get("engine_hours")
-        proactive = (
-            rated is not None and rated > 0.0 and hours is not None
-            and hours >= rated
-        )
+        # TZ-STAGE-OBJECTS slice 8: a DESIGNED stack is judged PER STAGE --
+        # each stage's own book against ITS family's passport (the same
+        # 1.0x criterion the environment's per-family scan applies since
+        # slice 3). The legacy comparison (the MAX book vs the stage-0
+        # passport) let the ion cruise's huge rating judge a worn NTP bus:
+        # the bus module never got a PLANNED overhaul and had to die at
+        # 1.5x (night-17 finding). Uniform craft: no stage_books -- the
+        # legacy predicate, bit-identical decisions.
+        books = ship.get("stage_books") or []
+        if books:
+            proactive = any(
+                b.get("rated_hours_h", 0.0) > 0.0
+                and b.get("hours_max_h", 0.0) >= b["rated_hours_h"]
+                for b in books
+            )
+        else:
+            proactive = (
+                rated is not None and rated > 0.0 and hours is not None
+                and hours >= rated
+            )
         leaky = ship.get("tank_leak_pct", 0.0) > 0.0
         module_dead = ship.get("modules_ok", 1) < ship.get("modules_mounted", 1)
         if ship.get("engine_worn") or proactive or leaky or module_dead:
@@ -1796,13 +1831,29 @@ class Bot:
             # модуль прослужил паспорт (плановая, §16) или течёт бак (§15):
             # среда принимает переборку ровно при этих условиях и отклонит
             # её с drive_serviceable на свежем приводе — не долбим впустую.
-            due = (
-                ship.get("engine_worn")
-                or (
+            # Slice 8 (TZ-STAGE-OBJECTS §6.4): на designed-стеке критерий
+            # «служил паспорт» судится ПО СТУПЕНЯМ — книга каждой ступени
+            # против паспорта СВОЕЙ семьи (тот же критерий, по которому
+            # среда среза 3 сканирует due). Легаси-сравнение (max-книга
+            # против паспорта ступени-0) позволяло ионному круизу судить
+            # изношенный NTP-бас — та же зеркальная проверка, тот же класс
+            # «чужой порог», что и в proactive-ветке выше.
+            books = ship.get("stage_books") or []
+            if books:
+                due = any(
+                    b.get("rated_hours_h", 0.0) > 0.0
+                    and b.get("hours_max_h", 0.0) >= b["rated_hours_h"]
+                    for b in books
+                )
+            else:
+                due = (
                     ship.get("engine_rated_hours", 0.0) > 0.0
                     and ship.get("engine_hours", 0.0)
                     >= ship.get("engine_rated_hours", 0.0)
                 )
+            due = (
+                due
+                or ship.get("engine_worn")
                 or ship.get("tank_leak_pct", 0.0) > 0.0
                 or ship.get("modules_ok", 1) < ship.get("modules_mounted", 1)
             )

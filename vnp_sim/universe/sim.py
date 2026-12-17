@@ -2963,11 +2963,63 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 "engine_hours": round(ship.engine_hours, 2),
                 "engine_rated_hours": round(ship.engine.rated_burn_s / 3600.0, 1),
                 "engine_worn": ship.engine_worn_out,
+                # Slice 8 (TZ-STAGE-OBJECTS §6.4, additive): a DESIGNED
+                # stack publishes its per-stage state -- the families in
+                # stage order and each stage's OWN book against ITS family's
+                # passport (the environment scanner's 1.0x criterion). The
+                # uniform ship block gains NO key (byte-identical; the
+                # evo fleets are uniform).
+                **(
+                    {
+                        "stage_families": list(
+                            ship.stage_families[: ship.attached_stages]
+                        ),
+                        "stage_books": [
+                            {
+                                "family": fam,
+                                "modules_mounted": int(st.engines_n),
+                                "modules_alive": ship._stage_alive_n(j),
+                                "hours_max_h": round(
+                                    max(ship._stage_ledger(j), default=0.0)
+                                    / 3600.0,
+                                    4,
+                                ),
+                                "rated_hours_h": round(
+                                    ENGINE_ROSTER.get(fam, ship.engine)
+                                    .rated_burn_s
+                                    / 3600.0,
+                                    1,
+                                ),
+                            }
+                            for j, (st, fam) in enumerate(
+                                zip(
+                                    ship.stage_structs[: ship.attached_stages],
+                                    ship.stage_families[: ship.attached_stages],
+                                    strict=False,
+                                )
+                            )
+                        ],
+                    }
+                    if ship._has_stage_books()
+                    else {}
+                ),
                 # PHYS stage 12 (§15): the pilot sees the per-module state and
                 # the tank condition -- the §16 detect-and-decide loop needs
-                # honest telemetry to act on.
+                # honest telemetry to act on. Slice 8: a designed stack's
+                # mounted count is the SUM of its stages' clusters (the
+                # honest number to_view has published since slice 3;
+                # uniform: one stage == the whole mounted cluster).
                 "modules_ok": ship.alive_module_count(),
-                "modules_mounted": max(1, ship.engines),
+                "modules_mounted": (
+                    sum(
+                        s.engines_n
+                        for s in getattr(ship, "stage_structs", ())[
+                            : ship.attached_stages
+                        ]
+                    )
+                    if ship._has_stage_books()
+                    else max(1, ship.engines)
+                ),
                 "tank_leak_pct": round(ship.tank_leak_frac * 100.0, 1),
                 "leaked_kg": round(ship.leaked_kg, 1),
                 "bus_wear": round(ship.bus_wear, 4),

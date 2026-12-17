@@ -25,8 +25,6 @@ from __future__ import annotations
 
 import sys
 
-import pytest
-
 sys.path.insert(0, ".")
 
 from vnp_sim.universe.genome import Genome
@@ -73,7 +71,6 @@ def test_designed_landing_banks_only_the_bus_book() -> None:
     sim = _sim()
     ship = _mixed_ship(sim, "M-21", "electric-ion", "chemical")
     cruise_before = list(ship.stage_structs[0].module_s)
-    bus_before = list(ship.stage_structs[1].module_s)
     assert all(s == 0.0 for s in cruise_before)
     assert sim.deploy(ship.id) is True
     cruise_after = list(ship.stage_structs[0].module_s)
@@ -104,7 +101,9 @@ def test_designed_ascent_banks_only_the_bus_book() -> None:
     # The cruise book did not move through BOTH surface burns.
     assert cruise_after_ascent == cruise_after_landing
     # The bus book grew again (the climb banked its own real duration).
-    assert all(b > a for b, a in zip(bus_after_ascent, bus_after_landing))
+    assert all(
+        b > a for b, a in zip(bus_after_ascent, bus_after_landing, strict=True)
+    )
     rec = sim.engine_service_record
     assert rec.get("chemical") == 2
     assert "electric-ion" not in rec
