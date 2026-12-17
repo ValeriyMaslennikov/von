@@ -74,7 +74,6 @@ def run() -> tuple[str, dict]:
     t0 = time.perf_counter()
     for _ in range(200):
         sim.step(1)
-        events.extend([])
     t_slow += time.perf_counter() - t0
     slow_ticks += 200
 
@@ -87,9 +86,17 @@ def run() -> tuple[str, dict]:
 
     # collect surface events along the way (the real event stream)
     def take_events():
+        # Cleanup 2026-12-17: this used to read getattr(sim, "_surfaces", {})
+        # -- a PHANTOM attribute (the real one is `surfaces`), so this loop
+        # never ran. Harmless in practice (step() already folds surface
+        # events into sim.pending via surface.drain_pending(), sim.py:2744),
+        # and the witness hash stays d8e097c9... byte-identical -- but a
+        # silently-dead branch reading a wrong name is exactly the
+        # LESSONS §8 "silent stub" class, so it reads the real attribute
+        # now. Also removed a no-op `events.extend([])` in the slow loop.
         got = list(getattr(sim, "pending", []))
         sim.pending.clear()
-        for surface in getattr(sim, "_surfaces", {}).values():
+        for surface in sim.surfaces.values():
             got.extend(surface._pending)
             surface._pending.clear()
         return got

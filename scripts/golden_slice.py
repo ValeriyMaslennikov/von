@@ -84,7 +84,11 @@ def _state(sim: simmod.SimState) -> dict:
         "ships": ships,
         "surfaces": surfaces,
         "events": _digest(sim.drain_events()),
-        "fingerprint": sim.fingerprint() if hasattr(sim, "fingerprint") else None,
+        # Cleanup 2026-12-17: the old `"fingerprint": sim.fingerprint() ...`
+        # slot was DEAD CODE -- SimState has no fingerprint() method (only
+        # WorldState.truth_fingerprint, already covered by `surfaces` above),
+        # so the slot hashed a constant None. Removed: the digest re-anchored
+        # ONCE (mapping recorded in PROJECT_STRUCTURE §3); no coverage lost.
     }
 
 
