@@ -37,10 +37,8 @@ from pathlib import Path
 
 sys.path.insert(0, ".")
 
-import vnp_sim.universe.sim as simmod  # noqa: E402
-from vnp_sim.ai.protocol import build_observation, parse_envelope  # noqa: E402
-from vnp_sim.ai.runtime import step as ai_step  # noqa: E402
-from vnp_sim.universe.sim import SimState  # noqa: E402
+from vnp_sim.ai.protocol import build_observation, parse_envelope
+from vnp_sim.universe.sim import SimState
 
 LAB_DIR = Path(os.environ.get("LAB_DIR", "runs/lab"))
 DECIDE_TIMEOUT_S = float(os.environ.get("LAB_DECIDE_TIMEOUT_S", "600"))
