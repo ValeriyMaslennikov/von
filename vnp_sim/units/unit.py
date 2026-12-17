@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 
+from vnp_sim.core.si import SIGMA
 from vnp_sim.engineering.components import tank_component
 from vnp_sim.engineering.drone import DRONE_ENGINE_FAMILY, build_research_drone
 from vnp_sim.engineering.materials import material
@@ -78,8 +79,8 @@ REF_RAD_AREA_M2 = sum(
     c.area_m2 for c in REF_DRONE.components if c.kind == "radiator"
 )
 DRONE_COOL_POWER_W = round(
-    2.0 * 0.92 * 5.670374419e-8 * REF_RAD_AREA_M2 * 300.0**4, 1
-)
+    2.0 * 0.92 * SIGMA * REF_RAD_AREA_M2 * 300.0**4, 1
+)  # SIGMA from core/si.py (single home, cleanup 2026-12-17)
 # 1 tick = 1 sim minute (sim.TICK_SECONDS); dT per tick from P*dt/C.
 DRONE_COOL_K_PER_TICK = DRONE_COOL_POWER_W * 60.0 / DRONE_BUS_CP_J_K
 # Overheating starts at the tightest component limit of the reference build

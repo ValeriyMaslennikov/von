@@ -17,6 +17,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Literal
 
+from vnp_sim.core.si import SIGMA
 from vnp_sim.engineering.materials import Material, material
 from vnp_sim.universe.propulsion import ENGINES, Engine
 
@@ -227,8 +228,9 @@ def heat_shield_component(cid: str, mass_kg: float) -> ComponentSpec:
 
 def radiator_capacity_w(area_m2: float, temp_k: float = RAD_TEMP_K) -> float:
     """Stefan-Boltzmann rejection of a both-sided panel (class-B)."""
-    SIGMA = 5.670374419e-8
-    return 2.0 * RAD_EMISSIVITY * SIGMA * area_m2 * temp_k**4
+    return (
+        2.0 * RAD_EMISSIVITY * SIGMA * area_m2 * temp_k**4
+    )  # SIGMA imported from core/si.py (single home, cleanup 2026-12-17)
 
 
 def solar_power_w(area_m2: float, eta: float, flux_w_m2: float = 1361.0) -> float:

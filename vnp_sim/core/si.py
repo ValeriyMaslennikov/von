@@ -29,6 +29,13 @@ TICKS_PER_YEAR = YEAR_DAYS * 24 * 60  # == 525_600
 # Bot decision cadence of the universe domain (sim.py poll grid; 1 sim-hour).
 DECIDE_EVERY_TICKS = 60
 
+# Stefan-Boltzmann constant, W/(m2 K4) -- the single home of the radiative
+# constant (cleanup 2026-12-17: it used to be typed in three places --
+# engineering/thermal.py, engineering/components.py and inline in
+# units/unit.py -- all identical literals, but three homes is the drift
+# channel the night-14 rules close; consumers import from here now).
+SIGMA = 5.670374419e-8
+
 
 # --- Class-C assumption register (reports/architecture_audit.md §3) ---
 # Every documented class-C physics simplification with its audit entry. The

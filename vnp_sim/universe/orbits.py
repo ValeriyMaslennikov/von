@@ -23,6 +23,19 @@ import math
 from vnp_sim.core.si import TICK_SECONDS, TICKS_PER_YEAR
 from vnp_sim.universe.catalog import AU_PER_LY, Planet, Star
 
+# Single home of the rocket-math helpers (cleanup 2026-12-17): the
+# Tsiolkovsky inverse and the 3-phase hop calendar used to exist
+# VERBATIM TWICE (here and in universe/propulsion.py); now propulsion
+# owns them and orbits re-exports for its existing importers (sim.py
+# imports these two names from here). The `as`-alias is the explicit
+# re-export convention (PEP 484) -- ruff F401 never strips it.
+from vnp_sim.universe.propulsion import (
+    fuel_for_dv as fuel_for_dv,
+)
+from vnp_sim.universe.propulsion import (
+    hop_duration_s as hop_duration_s,
+)
+
 # --- Physical constants (SI) --- moved verbatim from sim.py (P3-T1)
 G_MS2 = 6.674e-11
 SOLAR_MASS_KG = 1.989e30
@@ -177,24 +190,6 @@ def gravity_pump_dv_ms(v_inf_ms: float, v_body_ms: float, turn_rad: float) -> fl
 
 
 # ---------------- the rocket equation / boost-cruise-brake profile ----------------
-def fuel_for_dv(final_mass_kg: float, dv_ms: float, ue_ms: float) -> float:
-    """Tsiolkovsky inverse: propellant to add Δv to a given final mass.
-
-    m0/m1 = e^(dv/ue)  =>  fuel = m1*(e^(dv/ue) - 1).  The final mass is the
-    ship dry mass + cargo (what remains when the tanks are empty).
-    """
-    return final_mass_kg * (math.expm1(dv_ms / ue_ms))
-
-
-def hop_duration_s(dist_m: float, v_ms: float, accel_ms2: float) -> float:
-    """Boost-cruise-brake calendar time (exact for the 3-phase profile)."""
-    d_boost = v_ms * v_ms / (2.0 * accel_ms2)
-    if dist_m <= 2.0 * d_boost:
-        # No cruise segment: symmetric brachistochrone at constant thrust.
-        return 2.0 * math.sqrt(dist_m / accel_ms2)
-    return 2.0 * (v_ms / accel_ms2) + (dist_m - 2.0 * d_boost) / v_ms
-
-
 def speed_at(t_since_dep_s: float, total_s: float, v_ms: float, a_ms2: float) -> float:
     """Physical speed during the hop profile (for reporting)."""
     t_boost = v_ms / a_ms2

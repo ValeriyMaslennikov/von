@@ -39,10 +39,10 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from vnp_sim.core.si import SIGMA  # Stefan-Boltzmann, W/(m2 K4) -- single home core/si.py
 from vnp_sim.engineering.assembly import DUTY_AVIONICS, DUTY_PAYLOAD
 from vnp_sim.engineering.components import ComponentSpec, solar_power_w
 
-SIGMA = 5.670374419e-8  # Stefan-Boltzmann, W/(m2 K4)
 RAD_EMISSIVITY = 0.92  # same handbook value the radiator sizing uses
 SINK_K = 2.7  # cosmic microwave background
 G_REF_W_K = 5.0  # bolted-mount base conductance at reference material/mass
