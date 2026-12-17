@@ -71,7 +71,7 @@ def test_bot_action_crash_is_quarantined_as_bot_error(monkeypatch) -> None:
         def __init__(self, ship_id, intel=None, rng=None, genome=None):
             pass
 
-        def decide(self, obs):  # noqa: ANN001 -- minimal contract bot
+        def decide(self, obs):  # minimal contract bot
             return {"type": "refine-ore"}  # any non-None action
 
     sim = SimState.create(_SEED)
