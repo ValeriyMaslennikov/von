@@ -109,10 +109,36 @@ async def _check(uri: str) -> int:
         if landed_id is not None:
             await ws.send(json.dumps({"type": "recall", "ship_id": sid}))
             await _step_snap()
+        if landed_id is None:
+            # N24: on the REAL universe the rule bots deploy themselves
+            # within the first sols (the anchor is mineable), so no
+            # ORBITING probe remains for the command-lifecycle pick --
+            # ride an ALREADY-LANDED probe instead (the deploy/refusal
+            # path itself is pinned by tests/test_gateway.py).
+            for m in reversed(HISTORY):
+                if m.get("type") != "space_snapshot":
+                    continue
+                landed = [s["id"] for s in m["ships"] if s["state"] == "LANDED"]
+                if landed:
+                    sid = landed[0]
+                    landed_id = sid
+                    print("e2e: bots landed on their own; lifecycle rides", sid)
+                    break
         print("e2e: lifecycle ship", sid, "landed=", landed_id is not None)
 
         # Surface view: open a planet -> true-scale Mercator chart (PNG).
-        await ws.send(json.dumps({"type": "view_planet", "planet_id": "sol-p1"}))
+        # N24: the id rides the LIVE snapshot (the real universe has no
+        # seeded sol-p1; the check must hold in BOTH universes).
+        view_pid = "sol-p1"
+        for m in reversed(HISTORY):
+            if m.get("type") == "space_snapshot":
+                for s in m["ships"]:
+                    if (not view_pid or view_pid == "sol-p1") \
+                            and s["id"] == sid:
+                        view_pid = s["planet_id"] or view_pid
+                        break
+        print("e2e: view_planet ->", view_pid)
+        await ws.send(json.dumps({"type": "view_planet", "planet_id": view_pid}))
         world = await recv_until(ws, lambda m: m["type"] == "world_info")
         assert world["width"] == 256 and world["height"] == 128
         assert world["map_meta"]["proj"] == "mercator"
