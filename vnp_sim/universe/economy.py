@@ -490,15 +490,22 @@ class EconomyMixin:
         burn_kg = fuel_for_dv(ship.dry_kg + ship.hold_kg, dv_ms, ship.ue_ms)
         if ship.fuel_kg < burn_kg:
             return self._fail(ship, "not_enough_fuel")
-        kg = min(space, SKIM_KG_PER_OP * ship.panel_health)
+        # H3 (night 23): the yield is clamped to the LEDGER first -- a belt
+        # holding its last 500 kg hands over exactly 500 kg (the docstring
+        # promise "the belt ledger drops by exactly what the hold gains" now
+        # holds; the old code minted the difference from nothing).
+        kg = min(
+            space,
+            SKIM_KG_PER_OP * ship.panel_health,
+            self.belt_mass_left[belt.id],
+        )
         ship.fuel_kg -= burn_kg
         ship.hold_kg += kg
         # PHASE 7 deeper: belt mass enters the ONE hold as raw ore.
         from vnp_sim.engineering.production import add_ore
 
         add_ore(ship, kg)
-        taken = min(kg, self.belt_mass_left[belt.id])
-        self.belt_mass_left[belt.id] = max(0.0, self.belt_mass_left[belt.id] - taken)
+        self.belt_mass_left[belt.id] = max(0.0, self.belt_mass_left[belt.id] - kg)
         self._emit(
             "BELT_SKIMMED",
             ship_id=ship_id,
@@ -647,8 +654,12 @@ class EconomyMixin:
             from vnp_sim.engineering.quality import geology_purity
 
             crust = geology_purity(self.planet(ship.planet_id).geology)
-        except Exception:
-            crust = 1.0
+        except KeyError:
+            # M2 (night 23): a build site missing from the catalog is not a
+            # legal state -- refuse honestly. The old blanket except priced
+            # the batch at a FORGED purity 1.0 and hid real model errors
+            # (the silent-swallow class, LESSONS §8).
+            return self._fail(ship, "invalid_target")
         # Yield = the crust's own usable fraction (a young crust refines
         # richer); the FEED itself comes out at REFINED_PURITY -- that is
         # what the yield loss physically bought.
@@ -1121,6 +1132,12 @@ class EconomyMixin:
             return self._fail(ship, "nothing_to_refine")  # nothing accumulated yet
         ship.hold_kg -= conv
         ship.fuel_kg += conv
+        # M3 (night 23): the p-smelter draws the partitions ore-first too --
+        # the same rebalance_after_take the chain refine performs (a no-op
+        # unless the split exists); the phantom-ore class is closed.
+        from vnp_sim.engineering.production import rebalance_after_take
+
+        rebalance_after_take(ship, conv)
         ship.refine_tick = self.tick
         # PHASE 7 slice (engineering/quality.py): the smelter WEARS with the
         # tonnes it refines (ungated ledger accrual; consumers are gated).
@@ -1323,10 +1340,25 @@ class EconomyMixin:
                 if child_fuel + 1e-9 < need_land:
                     child_stranded = True  # fed to the cap and still cannot land+ascend
         except KeyError:
-            pass
+            # M2 (night 23): the birth guarantee (owner decision 2026-12-07)
+            # must never be silently skipped: an unresolvable build site
+            # refuses the print honestly (the sim never helps probes).
+            ship.children -= 1
+            from vnp_sim.engineering.production import add_ore
+
+            ship.hold_kg += cost
+            add_ore(ship, cost)
+            self.production_waste_kg -= cost - design_build.dry_mass_kg
+            return self._fail(ship, "invalid_target")
         if child_stranded:
             ship.children -= 1  # the blueprint was refused: no slot consumed
+            # M3 (night 23): the refund restores the PARTITIONS too (the
+            # take drained them via rebalance_after_take; add_ore books the
+            # refund back -- a no-op with the gate closed).
+            from vnp_sim.engineering.production import add_ore
+
             ship.hold_kg += cost  # the ore is not spent on a stillborn build
+            add_ore(ship, cost)
             self.production_waste_kg -= cost - design_build.dry_mass_kg
             return self._fail(
                 ship,

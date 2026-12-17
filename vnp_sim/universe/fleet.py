@@ -220,6 +220,7 @@ class FleetMixin:
             leaked_kg=round(leak, 1),
             **power_fields,
         )
+        rover_verdict: str | None = None
         if rover_away or rid in self.drone_flights:
             # The rover works on another planet -- or is IN FLIGHT toward this
             # one (a duplicate fabrication here would collide with the import
@@ -262,8 +263,8 @@ class FleetMixin:
                     getattr(self, "chain_service_record", None)
                 )
             ):
-                return self._fail(ship, "process_not_proven")
-            if not self._fabricate_rover(ship, surface, planet):
+                rover_verdict = "process_not_proven"
+            elif not self._fabricate_rover(ship, surface, planet):
                 # TZ §19 п.6: an ACCRUED build is a machine under
                 # construction -- the honest "wait" verdict (the maintain
                 # loop finishes it without pilot actions); the other build
@@ -274,8 +275,25 @@ class FleetMixin:
                     )
                     > 1e-9
                 ):
-                    return self._fail(ship, "rover_in_build")
-                return self._fail(ship, "no_rover_aboard")
+                    rover_verdict = "rover_in_build"
+                else:
+                    rover_verdict = "no_rover_aboard"
+        if rover_verdict is not None:
+            # H2 (night 23): once the wheels are down the landing is DONE and
+            # irreversible -- state is LANDED, LANDING_BURN published, fuel
+            # spent. The old `return self._fail(...)` told the pilot the
+            # ACTION failed while the world had physically landed (verdict
+            # contradicting the state; a pilot trusting it re-proposed deploy
+            # and burned polls on not_in_orbit). The action now always
+            # succeeds; the fabrication verdict travels in last_result +
+            # ROVER_FAB_FAILED so the pilot can still branch on the cause.
+            ship.last_result = rover_verdict
+            self._emit(
+                "ROVER_FAB_FAILED",
+                ship_id=ship_id,
+                unit_id=rid,
+                reason=rover_verdict,
+            )
         self._emit("SHIP_LANDED", ship_id=ship_id, planet_id=ship.planet_id)
         return True
 

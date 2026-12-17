@@ -376,7 +376,17 @@ class SimSession:
             )
             return
         if action:
-            self.sim.dispatch_bot_action(ship.id, action)  # ONE path (I-1)
+            try:
+                self.sim.dispatch_bot_action(ship.id, action)  # ONE path (I-1)
+            except Exception as exc:
+                # H1 (night 23): containment parity with the bot loop -- a
+                # failing action is reported honestly, never kills the chat.
+                st["log"].append(
+                    self._chat_entry(
+                        "system", f"ошибка runtime: {type(exc).__name__}: {exc}"
+                    )
+                )
+                return
             atype = str((action or {}).get("type") or "hold-course")
             # None verdict = the world ACCEPTED the action (a refusal always
             # carries its reason); the wording stays honest for the owner.

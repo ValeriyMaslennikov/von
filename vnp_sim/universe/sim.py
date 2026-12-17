@@ -2655,6 +2655,18 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             hot_wear = DRONE_HOT_WEAR_PER_TICK * hot_ticks
             for part in DRONE_HOT_WEAR_PARTS:
                 surface._apply_wear(unit, part, hot_wear, surface._pending)
+        if not unit.alive:
+            # H1 (night 23): the departure soak can kill a rover whose power
+            # part was already at the edge (_apply_wear -> _die on a critical
+            # crossing). Death is final (I-2): the body never boards the
+            # flight; the surface events (UNIT_DIED / WRECK_CREATED) must
+            # still reach the corpus (the drain pattern from _drone_arrive)
+            # -- export_unit would raise on a dead unit and kill the run.
+            self.pending.extend(surface.drain_pending())
+            self._emit(
+                "ACTION_FAILED", unit_id=unit_id, reason="drone_lost_on_departure"
+            )
+            return False
         surface.export_unit(unit_id)  # body + cargo leave the origin's books
         # PHYS stage 9 (spec §7): the emptied drop tanks shed their shells
         # mid-flight. The books follow the ACTUAL load (a pilot may carry
@@ -3411,7 +3423,13 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 record_decision(self, ship, obs, action)
             if not action:
                 continue
-            self.dispatch_bot_action(ship.id, action)
+            try:
+                self.dispatch_bot_action(ship.id, action)
+            except Exception as exc:
+                # H1 (night 23): a bot action must never kill the kernel
+                # (the module's containment promise); decide() already had
+                # its quarantine -- the dispatch path has it too now.
+                self._emit("BOT_ERROR", ship_id=ship.id, error=str(exc))
 
     # apply_design (the inheritance firewall) moved to universe/
     # reproduction.py (P3-T3): it arrives with the ReproductionMixin.

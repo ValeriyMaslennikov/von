@@ -229,8 +229,21 @@ class ReproductionMixin:
         if _sim.MAX_SHIPS is not None and len(self.ships) >= _sim.MAX_SHIPS:
             self._emit("SPAWN_BOT_FAILED", reason="fleet_limit")
             raise RuntimeError("fleet limit reached")
-        n = sum(1 for s in self.ships.values() if s.is_bot)
+        # M1 (night 23): the id derives from the EVER-GROWN registry, not
+        # the living count -- a dead bot freed its number, a respawn REUSED
+        # it and silently overwrote the dead probe's birth record (the
+        # family tree the lineage view must keep). Built children
+        # ("<parent>-cN") never collide with the bare probe-NN pattern.
+        n = 0
+        for sid in self.births:
+            if sid.startswith("probe-"):
+                tail = sid[len("probe-"):]
+                if tail.isdigit():
+                    n = max(n, int(tail))
         sid = ship_id or f"probe-{n + 1:02d}"
+        while sid in self.births or sid in self.deaths:
+            n += 1
+            sid = f"probe-{n + 1:02d}"
         anchor_star = "sol"
         anchor_planet = self.best_planet_of(anchor_star).id
         return self.spawn_ship(
