@@ -54,13 +54,13 @@ def _sim() -> SimState:
     return SimState.create(seed=SEED)
 
 
-def _ion_genome(stages: int = 1, bus: str | None = None) -> Genome:
+def _ion_genome(stages: int = 1, bus: str | None = None, fuel_frac: float = 2.0) -> Genome:
     kwargs = dict(
         engine_name="electric-ion",
         stages=stages,
         dry_kg=260_000.0,
         rover_count=2,
-        fuel_frac=2.0,
+        fuel_frac=fuel_frac,
         hold_frac=1.7,
         engines=2,
         traits=dict(TRAITS),
@@ -71,9 +71,13 @@ def _ion_genome(stages: int = 1, bus: str | None = None) -> Genome:
     return Genome(**kwargs)
 
 
-def _ion_ship(sim: SimState, ship_id: str, star: str, planet: str, bus: str | None = None):
+def _ion_ship(
+    sim: SimState, ship_id: str, star: str, planet: str,
+    bus: str | None = None, fuel_frac: float = 2.0,
+):
     sim.spawn_ship(
-        ship_id, star, planet, is_bot=False, genome=_ion_genome(2 if bus else 1, bus)
+        ship_id, star, planet, is_bot=False,
+        genome=_ion_genome(2 if bus else 1, bus, fuel_frac),
     )
     ship = sim.ships[ship_id]
     ship.fuel_kg = ship.fuel_cap_kg
@@ -152,9 +156,14 @@ def test_power_gate_passes_where_the_array_is_strong():
 
 
 def test_ion_cruise_with_chemical_bus_flies_and_books_service():
+    # Night 23 (N23-2): the old p1->p2 flight was a stranding artifact --
+    # the chemical bus cannot deorbit a probe-mass stack at p2's
+    # g = 7.15 m/s2 and the old cruise-ue (ion) reserve waved the hop
+    # through. The honest gate lands only on p3 (g = 1.91) and the LONG
+    # route (dv ~11 km/s) needs the honest 1.8 Mt tank.
     sim = _sim()
-    _ion_ship(sim, "I-5", "alpha-cen", "alpha-cen-p1", bus="chemical")
-    assert sim.travel_to_planet("I-5", "alpha-cen-p2") is True
+    _ion_ship(sim, "I-5", "alpha-cen", "alpha-cen-p1", bus="chemical", fuel_frac=4.0)
+    assert sim.travel_to_planet("I-5", "alpha-cen-p3") is True
     # the burn's families booked into the Э6 service ledger (both fired)
     assert sim.engine_service_record.get("electric-ion") == 1
     assert sim.engine_service_record.get("chemical") == 1
@@ -185,9 +194,12 @@ def test_ion_landing_refuses_on_throttled_twr_at_dim_stations():
 
 
 def test_departure_event_carries_power_only_for_electric_burns():
+    # Night 23 (N23-2): bus flipped to NTP -- the honest landing gate no
+    # longer lets a chemical bus fly the close pair (p2 g = 7.15); the
+    # ion cruise's electric demand still publishes burn_power_kw.
     sim = _sim()
-    ship = _ion_ship(sim, "I-8", "alpha-cen", "alpha-cen-p1", bus="chemical")
-    sim.travel_to_planet("I-8", "alpha-cen-p2")
+    ship = _ion_ship(sim, "I-8", "alpha-cen", "alpha-cen-p1", bus="nuclear-thermal")
+    sim.travel_to_planet("I-8", "alpha-cen-p3")
     events = [e for e in sim.drain_events() if e.get("event") == "SHIP_DEPARTED"]
     assert events and "burn_power_kw" in events[-1]
     assert events[-1]["burn_power_kw"] == round(
@@ -236,9 +248,11 @@ def test_throttle_branches_are_pinned():
 def test_throttled_departure_spends_the_exact_ue_ticket():
     """The fuel invariant: Tsiolkovsky does not care about thrust."""
     sim = _sim()
-    # the ion-cruise + chemical-bus stack at a DIM station: the Э8 model
-    # refused this hop outright; PHASE 3-T flies it throttled.
-    _ion_ship(sim, "T-3", "eps-eri", "eps-eri-p1", bus="chemical")
+    # Night 23 (N23-2): bus flipped to NTP -- the chemical bus cannot
+    # deorbit at eps-eri-p2's g = 9.03 (the old cruise-ue reserve hid
+    # it). The ion cruise stage still throttles at the DIM station; the
+    # mixture ticket is re-derived in-test either way.
+    _ion_ship(sim, "T-3", "eps-eri", "eps-eri-p1", bus="nuclear-thermal")
     ship = sim.ships["T-3"]
     ship.fuel_kg = ship.fuel_cap_kg
     planets = [p for p in sim.planets_by_star["eps-eri"] if p.id != "eps-eri-p1"]

@@ -147,9 +147,15 @@ def test_gate_refuses_before_any_accounting(chain_sim) -> None:
     _prove_fabricate(sim, prod.PROC_CHAIN_MIN - 1)
     ship.hold_kg = 20_000.0
     hold_before = ship.hold_kg
-    assert sim.deploy(ship.id) is False
+    # Night 23 (H2): the ship LANDS (state=LANDED, LANDING_BURN paid);
+    # the fabrication verdict rides last_result + ROVER_FAB_FAILED --
+    # the old False contradicted the world.
+    assert sim.deploy(ship.id) is True
+    assert ship.state == "LANDED"
     assert ship.last_result == "process_not_proven"
-    assert ship.hold_kg == hold_before  # nothing drawn
+    fab = [e for e in sim.drain_events() if e.get("event") == "ROVER_FAB_FAILED"]
+    assert fab and fab[0]["reason"] == "process_not_proven"
+    assert ship.hold_kg == hold_before  # nothing drawn for the rover
     assert ship.plant_wear == 0.0
     assert ship.rover_build_progress_kg == 0.0
     assert sim.chain_service_record.get("rover", 0) == 0
@@ -162,7 +168,8 @@ def test_gate_opens_at_the_proven_practice(chain_sim) -> None:
     _prove_fabricate(sim, prod.PROC_CHAIN_MIN)
     ship.hold_kg = 20_000.0
     ship.state = "ORBITING"
-    assert sim.deploy(ship.id) is False  # not built yet...
+    # Night 23 (H2): the ship lands; the bay's verdict rides last_result.
+    assert sim.deploy(ship.id) is True  # landed -- not built yet...
     assert ship.last_result == "rover_in_build"
     # ...but the bay STARTED the machine honestly
     assert 0.0 < ship.rover_build_progress_kg < DRONE_TOTAL_DRY_KG
@@ -177,7 +184,8 @@ def test_deploy_surfaces_rover_in_build_and_completion(chain_sim) -> None:
     _prove_fabricate(sim, prod.PROC_CHAIN_MIN)
     ship.hold_kg = 20_000.0
     ship.state = "ORBITING"
-    assert sim.deploy(ship.id) is False
+    # Night 23 (H2): the ship lands; the bay's verdict rides last_result.
+    assert sim.deploy(ship.id) is True
     assert ship.last_result == "rover_in_build"
     # the maintain loop accrues the rest without pilot actions
     planet = sim._ship_planet(ship)
