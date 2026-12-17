@@ -96,6 +96,22 @@ def test_no_cross_line_implicit_string_concat() -> None:
     )
 
 
+def _gateway_live() -> bool:
+    """A live sim on 8765 races the CLIENT-1 fixtures (the harness asserts
+    exact fed values; the gateway pushes real snapshots between frames).
+    The §53 step and the runtime tests require the gateway STOPPED -- the
+    tests skip (never fail) when the owner's simulation is running."""
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(
+            "http://127.0.0.1:8765/api/health", timeout=2
+        ) as r:
+            return r.status == 200
+    except OSError:
+        return False
+
+
 @pytest.mark.parametrize(
     "gd", _gd_files(), ids=lambda p: str(p.relative_to(GD_DIR))
 )
@@ -105,6 +121,9 @@ def test_godot_check_only(gd: Path) -> None:
     if exe is None:
         pytest.skip("Godot binary not found (VON_GODOT or PATH)")
         return  # pragma: no cover
+    if _gateway_live():
+        pytest.skip("a live gateway is running on :8765 -- stop it first "
+                    "(its real snapshots race the CLIENT-1 fixtures)")
     proc = subprocess.run(
         [exe, "--headless", "--path", str(GD_DIR), "--check-only", "--script", gd.name],
         capture_output=True,
@@ -171,6 +190,9 @@ def test_client_check_runtime_green() -> None:
     if exe is None:
         pytest.skip("Godot binary not found (VON_GODOT or PATH)")
         return  # pragma: no cover
+    if _gateway_live():
+        pytest.skip("a live gateway is running on :8765 -- stop it first "
+                    "(its real snapshots race the CLIENT-1 fixtures)")
     proc = subprocess.run(
         [sys.executable, str(REPO / "scripts" / "client_check.py")],
         capture_output=True,
@@ -197,6 +219,9 @@ def test_client_check_catches_a_planted_error() -> None:
     if exe is None:
         pytest.skip("Godot binary not found (VON_GODOT or PATH)")
         return  # pragma: no cover
+    if _gateway_live():
+        pytest.skip("a live gateway is running on :8765 -- stop it first "
+                    "(its real snapshots race the CLIENT-1 fixtures)")
     proc = subprocess.run(
         [
             sys.executable,
