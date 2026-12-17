@@ -861,7 +861,12 @@ class EconomyMixin:
         )
         return True
 
-    def recycle_scrap(self, ship_id: str, kg: float | None = None) -> bool:
+    def recycle_scrap(
+        self,
+        ship_id: str,
+        kg: float | None = None,
+        material: str | None = None,
+    ) -> bool:
         """PHASE 10-3 item 2 (TZ-SIM-DEEPENING §14): STRUCTURAL SCRAP ->
         REFINED FEEDSTOCK -- the recycling PROCESS, opened by proven
         practice (variant A of the program's stage 4: the fleet explores
@@ -878,18 +883,23 @@ class EconomyMixin:
         stage's material composition -- TZ-STAGE-OBJECTS gives it; an
         over-price, never an under-price).
 
-        THE GATE (the PHASE 10-2 pattern): the process is open only when
-        the fleet PROVED the full industrial chain -- refine, smelt and
-        fabricate each at PROC_CHAIN_MIN successful operations in
-        sim.chain_service_record (success stamps only, refusals never
-        record). Until then the action refuses `process_not_proven` -- a
-        probe cannot run a process its industry has not proven, the same
-        philosophy that keeps paper drives out of the catalog.
+        TZ-STAGE-OBJECTS slice 7 (§6.6 п.3): with `material` set the call
+        is the PER-ALLOY REMELT of the typed alloy_scrap the designed
+        recycle books -- alloy_scrap[m] -> materials[m] with NO crustal
+        dilution (the batch IS that alloy, not rock; closing V-6 removes
+        the over-price, never a discount), at the derived per-alloy
+        remelt energy (remelt_prep_j_per_kg: the primary-energy ratio,
+        floored at unity -- no alloy cheaper than today's number) and
+        the same 3 % dross loss. The gate, the wear, the reactor banking
+        and the ledger stamp are the SAME process class as the untyped
+        path; the event is the additive ALLOY_REMELTED mirror.
 
         Refusals: prod_chain_off, not_in_orbit, process_not_proven,
-        no_scrap, plant_busy.
+        no_scrap (or nothing of THAT alloy), unknown_material (a
+        non-catalog name), plant_busy.
         """
         ship = self.ships[ship_id]
+        from vnp_sim.engineering.materials import LIBRARY
         from vnp_sim.engineering.production import (
             PROC_CHAIN_MIN,
             PROD_CHAIN,
@@ -898,6 +908,7 @@ class EconomyMixin:
             chain_budget_kg,
             ensure_stocks,
             recycling_proven,
+            remelt_prep_j_per_kg,
         )
         from vnp_sim.engineering.quality import SMELTER_WEAR_PER_KG
 
@@ -908,6 +919,50 @@ class EconomyMixin:
         if not recycling_proven(getattr(self, "chain_service_record", None)):
             return self._fail(ship, "process_not_proven")
         stocks = ensure_stocks(ship)
+        if material is not None:
+            # Slice 7: the per-alloy remelt of the typed alloy scrap.
+            if material not in LIBRARY:
+                return self._fail(ship, "unknown_material")
+            have = float(stocks.get("alloy_scrap", {}).get(material, 0.0))
+            if have <= 1e-9:
+                return self._fail(ship, "no_scrap")
+            budget = chain_budget_kg(
+                ship,
+                self.tick,
+                remelt_prep_j_per_kg(material),
+                self._chain_flux(ship),
+            )
+            if budget <= 1e-9:
+                return self._fail(ship, "plant_busy")
+            want = budget if kg is None else min(float(kg), budget)
+            batch = min(want, have)
+            if batch <= 1e-9:
+                return self._fail(ship, "no_scrap")
+            produced = batch * (1.0 - RECYCLE_LOSS_FRACTION)
+            loss = batch - produced
+            stocks["alloy_scrap"][material] = have - batch
+            mtl = stocks.setdefault("materials", {})
+            mtl[material] = float(mtl.get(material, 0.0)) + produced
+            ship.hold_kg = max(0.0, ship.hold_kg - loss)
+            ship.plant_wear = min(1.0, ship.plant_wear + batch * SMELTER_WEAR_PER_KG)
+            # V-9 (see refine_ore): bank BEFORE the stamp.
+            self._bank_reactor_chain_work(ship)  # PHASE 3-R: the bus worked
+            ship.chain_tick = self.tick
+            # V-8b (§18): the new window starts clean (one bookkeeping).
+            ship.burn_draw_w_s = 0.0
+            self._record_chain_op("recycle")  # the proven process is used
+            self._emit(
+                "ALLOY_REMELTED",
+                ship_id=ship_id,
+                planet_id=ship.planet_id,
+                material=material,
+                scrap_kg=round(batch, 1),
+                produced_kg=round(produced, 1),
+                loss_kg=round(loss, 1),
+                wear=round(ship.plant_wear, 4),
+                proc_min=PROC_CHAIN_MIN,
+            )
+            return True
         scrap = float(stocks.get("scrap", 0.0))
         if scrap <= 1e-9:
             return self._fail(ship, "no_scrap")

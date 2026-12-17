@@ -586,9 +586,33 @@ class FleetMixin:
             # restores the partition invariant partitions_total == hold_kg
             # (before this booking the recycled mass sat OUTSIDE the
             # partition view and could never be re-smelted).
-            from vnp_sim.engineering.production import add_scrap
+            # TZ-STAGE-OBJECTS slice 7 (§6.6 п.2): a DESIGNED stage carries
+            # its KNOWN per-alloy composition -- the clean alloys book into
+            # the typed alloy_scrap table (the honest per-alloy remelt
+            # closes V-6), the mixed share (the separation mechanism + the
+            # tank's feed/insulation + the bus remainder) rides the UNTYPED
+            # legacy scrap slot. A uniform ship (or a structless genome)
+            # keeps the pre-slice untyped booking byte-identically.
+            if has_books:
+                from vnp_sim.engineering.production import add_alloy_scrap
+                from vnp_sim.universe.stages import STAGE_MIXED, stage_composition
 
-            add_scrap(ship, share)
+                comp = stage_composition(
+                    structs[0], getattr(ship, "genome", None)
+                )
+                add_alloy_scrap(
+                    ship,
+                    {
+                        m: kg
+                        for m, kg in comp.items()
+                        if m != STAGE_MIXED
+                    },
+                    comp.get(STAGE_MIXED, 0.0),
+                )
+            else:
+                from vnp_sim.engineering.production import add_scrap
+
+                add_scrap(ship, share)
         if ship.stage_families:
             if not has_books:
                 per = max(1, len(ship.module_s) // len(ship.stage_families))

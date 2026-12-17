@@ -127,6 +127,13 @@ class StageStructure:
 # structural alloy (the per-alloy composition accounts for it in slice 7).
 SEPARATION_MECHANISM_FRACTION = 0.02
 
+# Slice 7 (§6.6 п.1): the sentinel for the NOT-clean-alloy mass of the
+# composition (the mechanism share + the tank's feed/insulation share +
+# the bus remainder). It books as the UNTYPED mixed slot -- the
+# conservative pre-slice path (crust dilution included); never a
+# catalog material, so it can never collide with one.
+STAGE_MIXED = "mixed"
+
 
 def stage_structures(genome: Genome) -> tuple[StageStructure, ...]:
     """Attribute the craft's dry mass across its DESIGNED stages.
@@ -213,3 +220,97 @@ def stage_structures(genome: Genome) -> tuple[StageStructure, ...]:
 def structs_dry_kg(structs: tuple[StageStructure, ...]) -> float:
     """Sum of the attached structures' explicit masses (the invariant view)."""
     return sum(s.dry_kg for s in structs)
+
+
+def stage_composition(
+    struct: StageStructure, genome: Genome | None
+) -> dict[str, float]:
+    """The stage's per-alloy composition in kg (TZ-STAGE-OBJECTS §6.6 п.1).
+
+    Slice 7 closes TZ-PHYSICS-FIDELITY V-6: a demounted DESIGNED stage
+    carries mass with a KNOWN composition, so the recycler credits the
+    alloys instead of dumping everything into the untyped scrap pool
+    (whose crustal-dilution path returned ~1.2% of a known Ti shell).
+
+    Pure function of the EXISTING books -- zero new stored state (pre-slice
+    pickles read it without migration), zero RNG draws:
+
+    - tank shell `t_j` -> the genome's tank material (the CATALOG is the
+      one source: tank_component carries material(shell)). The shell's
+      FEED share (TANK_FEED_FACTOR = 1.75: insulation, baffles, plumbing
+      per the constructor's declaration) is NOT clean alloy -- it books
+      as mixed, conservatively (an over-price: the mixed slot rides the
+      crust-diluted legacy path).
+    - engine cluster `e_j` (engines_n * ENGINE_MODULE_KG[family], the
+      §6.1 p.2 formula) -> the FAB_SPECS["drive_module"] MIX the refit
+      PAYS to build a module (Ti 45% / SiC 20% / Al 30% / Steel 5%).
+      The anti-amplification rule: the recycle credit must mirror the
+      build price -- crediting 100% catalog SiC (the hot-section
+      declaration, not the module's composition) would mint SiC from
+      nothing through the remelt->refit cycle.
+    - the bus remainder R (hull + components + rovers) -> mixed: the bus
+      never sheds, its remainder is never recycled; crediting the
+      catalog's hull aluminium would be a composition claim this slice
+      does not need -- conservative = over-priced as mixed.
+    - the mechanism share mu = SEPARATION_MECHANISM_FRACTION of the whole
+      stage (§6.5 p.2: NOT clean alloy) -> mixed, carved out first so
+      the clean parts scale by (1 - mu).
+
+    The sum of the composition == struct.dry_kg EXACTLY by construction:
+    (t_j + e_j + R) * (1 - mu) + dry_kg * mu == dry_kg (pinned).
+
+    `genome is None` (a ship outside spawn carrying structs) or a
+    non-catalog tank name degrades HONESTLY: the composition is unknown
+    -- the caller books the whole mass as mixed (the pre-slice untyped
+    path, never an invented mix).
+    """
+    from vnp_sim.engineering.components import TANK_FEED_FACTOR
+    from vnp_sim.engineering.probe import ENGINE_MODULE_KG
+    from vnp_sim.engineering.production import FAB_SPECS
+
+    dry_kg = float(struct.dry_kg)
+    mu = SEPARATION_MECHANISM_FRACTION
+    mixed = dry_kg * mu
+    clean_share = 1.0 - mu
+
+    tank_mat = (
+        getattr(genome, "tank_material", None)
+        if genome is not None
+        else None
+    )
+    if genome is None or tank_mat not in TANK_MATERIALS:
+        # Unknown design -> unknown composition: the honest pre-slice view.
+        return {STAGE_MIXED: dry_kg}
+    if dry_kg <= 0.0:
+        return {STAGE_MIXED: 0.0}
+
+    shell = float(struct.tank_shell_kg)
+    e_cluster = struct.engines_n * float(
+        ENGINE_MODULE_KG.get(struct.family, 18_000.0)
+    )
+    # The R < 0 fallback class (§6.1 п.5: a blueprint whose catalog hardware
+    # outweighs its own dry mass, reachable only via direct Genome paths --
+    # build_child's validator refuses it) rescales the clean parts by the
+    # SAME proportional rule, so the composition still closes on dry_kg
+    # exactly (the §6.1 п.5 pattern mirrored, never a negative share).
+    scale = dry_kg / (shell + e_cluster) if shell + e_cluster > dry_kg else 1.0
+    shell *= scale
+    e_cluster *= scale
+
+    comp: dict[str, float] = {}
+    # Tank shell: the clean wall is the hoop-stress shell share of the
+    # component's mass (the feed factor covers insulation/baffles/feeds).
+    comp[tank_mat] = shell * clean_share / TANK_FEED_FACTOR
+    mixed += shell * clean_share * (1.0 - 1.0 / TANK_FEED_FACTOR)
+
+    # Engine cluster: the module mix the fleet's own industry pays.
+    for mat, frac in FAB_SPECS["drive_module"]["mix"].items():
+        comp[mat] = comp.get(mat, 0.0) + e_cluster * clean_share * float(frac)
+
+    # The bus remainder (>= 0 only on the bus stage; the bus never sheds).
+    rest = dry_kg - shell - e_cluster
+    if rest > 0.0:
+        mixed += rest * clean_share
+
+    comp[STAGE_MIXED] = comp.get(STAGE_MIXED, 0.0) + mixed
+    return comp

@@ -1077,7 +1077,15 @@ class Ship:
         Slice 3 adds the stage's own resource snapshot ADDITIVELY
         (modules_alive / hours_max_s) -- the per-stage hours books the
         objects carry since slice 3 (TZ §6.2 п.8).
+
+        Slice 7 (§6.6 п.5) adds the stage's per-alloy COMPOSITION
+        additively (the recyclable alloys vs the mixed share; the pilot
+        sees what a demounted stage is WORTH before deciding between
+        jettison, carry and recycle). genome-None ships degrade to the
+        all-mixed view (the honest pre-slice composition: unknown).
         """
+        from vnp_sim.universe.stages import stage_composition
+
         return tuple(
             {
                 "family": s.family,
@@ -1092,6 +1100,13 @@ class Ship:
                 # separation mechanism's attributed mass.
                 "state": getattr(s, "state", "attached"),
                 "mechanism_kg": round(s.mechanism_kg, 1),
+                # Slice 7 (§6.6 п.5, additive): the per-alloy composition.
+                "composition": {
+                    m: round(kg, 1)
+                    for m, kg in stage_composition(
+                        s, getattr(self, "genome", None)
+                    ).items()
+                },
             }
             for j, s in enumerate(getattr(self, "stage_structs", ()))
         )
@@ -3235,6 +3250,17 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             _scrap = float(_st.get("scrap", 0.0))
             if _scrap > 1e-9:
                 obs["chain"]["scrap_kg"] = round(_scrap, 1)
+            # TZ-STAGE-OBJECTS slice 7 (§6.6 п.5): the per-alloy typed scrap
+            # table, published ONLY when the craft carries recycled KNOWN
+            # alloys (the additive-when-nonzero pattern; the uniform chain
+            # dict stays byte-identical otherwise).
+            _alloy = {
+                m: round(float(v), 1)
+                for m, v in (_st.get("alloy_scrap", {}) or {}).items()
+                if float(v) > 1e-9
+            }
+            if _alloy:
+                obs["chain"]["alloy_scrap"] = _alloy
             # PHASE 10-3 item 4 (TZ-SIM-DEEPENING §19): the rover line's
             # ACTIVE build progress, published ONLY while a build is
             # underway (the same additive-when-nonzero pattern) -- the
@@ -3327,7 +3353,13 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             # PHASE 10-3 item 2 (TZ-SIM-DEEPENING section 14): the recycling
             # PROCESS -- structural scrap -> feedstock, opened by proven
             # practice (the gate reads the fleet's chain_service_record).
-            self.recycle_scrap(ship.id, action.get("kg"))
+            # TZ-STAGE-OBJECTS slice 7: the optional `material` selects the
+            # PER-ALLOY remelt of the typed alloy_scrap (no crustal
+            # dilution -- the batch IS that alloy); without it the legacy
+            # untyped path runs byte-identically.
+            self.recycle_scrap(
+                ship.id, action.get("kg"), action.get("material")
+            )
         elif atype == "refit":
             # PHYS stage 7 (§10.4): overhaul a spent drive from hold stock.
             self.refit_drive(ship.id)

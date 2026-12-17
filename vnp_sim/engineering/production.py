@@ -213,10 +213,14 @@ def ensure_stocks(ship: Any) -> dict[str, Any]:
 
 
 def partitions_total(stocks: dict[str, Any]) -> float:
+    # Slice 7 (TZ-STAGE-OBJECTS §6.6 п.2): the per-alloy typed scrap table
+    # rides the partition invariant -- recycled KNOWN alloys are hold mass
+    # the same gram-for-gram as everything else.
     return (
         float(stocks.get("ore", 0.0))
         + float(stocks.get("feedstock", 0.0))
         + float(stocks.get("scrap", 0.0))
+        + sum(float(v) for v in stocks.get("alloy_scrap", {}).values())
         + sum(float(v) for v in stocks.get("materials", {}).values())
         + sum(float(v) for v in stocks.get("spares", {}).values())
     )
@@ -250,7 +254,12 @@ def rebalance_after_take(ship: Any, taken_kg: float) -> None:
         take = min(have, left)
         stocks[key] = have - take
         left -= take
-    for table in ("materials", "spares"):
+    # Slice 7 (TZ-STAGE-OBJECTS §6.6 п.2): the typed alloy scrap drains with
+    # the scrap class -- AFTER the untyped share, BEFORE the refined
+    # materials (the least-processed-first order; a typed Ti batch is still
+    # scrap, just a KNOWN one). The setdefault pattern mirrors the tables
+    # below (draining only what exists).
+    for table in ("alloy_scrap", "materials", "spares"):
         if left <= 1e-12:
             break
         tbl = stocks.setdefault(table, {})
@@ -309,12 +318,72 @@ def _add_bulk(ship: Any, kg: float, kind: str) -> None:
     _sanitize(stocks)
 
 
+def add_alloy_scrap(
+    ship: Any, per_material_kg: dict[str, float], mixed_kg: float
+) -> None:
+    """Book a demounted DESIGNED stage per-alloy (TZ-STAGE-OBJECTS §6.6 п.2).
+
+    The slice-7 companion of add_scrap: `per_material_kg` carries the
+    stage's KNOWN clean-alloy shares (the composition from
+    stages.stage_composition) into the typed `alloy_scrap` table; the
+    mixed share (the separation mechanism + the tank's feed/insulation
+    + the bus remainder -- never clean alloy) rides the UNTYPED `scrap`
+    slot exactly like the pre-slice path (the crust-diluted conservative
+    route). The partition invariant keeps closing gram-for-gram:
+    ore + feedstock + scrap + alloy_scrap + materials + spares == hold.
+
+    The same gate discipline as _add_bulk: gate closed / no split yet --
+    a strict no-op (the mass is in the hold either way; every historical
+    path byte-identical). Gate open -- the split materializes on this
+    first addition (the PRE-add hold is declared ore), the new mass
+    books as scrap.
+    """
+    stocks = getattr(ship, "chain_stocks", None)
+    if not stocks:
+        if not PROD_CHAIN:
+            return
+        added = sum(max(0.0, float(v)) for v in per_material_kg.values()) + max(
+            0.0, float(mixed_kg)
+        )
+        stocks = {
+            "ore": max(0.0, float(ship.hold_kg) - added),
+            "feedstock": 0.0,
+            "materials": {},
+            "spares": {},
+        }
+        ship.chain_stocks = stocks
+    tbl = stocks.setdefault("alloy_scrap", {})
+    for mat, kg in per_material_kg.items():
+        tbl[mat] = max(0.0, float(tbl.get(mat, 0.0)) + max(0.0, float(kg)))
+    stocks["scrap"] = max(
+        0.0, float(stocks.get("scrap", 0.0)) + max(0.0, float(mixed_kg))
+    )
+    _sanitize(stocks)
+
+
+def remelt_prep_j_per_kg(material: str) -> float:
+    """Specific remelt-prep energy of ONE KNOWN alloy (TZ-STAGE-OBJECTS §6.6 п.4).
+
+    Class-B derivation from the EXISTING tables, zero new constants:
+    the ratio of PRIMARY extraction energies (SMELT_E_J_PER_KG) is the
+    proxy for remelt difficulty -- the Al scrap-prep number the fleet
+    already pays (RECYCLE_PREP_J_PER_KG, the IAI/EAA class) scales UP by
+    the alloy's primary-energy ratio, floored at unity so NO alloy gets
+    cheaper than today's conservative flat number (Steel 0.6, Cu 0.6,
+    Si 1.65, Ti 1.8, SiC 3.6 MJ/kg -- each in/above the real band: Ti
+    VAR ~1-5, SiC re-sinter ~2-5, EAF steel scrap ~0.4-0.8 MJ/kg).
+    """
+    al = SMELT_E_J_PER_KG["Al-6061-T6"]
+    ratio = SMELT_E_J_PER_KG[material] / al if material in SMELT_E_J_PER_KG else 1.0
+    return RECYCLE_PREP_J_PER_KG * max(1.0, ratio)
+
+
 def _sanitize(stocks: dict[str, Any]) -> None:
     """Drop zero entries; keep the dict JSON-stable for the observation."""
     for key in ("ore", "feedstock", "scrap"):
         if float(stocks.get(key, 0.0)) < 1e-9:
             stocks[key] = 0.0
-    for table in ("materials", "spares"):
+    for table in ("alloy_scrap", "materials", "spares"):
         tbl = stocks.setdefault(table, {})
         for name in [n for n, v in tbl.items() if float(v) < 1e-9]:
             del tbl[name]
@@ -603,6 +672,7 @@ __all__ = [
     "SMELT_E_J_PER_KG",
     "SMELT_SLAG_FRACTION",
     "WAFER_E_J_PER_KG",
+    "add_alloy_scrap",
     "add_ore",
     "add_scrap",
     "chain_budget_kg",
@@ -617,6 +687,7 @@ __all__ = [
     "rebalance_after_take",
     "recycling_proven",
     "refine_split",
+    "remelt_prep_j_per_kg",
     "rover_fab_energy_j",
     "rover_process_proven",
     "smelt_energy_j",
