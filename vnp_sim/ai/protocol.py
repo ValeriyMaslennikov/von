@@ -151,7 +151,11 @@ def build_observation(sim: Any, ship: Any) -> dict[str, Any]:
                 if e.tier <= _tech_level_of(sim)
             ),
             "stages": "1..5",
-            "dry_kg_kg": "100000..400000",
+            # Cleanup 2026-12-17: the key was a typo ("dry_kg_kg") and the
+            # range drifted from the canonical genome bounds (DRY_MAX=320 t,
+            # genome.py); now it equals sim.design_limits, pinned by
+            # test_repo_hygiene (mirror rule).
+            "dry_kg": "100000..320000",
             "rover_count": "1..4",
             "fuel_frac": "0.35..1.6",
             "hold_frac": "0.35..2.0",

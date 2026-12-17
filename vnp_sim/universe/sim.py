@@ -78,6 +78,8 @@ from vnp_sim.universe.fleet import FleetMixin
 # tech_progress). Private by convention -- the public gate input is the
 # monotone registry (fleet_milestones).
 from vnp_sim.universe.genome import (
+    DRY_MAX,
+    DRY_MIN,
     TECH_EXP_T3,
     TECH_EXP_T4,
     Genome,
@@ -3067,7 +3069,11 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             },
             "design_limits": {
                 "stages": [1, 5],
-                "dry_kg": [100_000.0, 400_000.0],  # >=100 t (directive)
+                # Mirror rule (cleanup 2026-12-17): the published bounds
+                # MUST equal the canonical genome bounds (DRY_MIN/DRY_MAX,
+                # derived: max-hold parent 400 t must pay dry x 1.25), not
+                # hand-copied literals -- pinned by test_repo_hygiene.
+                "dry_kg": [DRY_MIN, DRY_MAX],
                 "rover_count": [1, 4],
                 "fuel_frac": [0.35, 1.6],
                 "hold_frac": [0.35, 2.0],

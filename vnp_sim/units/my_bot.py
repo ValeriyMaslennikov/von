@@ -221,7 +221,11 @@ class Bot:
         # EVO-V1: чертёж потомка. Симулятор присылает design_limits и
         # tech_unlocked в каждом опросе; без них — консервативные границы v3.
         self.design_limits = {
-            "stages": [1, 5], "dry_kg": [100_000.0, 400_000.0],
+            # 400000 was a drift from the canonical genome ceiling (320 t,
+            # universe/genome.py DRY_MAX); synced 2026-12-17 -- bit-neutral
+            # for decisions: _child_design clamps dry_hi by the parent's
+            # hold budget (<= 276.4 t) before any proposal.
+            "stages": [1, 5], "dry_kg": [100_000.0, 320_000.0],
             "rover_count": [1, 4],
             "fuel_frac": [0.35, 1.6], "hold_frac": [0.35, 2.0],
         }

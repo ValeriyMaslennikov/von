@@ -44,6 +44,8 @@ from vnp_sim.core.rng import generator, stream_seed
 from vnp_sim.universe.genome import (
     BUS_KW_MAX,
     BUS_KW_MIN,
+    DRY_MAX,
+    DRY_MIN,
     PANELS_M2_MAX,
     PANELS_M2_MIN,
     REACTOR_BLOCKS_MAX,
@@ -447,7 +449,7 @@ class ReproductionMixin:
             g,
             engine_name=name,
             stages=max(1, min(5, stages)),
-            dry_kg=max(100_000.0, min(400_000.0, dry)),
+            dry_kg=max(DRY_MIN, min(DRY_MAX, dry)),
             rover_count=max(1, min(4, rover_count)),
             fuel_frac=max(0.35, min(1.6, fuel_frac)),
             hold_frac=max(0.35, min(2.0, hold_frac)),

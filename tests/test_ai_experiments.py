@@ -48,7 +48,10 @@ def test_observation_carries_design_guide_under_gate(monkeypatch) -> None:
     # The fields mirror reproduction.apply_design's clamps.
     f = guide["fields"]
     assert f["stages"] == "1..5"
-    assert f["dry_kg_kg"] == "100000..400000"
+    # Cleanup 2026-12-17: the design_guide key was the "dry_kg_kg" typo and
+    # the range drifted from genome.DRY_MAX; both fixed, pinned to the
+    # canonical bound (mirror rule, see test_repo_hygiene).
+    assert f["dry_kg"] == "100000..320000"
     assert f["rover_count"] == "1..4"
     assert set(f["traits"].keys()) >= {"boldness", "drive"}
     assert isinstance(f["engine"], list) and f["engine"]
