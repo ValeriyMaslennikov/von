@@ -13,6 +13,17 @@ Usage: uv run python scripts/perf_witness.py [--json]
 """
 from __future__ import annotations
 
+# N24: the determinism anchors track the REAL universe (the legacy flag,
+# set by the test battery's conftest, is cleared here -- differential:
+# `VON_SOLAR_LEGACY=1 python scripts/perf_witness.py` restores the
+# pre-N24 digest byte-identically).
+import os as _os
+
+# Honor an EXPLICIT user differential (VON_SOLAR_LEGACY=1 ...); clear only
+# the battery's inherited default (the conftest marker tells them apart).
+if _os.environ.get("VON_SOLAR_LEGACY_FROM_CONFTEST") == "1":
+    _os.environ.pop("VON_SOLAR_LEGACY", None)
+
 import hashlib
 import json
 import sys

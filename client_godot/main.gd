@@ -3984,6 +3984,16 @@ func _landscape_palette(landscape: String) -> Array:
                         Color(0.49, 0.35, 0.27), Color(0.20, 0.14, 0.12),
                         Color(0.85, 0.88, 0.92),
                 ]
+        elif landscape == "gas":
+                # N24: a gas/ice giant paints as its true self -- banded
+                # cloud deck (Jupiter/Saturn ambers for "gas", the cooler
+                # cyan-blues for ice giants live under the same class at
+                # this resolution); NO surface view exists for these.
+                terrain = [
+                        Color(0.82, 0.72, 0.55), Color(0.72, 0.60, 0.42),
+                        Color(0.63, 0.52, 0.38), Color(0.55, 0.45, 0.33),
+                        Color(0.90, 0.86, 0.78),
+                ]
         elif landscape == "icy":
                 terrain = [
                         Color(0.73, 0.76, 0.80), Color(0.58, 0.63, 0.69),

@@ -38,6 +38,12 @@ known-first-party = ["vnp_sim"]
 # §58.9: the gateway SPEAKS RUSSIAN now -- the AI-chat diagnostics are
 # rendered for the owner (same precedent as the AI layer above).
 "vnp_sim/gateway/server.py" = ["RUF001"]
+# N24 (TZ-UNIVERSE-REALISM): the planetology FACTS speak Russian -- the
+# measured composition/note strings render for the owner in the client
+# card (same precedent as the AI layer above).
+"vnp_sim/universe/solar.py" = ["RUF001", "RUF002", "RUF003"]
+"vnp_sim/universe/catalog.py" = ["RUF001", "RUF002", "RUF003"]
+"tests/test_universe_real.py" = ["RUF001", "RUF002", "RUF003"]
 # Legacy capture/visual sweep tools (owner 2026-12-05): Russian strings and
 # report labels are rendered for the owner; the sweep scripts predate the
 # line-length discipline. Kept alive (capture_scenarios has tests) -- the

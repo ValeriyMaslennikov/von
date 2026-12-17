@@ -15,9 +15,21 @@ No wall clocks, no randomness outside the seeded registry (I-3/I-5).
 
 from __future__ import annotations
 
+# N24: the determinism anchors track the REAL universe (the legacy flag,
+# set by the test battery's conftest, is cleared here -- differential:
+# `VON_SOLAR_LEGACY=1 python scripts/perf_witness.py` restores the
+# pre-N24 digest byte-identically).
+import os as _os
+
+# Honor an EXPLICIT user differential (VON_SOLAR_LEGACY=1 ...); clear only
+# the battery's inherited default (the conftest marker tells them apart).
+if _os.environ.get("VON_SOLAR_LEGACY_FROM_CONFTEST") == "1":
+    _os.environ.pop("VON_SOLAR_LEGACY", None)
+
 import argparse
 import hashlib
 import json
+import os
 import sys
 
 sys.path.insert(0, ".")
@@ -32,7 +44,16 @@ def _digest(obj: object) -> str:
 
 def build_scenario() -> simmod.SimState:
     sim = simmod.SimState.create(seed=20261207)
-    ship = sim.spawn_ship("P-1", "sol", "sol-p1", is_bot=False)
+    # N24 (TZ-UNIVERSE-REALISM): the anchor is the star system's SETTLEMENT
+    # anchor (best_planet_of). The flag branch keeps the STRICT
+    # differential: VON_SOLAR_LEGACY=1 pins the legacy anchor id
+    # (sol-p1) and the whole run reproduces the pre-N24 digest
+    # byte-identically; the real universe anchors at the real Sol.
+    if os.environ.get("VON_SOLAR_LEGACY") == "1":
+        anchor = "sol-p1"
+    else:
+        anchor = sim.best_planet_of("sol").id
+    ship = sim.spawn_ship("P-1", "sol", anchor, is_bot=False)
     planets = sim.intel["planets"]
     # travel to a nearby system planet (deterministic first target)
     target = next(

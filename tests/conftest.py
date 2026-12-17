@@ -8,6 +8,23 @@ artifact = one source); scenario-specific designs pass their own dicts.
 
 from __future__ import annotations
 
+import os
+
+# N24 (TZ-UNIVERSE-REALISM, night 24): the REGRESSION battery runs on the
+# LEGACY universe by default. Its 800+ scenarios pin exact numbers
+# (fuel tickets at seeded gravities, evo fleets, warp calendars) built on
+# the pre-N24 generation; re-deriving every pin against the real Solar
+# System is the staged migration registered in the TZ (each test file
+# moves when its pins are re-derived on the real data). The REAL universe
+# is covered by tests/test_universe_real.py (which clears this flag for
+# its own SimState constructions) and by the witness/golden anchors
+# (scripts clear the flag at startup). Differential: with this flag the
+# pre-N24 witness/golden digests restore byte-identically.
+os.environ.setdefault("VON_SOLAR_LEGACY", "1")
+# The marker: the anchor scripts (witness/golden) honor an EXPLICIT user
+# flag for the differential and only clear the INHERITED battery default.
+os.environ.setdefault("VON_SOLAR_LEGACY_FROM_CONFTEST", "1")
+
 import pytest
 
 # The reference designed stack of TZ-STAGE-OBJECTS: an ion cruise stage

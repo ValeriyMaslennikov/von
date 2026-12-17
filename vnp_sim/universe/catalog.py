@@ -1,30 +1,64 @@
 """Star catalog + seeded planet generation (ASTRO A-T01; spec 2.1).
 
-Stars: ~10 real nearby stars with real mass/luminosity/spectral class/distance
-(rounded astronomy-reference values). Positions are computed from real
-equatorial coordinates (RA/Dec + distance) into cartesian light-years — the
-layout is the true local neighborhood, not art.
+Night 24 (TZ-UNIVERSE-REALISM): the universe model is now
+OCCURRENCE-HONEST and the Solar System is REAL.
 
-Planets: seeded per star (episode seed -> named stream), with orbital mechanics
-and climate computed from REAL formulas (class-C, spec 11.2):
-- Kepler's third law: P_years = sqrt(a_AU^3 / M_star)          (spec 2.1)
-- Equilibrium temperature: T_eq = 278.6K * L^0.25 * (1-A)^0.25 / sqrt(a_AU)
-All randomness flows through the RngRegistry (invariant I-3).
+Stars: ~10 real nearby stars with real mass/luminosity/spectral class/
+distance (rounded astronomy-reference values). Positions are computed
+from real equatorial coordinates (RA/Dec + distance) into cartesian
+light-years -- the layout is the true local neighborhood, not art.
+
+Sol's planets: MEASURED bodies (NSSDC planetary fact sheets; the data
+module is vnp_sim/universe/solar.py, every value Class-A). The gas/ice
+giants carry body_class "gas"/"ice-giant": NO solid surface (NSSDC
+surface-pressure field ">>1000 bar") -- landing is refused BY NATURE
+(no_solid_surface), orbiting is legal.
+
+Seeded exoplanets for the other real stars: drawn from MEASURED
+distributions (Kepler/RV occurrence papers; the full source list in
+docs/TZ-UNIVERSE-REALISM section 3 + the night-24 research brief):
+- occurrence by size class (Fressin+2013 arXiv:1301.0842: 16.5% sub-
+  Earths, 20.3% super-Earths, 19.9% mini-Neptunes among FGK hosts);
+- the Fulton radius gap (arXiv:1703.10375): 1.55-1.9 R_E is
+  occurrence-suppressed (one redraw -- the >=2x deficit);
+- giants: ~2% close-in (Fressin), ~14% beyond the snow line at 2-8 AU
+  (Rosenthal+2021 arXiv:2105.11584);
+- densities from the Chen & Kipping (2017, arXiv:1603.08614) piecewise
+  relations: Terran rho = 5514 * R^0.584 (R in Earth radii -- the
+  R-M^0.279 forecaster inverted), Neptunian 800-2000 (Uranus 1270,
+  Neptune 1638), Jovian 600-1400 (Saturn 687, Jupiter 1326);
+- M dwarfs: fewer planets, giants rare (Sabotta+2021 arXiv:2107.03802)
+  -- the count draw is per spectral class.
+
+Class-C simplifications, all registered: planet COUNT per system is a
+1..(3|5) draw (the papers count per-period-range hosts, not systems);
+real bodies carry SEEDED orbital phases (the sim has no epoch
+ephemeris) and SEEDED deposit richness (the deposit model does not yet
+read the measured crustal abundances -- section 7 of the TZ).
+
+Determinism: all randomness flows through the RngRegistry (I-3);
+VON_SOLAR_LEGACY=1 restores the pre-night-24 generation byte-
+identically (the differential-prove anchor of this slice).
 """
 
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 
 from vnp_sim.core.rng import RngRegistry, stream_seed
 from vnp_sim.core.si import TICKS_PER_YEAR as TICKS_PER_YEAR  # re-export (P1-T1)
+from vnp_sim.universe import solar
 from vnp_sim.world import terrain
 
 AU_PER_LY = 63_241.077  # 1 light-year in astronomical units
 
 # Equilibrium-temperature albedo for airless rocky bodies (class-C constant).
 ALBEDO = 0.25
+
+# Earth radius in km -- the size-distribution unit of the Kepler papers.
+R_EARTH_KM = 6371.0
 
 # Brightness reference for viewer star sizing (display only).
 SPECTRAL_COLOR_HEX = {
@@ -36,6 +70,10 @@ SPECTRAL_COLOR_HEX = {
     "K": "#ffd9a6",
     "M": "#ffb59a",
 }
+
+# The snow line (Class-B): the giant-occurrence break of Rosenthal+2021
+# peaks at 2-8 AU for the Sun; scaled by sqrt(L) with the luminosity.
+SNOW_LINE_AU_1L = 2.7
 
 
 @dataclass(frozen=True)
@@ -69,7 +107,7 @@ class Star:
 
 @dataclass(frozen=True)
 class Planet:
-    """A seeded exoplanet with Kepler-III period and equilibrium climate."""
+    """A planet: a real measured body (real=True) or a seeded exoplanet."""
 
     id: str
     star_id: str
@@ -78,12 +116,29 @@ class Planet:
     period_years: float  # Kepler III
     phase0_rad: float  # seeded orbital phase at tick 0 (ephemeris epoch)
     radius_km: float
-    temp_c: float  # equilibrium temperature (real formula, class-C)
+    temp_c: float  # equilibrium temperature (seeded) or MEASURED mean (real)
     resource_rich: float  # seeded richness multiplier (deposit field density)
-    density_kg_m3: float  # seeded rocky density (Moon 3344 .. Earth 5514)
-    age_gyr: float  # seeded geological age (crater population)
+    density_kg_m3: float  # rocky density (Moon 3344 .. Earth 5514) or giant mean
+    age_gyr: float  # geological age (crater population / measured)
     gravity_ms2: float  # g = (4/3) pi G rho R (uniform-density sphere)
-    landscape: str  # "hot" | "rocky" | "icy" from the equilibrium temperature
+    landscape: str  # "hot" | "rocky" | "icy" | "gas"
+
+    # --- N24 (TZ-UNIVERSE-REALISM): the honest planetology fields ---------
+    # body_class: "rocky" (landable) | "gas" | "ice-giant" (no solid
+    #   surface -- NSSDC surface pressure ">>1000 bar"; deploy refuses
+    #   BY NATURE).
+    body_class: str = "rocky"
+    # Measured composition/pressure for real bodies ("" on seeded worlds:
+    #   remote sensing of a seeded system has not measured it).
+    atmosphere_composition: str = ""
+    surface_pressure_bar: float | None = None
+    # Tectonic class: "plate-active" | "episodic" | "ancient" | "none"
+    #   (measured for real bodies; "" = unknown for seeded worlds).
+    tectonics: str = ""
+    magnetic_field: bool = False
+    moons: tuple[str, ...] = ()
+    real: bool = False
+    note: str = ""
 
     # ---------------- PHASE 6 completion: derived planetology ----------------
     # Both are DERIVED (no stored field, no draw): the fingerprint and every
@@ -96,7 +151,20 @@ class Planet:
         renderer paints skies with (mapgen.atmosphere_for; calibration
         block there). REMOTELY OBSERVABLE (transit spectroscopy) -- this is
         a public intel fact, unlike deposit richness.
+
+        N24 (real bodies): MEASURED data outranks the class-C escape model
+        -- Venus's 92 bar of CO2 is a fact (Venera), while the equilibrium-
+        temperature escape model, calibrated for airless bodies, would
+        misfile a 464 C surface. Real bodies classify from their measured
+        surface_pressure_bar; seeded worlds keep the model.
         """
+        if self.real:
+            if self.body_class != "rocky":
+                return "thick"  # a gas giant IS a thick atmosphere
+            p_bar = self.surface_pressure_bar
+            if p_bar is None or p_bar < 1e-4:
+                return ""
+            return "thick" if p_bar >= 0.1 else "thin"
         from vnp_sim.world.mapgen import atmosphere_for
 
         return atmosphere_for(self.radius_km, self.gravity_ms2, self.temp_c)
@@ -115,6 +183,11 @@ class Planet:
         if self.age_gyr < 3.5:
             return "mature"
         return "ancient"
+
+    @property
+    def landable(self) -> bool:
+        """A solid surface exists to land ON (gas giants: no)."""
+        return self.body_class == "rocky"
 
 
 # Real nearby stars (masses/luminosities/distances rounded; RA/Dec approximate).
@@ -145,15 +218,204 @@ def equilibrium_temp_c(
     return t_k - 273.15
 
 
+# ------------------------- the REAL Solar System -------------------------
+
+
+def real_sol_planets(rngs: RngRegistry) -> tuple[Planet, ...]:
+    """The measured Solar System bodies as sim planets (solar.py, Class-A).
+
+    Class-C (registered): phases are SEEDED per body (the sim carries no
+    epoch ephemeris -- the true 2026 phases would be spurious precision
+    at the sim's resolution); deposit richness stays the SEEDED unknown
+    (the deposit model does not yet read measured crustal abundances).
+    Measured surface ages (Gyr): Mercury/Mars/Ceres the ancient
+    heavily-cratered regime; Earth's actively recycled crust reads young
+    (craters are erased); Venus was globally resurfaced ~0.3-1 Gyr ago
+    (the episodic class).
+    """
+    bodies = []
+    for b in solar.REAL_BODIES:
+        rng = rngs.get(f"planets:sol:{b.id}")
+        period = kepler_period_years(b.a_au, 1.0)
+        if b.body_class == "rocky":
+            landscape = terrain.landscape_for_temp(b.mean_temp_c)
+        else:
+            landscape = "gas"
+        age = {
+            "sol-mercury": 4.4, "sol-venus": 0.7, "sol-earth": 0.5,
+            "sol-mars": 4.3, "sol-ceres": 4.6,
+        }.get(b.id, 4.5)
+        bodies.append(
+            Planet(
+                id=b.id,
+                star_id="sol",
+                name=b.name,
+                a_au=b.a_au,
+                period_years=round(period, 4),
+                phase0_rad=round(float(rng.random() * 2.0 * math.pi), 4),
+                radius_km=b.radius_km,
+                temp_c=b.mean_temp_c,
+                resource_rich=round(float(rng.uniform(0.5, 1.5)), 3),
+                density_kg_m3=b.density_kg_m3,
+                age_gyr=age,
+                gravity_ms2=round(terrain.gravity_ms2(
+                    b.radius_km, b.density_kg_m3), 3),
+                landscape=landscape,
+                body_class=b.body_class,
+                atmosphere_composition=b.atmosphere_composition,
+                surface_pressure_bar=b.surface_pressure_bar,
+                tectonics=b.tectonics,
+                magnetic_field=b.magnetic_field,
+                moons=b.moons,
+                real=True,
+                note=b.note,
+            )
+        )
+    return tuple(bodies)
+
+
+# ---------------------- occurrence-based exo generation ------------------
+# Size-class weights (Fressin+2013, FGK close-in occurrence, Table 4);
+# giants outside are Rosenthal+2021's 2-8 AU rate; the snow line splits
+# the zones (a_snow ~ 2.7 AU * sqrt(L/L_sun), Class-B).
+_W_SUB_EARTH = 0.165   # 0.8-1.25 R_E
+_W_SUPER_EARTH = 0.203  # 1.25-2.0 R_E (the Fulton gap suppresses 1.55-1.9)
+_W_MINI_NEPTUNE = 0.199  # 2-4 R_E
+_P_GIANT_INSIDE = 0.02   # close-in giants (Fressin)
+_P_GIANT_OUTSIDE = 0.14  # 2-8 AU giants (Rosenthal 14.1/100 stars)
+_FULTON_LO = 1.55        # the radius-gap band (Fulton+2017: >=2x deficit)
+_FULTON_HI = 1.90
+
+# Per-class albedo bands (published bodies): rocky 0.068-0.40 (Mercury's
+# 0.068, Mars 0.25, Earth 0.29 -- Venus's cloud-0.77 is a Venus-specific
+# greenhouse artifact, not a rocky-surface albedo; clamped honest);
+# giants 0.29-0.34 (Jupiter 0.343, Saturn 0.342, Uranus 0.30, Neptune 0.29).
+_ALBEDO_ROCKY = (0.068, 0.40)
+_ALBEDO_GIANT = (0.29, 0.34)
+
+
+def _terran_density(r_earth: float) -> float:
+    """Chen & Kipping (2017) Terran relation, density form (Class-B).
+
+    R = M^0.279 (Earth units)  =>  rho = rho_E * R^0.584. Rocky worlds
+    grow DENSER with radius (core compression) -- the forecaster's
+    physics, clamped to the measured lunar..steel band.
+    """
+    rho = 5514.0 * r_earth**0.584
+    return min(8000.0, max(3300.0, rho))
+
+
+def _draw_size_class(rng, a_au: float, snow_line_au: float) -> tuple[str, float, float]:
+    """One planet's (class, radius_R_E, density) from the measured tables.
+
+    Occurrence zones: giants are rare inside the snow line (2%), common
+    beyond (14%); the small classes split by Fressin's measured shares.
+    The Fulton gap: a draw landing in 1.55-1.9 R_E is redrawn ONCE (the
+    >= 2x occurrence deficit, arXiv:1703.10375).
+    """
+    snow = a_au >= snow_line_au
+    p_giant = _P_GIANT_OUTSIDE if snow else _P_GIANT_INSIDE
+    if rng.random() < p_giant:
+        r_e = float(rng.uniform(3.5, 12.0))
+        # The measured giant ladder: ice giants (Uranus/Neptune ~3.9-4.0
+        # R_E, densities 1270-1638) below ~7 R_E; gas giants
+        # (Jupiter/Saturn ~9.4-11.2 R_E, densities 687-1326) above.
+        if r_e >= 7.0:
+            body_class = "gas"
+            density = float(rng.uniform(687.0, 1400.0))
+        else:
+            body_class = "ice-giant"
+            density = float(rng.uniform(1270.0, 1638.0))
+        return body_class, r_e, density
+    u = rng.random() * (_W_SUB_EARTH + _W_SUPER_EARTH + _W_MINI_NEPTUNE)
+    if u < _W_SUB_EARTH:
+        r_e = float(rng.uniform(0.8, 1.25))
+        return "rocky", r_e, _terran_density(r_e)
+    if u < _W_SUB_EARTH + _W_SUPER_EARTH:
+        r_e = float(rng.uniform(1.25, 2.0))
+        if _FULTON_LO < r_e < _FULTON_HI:
+            r_e = float(rng.uniform(1.25, _FULTON_LO))  # the gap redraw
+        return "rocky", r_e, _terran_density(r_e)
+    r_e = float(rng.uniform(2.0, 4.0))
+    # Mini-Neptunes: the Neptunian density regime (measured anchors:
+    # Uranus 1270, Neptune 1638; the Kepler population spans ~800-2000,
+    # Class-B).
+    return "rocky", r_e, float(rng.uniform(900.0, 2000.0))
+
+
+def generate_planets_v2(rngs: RngRegistry) -> dict[str, tuple[Planet, ...]]:
+    """Seeded exoplanets for the REAL neighbor stars, by occurrence.
+
+    Counts: FGK hosts draw 1..5 (Kunimoto+2020: 0.89-2.56 planets/star
+    by spectral class), M dwarfs 1..3 (Sabotta+2021: 1.32 of 1-10 M_E,
+    P<100 d, giants rare). The count simplification is Class-C and
+    registered in the TZ.
+    """
+    by_star: dict[str, tuple[Planet, ...]] = {}
+    for star in STARS:
+        if star.id == "sol":
+            continue  # the real bodies own Sol
+        rng = rngs.get(f"planets:{star.id}")
+        if star.spectral == "M":
+            n = int(rng.integers(1, 4))
+        else:
+            n = int(rng.integers(1, 6))
+        a_min = 0.04 + 0.05 * math.sqrt(star.luminosity_solar)
+        a_max = 30.0
+        snow_line = SNOW_LINE_AU_1L * math.sqrt(star.luminosity_solar)
+        a_values = sorted(
+            set(
+                round(min(a_max, max(a_min, math.exp(ln))), 3)
+                for ln in rng.uniform(math.log(a_min), math.log(a_max), n)
+            )
+        )
+        planets = []
+        for i, a_au in enumerate(a_values):
+            body_class, r_e, density = _draw_size_class(rng, a_au, snow_line)
+            radius_km = round(r_e * R_EARTH_KM, 0)
+            if body_class == "rocky":
+                albedo = float(rng.uniform(*_ALBEDO_ROCKY))
+                temp_c = round(
+                    equilibrium_temp_c(a_au, star.luminosity_solar, albedo), 1)
+                landscape = terrain.landscape_for_temp(temp_c)
+            else:
+                albedo = float(rng.uniform(*_ALBEDO_GIANT))
+                temp_c = round(
+                    equilibrium_temp_c(a_au, star.luminosity_solar, albedo), 1)
+                landscape = "gas"
+            gravity = round(terrain.gravity_ms2(radius_km, density), 3)
+            planets.append(
+                Planet(
+                    id=f"{star.id}-p{i + 1}",
+                    star_id=star.id,
+                    name=f"{star.name} {'bcdef'[i]}",
+                    a_au=a_au,
+                    period_years=round(
+                        kepler_period_years(a_au, star.mass_solar), 4),
+                    phase0_rad=round(float(rng.random() * 2.0 * math.pi), 4),
+                    radius_km=radius_km,
+                    temp_c=temp_c,
+                    resource_rich=round(float(rng.uniform(0.5, 1.5)), 3),
+                    density_kg_m3=round(density, 0),
+                    age_gyr=round(float(rng.uniform(1.5, 4.5)), 2),
+                    gravity_ms2=gravity,
+                    landscape=landscape,
+                    body_class=body_class,
+                )
+            )
+        by_star[star.id] = tuple(planets)
+    return by_star
+
+
+# ------------------------------ legacy path ------------------------------
+
 def generate_planets(rngs: RngRegistry) -> dict[str, tuple[Planet, ...]]:
-    """Seed 2-4 planets per star; deterministic per (episode_seed, star)."""
+    """Seed 2-4 planets per star (the pre-night-24 model; differential)."""
     by_star: dict[str, tuple[Planet, ...]] = {}
     for star in STARS:
         rng = rngs.get(f"planets:{star.id}")
         n = int(rng.integers(2, 5))  # 2..4
-        # Inner edge scales with luminosity (hot zone), outer edge ~6 AU.
         a_min = 0.04 + 0.05 * math.sqrt(star.luminosity_solar)
-        # Log-uniform semi-major axes, clamped to the physically sane band.
         a_values = sorted(
             set(
                 round(min(6.0, max(a_min, math.exp(ln))), 3)
@@ -172,7 +434,8 @@ def generate_planets(rngs: RngRegistry) -> dict[str, tuple[Planet, ...]]:
                     star_id=star.id,
                     name=f"{star.name} {'bcde'[i]}",
                     a_au=a_au,
-                    period_years=round(kepler_period_years(a_au, star.mass_solar), 4),
+                    period_years=round(
+                        kepler_period_years(a_au, star.mass_solar), 4),
                     phase0_rad=round(float(rng.random() * 2.0 * math.pi), 4),
                     radius_km=radius_km,
                     temp_c=temp_c,
@@ -187,18 +450,63 @@ def generate_planets(rngs: RngRegistry) -> dict[str, tuple[Planet, ...]]:
     return by_star
 
 
+# The night-24 differential switch: legacy generation byte-identical.
+# Read PER CALL (not at import): the regression battery pins its scenarios
+# on the legacy universe via conftest, while dedicated real-universe tests
+# and the witness/golden anchors construct SimState with the flag cleared
+# in the same process (see tests/test_universe_real.py).
+def _solar_legacy() -> bool:
+    return os.environ.get("VON_SOLAR_LEGACY", "0") == "1"
+
+
 def build_universe(seed: int) -> tuple[dict[str, Star], dict[str, tuple[Planet, ...]]]:
-    """Stars (static real data) + planets (seeded per episode) -> (stars, by_star)."""
+    """Stars (static real data) + planets -> (stars, by_star).
+
+    Default: the REAL Solar System (solar.py) + occurrence-based exo
+    worlds for the neighbors. VON_SOLAR_LEGACY=1 restores the pre-N24
+    generation byte-identically (the differential anchor of the slice).
+    """
     stars = {s.id: s for s in STARS}
-    by_star = generate_planets(RngRegistry(stream_seed(seed, "universe")))
+    if _solar_legacy():
+        by_star = generate_planets(RngRegistry(stream_seed(seed, "universe")))
+        return stars, by_star
+    rngs = RngRegistry(stream_seed(seed, "universe"))
+    by_star = generate_planets_v2(rngs)
+    by_star["sol"] = real_sol_planets(rngs)
     return stars, by_star
 
 
 def best_planet(planets: tuple[Planet, ...]) -> Planet:
-    """Most temperate planet of a star (approximate settlement criterion)."""
-    return min(planets, key=lambda p: abs(p.temp_c - 15.0))
+    """Most temperate LANDABLE planet of a star (the settlement criterion).
+
+    N24: gas/ice giants are skipped BY NATURE -- a settlement criterion
+    that can propose a world with no solid surface is not a criterion.
+    """
+    landable = [p for p in planets if p.body_class == "rocky"]
+    pool = tuple(landable) if landable else planets
+    return min(pool, key=lambda p: abs(p.temp_c - 15.0))
 
 
 def distance_ly(a: tuple[float, ...], b: tuple[float, ...]) -> float:
     """Euclidean distance between two positions in light-years."""
     return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b, strict=True)))
+
+
+__all__ = [
+    "ALBEDO",
+    "AU_PER_LY",
+    "R_EARTH_KM",
+    "SNOW_LINE_AU_1L",
+    "SPECTRAL_COLOR_HEX",
+    "STARS",
+    "Planet",
+    "Star",
+    "best_planet",
+    "build_universe",
+    "distance_ly",
+    "equilibrium_temp_c",
+    "generate_planets",
+    "generate_planets_v2",
+    "kepler_period_years",
+    "real_sol_planets",
+]

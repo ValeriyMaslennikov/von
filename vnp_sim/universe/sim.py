@@ -1885,6 +1885,19 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 # percepts and the gateway views.
                 "atmosphere": p.atmosphere,
                 "geology": p.geology,
+                # N24 (TZ-UNIVERSE-REALISM): the honest planetology card --
+                # measured facts for real bodies (composition/pressure/
+                # tectonics/field/moons), the body class for the client's
+                # paint and the landing gates. All public astrometry.
+                "body_class": p.body_class,
+                "landable": p.landable,
+                "atmosphere_composition": p.atmosphere_composition,
+                "surface_pressure_bar": p.surface_pressure_bar,
+                "tectonics": p.tectonics,
+                "magnetic_field": p.magnetic_field,
+                "moons": list(p.moons),
+                "real": p.real,
+                "note": p.note,
             }
             for planets in self.planets_by_star.values()
             for p in planets
@@ -2043,6 +2056,14 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             from vnp_sim.world.state import WorldState
 
             planet = self.planet(planet_id)
+            # N24: a gas/ice giant has no solid surface to generate a map
+            # for -- refuse LOUDLY (the caller surfaces the reason to the
+            # viewer; a silent empty map is the LESSONS section 8 class).
+            if not planet.landable:
+                raise ValueError(
+                    f"{planet.name}: твёрдой поверхности нет "
+                    f"({planet.body_class}) — карта невозможна"
+                )
             rngs = RngRegistry(stream_seed(self.seed, f"surface:{planet_id}"))
             surface = WorldState(
                 rngs,
@@ -2122,6 +2143,45 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             self.stars[dep.star_id], dep, tgt, self.tick
         )
 
+    def _giant_exit_fuel(
+        self, ship: Ship, giant: Planet, final_mass: float
+    ) -> float | None:
+        """The anti-stranding reserve for a NON-LANDABLE target (N24).
+
+        The cheapest Hohmann from the giant's orbit to a landable world of
+        the SAME star, priced with the craft's own stack at the giant's
+        flux (the same staged inverse every intra-system hop uses). None
+        when the star system has no landable world at all.
+        """
+        candidates = [
+            q for q in self.planets_by_star[giant.star_id] if q.landable
+        ]
+        if not candidates:
+            return None
+        mu = star_mu(self.stars[giant.star_id])
+        t_star = self.stars.get(giant.star_id)
+        from vnp_sim.engineering.fleet_design import local_flux_w_m2
+
+        theta_exit = self._burn_throttle_at(
+            ship,
+            ship.bus_stage_index,
+            local_flux_w_m2(
+                t_star.luminosity_solar if t_star else 1.0, giant.a_au
+            ),
+        )
+        best: float | None = None
+        for q in candidates:
+            dv_ms, _t = hohmann(giant.a_au, q.a_au, mu)
+            fuel = staged_fuel_for_dv(
+                final_mass,
+                dv_ms,
+                ship.burn_ue_eff_ms(None, theta_exit),
+                ship._firing_stages_n(),
+            )
+            if best is None or fuel < best:
+                best = fuel
+        return best
+
     def travel_to_planet(self, ship_id: str, planet_id: str) -> bool:
         """A hop under real mechanics: Hohmann burn + capture (intra-system)
         or boost-cruise-brake (interstellar). Fuel is spent, or refusal."""
@@ -2183,24 +2243,36 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # sail-cruise stack at ue=inf priced it at ZERO fuel, exactly the
         # stranding the reserve exists to prevent. Uniform craft without
         # shedding: surface_burn_params is the legacy triple bit-identically.
-        ue_land, thrust_land, stages_land = ship.surface_burn_params()
-        reserve_thrust = thrust_land
-        if theta_land < 1.0 and ship.stage_family_electric(
-            ship.bus_stage_index
-        ):
-            reserve_thrust *= theta_land
-        landing_ticket = surface_burn_ticket(
-            final_mass,
-            low_orbit_speed_ms(target),
-            reserve_thrust,
-            surface_gravity_ms2(target),
-            ue_land,
-            stages_land,
-            phase="landing",
-        )
-        if landing_ticket is None:
-            return self._fail(ship, "landing_impossible")
-        landing_fuel = landing_ticket[1]
+        if target.landable:
+            ue_land, thrust_land, stages_land = ship.surface_burn_params()
+            reserve_thrust = thrust_land
+            if theta_land < 1.0 and ship.stage_family_electric(
+                ship.bus_stage_index
+            ):
+                reserve_thrust *= theta_land
+            landing_ticket = surface_burn_ticket(
+                final_mass,
+                low_orbit_speed_ms(target),
+                reserve_thrust,
+                surface_gravity_ms2(target),
+                ue_land,
+                stages_land,
+                phase="landing",
+            )
+            if landing_ticket is None:
+                return self._fail(ship, "landing_impossible")
+            landing_fuel = landing_ticket[1]
+        else:
+            # N24 (TZ-UNIVERSE-REALISM section 2): a gas/ice giant has no
+            # solid surface -- there IS no landing ticket. The anti-stranding
+            # reserve becomes the honest EXIT ticket: the Hohmann from the
+            # giant's orbit to the NEAREST landable world of the same star
+            # (a giant's orbit mines nothing; a probe that can still reach
+            # a mineable world is not stranded). A giant-only system has
+            # no such world: the hop refuses honestly.
+            landing_fuel = self._giant_exit_fuel(ship, target, final_mass)
+            if landing_fuel is None:
+                return self._fail(ship, "no_landable_world_in_system")
 
         if dep.star_id == target.star_id:
             # --- Intra-system: classic Hohmann between circular orbits ---
@@ -2908,6 +2980,9 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         for p in self.planets_by_star[dep.star_id]:
             if p.id == planet_id:
                 continue
+            # N24: a rover hops between SURFACES; a gas/ice giant has none.
+            if not p.landable:
+                continue
             plan = self.drone_hop_plan(dep, p, unit)
             if plan is None:
                 continue
@@ -3182,6 +3257,11 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         can_land = can_ascend = None
         if ship.state in ("ORBITING", "LANDED"):
             planet = self._ship_planet(ship)
+            if not planet.landable:
+                # N24: no surface, no ticket, no promise -- the pilot's
+                # honest view at a gas/ice giant (deploy's no_solid_surface
+                # twin, visible BEFORE the refusal is paid for).
+                can_land = False
             v_orb = low_orbit_speed_ms(planet)
             g_ms2 = surface_gravity_ms2(planet)
             # Э3 facade: uniform ships keep the legacy arguments; designed

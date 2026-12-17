@@ -88,6 +88,14 @@ class FleetMixin:
             return self._fail(ship, "not_in_orbit")
         if ship.engine_worn_out:
             return self._fail(ship, "engine_worn_out")
+        # N24 (TZ-UNIVERSE-REALISM section 2): gas/ice giants have NO solid
+        # surface (NSSDC surface pressure ">>1000 bar" -- the atmosphere
+        # thickens into the fluid interior; the Galileo probe died at 22
+        # bar). The refusal comes BEFORE any fuel pricing: it is the
+        # world's nature, not the craft's budget. Orbiting stays legal.
+        planet = self._ship_planet(ship)
+        if not planet.landable:
+            return self._fail(ship, "no_solid_surface")
         # Э8 -> PHASE 3-T -> CORE-1 variant A (TZ-SIM-DEEPENING §16 п.2):
         # an electric bus pays the burn's kW before it prices anything (the
         # array at THIS world's flux -- the honest first answer). The demand
