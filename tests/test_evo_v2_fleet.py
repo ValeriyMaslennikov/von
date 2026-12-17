@@ -94,22 +94,23 @@ def test_norm_passes_the_live_fleet_through() -> None:
     """A REAL environment observation (the NTP mother polled while an ion
     probe shares the fleet): _norm hands the EVO-V2 scoring EXACTLY the
     three fields it consumes. to_view publishes the visited_stars_n COUNT
-    (the birth star already counts for a fresh ship) and does NOT publish
-    hops -- the normalized entry carries the honest 0, never an invented
-    number."""
+    (the birth star already counts for a fresh ship) and -- night 23 (F6)
+    -- the hop count too: the normalized entry carries the REAL number,
+    never an invented one."""
     sim = _sim()
     mom = _spawn(sim, "sol-p1", "M-1", NTP)
     ion = _spawn(sim, "sol-p2", "ION-1", ION)
     ion.visited_stars = ("sol", "barnard")  # the probe reached 2 stars
+    ion.hops = 3  # and flew three real hops
     bot = _bot(sim, mom)
     obs = sim._bot_observation(mom)
     assert len(obs["fleet"]) == 2                    # the whole live fleet
-    assert "hops" not in obs["fleet"][0]             # to_view's own contract
+    assert obs["fleet"][1]["hops"] == 3             # to_view publishes hops
     assert "visited_stars" not in obs["fleet"][0]   # it ships the COUNT
     o = bot._norm(obs)
     assert o["fleet"] == [
         {"engine": NTP, "hops": 0, "visited_stars_n": 1},
-        {"engine": ION, "hops": 0, "visited_stars_n": 2},
+        {"engine": ION, "hops": 3, "visited_stars_n": 2},
     ]
 
 

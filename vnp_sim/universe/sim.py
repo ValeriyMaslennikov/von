@@ -1453,6 +1453,9 @@ class Ship:
             # actually reached -- the observable fitness its design is
             # judged by, both by other pilots and by the viewer's HUD.
             "visited_stars_n": len(self.visited_stars),
+            # Night 23 (subagent D follow-up): the hop count rides the same
+            # fleet view -- the EVO-V2 scoring's second observed outcome.
+            "hops": self.hops,
             "color": self.color,
             "engine": self.engine_name,
             "stages": self.stages,

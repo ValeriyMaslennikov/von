@@ -51,14 +51,19 @@ def _sim() -> SimState:
     return SimState.create(seed=SEED)
 
 
-def _sail_bus_genome() -> Genome:
-    """A designed two-stage stack: sail cruise + chemical landing bus."""
+def _sail_bus_genome(fuel_frac: float = 2.0) -> Genome:
+    """A designed two-stage stack: sail cruise + chemical landing bus.
+
+    Night 23 (N23-2): fuel_frac is a parameter -- the honest landing
+    reserve (the BUS stage's ticket) showed the old close-pair flight was
+    a stranding artifact pinned as success; the wings/mixture substance
+    now flies the long route with an honest tank (see the S-5 pin)."""
     return Genome(
         engine_name=SAIL_FAMILY,
         stages=2,
         dry_kg=260_000.0,
         rover_count=2,
-        fuel_frac=2.0,
+        fuel_frac=fuel_frac,
         hold_frac=1.7,
         engines=2,
         stage_engines=(SAIL_FAMILY, "chemical"),
@@ -226,13 +231,19 @@ def test_sail_cruise_stage_flies_and_spends_the_wings():
     by test_interstellar_cruise_capped_at_the_demonstrated_band: plan fuel
     0.0 -- zero flow weight, the ticket is zero). The honest class-C cost
     of the photon field stays thrust TIME, not other families' fuel."""
+    # Night 23 (N23-2): the old flight to alpha-cen-p2 was a stranding
+    # artifact -- the chemical bus cannot deorbit a probe-mass stack at
+    # p2's g = 7.15 m/s2 and the old cruise-ue reserve (sail: ue=inf, ZERO
+    # fuel) waved the hop through. The honest gate lands only on p3
+    # (g = 1.91) and the LONG route (dv ~11 km/s) needs a 1.8 Mt tank --
+    # the same wings/mixture substance on an honestly affordable flight.
     sim = _sim()
     sim.spawn_ship("S-5", "alpha-cen", "alpha-cen-p1", is_bot=False,
-                   genome=_sail_bus_genome())
+                   genome=_sail_bus_genome(fuel_frac=4.0))
     ship = sim.ships["S-5"]
     ship.fuel_kg = ship.fuel_cap_kg
     fuel_before = ship.fuel_kg
-    assert sim.travel_to_planet("S-5", "alpha-cen-p2") is True
+    assert sim.travel_to_planet("S-5", "alpha-cen-p3") is True
     # the sail's free-thrust share lifts the mixture ue above the chem ue:
     # ue_eff = (F_sail + F_chem) / (F_chem / ue_chem) exactly
     f_sail = ship.stage_thrust_n(0)
@@ -248,7 +259,7 @@ def test_sail_cruise_stage_flies_and_spends_the_wings():
 
     dep = sim.planet("alpha-cen-p1")
     mu = star_mu(sim.stars[dep.star_id])
-    dv_ms, _ = hohmann(dep.a_au, sim.planet("alpha-cen-p2").a_au, mu)
+    dv_ms, _ = hohmann(dep.a_au, sim.planet("alpha-cen-p3").a_au, mu)
     ticket = staged_fuel_for_dv(
         ship.dry_kg + ship.hold_kg, dv_ms,
         ship.burn_ue_eff_ms(None, 1.0), ship.stages,

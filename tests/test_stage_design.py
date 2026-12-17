@@ -421,3 +421,25 @@ def test_uniform_genome_dict_stays_byte_identical() -> None:
 
 def seed_genome_defaults() -> float:
     return Genome.seed_genome().dry_kg
+
+
+def test_provided_stack_with_garbage_stages_is_total() -> None:
+    """Night 23 (F6 totality guard): the stages clamp (STAGES_MIN..MAX)
+    applies to the PROVIDED path too -- a design carrying stage_engines
+    with stages <= 0 crashed on fams[0] and stages > STAGES_MAX produced a
+    tuple disagreeing with its own count. apply_design is TOTAL: garbage
+    clamps into the band, no exception escapes."""
+    from vnp_sim.universe.genome import STAGES_MAX, STAGES_MIN
+    from vnp_sim.universe.sim import SimState
+
+    sim = SimState.create(seed=20261212)
+    mom = sim.spawn_ship("G-1", "sol", "sol-p1", is_bot=False)
+    for garbage in (0, -3, 99):
+        design = {
+            "engine": "nuclear-thermal",
+            "stages": garbage,
+            "stage_engines": ["nuclear-thermal", "chemical"],
+        }
+        child = sim.apply_design(mom, design)  # must not raise
+        assert STAGES_MIN <= child.stages <= STAGES_MAX
+        assert len(child.stage_engines) == child.stages if child.is_stage_designed else True

@@ -170,11 +170,13 @@ def build_observation(sim: Any, ship: Any) -> dict[str, Any]:
             # per stage. Omitting both fields keeps the uniform stack.
             "stage_engines": (
                 "optional list, one family per stage (len = stages); each "
-                "family must be legal at the earned tier; omit = uniform stack"
+                "family must be legal at the earned tier; omit = the "
+                "parent's stage design (a uniform parent stays uniform)"
             ),
             "stage_fuel_frac": (
                 "optional list of positive shares summing to ~1.0 (len = "
-                "stages); omit = equal shares"
+                "stages); omit = the parent's shares when a designed split "
+                "exists, else equal shares"
             ),
             # PHASE 10-4 (TZ-SIM-DEEPENING §3): the COMPONENT vocabulary --
             # the bus hardware a design may mount. Every default keeps the

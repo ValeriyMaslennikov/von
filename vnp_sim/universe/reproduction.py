@@ -341,6 +341,13 @@ class ReproductionMixin:
             stages = int(design.get("stages", g.stages))
         except (TypeError, ValueError):
             stages = g.stages
+        # Night 23 (totality guard): the band the final genome enforces is
+        # applied HERE too -- a PROVIDED stage_engines list with garbage
+        # stages (<=0) indexed an empty range and crashed on fams[0] (only
+        # the dispatch containment caught it); >STAGES_MAX produced a tuple
+        # whose length disagreed with the parsed count. Every legal legacy
+        # value sits inside the band bit-identically.
+        stages = max(STAGES_MIN, min(STAGES_MAX, stages))
         try:
             dry = float(design.get("dry_kg", g.dry_kg))
         except (TypeError, ValueError):
