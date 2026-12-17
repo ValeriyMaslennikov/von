@@ -69,6 +69,10 @@ ACTION_TYPES = (
     "repair_panels",
     "reseal_tank",
     "drone_send",
+    # N24 (TZ-COMMS): one radio frame to a peer probe -- the physics is
+    # the sim's (light delay, link budget); the reply is the receiving
+    # pilot's own decision, never the sim's.
+    "transmit",
 )
 
 # The specialized-agent roles (§58.2: roles of ONE backend, not processes).
@@ -124,6 +128,17 @@ def push_thought(ship: Any, record: dict[str, Any]) -> None:
         del ring[: len(ring) - THOUGHT_LIMIT]
 
 
+def _sim_date(tick: int) -> str:
+    """The mission calendar card: Y<year> SOL<sol> HH:MM (si conventions)."""
+    from vnp_sim.core.si import TICKS_PER_YEAR
+
+    year = tick // TICKS_PER_YEAR
+    within = tick % TICKS_PER_YEAR
+    sol = within // 1440
+    within_sol = within % 1440
+    return f"Y{year} SOL{sol:03d} {within_sol // 60:02d}:{within_sol % 60:02d}"
+
+
 def build_observation(sim: Any, ship: Any) -> dict[str, Any]:
     """The §58.3.1 packet: the bot observation + the AI-only blocks.
 
@@ -135,6 +150,36 @@ def build_observation(sim: Any, ship: Any) -> dict[str, Any]:
     obs = sim._bot_observation(ship)
     ring = list(getattr(ship, "thoughts", ()))[-RECENT_THOUGHTS:]
     obs["protocol"] = VON_AI_PROTOCOL
+    # N24 (TZ-AI-MULTIAGENT section 1): the agent's CLOCK -- the answer to
+    # "what time is it for ME". The sim can be accelerated for the viewer;
+    # the AI plans by SIMULATION time only: tick/years, the tick's real
+    # length, the calendar, and HOW LONG since the previous observation was
+    # DELIVERED to this pilot (the dt is the AI layer's own delivery
+    # history -- the kernel has none; first package -> 0). The note says
+    # the same thing to the model in one line.
+    tick = int(getattr(sim, "tick", 0))
+    counters = getattr(ship, "ai_counters", None)
+    if not isinstance(counters, dict):
+        counters = {}
+        ship.ai_counters = counters
+    last_seen = counters.get("last_obs_tick")
+    dt_ticks = tick - int(last_seen) if isinstance(last_seen, int) else 0
+    counters["last_obs_tick"] = tick
+    from vnp_sim.core.si import DECIDE_EVERY_TICKS, TICK_SECONDS, TICKS_PER_YEAR
+    obs["clock"] = {
+        "tick": tick,
+        "years": round(tick / TICKS_PER_YEAR, 5),
+        "tick_seconds": TICK_SECONDS,
+        "ticks_per_year": TICKS_PER_YEAR,
+        "decision_cadence_ticks": DECIDE_EVERY_TICKS,
+        "sim_date": _sim_date(tick),
+        "dt_ticks_since_last_observation": dt_ticks,
+        "dt_years_since_last_observation": round(dt_ticks / TICKS_PER_YEAR, 5),
+        "note": (
+            "время симуляции; ускорение для наблюдателя НЕ меняет физику; "
+            "планируй только по этим часам, а не по числу сообщений"
+        ),
+    }
     obs["role"] = ship_role(ship)
     obs["thoughts_recent"] = ring
     obs["memory"] = dict(getattr(ship, "ai_memory", {}) or {})

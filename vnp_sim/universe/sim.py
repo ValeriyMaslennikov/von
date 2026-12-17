@@ -71,6 +71,14 @@ from vnp_sim.universe.catalog import (
     build_universe,
     distance_ly,
 )
+from vnp_sim.universe.comms import (
+    MAX_TEXT_CHARS,
+    MIN_RATE_BPS,
+    distance_m_between,
+    frame_ticks,
+    light_delay_ticks,
+    rate_bps_closed,
+)
 from vnp_sim.universe.economy import EconomyMixin
 from vnp_sim.universe.fleet import FleetMixin
 
@@ -667,6 +675,14 @@ class Ship:
     thoughts: list[dict[str, Any]] = field(default_factory=list)
     ai_memory: dict[str, Any] = field(default_factory=dict)
     ai_counters: dict[str, Any] = field(default_factory=dict)
+    # N24 (TZ-COMMS): the inbound radio-frame queue -- messages the sim has
+    # DELIVERED (light delay elapsed) but the pilot has not yet READ. Drained
+    # into the observation at the next decision cycle (the last_result
+    # one-shot pattern); the kernel never writes thoughts here, and the
+    # rule pilots simply do not read the radio (their honest silence).
+    # Pre-N24 pickles resume without the attribute -- every reader is
+    # getattr-guarded (the 3-R pattern).
+    inbox: list[dict[str, Any]] = field(default_factory=list)
     visited_stars: tuple[str, ...] = ()
     bot: Any = None
     bot_class: Any = None
@@ -1417,6 +1433,96 @@ class Ship:
             self.ue_ms / 1_000.0,
         )
 
+    def blueprint_view(self) -> dict[str, Any]:
+        """The ENGINEERING blueprint card (TZ-PROBE-BLUEPRINT, night 24).
+
+        The client's schematic renders THIS and nothing else: the stage
+        stack bottom-up with each stage's OWN masses (tank shell, engine
+        cluster by the catalog, structure, separation mechanism), the bus
+        subsystem budget, and the totals. Uniform ships publish the
+        legacy abstraction HONESTLY (their dry mass is not decomposed --
+        the composition question is the owner-gated stage-1 item), with
+        the cluster still by the catalog.
+        """
+        stages: list[dict[str, Any]] = []
+        structs = getattr(self, "stage_structs", ())
+        attached = list(structs[: self.attached_stages])
+        bus_idx = self.bus_stage_index if self.stage_families else 0
+        if attached and self._has_stage_books():
+            for j, st in enumerate(attached):
+                spec = ENGINES.get(st.family, None)
+                cluster_kg = st.engines_n * (
+                    spec.engine_mass_kg if spec else 0.0
+                )
+                struct_kg = st.dry_kg - st.tank_shell_kg - cluster_kg
+                hours = sum(st.module_s) if st.module_s else 0.0
+                stages.append({
+                    "index": j,
+                    "role": "bus" if j == bus_idx else "booster",
+                    "family": st.family,
+                    "engines_n": st.engines_n,
+                    "cluster_mass_kg": round(cluster_kg, 1),
+                    "tank_shell_kg": round(st.tank_shell_kg, 1),
+                    "propellant_cap_kg": round(st.propellant_cap_kg, 1),
+                    "structure_kg": round(struct_kg, 1),
+                    "mechanism_kg": round(st.mechanism_kg, 1),
+                    "engine_hours_avg": round(
+                        hours / max(1, st.engines_n) / 3600.0, 2
+                    ),
+                    "state": st.state,
+                })
+        else:
+            # Uniform legacy stack: the cluster is catalog-honest, the rest
+            # is the undecomposed genome mass (documented, not invented).
+            n = max(1, self.engines)
+            cluster_kg = n * self.engine.engine_mass_kg
+            stages.append({
+                "index": 0,
+                "role": "bus",
+                "family": self.engine_name,
+                "engines_n": n,
+                "cluster_mass_kg": round(cluster_kg, 1),
+                "tank_shell_kg": None,
+                "propellant_cap_kg": round(self.fuel_cap_kg, 1),
+                "structure_kg": round(self.dry_kg - cluster_kg, 1),
+                "mechanism_kg": 0.0,
+                "engine_hours_avg": round(
+                    self.engine_hours / 3600.0, 2
+                ),
+                "state": "attached",
+                "attribution": "uniform: масса не разложена (легаси-геном)",
+            })
+        g = self.genome
+        bus = {
+            "panels_m2": round(float(getattr(g, "panels_m2", 0.0) or 0.0), 1),
+            "bus_kw": round(float(getattr(g, "bus_kw", 0.0) or 0.0), 1),
+            "tank_material": str(getattr(g, "tank_material", "") or ""),
+            "rover_count": int(getattr(g, "rover_count", 0) or 0),
+            "reactor_blocks": int(getattr(g, "reactor_blocks", 0) or 0),
+            # TZ-COMMS: the telecom stack is part of the bus (as on Voyager:
+            # 33.7% of the craft's mass, NTRS 19880009400). The sim carries
+            # it inside dry_kg; the card states the REAL hardware class.
+            "comms": {
+                "dish_m": 3.66,
+                "tx_w": 23.0,
+                "band": "X",
+                "note": "телем-стек в составе шины (Voyager-class, Class-A)",
+            },
+        }
+        return {
+            "stages": stages,
+            "bus": bus,
+            "totals": {
+                "dry_kg": round(self.dry_kg, 1),
+                "fuel_cap_kg": round(self.fuel_cap_kg, 1),
+                "hold_cap_kg": round(self.hold_cap_kg, 1),
+                "stages": self.stages,
+                "stages_attached": self.attached_stages,
+                "modules_mounted": sum(s["engines_n"] for s in stages),
+                "decomposed": bool(attached) and self._has_stage_books(),
+            },
+        }
+
     def to_view(self, tick: int, sim: SimState) -> dict[str, Any]:
         progress = None
         if self.state == "TRANSIT":
@@ -1433,6 +1539,10 @@ class Ship:
             "planet_id": self.planet_id,
             "target_planet_id": self.target_planet_id,
             "depart_planet_id": self.depart_planet_id,
+            # N24 (TZ-PROBE-BLUEPRINT): the engineering schematic card --
+            # unconditional (uniform ships carry the honest legacy block),
+            # all masses from the sim ledgers, zero client physics.
+            "blueprint": self.blueprint_view(),
             "depart_tick": self.depart_tick,
             "arrival_tick": self.arrival_tick,
             "progress": progress,
@@ -1721,6 +1831,14 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # system -- the sensors' effect, PHASE 6 completion).
         self._surveyed: set[str] = set()
         self._survey_at: dict[str, int] = {}
+        # N24 (TZ-COMMS): radio frames IN FLIGHT -- sent, still crossing
+        # the light delay. Each entry: {from, to, text, sent_tick,
+        # arrive_tick, rate_bps, distance_au}. Delivered (into the
+        # receiver's ship inbox) on the first tick >= arrive_tick the loop
+        # passes; in warp the loop boundaries are hours, the event carries
+        # the TRUE arrive tick. Pre-N24 pickles lazily default to empty
+        # (nothing was ever in flight -- the honest resume).
+        self.inbound: list[dict[str, Any]] = []
 
     @classmethod
     def create(cls, seed: int, size: int = terrain_mod.DEFAULT_WIDTH) -> SimState:
@@ -3336,7 +3454,165 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             )
             if _rbuild > 1e-9:
                 obs["chain"]["rover_build_kg"] = round(_rbuild, 1)
+        # --- N24 (TZ-COMMS): the radio. OWN hardware card, the per-peer
+        # link table (physics-computed: distance/light delay/closed rate
+        # -- never "intel"), and the ONE-SHOT inbox: frames delivered by
+        # the sim that this pilot has not read yet. Reading = draining
+        # into the observation (the last_result pattern); the rule pilots
+        # do not answer, an answering AI is its own decision.
+        from vnp_sim.universe import comms as comms_mod
+        obs["comms"] = {
+            "hardware": comms_mod.hardware_card(),
+            "peers": [
+                {
+                    "ship_id": other.id,
+                    "state": other.state,
+                    **comms_mod.link_report(
+                        self._comms_distance_m(ship, other)
+                    ),
+                }
+                for other in self.ships.values()
+                if other.id != ship.id
+            ],
+        }
+        box = self._ship_inbox(ship)
+        if box:
+            obs["inbox"] = [
+                {k: f[k] for k in ("from", "text", "sent_years",
+                                  "arrive_tick", "rate_bps", "distance_au")}
+                for f in box
+            ]
+            box.clear()
         return obs
+
+    # ---------------- N24: inter-probe radio (TZ-COMMS) -------------------
+    def _inbound_queue(self) -> list[dict[str, Any]]:
+        """The in-flight frame list, lazily created for pre-N24 pickles."""
+        q = getattr(self, "inbound", None)
+        if not isinstance(q, list):
+            q = []
+            self.inbound = q
+        return q
+
+    @staticmethod
+    def _ship_inbox(ship: Ship) -> list[dict[str, Any]]:
+        """A ship's delivered-but-unread frames (getattr-guarded)."""
+        box = getattr(ship, "inbox", None)
+        if not isinstance(box, list):
+            box = []
+            ship.inbox = box
+        return box
+
+    def _deliver_inbound_into(self, inbound: list[dict[str, Any]],
+                              tick_now: int) -> None:
+        """Move every frame whose light delay has ELAPSED to the receiver.
+
+        No FTL, no loss: a frame lands exactly once; a dead receiver's
+        frame is honestly announced (nobody to hear it). Event order is
+        list order (sorted by arrive_tick at send time).
+        """
+        for i, msg in enumerate(inbound):
+            if msg["arrive_tick"] > tick_now:
+                continue
+            receiver = self.ships.get(msg["to"])
+            if receiver is None:
+                self._emit("MESSAGE_LOST", ship_id=msg["to"], **{
+                    k: msg[k] for k in ("from", "sent_tick", "arrive_tick")})
+                inbound[i] = None
+                continue
+            self._ship_inbox(receiver).append({
+                "from": msg["from"],
+                "text": msg["text"],
+                "sent_tick": msg["sent_tick"],
+                "sent_years": msg["sent_years"],
+                "arrive_tick": msg["arrive_tick"],
+                "rate_bps": msg["rate_bps"],
+                "distance_au": msg["distance_au"],
+            })
+            self._emit("MESSAGE_INBOUND", ship_id=receiver.id, **{
+                k: msg[k] for k in ("from", "text", "arrive_tick")})
+            inbound[i] = None
+        inbound[:] = [m for m in inbound if m is not None]
+
+    def _comms_distance_m(self, a: Ship, b: Ship) -> float:
+        """Planet-to-planet light path in metres (AU-cartesian positions)."""
+        pa = self.planet_pos_au(self._ship_planet(a), self.tick)
+        pb = self.planet_pos_au(self._ship_planet(b), self.tick)
+        return distance_m_between(pa, pb)
+
+    def transmit_message(self, ship_id: str, to_ship_id: str, text: str) -> None:
+        """Send ONE radio frame to another probe (TZ-COMMS section 3).
+
+        Physics first, feelings never: the link must CLOSE (>= 1 bps at the
+        design margin) on the CURRENT light path; the frame then crosses
+        the real light delay (+ its own airtime at the closed rate) before
+        it lands in the receiver's inbox. Whether the receiver ANSWERS is
+        nobody's business but its own AI -- the sim never replies.
+        Refusals are honest and one-shot (last_result), like every action.
+        """
+        ship = self.ships.get(ship_id)
+        target = self.ships.get(to_ship_id)
+        text = str(text or "").strip()
+        if ship is None or target is None:
+            if ship is not None:
+                ship.last_result = "no_such_ship"
+                self._emit("MESSAGE_REFUSED", ship_id=ship.id,
+                           reason="no_such_ship")
+            return
+        if ship.id == target.id:
+            ship.last_result = "self_address"
+            self._emit("MESSAGE_REFUSED", ship_id=ship.id,
+                       reason="self_address")
+            return
+        if len(text) > MAX_TEXT_CHARS:
+            ship.last_result = "text_too_long"
+            self._emit("MESSAGE_REFUSED", ship_id=ship.id,
+                       reason="text_too_long")
+            return
+        if not text:
+            ship.last_result = "text_empty"
+            self._emit("MESSAGE_REFUSED", ship_id=ship.id,
+                       reason="text_empty")
+            return
+        # HGA pointing: the dish must be free to slew at the target. In
+        # TRANSIT it is committed to the navigation burn -- honest Class-C
+        # limit (TZ-COMMS section 4), no new state.
+        if ship.state == "TRANSIT":
+            ship.last_result = "antenna_busy"
+            self._emit("MESSAGE_REFUSED", ship_id=ship.id,
+                       reason="antenna_busy")
+            return
+        if target.state == "TRANSIT":
+            ship.last_result = "target_in_transit"
+            self._emit("MESSAGE_REFUSED", ship_id=ship.id,
+                       reason="target_in_transit")
+            return
+        d_m = self._comms_distance_m(ship, target)
+        rate = rate_bps_closed(d_m)
+        if rate < MIN_RATE_BPS:
+            # The honest wall: interstellar P2P is DEAD at this hardware
+            # (TZ-COMMS section 1: ~66 dB short at 4.37 ly). Not a bug.
+            ship.last_result = "link_too_long"
+            self._emit("MESSAGE_REFUSED", ship_id=ship.id,
+                       reason="link_too_long",
+                       distance_au=round(d_m / AU_M, 4))
+            return
+        arrive = self.tick + light_delay_ticks(d_m) + frame_ticks(text, rate)
+        frame = {
+            "from": ship.id,
+            "to": target.id,
+            "text": text,
+            "sent_tick": self.tick,
+            "sent_years": round(self.tick / TICKS_PER_YEAR, 4),
+            "arrive_tick": arrive,
+            "rate_bps": float(f"{rate:.3g}"),
+            "distance_au": round(d_m / AU_M, 4),
+        }
+        self._inbound_queue().append(frame)
+        ship.last_result = None  # success: the receipt is the event
+        self._emit("MESSAGE_SENT", ship_id=ship.id, to=target.id,
+                   arrive_tick=arrive, rate_bps=frame["rate_bps"],
+                   distance_au=frame["distance_au"])
 
     def dispatch_bot_action(self, ship_id: str, action: Any) -> None:
         """The PUBLIC one execution path for bot/AI actions (§58: RULE and
@@ -3451,6 +3727,14 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         elif atype == "reseal_tank":
             # PHASE 7 deeper (ремонт): fabricated tank seal kit.
             self.reseal_tank(ship.id)
+        elif atype == "transmit":
+            # N24 (TZ-COMMS): one radio frame to a peer probe. The sim
+            # carries the physics (light delay, link budget); the ANSWER
+            # is the receiving pilot's own decision, never the sim's.
+            self.transmit_message(
+                ship.id, str(action.get("to_ship", "")),
+                str(action.get("text", "")),
+            )
         else:
             self._emit("BOT_ERROR", ship_id=ship.id, error=f"unknown action type: {atype}")
 
@@ -3503,6 +3787,8 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         arrive = self._arrive
         drone_arrive = self._drone_arrive
         ships = self.ships
+        # N24: in-flight frames land the tick their light delay elapses.
+        inbound = self._inbound_queue()
         for _ in range(ticks):
             tick_now = self.tick = self.tick + 1
             for ship in ships.values():
@@ -3517,6 +3803,8 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 for flight in list(self.drone_flights.values()):
                     if tick_now >= flight.arrival_tick:
                         drone_arrive(flight)
+            if inbound:
+                self._deliver_inbound_into(inbound, tick_now)
             if tick_now % DECIDE_EVERY_TICKS == 0:
                 self._run_bot_decisions()
                 self.maintain_rovers()
@@ -3598,6 +3886,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             surface_every = m * _sol + _half
         next_decide = ((self.tick // decide_every) + 1) * decide_every
         next_surface = self.tick + surface_every
+        inbound = self._inbound_queue()
         while self.tick < target:
             if analytic:
                 # P2-T4 (§6.5): the jump is planned by the adaptive step --
@@ -3656,6 +3945,8 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             for flight in list(self.drone_flights.values()):
                 if self.tick >= flight.arrival_tick:
                     self._drone_arrive(flight)
+            if inbound:
+                self._deliver_inbound_into(inbound, self.tick)
             if analytic and released:
                 self._assert_transits_released(released)
             if self.tick >= next_decide:
