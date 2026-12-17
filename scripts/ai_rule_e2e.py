@@ -7,7 +7,10 @@ runtime observes the deterministic pilots without touching them (the
 action path stays byte-identical), and that the summary panel's data
 source (the gateway `agents` block, §58.6) is live on a real snapshot.
 
-    PYTHONPATH=. python scripts/ai_rule_e2e.py [years]
+    PYTHONPATH=. python scripts/ai_rule_e2e.py [years] [tag]
+The evidence JSON is reports/AI-AGENTS-SNAPSHOT-<tag>.json (the tag
+defaults to today's date -- a rerun never clobbers the frozen
+2026-12-11 acceptance file).
 
 Exit code 0 = PASS, 1 = FAIL.
 """
@@ -16,6 +19,7 @@ from __future__ import annotations
 
 import json
 import sys
+from datetime import date
 from pathlib import Path
 
 REPORTS = Path(__file__).resolve().parent.parent / "reports"
@@ -60,6 +64,12 @@ def _hooked_record(sim, ship, obs, action) -> None:
 
 def main() -> int:
     years = float(sys.argv[1]) if len(sys.argv) > 1 else 25.0
+    # Night 19 remainder: the evidence filename was a hardcoded date that
+    # a rerun would silently CLOBBER (the frozen 2026-12-11 acceptance
+    # JSON). The tag defaults to TODAY, so a rerun writes a fresh dated
+    # file and the frozen evidence stays; pass an explicit tag to pin it.
+    tag = sys.argv[2] if len(sys.argv) > 2 else date.today().isoformat()
+    dest = REPORTS / f"AI-AGENTS-SNAPSHOT-{tag}.json"
     # Wrap once: point the sim's hook at our counting shim. The sim imports
     # `record_decision` from the module at call time, so patch the module
     # attribute and keep the original for the shim to call.
@@ -88,7 +98,7 @@ def main() -> int:
     msg = json.loads(session.snapshot_msg())
     agents_block = msg.get("agents", [])
     out = {
-        "date": "2026-12-11",
+        "date": date.today().isoformat(),
         "acceptance": "instructions.md §58.8.2 (RULE backend, live fleet)",
         "seed": 20261211,
         "bot_module": "vnp_sim.units.my_bot",
@@ -101,7 +111,6 @@ def main() -> int:
         "hook_stats": dict(HOOK_STATS),
         "bot_errors": bot_errors,
     }
-    dest = REPORTS / "AI-AGENTS-SNAPSHOT-2026-12-11.json"
     dest.write_text(
         json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8"
     )
