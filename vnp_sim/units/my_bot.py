@@ -516,11 +516,58 @@ class Bot:
                         "ok": bool(t.get("affordable")),
                         "star": str(t.get("star_id", "")),
                     }
+        # --- EVO-V2 (night 23): телеметрия флота доходит до ранжирования ----
+        # The environment lists the whole live fleet in every observation
+        # (sim._bot_observation: "fleet": [s.to_view(...)]), but _norm dropped
+        # it -- the observed-outcome engine ranking in _child_design (the
+        # EVO-V2 block) read an always-empty list and every tech-2 design
+        # degenerated to the static desire ladder (night-22 journal:
+        # «EVO-V2 мёртв; кандидат на срез»). The fix is bot-side ONLY: the
+        # sim is the truth and its view already carries the data (I-1).
+        # EXACTLY the fields the EVO-V2 scoring consumes, defensively:
+        #   engine (str) -- a non-dict or engineless raw entry is skipped
+        #     (the scoring ignores engineless entries anyway, never crashes);
+        #   hops (int >= 0) -- Ship.to_view does NOT publish hops (only the
+        #     own-ship view does), so a live fleet entry normalizes to the
+        #     honest 0, never an invented number; a view that starts
+        #     publishing hops is passed through as-is;
+        #   visited_stars_n (int >= 0) -- to_view publishes the COUNT
+        #     ("visited_stars_n"); a view that ships the LIST
+        #     ("visited_stars", as the own-ship view does) is converted
+        #     list -> count.
+        # Liveness: the scoring counts EVERY listed entry as an "alive"
+        # carrier and that is the environment's contract -- bus death is
+        # terminal and DELETES the ship from sim.ships
+        # (fleet._check_fleet_mortality, I-2), so the fleet list IS the
+        # live fleet; no extra state-based filter here (a TRANSIT ship is
+        # alive and flying -- dropping it would undercount alive).
+        # The key is always present ([] when the raw fleet is absent/empty):
+        # a stable shape keeps the legacy predicates byte-identical -- an
+        # empty list is exactly what _child_design's o.get("fleet", []) saw
+        # before the slice.
+        fleet = []
+        raw_fleet = obs.get("fleet") if isinstance(obs, dict) else None
+        if isinstance(raw_fleet, list):
+            for f in raw_fleet:
+                if not isinstance(f, dict):
+                    continue
+                fam = str(f.get("engine", "") or "")
+                if not fam:
+                    continue
+                stars = f.get("visited_stars_n", f.get("visited_stars"))
+                if isinstance(stars, (list, tuple)):
+                    stars = len(stars)
+                fleet.append({
+                    "engine": fam,
+                    "hops": max(0, int(_num(f.get("hops"), 0.0))),
+                    "visited_stars_n": max(0, int(_num(stars, 0.0))),
+                })
         return {
             "tick": int(_num(obs.get("tick"))) if isinstance(obs, dict) else 0,
             "ships_total": max(0, int(_num(obs.get("ships_total"), 1.0))) if isinstance(obs, dict) else 1,
             "last_result": obs.get("last_result") if isinstance(obs, dict) else None,
             "ship": ship,
+            "fleet": fleet,
         }
 
     def _assign_role(self, o):
