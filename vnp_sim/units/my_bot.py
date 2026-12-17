@@ -175,6 +175,24 @@ REF_DRY_KG = 120_000.0
 REF_ROVER_KG = 12_000.0
 TANK_KG_PER_PROP_KG = 23_786.0795 / 450_000.0  # обечайка на кг топлива (линейный фит)
 
+# --- TZ-DESIGN-CHANNEL (ночь 22): зеркала и сетка поиска ------------------
+# Зеркала существующих констант среды (паттерн дубликатов модуля: значения
+# сверяются пинами; единый источник — среда):
+# мутация ±10% поверх КАЖДОГО предложенного чертежа (genome.py
+# HARDWARE_MUTATION_SIGMA) — шеврон V4 держит его в баке ребёнка;
+DESIGN_MUTATION_SIGMA = 0.10
+# сборочные ворота ДО гарантии рождения (engineering/probe.py
+# PROBE_MISSION_DV_KMS): собранный стек обязан уметь 20 км/с, иначе
+# design_invalid:delta_v_short навсегда (живая сцена sol-p2, rev.2 ТЗ);
+DESIGN_MISSION_DV_KMS = 20.0
+# Сетка поиска (именованные, БЕЗ физического смысла — численный грид;
+# все физические коэффициенты внутри V1-V6 — существующие константы):
+DESIGN_DRY_STEP = 0.8       # сухая масса за ступень лесенки (need −20-36%/rung)
+DESIGN_DRY_RUNGS = 12       # покрывает log(320т/112т)/log(0.8) с запасом
+DESIGN_TANK_UP_STEP = 1.25  # бак ребёнка вверх: V4 (need <= бак)
+DESIGN_TANK_DOWN_STEP = 0.8 # бак вниз: легче обечайка -> ниже пол кластера
+DESIGN_TANK_RUNGS = 3       # в каждую сторону (<= 7 значений phi)
+
 
 FAILURES = ("not_in_orbit", "not_landed", "already_there", "invalid_target",
             "not_enough_fuel", "not_enough_mass", "fleet_limit", "no_rover_aboard",
@@ -921,7 +939,7 @@ class Bot:
 
     # --- В орбите ---
 
-    def _endowment_need(self, o):
+    def _endowment_need(self, o, design=None):
         """(need, parent_keep) гарантии рождения — ровно те числа, которыми
         судит _endowment_ok (одно место: ветка мобилизации бака читает ту же
         алгебру, а не свою копию).
@@ -931,14 +949,42 @@ class Bot:
         фикспойнта, что у среды; fallback — пульс-калибровка по системе).
         parent_keep — посадочный билет самой матери (0, если её стек физически
         не садится: честный NTP на тяжёлом мире, реализм 2026-12-12).
+
+        TZ-DESIGN-CHANNEL (ночь 22): design=None — легаси-путь D0
+        (пульс → прямые билеты → _k_sys), байт-в-байт как до среза;
+        design=DICT — дисциплина поиска (ТЗ §4.4): ТОЛЬКО точные билеты
+        кандидата на его собственной базе (пульс — приближение про
+        чертёж самой матери; чужому кандидату он не принадлежит), без
+        fallback: мир неизвестен или билета нет — need = inf (честный
+        отказ, не оценка).
         """
+        if design is not None:
+            landing = o["ship"].get("landing_fuel")
+            need = self._design_need_exact(o, design)
+            parent_keep = landing if landing and landing > 0 else 0.0
+            return need, parent_keep
         design = self._child_design(o)
         ue_child = _ue_of(design["engine"])
         landing = o["ship"].get("landing_fuel")
         mass_now = self.dry + o["ship"]["hold"]
+        # D1-фикс, вторая половина (ТЗ §3): пульс-перенос структурно
+        # когерентен ТОЛЬКО для uniform-матери — её посадка ступенчата, как
+        # и посадка ребёнка. У designed-матери посадку летит БАС
+        # неступенчато на полном стеке (Q1), а её uniform-ребёнок сядет
+        # СВОИМ ступенчатым стеком — тот же Δv не переносится; пульс
+        # завышал need 82.6× (декод по ue первичной) и 2.2× (после
+        # правильного декода). Зеркалим среду ТОЧНО: прямые билеты
+        # чертежа на мире рождения (та же замкнутая форма).
+        fams0 = self.genome0.get("stage_engines")
+        if isinstance(fams0, (list, tuple)) and fams0:
+            need = self._design_need_exact(o, design)
+            parent_keep = landing if landing and landing > 0 else 0.0
+            return need, parent_keep
         if landing is not None and landing > 0.0 and mass_now > 0.0 and ue_child > 0.0:
             k_land_parent = landing / mass_now
-            k_child = math.expm1(math.log1p(k_land_parent) * (self.ue or UE_KMS) / ue_child)
+            # Uniform-мать: жгущая семья ЕСТЬ первичная — self.ue, байт-в-байт.
+            ue_burn = self.ue or UE_KMS
+            k_child = math.expm1(math.log1p(k_land_parent) * ue_burn / ue_child)
         else:
             # Честный NTP (реализм 2026-12-12): стек МАТЕРИ может быть слишком
             # тяжёл для посадки на тяжёлых мирах, но потомок садится на СВОЙ
@@ -981,7 +1027,7 @@ class Bot:
         parent_keep = landing if landing and landing > 0 else 0.0
         return need, parent_keep
 
-    def _build_fuel_need(self, o):
+    def _build_fuel_need(self, o, design=None):
         """Минимальный бак родителя F, при котором гарантия рождения пропускает
         стройку: та же алгебра, что у _endowment_ok, решённая относительно F.
 
@@ -992,6 +1038,8 @@ class Bot:
         длинном keep) предикат отвергает первым же членом — его не существует.
         Возвращает None, если предикат на этом F всё ещё против (алгебра
         точна; защита от дрейфа формул — честный отказ мобилизации).
+        TZ-DESIGN-CHANNEL: design≠None судит указанный чертёж (точные
+        билеты); need=inf кандидата без билетов → честный None.
 
         Диагностика ночи 17 (evo-сид 2026, y=1583): три матки стоят с
         decide=None вечно — can_build, но need 169.6 т против endowment
@@ -999,7 +1047,9 @@ class Bot:
         depot_target=0 (руды хватает), hop нет, аварийная refine-ветка
         требует fuel<MIN. Мобилизация трюма в бак разблокирует стройку.
         """
-        need, parent_keep = self._endowment_need(o)
+        need, parent_keep = self._endowment_need(o, design)
+        if need == float("inf"):
+            return None
         l15 = 1.5 * parent_keep
         f_min = max(need / CHILD_FUEL_SHARE, l15)
         endow = CHILD_FUEL_SHARE * f_min
@@ -1007,39 +1057,254 @@ class Bot:
             return f_min
         return None
 
-    def _endowment_ok(self, o):
+    def _endowment_ok(self, o, design=None):
         """Хватит ли топлива, которое уйдёт потомку (40%), чтобы он жил.
 
         Ребёнок рождается в орбите и должен хотя бы сесть, чтобы копать и
         заправиться. Если 40% бака родителя не покрывают посадку+взлёт его
         чертежа, стройка производит мёртвый груз — сначала копим топливо.
+        TZ-DESIGN-CHANNEL: design≠None — точные билеты кандидата (поиск);
+        need=inf честно проваливает гейт.
         """
         fuel = o["ship"]["fuel"]
         if fuel <= 0.0:
             return False
-        need, parent_keep = self._endowment_need(o)
+        need, parent_keep = self._endowment_need(o, design)
         endowment = CHILD_FUEL_SHARE * fuel
         # Safety factor: the parent must keep enough to land AND ascend (or at
         # least land + margin) after all top-ups. A mother that can't even land
         # is a wasted fleet slot.
         return endowment >= need and (fuel - max(0.0, need - endowment)) >= 1.5 * parent_keep
 
-    def _child_build_cost(self, o):
+    def _child_build_cost(self, o, design=None):
         """Руда на СЛЕДУЮЩЕГО потомка — цена ТОГО чертежа, который бот реально
         предложит (диагностика 2026-12-06). PHYS stage 10: цена = dry_kg
         чертежа x 1.25 БЕЗ занижающего min() с геномом: диагностика заморозки
         2026-12-07 (матки y=2222, орбита, полные трюмы, decide=None) — жирный
         чертёж (кластер+бак) дороже генома, min() маскировал цену, валидатор
-        ветоировал каждую стройку, ветка добычи не запускалась вообще."""
+        ветоировал каждую стройку, ветка добычи не запускалась вообще.
+        TZ-DESIGN-CHANNEL: design≠None — цена указанного кандидата."""
         genome_cost = _num((self.genome0 or {}).get("build_cost_kg"), BUILD_COST_KG)
         try:
-            design = self._child_design(o)
-            design_cost = _num(design.get("dry_kg"), 0.0) * 1.25
+            d = design if design is not None else self._child_design(o)
+            design_cost = _num(d.get("dry_kg"), 0.0) * 1.25
         except Exception:
             return genome_cost
         if design_cost <= 0.0:
             return genome_cost
         return design_cost
+
+    # --- TZ-DESIGN-CHANNEL (ночь 22): дизайн-канал мобилизации ---------------
+
+    def _design_rover_count(self):
+        """Ровера в чертеже потомка — ЕДИНАЯ точка для _child_design и
+        поиска (анти-дрейф предиката: пол кластера зависит от ровера)."""
+        lim = self.design_limits
+        g = self.genome0 if isinstance(self.genome0, dict) else {}
+        return max(
+            int(lim.get("rover_count", [1, 4])[0]),
+            int(_num(g.get("rover_count"), 2) or 2),
+        )
+
+    def _staged_dv_kms(self, dry_kg, fuel_kg, ue_kms, stages):
+        """Зеркало staged_delta_v_kms среды (propulsion.py): последовательная
+        модель — ступень жжёт свою долю топлива (Циолковский на текущем
+        стеке), затем сбрасывает конструкцию на скорости корабля (без
+        фиктивного импульса). Та же арифметика, что во внутреннем forward()
+        _staged_fuel_compute; нужна отдельно для ворот V6."""
+        n = max(1, int(stages))
+        if dry_kg <= 0.0 or fuel_kg <= 0.0 or ue_kms <= 0.0:
+            return 0.0
+        per_fuel = fuel_kg / n
+        per_struct = dry_kg / n
+        mass = dry_kg + fuel_kg
+        dv = 0.0
+        for j in range(n):
+            if mass <= 0.0:
+                break
+            burn = min(per_fuel, mass)
+            if burn <= 0.0:
+                break
+            dv += ue_kms * math.log(mass / (mass - burn))
+            mass -= burn
+            if j < n - 1:
+                mass -= min(per_struct, mass)
+        return dv
+
+    def _design_basis(self, design):
+        """(ue_kms, thrust_n, stages), по которым СРЕДА ценит ребёнка этого
+        чертежа (E1/E7, ТЗ §3 rev.2): бот-чертёж БЕЗ stage_engines →
+        uniform-ребёнок на ПЕРВИЧНОЙ семье чертежа (apply_design обнуляет
+        stage-дизайн опущенных полей — семантика проверена исполнением);
+        чертёж СО stage_engines (внешний AI-канал) → designed-ребёнок,
+        билеты летит СТОКОВАЯ семья, неступенчато (stages=1)."""
+        n = int(_num(design.get("engines"), 1) or 1)
+        fams = design.get("stage_engines")
+        if isinstance(fams, (list, tuple)) and fams:
+            bus = str(fams[-1])
+            return (
+                _ue_of(bus),
+                ENGINE_THRUST_KN.get(bus, 0.0) * 1000.0 * n,
+                1,
+            )
+        fam = str(design.get("engine", DEFAULT_ENGINE))
+        return (
+            _ue_of(fam),
+            ENGINE_THRUST_KN.get(fam, 0.0) * 1000.0 * n,
+            int(_num(design.get("stages"), 1) or 1),
+        )
+
+    def _design_need_exact(self, o, design):
+        """Потребность гарантии рождения чертежа ТОЧНЫМИ билетами (V1+V2,
+        ТЗ §4.1): посадка+взлёт потомка на мире рождения на его собственной
+        базе; None-билет или неизвестный мир → inf (честный отказ поиска,
+        не оценка). d сокращается: need = 1.25·(land+asc) — замкнутая форма
+        _endowment_need, строго >= среды на запас 1.25."""
+        birth = self.by_id.get(o["ship"]["planet"]) or {}
+        g_birth = _num(birth.get("g"), 0.0)
+        v_orb_birth = _num(birth.get("v_orb"), 0.0)
+        ue, thrust, stages = self._design_basis(design)
+        d = max(1.0, _num(design.get("dry_kg"), 0.0))
+        if g_birth <= 0.0 or v_orb_birth <= 0.0 or thrust <= 0.0 or ue <= 0.0:
+            return float("inf")
+        land = self._surface_ticket(
+            d, v_orb_birth, thrust, g_birth, ue, stages, "landing"
+        )
+        asc = self._surface_ticket(
+            d, v_orb_birth, thrust, g_birth, ue, stages, "ascent"
+        )
+        if land is None or asc is None:
+            return float("inf")
+        return 1.25 * (land[1] + asc[1])
+
+    def _design_v(self, o, cand, ctx):
+        """Предикат жизнеспособности V1-V6 (ТЗ §4.1, rev.2) кандидата
+        cand=(family, engines_n, fuel_frac, dry_kg) в контексте ctx
+        (g, v_orb, parent_keep, fuel_cap, dry_hi, rover). True — кандидат
+        переживёт ПОЛНУЮ проверку среды (предфильтр, не замена: V2/V3/V4
+        строже среды — 1.25×/3.125×/шеврон σ)."""
+        fam, n, phi, d = cand
+        g, v_orb, keep, fuel_cap, dry_hi, rover, stages = ctx
+        ue, thrust, _ = self._design_basis(
+            {"engine": fam, "engines": n, "stages": stages}
+        )
+        # V5: пол кластера и кошелёк (существующие зеркала B5).
+        floor = (
+            self._cluster_floor_dry(fam, n, phi * FUEL_CAP_KG, rover) * 1.12
+        )
+        if d + 1.0 < floor or d > dry_hi + 1.0:
+            return False
+        # V1+V2: точные билеты (None — физический отказ).
+        land = self._surface_ticket(
+            d, v_orb, thrust, g, ue, stages, "landing"
+        )
+        asc = self._surface_ticket(
+            d, v_orb, thrust, g, ue, stages, "ascent"
+        )
+        if land is None or asc is None:
+            return False
+        need = 1.25 * (land[1] + asc[1])
+        # V4: бак ребёнка вмещает гарантию с шевроном мутации (±σ от среды).
+        if need > (1.0 - DESIGN_MUTATION_SIGMA) * phi * FUEL_CAP_KG:
+            return False
+        # V3: геометрия бака матери (алгебра B4 с гвардом).
+        f_min = max(need / CHILD_FUEL_SHARE, 1.5 * keep)
+        if f_min > fuel_cap:
+            return False
+        # V6: сборочные ворота — собранный стек обязан уметь 20 км/с
+        # (design_invalid:delta_v_short ДО гарантии; живая сцена sol-p2).
+        if (
+            self._staged_dv_kms(d, phi * FUEL_CAP_KG, ue, stages)
+            < DESIGN_MISSION_DV_KMS
+        ):
+            return False
+        return True
+
+    def _viable_design(self, o, d0):
+        """Дизайн-канал (ТЗ, ночь 22): детерминированный поиск жизнеспособного
+        чертежа, когда легаси-гейт гарантии D0 не прошёл. Возвращает D0, если
+        V(D0) прошёл (маркер жизнеспособности — решает легаси-гейт наверху),
+        D*≠D0 — первого прошедшего кандидата по порядку ТЗ §4.3, None —
+        пространство пусто (честный отказ, как до среза). Ноль RNG; всё —
+        замкнутая форма поверх существующих мемо-кэшей."""
+        ship_o = o["ship"]
+        birth = self.by_id.get(ship_o["planet"]) or {}
+        g = _num(birth.get("g"), 0.0)
+        v_orb = _num(birth.get("v_orb"), 0.0)
+        if g <= 0.0 or v_orb <= 0.0:
+            return None  # мир рождения неизвестен: не угадываем (ТЗ §4.4)
+        landing = ship_o.get("landing_fuel")
+        keep = landing if landing and landing > 0 else 0.0
+        lim = self.design_limits
+        dry_lo, dry_hi = lim.get("dry_kg", [100_000.0, 320_000.0])
+        fuel_lo, fuel_hi = lim.get("fuel_frac", [0.35, 1.6])
+        cl_lo, cl_hi = int(lim.get("engines", [1, CLUSTER_MAX])[0]), int(
+            lim.get("engines", [1, CLUSTER_MAX])[-1]
+        )
+        stages = int(_num(d0.get("stages"), 1) or 1)
+        rover = self._design_rover_count()
+        ctx = (g, v_orb, keep, ship_o["fuel_cap"], dry_hi, rover, stages)
+        d0_v = (
+            d0["engine"],
+            int(_num(d0.get("engines"), 1) or 1),
+            float(_num(d0.get("fuel_frac"), fuel_lo)),
+            float(_num(d0.get("dry_kg"), dry_lo)),
+        )
+        if self._design_v(o, d0_v, ctx):
+            return d0  # D0 жизнеспособен: легаси-гейт решает наверху
+        # §4.3: семейство — f0, затем лестница по убыванию яруса (дешевле
+        # билеты при большей ue), затем химический TWR-фоллбэк; всё —
+        # tech_unlocked (firewall I-1: среда клампит, бот не спамит).
+        ladder = [
+            fam
+            for fam in ("nuclear-pulse", "fusion", "nuclear-thermal",
+                        "electric-ion", "chemical")
+            if self.tech_unlocked.get(fam)
+        ]
+        fams = [str(d0_v[0]), *(f for f in ladder if f != str(d0_v[0]))]
+        # Кластер: n0, затем по близости; бак: phi0, затем вверх (V4) и вниз
+        # (пол кластера) перекрёстно; сухая: лесенка 0.8 до пола (ТЗ §4.2).
+        n0 = d0_v[1]
+        n_ladder = list(dict.fromkeys(
+            [n0, *sorted(range(cl_lo, cl_hi + 1), key=lambda n: (abs(n - n0), n))]
+        ))
+        phi0 = min(fuel_hi, max(fuel_lo, d0_v[2]))
+        phis = [phi0]
+        for k in range(1, DESIGN_TANK_RUNGS + 1):
+            phis.append(min(fuel_hi, phi0 * DESIGN_TANK_UP_STEP ** k))
+            phis.append(max(fuel_lo, phi0 * DESIGN_TANK_DOWN_STEP ** k))
+        phis = list(dict.fromkeys(round(p, 2) for p in phis))
+        for fam in fams:
+            for n in n_ladder:
+                for phi in phis:
+                    floor = (
+                        self._cluster_floor_dry(
+                            fam, n, phi * FUEL_CAP_KG, rover
+                        )
+                        * 1.12
+                    )
+                    d = d0_v[3]
+                    seen = set()
+                    for _ in range(DESIGN_DRY_RUNGS + 2):
+                        cand = (fam, n, phi, d)
+                        key = (fam, n, phi, round(d, 1))
+                        if key not in seen:
+                            seen.add(key)
+                            if self._design_v(o, cand, ctx):
+                                return {
+                                    "engine": fam,
+                                    "stages": stages,
+                                    "dry_kg": round(d, 1),
+                                    "fuel_frac": round(phi, 2),
+                                    "hold_frac": d0.get("hold_frac"),
+                                    "engines": n,
+                                    "traits": d0.get("traits"),
+                                }
+                        d_next = max(floor, round(d * DESIGN_DRY_STEP, 1))
+                        if d_next >= d:
+                            break  # сошлись к полу: ниже физики нет
+                        d = d_next
+        return None
 
     def _when_orbiting(self, o):
         self.land_poll, self.stall_ref = None, None
@@ -1101,9 +1366,34 @@ class Bot:
         #    EVO-V1: при каждой стройке предлагается новый чертёж, чтобы
         #    поколение N+1 отличалось от N (двигатель, ступени, масса, traits).
         #    Топливо родителя должно покрыть жизнеспособного потомка (40% бака).
-        if (can_build and (not pioneer or hold > self._max_cargo(self.margin))
-                and self._endowment_ok(o)):
-            return {"type": "build", "design": self._child_design(o)}
+        #    TZ-DESIGN-CHANNEL (ночь 22, остаток №2 ночи 17 «дизайн-стена»):
+        #    когда легаси-гейт гарантии НЕ прошёл для D0, пилот ИЩЕТ
+        #    жизнеспособный чертёж в существующих ручках (V1-V6, ТЗ §4:
+        #    точные билеты, ноль новых физических констант). Поиск — только
+        #    в мёртвом для легаси-гейта состоянии (после can_build): сцены,
+        #    где пульс-гейт проходит, идут прежним путём байт-в-байт. В
+        #    стеновом состоянии суждение ТОЧНОЕ для самого D0 (пульс —
+        #    приближение; его завышение — тот же класс стены, rev.2 §1а)
+        #    и для кандидатов лестницы: первый прошедший V побеждает;
+        #    пустое пространство — честный None, как до среза. Среда всё
+        #    равно реферирует КАЖДУЮ стройку по полной алгебре
+        #    (firewall I-1: боты предлагают, мир решает).
+        search_design = None
+        d0 = None
+        if can_build and (not pioneer or hold > self._max_cargo(self.margin)):
+            d0 = self._child_design(o)
+            if self._endowment_ok(o):
+                return {"type": "build", "design": d0}
+            search_design = self._viable_design(o, d0)
+            if search_design is not None:
+                # Топливо сейчас коротко (V3 геометрию бака уже прошёл) или
+                # трюм не тянет цену кандидата — падаем в мобилизацию
+                # ниже: она дозаправит под f_need(D*) (согласованность
+                # веток: та же алгебра, один и тот же чертёж).
+                if (self._endowment_ok(o, search_design)
+                        and ship["hold"] + EPS_KG
+                        >= self._child_build_cost(o, search_design)):
+                    return {"type": "build", "design": search_design}
         # 1б) замок груза: строить было нельзя (флот полон) или нечем.
         #     Сначала — ISRU: руда в трюме это топливо, а не балласт. Если
         #     после перегонки бака хватает на межзвёздный билет, груз
@@ -1177,8 +1467,12 @@ class Bot:
         # refine-ветка требует fuel<MIN (не про стройку). Цифры случая:
         # need 169.6 т против endowment 154.9 т при 280 т руды в трюме и
         # баке 900 т — перегонка ~37 т разблокирует копию.
+        # TZ-DESIGN-CHANNEL (ночь 22): мобилизация судит ТОТ ЖЕ чертёж, что
+        # предложит ветка стройки — найденный поиском (точные билеты,
+        # включая D0 в стеновом состоянии), а не пульс-легаси D0; без
+        # находки — легаси-алгебра D0 байт-в-байт.
         if can_build and hold > 0.0 and not self._endowment_ok(o):
-            f_need = self._build_fuel_need(o)
+            f_need = self._build_fuel_need(o, search_design)
             if (f_need is not None and ship["fuel_cap"] + EPS_KG >= f_need
                     and fuel + hold + EPS_KG >= f_need and fuel < f_need):
                 return {"type": "refine", "kg": min(hold, f_need - fuel)}
@@ -1485,10 +1779,8 @@ class Bot:
         mission_planets.sort(key=lambda p: (-_num(p.get("rich"), 0.0), p["id"]))
         tgt = mission_planets[0] if mission_planets else None
         ue_child = _ue_of(engine)
-        rover_child = max(
-            int(lim.get("rover_count", [1, 4])[0]),
-            int(_num(g.get("rover_count"), 2) or 2),
-        )
+        # TZ-DESIGN-CHANNEL: общая точка с поиском (анти-дрейф пола кластера).
+        rover_child = self._design_rover_count()
         if self.role == "local":
             # Грузовик своей системы: Δv почти не нужен, важен трюм.
             dry = round(dry_lo + 0.5 * (dry_hi - dry_lo), 1)
