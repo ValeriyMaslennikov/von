@@ -178,15 +178,25 @@ class FleetMixin:
         # LANDING_BURN event publishes below); a chemical bus books exactly
         # 0.0 (the witness anchor).
         draw_demand_w = ship.electric_burn_demand_w(ship.bus_stage_index)
+        # Slice 4 (TZ-STAGE-OBJECTS §6.3): the descent FIRES the BUS stage
+        # only (its thrust, its ue, its demand since CORE-1 A) -- the hours
+        # bank into THE BUS STAGE'S OWN book and the E6 credit names the bus
+        # family. The old call banked every attached stage's book (the cruise
+        # stage aged from burns it never performed -- the wrong-books class).
+        # Uniform craft: bus_stage_index = 0 resolves to the legacy flat-book
+        # whole-cluster branch (`not self.stage_families`) -- byte-identical.
         t_land = ship.burn_time_s(
             dv_ms,
             fuel_req,
             thrust_sur
             if theta < 1.0 and ship.stage_family_electric(ship.bus_stage_index)
             else None,
+            stage=ship.bus_stage_index,
         )  # PHYS stage 3: landing-burn hours
         ship.book_burn_draw(theta, draw_demand_w, t_land)
-        self._note_engine_service(ship)  # Э6: the landing flew (no refusal)
+        self._note_engine_service(
+            ship, ship.bus_stage_index
+        )  # Э6: the landing flew (no refusal)
         leak = self._charge_leak(ship, fuel_req)
         self._announce_module_failures(ship)
         ship.state = "LANDED"
@@ -447,15 +457,21 @@ class FleetMixin:
         # V-8b (TZ-SIM-DEEPENING §18): the ascent draws the BUS stage's OWN
         # demand at ignition (the Q1 semantics; chemical bus = 0.0 exactly).
         draw_demand_w = ship.electric_burn_demand_w(ship.bus_stage_index)
+        # Slice 4 (TZ-STAGE-OBJECTS §6.3): the ascent FIRES the BUS stage
+        # only -- the same bus-scoped hours booking and E6 credit as the
+        # landing (the uniform path stays byte-identical).
         t_lift = ship.burn_time_s(
             dv_ms,
             fuel_req,
             thrust_sur
             if theta < 1.0 and ship.stage_family_electric(ship.bus_stage_index)
             else None,
+            stage=ship.bus_stage_index,
         )  # PHYS stage 3: ascent-burn hours
         ship.book_burn_draw(theta, draw_demand_w, t_lift)
-        self._note_engine_service(ship)  # Э6: the ascent flew (no refusal)
+        self._note_engine_service(
+            ship, ship.bus_stage_index
+        )  # Э6: the ascent flew (no refusal)
         leak = self._charge_leak(ship, fuel_req)
         self._announce_module_failures(ship)
         ship.state = "ORBITING"
@@ -1036,6 +1052,16 @@ class FleetMixin:
         refit_extra: dict[str, Any] = (
             {"source": source, "lot_q": round(lot_q, 3)} if PROD_CHAIN else {}
         )
+        # Night 18 (the TZ-STAGE-OBJECTS honest remainder): the benches fired
+        # PER FAMILY on a designed stack, but the event printed only the
+        # stage-0 family in `engine` -- the refitted families were invisible
+        # in telemetry. Additive: a DESIGNED stack publishes the family ->
+        # replaced-modules map; the uniform (flat-book) payload stays
+        # byte-identical (the golden slice reads it).
+        refit_families: dict[str, int] = {}
+        if stage_books:
+            for _j, fam, idxs in stage_books:
+                refit_families[fam] = refit_families.get(fam, 0) + len(idxs)
         self._emit(
             "ENGINE_REFIT",
             ship_id=ship_id,
@@ -1048,6 +1074,7 @@ class FleetMixin:
             bench_defect=bench_defect,
             bench_hours=round(bench_hours_s / 3600.0, 2),
             bus_wear=round(ship.bus_wear, 4),
+            **({"refit_families": dict(refit_families)} if refit_families else {}),
             **refit_extra,
         )
         return True

@@ -330,6 +330,54 @@ def test_refit_prices_per_family_and_benches_per_family() -> None:
     assert refits and refits[-1]["modules_replaced"] == 3
 
 
+def test_refit_event_names_the_refitted_families() -> None:
+    """Night 18 (the TZ honest remainder): the benches fire PER FAMILY on a
+    designed stack, but the event's `engine` field prints only the stage-0
+    family -- the actually-refitted families were invisible in telemetry.
+    Additive: the designed payload carries the family -> replaced-modules
+    map; the legacy `engine` field is untouched (consumer compatibility)."""
+    sim = _sim()
+    ship = _designed_child(sim)
+    ship.state = "ORBITING"
+    ion_rated = 150_000_000.0
+    ntp_rated = 108_000.0
+    ship.stage_structs[0].module_s[0] = ENGINE_SERVICE_FRACTION * ion_rated
+    ship.stage_structs[1].module_s[0] = ENGINE_SERVICE_FRACTION * ntp_rated
+    ship.stage_structs[1].module_s[1] = ENGINE_SERVICE_FRACTION * ntp_rated
+    cost = sim._refit_cost_kg(ship)
+    ship.hold_kg = max(ship.hold_kg, cost + 1_000.0)
+    assert sim.refit_drive(ship.id) is True
+    refits = [
+        e for e in sim.drain_events() if e.get("event") == "ENGINE_REFIT"
+    ]
+    assert refits
+    ev = refits[-1]
+    # The map names BOTH families with THEIR replaced counts (1 ion + 2 NTP).
+    assert ev["refit_families"] == {ION: 1, NTP: 2}
+    # The legacy field keeps the stage-0 family (bit-identical consumers).
+    assert ev["engine"] == ION
+    assert ev["modules_replaced"] == 3
+
+
+def test_refit_event_uniform_stays_byte_identical() -> None:
+    """The uniform (flat-book) refit payload gains NO new key -- the golden
+    slice reads this event shape (the additive-telemetry rule)."""
+    sim = _sim()
+    ship = sim.ships["S-1"]
+    ship.state = "ORBITING"
+    rated = ship.engine.rated_burn_s
+    ship.module_s[0] = ENGINE_SERVICE_FRACTION * rated
+    cost = sim._refit_cost_kg(ship)
+    ship.hold_kg = max(ship.hold_kg, cost + 1_000.0)
+    assert sim.refit_drive(ship.id) is True
+    refits = [
+        e for e in sim.drain_events() if e.get("event") == "ENGINE_REFIT"
+    ]
+    assert refits
+    assert "refit_families" not in refits[-1]
+    assert refits[-1]["engine"] == ship.engine_name
+
+
 # --- the pre-slice pickle migration (3-R) ---------------------------------
 
 
