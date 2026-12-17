@@ -243,7 +243,18 @@ def test_designed_mother_endowment_prices_exact_tickets() -> None:
         fuel_frac=2.0, hold_frac=1.7,
     )
     bot = _bot(sim, mom)
-    o = bot._norm(sim._bot_observation(mom))
+    # Night 23 (EVO-V2 revived): the fleet telemetry now reaches the
+    # engine ranking, and this designed ION-cruise mother is her OWN fleet
+    # evidence (to_view "engine" is the primary family; her birth star
+    # counts as reached) -- _child_design would hand the ranking to an
+    # ion-UNIFORM child whose surface tickets honestly do not exist. This
+    # pin prices the designed-mother ENDOWMENT MIRROR, so the scene freezes
+    # the fleet evidence empty (the pre-slice observation): d0 is the
+    # NTP-uniform child again and the night-22 numbers stand. The alive
+    # channel is pinned in tests/test_evo_v2_fleet.py.
+    obs = sim._bot_observation(mom)
+    obs["fleet"] = []
+    o = bot._norm(obs)
     need, _keep = bot._endowment_need(o)
     d0 = bot._child_design(o)
     # The blueprint's own tickets on its (uniform, primary-family) basis
