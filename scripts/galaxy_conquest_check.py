@@ -9,11 +9,12 @@ Capture = the union of `visited_stars` over all ships covers all 10 stars
 
 Run:  .venv/bin/python scripts/galaxy_conquest_check.py [strides] [stride_ticks] [year_cap]
 
-The warp bounded-work knobs (WARP_MAX_SURFACE_STEPS/TICKS, WARP_MAX_DECIDE_
-ROUNDS) are tightened for this multi-kiloyear probe — they are the documented
-"how much work one huge stride may do" caps, and a kyr-scale run needs a
-smaller per-stride budget to stay inside one wall-clock window. Flights,
-arrivals and fuel ledgers are still resolved exactly.
+Cleanup 2026-12-17: the docstring used to claim the warp bounded-work knobs
+(WARP_MAX_SURFACE_STEPS/TICKS) were "tightened" here — those were dead
+attributes the sim never read (night-14 class: dead references). The real
+bounded-work knobs live in universe/sim.py (WARP_SURFACE_WINDOW/BUDGET/
+DUTY, WARP_MAX_DECIDE_ROUNDS); only the decide-round cap is pinned here.
+Flights, arrivals and fuel ledgers are still resolved exactly.
 """
 
 from __future__ import annotations
@@ -26,18 +27,12 @@ import vnp_sim.universe.sim as simmod
 from vnp_sim.universe.bots import load_bot_class
 from vnp_sim.universe.sim import SimState
 
-# Tighten the per-stride work budget (documented warp knobs; see docstring)
-# only for kyr-scale strides. Fine-grained runs keep the default budget, so
-# the departure-phase economics can be cross-checked unmodified.
-STRIDE = 48_000_000  # ~91 sim-years per stride
-if STRIDE > 20_000_000:
-    # 2026-12-04: the honest tonnage economy (~600 t of depot per star
-    # cycle) needs more surface work per stride than the scout-era budget;
-    # 200k surface ticks/stride keeps the rovers' delivery rate within ~2.5x
-    # of real time (measured: ~50 us per surface tick).
-    simmod.WARP_MAX_SURFACE_STEPS = 20
-    simmod.WARP_MAX_SURFACE_TICKS = 10_000
-    simmod.WARP_MAX_DECIDE_ROUNDS = 4
+# NOTE (cleanup 2026-12-17): this file used to set
+# simmod.WARP_MAX_SURFACE_STEPS/TICKS -- constants the sim never read (dead
+# knobs). The REAL bounded-work knobs live in universe/sim.py
+# (WARP_SURFACE_WINDOW/BUDGET/DUTY) and stay untouched: no pace tuning, the
+# honest duty cycle applies. Only the decide-round cap is pinned below.
+simmod.WARP_MAX_DECIDE_ROUNDS = 4
 
 ALL_STARS = (
     "sol", "alpha-cen", "barnard", "wolf-359", "lalande",

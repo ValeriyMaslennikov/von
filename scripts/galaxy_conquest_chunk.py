@@ -10,6 +10,11 @@ invocations:
 Each invocation steps until WALL_BUDGET_S is exhausted (or capture / the
 year cap), then saves /tmp/conquest_state.pkl and prints the report when
 the run is finished.
+
+Optional argv (positional): [fresh] [stride_ticks] [year_cap].
+Cleanup 2026-12-17: argv[1] used to set WARP_MAX_SURFACE_TICKS -- a dead
+attribute the sim never read (a silent no-op knob). It is gone; argv
+positions shifted accordingly.
 """
 
 from __future__ import annotations
@@ -23,9 +28,10 @@ import vnp_sim.universe.sim as simmod
 from vnp_sim.universe.bots import load_bot_class
 from vnp_sim.universe.sim import SimState
 
-# Tighten the per-stride work budget for kyr-scale strides (documented knobs).
-simmod.WARP_MAX_SURFACE_STEPS = 5
-simmod.WARP_MAX_SURFACE_TICKS = 5_000
+# NOTE (cleanup 2026-12-17): used to set simmod.WARP_MAX_SURFACE_STEPS/
+# TICKS -- constants the sim never read (dead knobs). The REAL bounded-work
+# knobs live in universe/sim.py (WARP_SURFACE_WINDOW/BUDGET/DUTY) and stay
+# untouched: no pace tuning, the honest duty cycle applies.
 simmod.WARP_MAX_DECIDE_ROUNDS = 4
 
 from scripts.galaxy_conquest_check import ALL_STARS  # noqa: E402
@@ -38,22 +44,20 @@ STATE = "/tmp/conquest_state.pkl"
 
 def main() -> int:
     t_all = time.time()
-    if len(sys.argv) > 1:
-        simmod.WARP_MAX_SURFACE_TICKS = int(sys.argv[1])
     Bot = load_bot_class()
-    if len(sys.argv) > 2 and sys.argv[2] == "fresh":
+    if len(sys.argv) > 1 and sys.argv[1] == "fresh":
         import os
 
         if os.path.exists(STATE):
             os.remove(STATE)
-    if len(sys.argv) > 3:
+    if len(sys.argv) > 2:
         global STRIDE
-        STRIDE = int(sys.argv[3])
-    if len(sys.argv) > 4:
+        STRIDE = int(sys.argv[2])
+    if len(sys.argv) > 3:
         global YEAR_CAP
-        YEAR_CAP = float(sys.argv[4])
+        YEAR_CAP = float(sys.argv[3])
 
-    if len(sys.argv) > 2 and sys.argv[2] == "fresh":
+    if len(sys.argv) > 1 and sys.argv[1] == "fresh":
         sim = SimState.create(seed=42)
         for _ in range(3):
             sim.spawn_bot_ship(Bot)

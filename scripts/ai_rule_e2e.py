@@ -28,8 +28,9 @@ import vnp_sim.universe.sim as simmod  # noqa: E402
 from vnp_sim.ai import runtime as ai_runtime  # noqa: E402
 from vnp_sim.gateway.server import SimSession  # noqa: E402
 
-simmod.WARP_MAX_SURFACE_STEPS = 20
-simmod.WARP_MAX_SURFACE_TICKS = 10_000
+# NOTE (cleanup 2026-12-17): WARP_MAX_SURFACE_STEPS/TICKS were dead knobs
+# the sim never read (night-14 class: dead references); the REAL bounded-work
+# knobs live in universe/sim.py (WARP_SURFACE_WINDOW/BUDGET/DUTY).
 simmod.WARP_MAX_DECIDE_ROUNDS = 4
 
 HOOK_STATS: dict[str, int] = {

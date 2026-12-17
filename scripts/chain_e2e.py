@@ -28,8 +28,10 @@ def main() -> None:
     # The same warp budget knobs evo_headless.py uses: surfaces keep
     # advancing under warp strides (else the rovers would freeze and the
     # chain would starve of ore).
-    simmod.WARP_MAX_SURFACE_STEPS = 20
-    simmod.WARP_MAX_SURFACE_TICKS = 10_000
+    # NOTE (cleanup 2026-12-17): WARP_MAX_SURFACE_STEPS/TICKS were dead knobs
+    # the sim never read (night-14 class: dead references); the REAL bounded-work
+    # knobs live in universe/sim.py (WARP_SURFACE_WINDOW/BUDGET/DUTY).
+
     simmod.WARP_MAX_DECIDE_ROUNDS = 4
     # PHASE 8 acceptance (§58.8.2): the AI runtime templates the demo
     # pilots' decisions into the thought ring on EVERY decision cycle.

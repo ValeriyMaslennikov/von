@@ -12,7 +12,11 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, "/home/z/my-project/von")
+# Fallback for running with a system python instead of `uv run` (the
+# editable venv makes this redundant there): the repo root is the parent
+# of this script directory. The old hardcoded /home/z/my-project/von path
+# pointed at a directory that no longer exists (cleanup 2026-12-17).
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from vnp_sim.universe.sim import SimState
 from vnp_sim.world import mapgen

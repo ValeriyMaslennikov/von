@@ -29,8 +29,9 @@ from vnp_sim.universe.bots import load_bot_class
 from vnp_sim.universe.sim import SimState
 
 # Tighten the per-stride work budget for kyr-scale strides (documented knobs).
-simmod.WARP_MAX_SURFACE_STEPS = 20
-simmod.WARP_MAX_SURFACE_TICKS = 10_000
+# NOTE (cleanup 2026-12-17): WARP_MAX_SURFACE_STEPS/TICKS were dead knobs
+# the sim never read (night-14 class: dead references); the REAL bounded-work
+# knobs live in universe/sim.py (WARP_SURFACE_WINDOW/BUDGET/DUTY).
 simmod.WARP_MAX_DECIDE_ROUNDS = 4
 
 STRIDE = 2_000_000  # ~3.8 sim-years per stride
