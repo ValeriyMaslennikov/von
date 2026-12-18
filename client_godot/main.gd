@@ -22,6 +22,10 @@ const TICKS_PER_YEAR := 525600.0
 const CHAT_HIST_MAX := 200
 const PICK_RADIUS_PX := 26.0
 const TRAIL_LEN := 300
+# N26-A: единый квадратный глиф-кнопка чертежа (строки флота HUD, строки
+# юнитов сводки, карточка выбранного юнита — везде один и тот же символ
+# вместо разнобоя «ЧЕРТЁЖ»/«▤»/«ЧЕРТЁЖ ЮНИТА»).
+const BP_BTN_GLYPH := "▤"
 
 # ---- Animation gates (owner rule 2026-12-05, rate-based — see
 # _surface_anim_on / _orbit_anim_on): above 1.4 days/s the surface day/night
@@ -299,6 +303,15 @@ var blueprint_3d_vp: SubViewport
 var blueprint_3d_root: Node3D
 var blueprint_3d_notes_v: VBoxContainer
 var blueprint_3d_sig := ""
+# N26-A: корень сцены вьюера (blueprint_viewer.tscn внутри SubViewport;
+# вся логика 3D-модели живёт там) + тумблеры скрытия ступеней: индекс ->
+# скрыто, живёт между rebuild-ами вьюера (сигнатура rebuild-ит только
+# при реальном изменении телеметрии), сбрасывается при смене корабля
+# или вселенной; _bp_menu_rows — узлы строк меню ТЕКУЩЕГО рендера
+# (для затемнения скрытых).
+var blueprint_viewer
+var _bp_stage_hidden := {}
+var _bp_menu_rows := {}
 var _lineage: Array = []                # lineage_info.ships (все юниты эпохи)
 var _lineage_tick := 0                  # тик среза lineage_info
 var _lineage_by_id := {}
@@ -561,7 +574,13 @@ func _process(delta: float) -> void:
                 while peer.get_available_packet_count() > 0:
                         _on_message(JSON.parse_string(peer.get_packet().get_string_from_utf8()))
                 retry_clock = 0.0
-                if mode == "space" and not summary_open:
+                # N26-A: the open blueprint card is a full overlay — the
+                # camera behind it must not drift on held WASD/Space keys
+                # (_unhandled_input blocks event input; _navigate_keys is
+                # POLLED and bypasses it, so the branch itself is gated).
+                var _bp_overlay := blueprint_panel != null \
+                                and blueprint_panel.visible
+                if mode == "space" and not summary_open and not _bp_overlay:
                         # Glide the render clock smoothly toward the latest tick using
                         # wall-clock time; never snap forward — that is what made orbits
                         # and flight paths look jagged at high warp.
@@ -578,7 +597,7 @@ func _process(delta: float) -> void:
                         _navigate_keys(delta)
                         _update_cam_anim(delta)
                         _render_space()
-                elif mode == "surface" and not summary_open:
+                elif mode == "surface" and not summary_open and not _bp_overlay:
                         _navigate_keys(delta)
                         _update_cam_anim(delta)
                         _apply_camera_ceiling(delta)
@@ -1148,13 +1167,15 @@ func _build_hud() -> void:
         var bp_close := _mk_button("X", _on_blueprint_close)
         bp_close.add_theme_font_size_override("font_size", 13)
         bp_head.add_child(bp_close)
-        # --- N25: the 3D model of the stack (top half of the card) ---
+        # --- N25/N26-A: the 3D model of the stack (top half of the card) ---
         # A SubViewport scene assembled bottom-up from the `blueprint`
-        # block: cylinders by mass share, engine bells by engines_n, the
-        # tank fill by propellant share, the bus with panels/rovers. The
-        # per-stage callouts are 2D Labels in the viewport margin (a
-        # right column ordered like the stack: bus on top, launch stage
-        # at the bottom) -- no 3D billboards to fight with.
+        # block by the ISOLATED viewer scene (blueprint_viewer.tscn):
+        # cylinders by mass share, interstage collars, engine bells by
+        # engines_n, the tank fill by propellant share, the bus with panel
+        # wings / the HGA dish / rovers / reactor blocks. The right column
+        # is the per-stage MENU: every stage's numbers plus a hide-toggle
+        # that makes its meshes translucent (ordered like the stack: bus
+        # on top, launch stage at the bottom) -- no 3D billboards.
         _mk_label(bp_v,
                 "3D-МОДЕЛЬ СТЕКА (собрана из телеметрии blueprint)",
                 12, COL_SEC)
@@ -1179,34 +1200,44 @@ func _build_hud() -> void:
         blueprint_3d_c.size_flags_vertical = Control.SIZE_EXPAND_FILL
         bp_3d_holder.add_child(blueprint_3d_c)
         blueprint_3d_vp = SubViewport.new()
-        # Transparent over the holder's dark backing; UPDATE_ALWAYS so
-        # the model keeps drawing under the headless soak too (the
-        # visible-detection of a viewport can be unreliable headless).
-        blueprint_3d_vp.transparent_bg = true
-        blueprint_3d_vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+        # N26-A (owner bug: «чертёж посреди солнца»): OWN World3D. With
+        # the default false the SubViewport SHARED the main viewport's
+        # World3D/RenderingServer scenario -- the stack's geometry was
+        # visible from the main world at the origin and survived the card
+        # close (closing only hid the panel, the meshes stayed in the
+        # shared scenario). An owned world confines the blueprint geometry
+        # to THIS viewport alone; the main scene cannot bleed in either.
+        blueprint_3d_vp.own_world_3d = true
+        # The own Environment (dark background) lives in the viewer's
+        # camera, so the viewport itself is opaque now.
+        blueprint_3d_vp.transparent_bg = false
+        # Born hidden -> DISABLED: no frames burned on a hidden target
+        # (the owner's machine has no GPU); UPDATE_ALWAYS on open.
+        blueprint_3d_vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
         blueprint_3d_c.add_child(blueprint_3d_vp)
-        blueprint_3d_root = Node3D.new()
-        blueprint_3d_vp.add_child(blueprint_3d_root)
-        var bp_light := DirectionalLight3D.new()
-        bp_light.rotation_degrees = Vector3(-52.0, 28.0, 0.0)
-        bp_light.light_energy = 1.3
-        blueprint_3d_vp.add_child(bp_light)
-        var bp_fill := OmniLight3D.new()
-        bp_fill.position = Vector3(-2.6, 1.2, 2.2)
-        bp_fill.omni_range = 8.0
-        bp_fill.light_energy = 0.55
-        blueprint_3d_vp.add_child(bp_fill)
-        var bp_cam := Camera3D.new()
-        bp_cam.fov = 45.0
-        blueprint_3d_vp.add_child(bp_cam)
-        # Slight orbit angle: in-tree before look_at (the call walks the
-        # global transform), elevated ~25 deg, yaw ~50 deg.
-        bp_cam.position = Vector3(3.2, 1.55, 2.6)
-        bp_cam.look_at(Vector3(0.0, 1.05, 0.0), Vector3.UP)
+        # The self-sufficient viewer scene: camera + key/fill light +
+        # grid floor + dark Environment live INSIDE (it also loads
+        # standalone, without main.tscn); the host keeps only the
+        # open/close/render hooks.
+        blueprint_viewer = load("res://blueprint_viewer.tscn").instantiate()
+        blueprint_3d_vp.add_child(blueprint_viewer)
+        blueprint_3d_root = blueprint_viewer.stack_root
+        # --- N26-A: the per-stage menu column (owner: «должна быть меню,
+        # где расписано про каждую ступень; кнопка скрыть, чтобы ступень
+        # стала полупрозрачной») — replaces the old plain callout column. ---
+        var bp_menu_col := VBoxContainer.new()
+        bp_menu_col.add_theme_constant_override("separation", 3)
+        bp_3d_h.add_child(bp_menu_col)
+        _mk_label(bp_menu_col, "МЕНЮ СТУПЕНЕЙ · «□» = скрыть ступень", 11, COL_SEC)
+        var bp_menu_scroll := ScrollContainer.new()
+        bp_menu_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+        bp_menu_scroll.custom_minimum_size = Vector2(268, 0)
+        bp_menu_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+        bp_menu_col.add_child(bp_menu_scroll)
         blueprint_3d_notes_v = VBoxContainer.new()
-        blueprint_3d_notes_v.custom_minimum_size = Vector2(200, 0)
-        blueprint_3d_notes_v.add_theme_constant_override("separation", 1)
-        bp_3d_h.add_child(blueprint_3d_notes_v)
+        blueprint_3d_notes_v.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+        blueprint_3d_notes_v.add_theme_constant_override("separation", 4)
+        bp_menu_scroll.add_child(blueprint_3d_notes_v)
         # --- the N24 2D engineering schema (bottom half, unchanged) ---
         _mk_label(bp_v, "СТЕК СТУПЕНЕЙ (снизу вверх — как реальный носитель)", 12, COL_SEC)
         var bp_scroll := ScrollContainer.new()
@@ -1709,6 +1740,13 @@ func _star_ball_material(col: Color) -> StandardMaterial3D:
 
 
 func _on_universe_info(d: Dictionary) -> void:
+        # N26-A: a new universe invalidates every pinned ship's telemetry
+        # -- the blueprint card closes (its hidden render target stops
+        # drawing too) instead of showing a stale stack over a new sky.
+        if blueprint_panel != null and blueprint_panel.visible:
+                _on_blueprint_close()
+        _bp_stage_hidden.clear()
+        _bp_menu_rows.clear()
         for key in stars.keys():
                 stars[key]["node"].queue_free()
         stars.clear()
@@ -3010,13 +3048,26 @@ func fmt_eta(ticks_left: float) -> String:
 ## Fleet panel: grouped by location, collapsible, bars, human names (req 5.1).
 func _on_blueprint_btn(sid: String) -> void:
         # Open (or re-pin) the schematic of the clicked probe.
+        if sid != blueprint_ship:
+                # N26-A: the stage hide-toggles are per-stack state -- a
+                # different probe starts with every stage shown.
+                _bp_stage_hidden.clear()
         blueprint_ship = sid
         blueprint_panel.visible = true
+        # N26-A: the card is open -- the viewer renders (UPDATE_ALWAYS so
+        # the model also draws under the headless soak, where the visible
+        # detection of a viewport can be unreliable).
+        blueprint_3d_vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
         _render_blueprint()
 
 func _on_blueprint_close() -> void:
         blueprint_panel.visible = false
         blueprint_ship = ""
+        # N26-A: stop burning frames on the hidden viewport (the owner's
+        # machine has no GPU). The meshes STAY in the isolated world --
+        # reopening must not flash -- but with the target disabled they
+        # render in no world at all.
+        blueprint_3d_vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
 
 func _bp_f(v) -> float:
         # A null-safe float read (a uniform ship publishes null tank_shell).
@@ -3047,6 +3098,11 @@ func _render_blueprint() -> void:
                 c.queue_free()
         for c in blueprint_bus_v.get_children():
                 c.queue_free()
+        # N26-A: the stage menu rebuilds every snapshot (engine hours are
+        # live) — the rows are dimmed by the persistent toggle state.
+        for c in blueprint_3d_notes_v.get_children():
+                c.queue_free()
+        _bp_menu_rows.clear()
         var model: Dictionary = ships.get(blueprint_ship, {}).get("data", {})
         var bp: Dictionary = model.get("blueprint", {})
         if bp.is_empty():
@@ -3082,16 +3138,34 @@ func _render_blueprint() -> void:
                         + _bp_f(st.get("structure_kg"))
                 mass_list.append(m)
                 sum_mass += m
-        # --- N25: the 3D model of the same stack (rebuilt ONLY when the
+        # --- N25/N26-A: the 3D model of the same stack (rebuilt ONLY when the
         # shape-relevant telemetry changes; live engine hours just ride
-        # the 2D schema and the callouts' text every snapshot) ---
+        # the 2D schema and the menu text every snapshot) ---
         _maybe_build_blueprint_3d(stages, bp.get("bus", {}), mass_list, sum_mass)
+        _render_bp_stage_menu(stages, bp.get("bus", {}), mass_list, sum_mass)
+        # Honest caption for the uniform legacy stack (owner 2026-12-19:
+        # «ступени одна сплошная» — a one-stage ship is not a missing
+        # feature; its dry mass is genuinely not decomposed, and the
+        # attribution below the stage says the same).
+        if stages.size() == 1 \
+                        and str(stages[0].get("attribution", "")) != "":
+                _mk_label(blueprint_stack_v,
+                        "Одноступенчатый стек (uniform-легаси): масса не "
+                        + "разложена по подсистемам — см. приписку ступени.",
+                        11, COL_SEC)
         for i in range(stages.size() - 1, -1, -1):
                 var st: Dictionary = stages[i]
                 var block := PanelContainer.new()
+                var is_stage_bus := str(st.get("role", "")) == "bus"
+                var block_border := Color(0.30, 0.38, 0.56, 0.55)
+                if is_stage_bus:
+                        # N26-A: the bus block gets its own warm border --
+                        # adjacent stages never merge into one plain
+                        # column (same role tint as the 3D hull).
+                        block_border = Color(0.62, 0.50, 0.28, 0.75)
                 block.add_theme_stylebox_override("panel", _chat_style(
                         Color(0.09, 0.11, 0.17, 0.98),
-                        Color(0.30, 0.38, 0.56, 0.55), 8, 6))
+                        block_border, 8, 6))
                 var share := 0.33
                 if sum_mass > 0.0:
                         share = mass_list[i] / sum_mass
@@ -3174,85 +3248,48 @@ func _render_blueprint() -> void:
         ]
 
 
-# ===================== N25: the 3D model of the stack =====================
+# ===================== N25/N26-A: the 3D model + the stage menu =====================
 ## Owner 2026-12-18: «высланная 3D-модель корабля со ступенями — показывать
 ## ТОЧНО, по характеристикам, без упрощённых моделей». The uploaded mesh
 ## never reached the repo (upload area wiped by a sandbox recycle; git
-## history holds no .glb/.obj/.fbx/.gltf/.dae/.blend/.stl), so the model
-## is built PROCEDURALLY from the ship's own `blueprint` telemetry —
-## every element maps to a published number (I-8: display arithmetic
-## only, no sim logic in the client):
+## history holds no .glb/.obj/.fbx/.gltf/.dae/.blend/.stl), so the honest
+## path is the EXACT data-driven model: every visual element of the 3D
+## stack is derived from the published `blueprint` telemetry itself
+## (I-8: display arithmetic only -- ratios and sums of published values,
+## no sim logic, no artistic shortcut).
+## N26-A: the whole MODEL lives in blueprint_viewer.gd now — the isolated
+## scene inside the own_world_3d SubViewport; this file keeps the rebuild
+## signature and the per-stage MENU. Display conventions (documented in
+## the viewer too):
 ##   stage cylinder HEIGHT  -> stage (cluster+tank+structure) mass share
 ##                             of the attached dry total (BP3D_H_TOTAL)
-##   stage RADIUS           -> documented convention: radius shrinks
-##                             linearly with the stage's height share
-##                             (taller stages read slimmer)
-##   engine bells          -> one cone per module, COUNT = engines_n,
-##                             capped at BP3D_BELL_CAP drawn bells; the
-##                             exact number is always in the callout
-##   tank fill             -> inner translucent cylinder of height
-##                             h * propellant_cap/(m+propellant_cap):
-##                             the stage's propellant mass fraction
-##   bus                    -> distinct colour + 2 panel planes sized by
-##                             panels_m2 (sqrt of area, 2.5:1 aspect) +
-##                             rover_count boxes on the skirt
-## The stack hangs in its own SubViewport (camera at a slight orbit
-## angle, no custom shaders — StandardMaterial3D only, so the scene
-## also constructs clean under the headless dummy driver).
-const BP3D_H_TOTAL := 2.2      # whole attached dry mass, in viewport units
-const BP3D_GAP := 0.10         # interstage gap: keeps every stage's own
-                               # engine ring visible (display convention)
-const BP3D_BELL_CAP := 16      # bells drawn; engines_n always in callouts
-const BP3D_ROVER_CAP := 12     # rovers drawn; rover_count in callouts
-const BP3D_PANELS_REF_M2 := 100.0  # genome catalog's own PANELS_M2_MIN
-                                   # bound, drawn when panels_m2 == 0
-                                   # (the 2D line marks it «референсная»)
-const BP3D_PANEL_UNIT_PER_M := 0.03  # display fit for sqrt(area) metres
+##   stage RADIUS           -> sqrt of the stage's dry mass vs the
+##                             HEAVIEST stage (linear size ~ sqrt(mass)
+##                             at a fixed density)
+##   interstage collar      -> a wider ring at every joint (stage > 0)
+##   engine bells          -> COUNT = engines_n, capped; the exact number
+##                             is always in the menu
+##   tank fill             -> propellant mass fraction, translucent
+##   bus                   -> role colour + panel wings by sqrt(panels_m2)
+##                             + the parabolic HGA dish by dish_m (the
+##                             menu adds the effective area
+##                             pi*(D/2)^2*0.63 — the Voyager HGA
+##                             aperture efficiency of TZ-COMMS, Class-A)
+##                             + rovers + reactor blocks on the skirt
 
 func _clear_blueprint_3d() -> void:
-        if blueprint_3d_root != null:
-                for c in blueprint_3d_root.get_children():
-                        c.queue_free()
+        # N26-A: the meshes belong to the ISOLATED viewer -- clearing them
+        # means telling the viewer; the menu rows are ours.
+        if blueprint_viewer != null:
+                blueprint_viewer.clear_stack()
         if blueprint_3d_notes_v != null:
                 for c in blueprint_3d_notes_v.get_children():
                         c.queue_free()
-
-func _bp3d_mat(col: Color, metallic := 0.25, rough := 0.55,
-                alpha := 1.0) -> StandardMaterial3D:
-        var m := StandardMaterial3D.new()
-        m.albedo_color = Color(col.r, col.g, col.b, alpha)
-        if alpha < 1.0:
-                m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-        m.metallic = metallic
-        m.roughness = rough
-        return m
-
-func _bp3d_bell_positions(n: int, r: float) -> Array:
-        # Ring layout of the engine cluster: 1 centre; up to 8 on one
-        # ring; beyond that two rings (outer rim + inner ring). Pure
-        # display geometry — the COUNT stays engines_n.
-        var out: Array = []
-        if n <= 0:
-                return out
-        if n == 1:
-                out.append(Vector3(0, 0, 0))
-                return out
-        var outer := n
-        var inner := 0
-        if n > 8:
-                outer = int(ceil(float(n) * 0.625))
-                inner = n - outer
-        for k in outer:
-                var ang := TAU * float(k) / float(outer)
-                out.append(Vector3(cos(ang) * r * 0.68, 0.0, sin(ang) * r * 0.68))
-        for k2 in inner:
-                var ang2 := TAU * float(k2) / float(inner) + 0.3
-                out.append(Vector3(cos(ang2) * r * 0.32, 0.0, sin(ang2) * r * 0.32))
-        return out
+        _bp_menu_rows.clear()
 
 func _maybe_build_blueprint_3d(stages: Array, bus: Dictionary,
                 mass_list: Array, sum_mass: float) -> void:
-        if blueprint_3d_root == null or blueprint_3d_notes_v == null:
+        if blueprint_viewer == null or blueprint_3d_notes_v == null:
                 return
         # Rebuild only when the shape-relevant telemetry changes: the
         # masses are round(...,1) from the gateway, so the signature is
@@ -3270,158 +3307,167 @@ func _maybe_build_blueprint_3d(stages: Array, bus: Dictionary,
                         str(st.get("role", "")),
                         str(st.get("state", "")),
                 ]
-        sig += "|%s,%s" % [str(bus.get("panels_m2", 0.0)),
-                str(bus.get("rover_count", 0))]
+        var comms: Dictionary = bus.get("comms", {})
+        # N26-A: the dish diameter and the reactor blocks are shape-relevant
+        # now (the HGA dish and the skirt blocks are drawn geometry).
+        sig += "|%s,%s,%s,%s" % [str(bus.get("panels_m2", 0.0)),
+                str(bus.get("rover_count", 0)),
+                str(bus.get("reactor_blocks", 0)),
+                str(comms.get("dish_m", 0.0))]
         if sig == blueprint_3d_sig:
                 return
         blueprint_3d_sig = sig
-        _clear_blueprint_3d()
-        # --- the stack, bottom-up: stage 0 (the launch stage) at y=0 ---
-        var y := 0.0
-        var drawn_bells: Array = []
-        for i in stages.size():
-                var st: Dictionary = stages[i]
-                var m_i: float = float(mass_list[i])
-                # Height by mass share (display floor: a stage must stay
-                # visible even at a tiny share).
-                var h := maxf(BP3D_H_TOTAL * m_i / maxf(sum_mass, 0.001), 0.10)
-                # Radius convention: slimmer the taller (linear in the
-                # height share), documented above.
-                var r := clampf(0.30 - 0.10 * (h / BP3D_H_TOTAL), 0.16, 0.30)
-                var is_bus := str(st.get("role", "")) == "bus"
-                var node := Node3D.new()
-                node.position = Vector3(0, y, 0)
-                blueprint_3d_root.add_child(node)
-                var hull_col := Color(0.52, 0.58, 0.70)
-                if is_bus:
-                        hull_col = Color(0.80, 0.60, 0.30)
-                var cyl := MeshInstance3D.new()
-                var cm := CylinderMesh.new()
-                cm.top_radius = r
-                cm.bottom_radius = r
-                cm.height = h
-                cm.radial_segments = 28
-                cyl.mesh = cm
-                cyl.material_override = _bp3d_mat(hull_col, 0.3, 0.5)
-                cyl.position = Vector3(0, h * 0.5, 0)
-                node.add_child(cyl)
-                # Engine bells under the stage (COUNT = engines_n, capped;
-                # the interstage gap keeps them visible for upper stages).
-                var n_bells := int(_bp_f(st.get("engines_n", 1)))
-                var n_drawn := mini(maxi(n_bells, 0), BP3D_BELL_CAP)
-                drawn_bells.append(n_drawn)
-                for pos_v in _bp3d_bell_positions(n_drawn, r):
-                        var pbell: Vector3 = pos_v
-                        var bell := MeshInstance3D.new()
-                        var bm := CylinderMesh.new()
-                        bm.top_radius = 0.035
-                        bm.bottom_radius = 0.075
-                        bm.height = 0.09
-                        bm.radial_segments = 12
-                        bell.mesh = bm
-                        bell.material_override = _bp3d_mat(
-                                Color(0.20, 0.19, 0.20), 0.7, 0.4)
-                        bell.position = Vector3(pbell.x, -0.05, pbell.z)
-                        node.add_child(bell)
-                # Tank fill: the stage's propellant mass fraction as an
-                # inner translucent cylinder (propellant sits low).
-                var prop := _bp_f(st.get("propellant_cap_kg"))
-                var fill_h := h * clampf(
-                        prop / maxf(prop + m_i, 0.001), 0.0, 1.0)
-                if fill_h > 0.02:
-                        var fill := MeshInstance3D.new()
-                        var fm := CylinderMesh.new()
-                        fm.top_radius = r * 0.72
-                        fm.bottom_radius = r * 0.72
-                        fm.height = fill_h
-                        fm.radial_segments = 20
-                        fill.mesh = fm
-                        fill.material_override = _bp3d_mat(
-                                Color(0.30, 0.62, 0.95), 0.1, 0.3, 0.38)
-                        fill.position = Vector3(0, fill_h * 0.5, 0)
-                        node.add_child(fill)
-                # The bus carries the mission hardware: panels + rovers.
-                if is_bus:
-                        var pm := _bp_f(bus.get("panels_m2"))
-                        if pm <= 0.0:
-                                pm = BP3D_PANELS_REF_M2
-                        # Panel plane size: a thin sheet of area A has a
-                        # characteristic side sqrt(A); aspect 2.5:1,
-                        # one plane per wing (panels_m2 / 2 each).
-                        var side_m := sqrt(2.5 * pm * 0.5)
-                        var w := clampf(side_m * BP3D_PANEL_UNIT_PER_M, 0.30, 1.60)
-                        for wing_f in [-1.0, 1.0]:
-                                var panel := MeshInstance3D.new()
-                                var pmesh := BoxMesh.new()
-                                pmesh.size = Vector3(w, 0.02, w / 2.5)
-                                panel.mesh = pmesh
-                                panel.material_override = _bp3d_mat(
-                                        Color(0.16, 0.22, 0.38), 0.5, 0.35)
-                                panel.position = Vector3(
-                                        wing_f * (r + w * 0.5), h * 0.5, 0.0)
-                                node.add_child(panel)
-                        var n_rovers := int(_bp_f(bus.get("rover_count")))
-                        var n_rdrawn := mini(maxi(n_rovers, 0), BP3D_ROVER_CAP)
-                        for k in n_rdrawn:
-                                var ang := TAU * float(k) / float(maxi(n_rdrawn, 1))
-                                var rover := MeshInstance3D.new()
-                                var rm := BoxMesh.new()
-                                rm.size = Vector3(0.09, 0.055, 0.12)
-                                rover.mesh = rm
-                                rover.material_override = _bp3d_mat(
-                                        Color(0.72, 0.52, 0.28), 0.2, 0.6)
-                                rover.position = Vector3(
-                                        cos(ang) * (r + 0.09), 0.03,
-                                        sin(ang) * (r + 0.09))
-                                node.add_child(rover)
-                y += h + BP3D_GAP
-        # --- the callouts: 2D Labels in the viewport margin, ordered like
-        # the stack (bus at the top of the column, launch stage at the
-        # bottom) so each label sits beside its geometry. ---
+        blueprint_viewer.build_stack(stages, bus, mass_list, sum_mass)
+        # N26-A: the hide-toggles LIVE ACROSS REBUILDS (the signature only
+        # tracks telemetry) — re-apply them onto the fresh meshes so a
+        # still-hidden stage stays translucent after the rebuild.
+        for k in _bp_stage_hidden.keys():
+                if bool(_bp_stage_hidden[k]):
+                        blueprint_viewer.set_stage_hidden(int(k), true)
+
+## N26-A: the per-stage menu (owner 2026-12-19: «должна быть меню, где
+## расписано про каждую ступень; кнопка скрыть, чтобы ступень стала
+## полупрозрачной, и смотреть ступени по отдельности, как они
+## располагаются»). One block per stage, bus on top (ordered like the
+## stack and the 3D view); every line is published telemetry. The
+## «■/□» toggle makes the whole stage translucent in the 3D view
+## (TRANSPARENCY_ALPHA ~0.2 on its meshes); a hidden row dims. The
+## glyph is deliberately NOT the «👁» eye — a fallback font may not
+## carry it; the square pair is in the same geometric series as the
+## rest of the UI glyphs.
+func _render_bp_stage_menu(stages: Array, bus: Dictionary,
+                mass_list: Array, sum_mass: float) -> void:
+        if blueprint_3d_notes_v == null:
+                return
         for i in range(stages.size() - 1, -1, -1):
-                var st2: Dictionary = stages[i]
-                var is_bus2 := str(st2.get("role", "")) == "bus"
-                var role_ru := "СТУПЕНЬ %d" % i
+                var st: Dictionary = stages[i]
+                var hidden := bool(_bp_stage_hidden.get(i, false))
+                var is_bus := str(st.get("role", "")) == "bus"
+                var role_ru := "СТУПЕНЬ"
                 var role_col := Color(0.35, 0.62, 0.95)
-                if is_bus2:
+                if is_bus:
                         role_ru = "БУС"
                         role_col = Color(0.95, 0.72, 0.35)
-                if str(st2.get("state", "attached")) == "carried":
-                        role_ru += " (в перевозке)"
-                _mk_label(blueprint_3d_notes_v,
-                        "%s · %s ×%d" % [role_ru,
-                                str(st2.get("family", "")),
-                                int(_bp_f(st2.get("engines_n", 1)))],
-                        11, role_col)
-                _mk_label(blueprint_3d_notes_v,
-                        "сухая %s · бак %s" % [
-                                _fmt_kg(mass_list[i]),
-                                _fmt_kg(st2.get("propellant_cap_kg", null))],
+                var block := PanelContainer.new()
+                var border_col := Color(0.30, 0.38, 0.56, 0.55)
+                if is_bus:
+                        border_col = Color(0.62, 0.50, 0.28, 0.75)
+                block.add_theme_stylebox_override("panel", _chat_style(
+                        Color(0.085, 0.10, 0.16, 0.98),
+                        border_col, 6, 5))
+                if hidden:
+                        # The hidden stage's row reads dimmed (the toggle
+                        # glyph alone is too easy to miss).
+                        block.modulate = Color(0.52, 0.55, 0.62, 0.75)
+                blueprint_3d_notes_v.add_child(block)
+                _bp_menu_rows[i] = block
+                var sv := VBoxContainer.new()
+                sv.add_theme_constant_override("separation", 1)
+                block.add_child(sv)
+                var hdr := HBoxContainer.new()
+                hdr.add_theme_constant_override("separation", 6)
+                sv.add_child(hdr)
+                var tog := Button.new()
+                tog.text = "□" if hidden else "■"
+                tog.add_theme_font_size_override("font_size", 11)
+                if hidden:
+                        tog.tooltip_text = "Показать ступень — вернуть " \
+                                + "непрозрачность в 3D"
+                else:
+                        tog.tooltip_text = "Скрыть ступень — в 3D станет " \
+                                + "полупрозрачной,\nчтобы видеть, как " \
+                                + "располагаются ступени"
+                tog.set_meta("stage_idx", i)
+                tog.pressed.connect(func(): _on_bp_stage_toggle(i))
+                hdr.add_child(tog)
+                var state_txt := ""
+                if str(st.get("state", "attached")) == "carried":
+                        state_txt = " (в перевозке)"
+                var ttl := _mk_label(hdr,
+                        "%s · %s ×%d%s" % [role_ru,
+                                str(st.get("family", "")),
+                                int(_bp_f(st.get("engines_n", 1))),
+                                state_txt], 11, role_col)
+                ttl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+                _mk_label(sv,
+                        "кластер %s · конструкция %s · бак %s" % [
+                                _fmt_kg(st.get("cluster_mass_kg", null)),
+                                _fmt_kg(st.get("structure_kg", null)),
+                                _fmt_kg(st.get("tank_shell_kg", null))],
                         10, COL_SEC)
-                var n_b := int(_bp_f(st2.get("engines_n", 1)))
-                var n_d := int(drawn_bells[i])
-                if n_b > n_d:
-                        _mk_label(blueprint_3d_notes_v,
-                                "сопел: %d (показаны %d)" % [n_b, n_d],
-                                10, COL_SEC)
-                if str(st2.get("attribution", "")) != "":
-                        _mk_label(blueprint_3d_notes_v,
-                                str(st2.get("attribution", "")), 10, COL_SEC)
-                if is_bus2:
+                var mech_txt := ""
+                if _bp_f(st.get("mechanism_kg")) > 0.0:
+                        mech_txt = " · механизм %s" % _fmt_kg(
+                                st.get("mechanism_kg", null))
+                _mk_label(sv,
+                        "рабочее тело %s · часы %.1f ч%s" % [
+                                _fmt_kg(st.get("propellant_cap_kg", null)),
+                                _bp_f(st.get("engine_hours_avg")),
+                                mech_txt],
+                        10, COL_SEC)
+                var n_b := int(_bp_f(st.get("engines_n", 1)))
+                var n_drawn := n_b
+                if blueprint_viewer != null \
+                                and i < blueprint_viewer.bells_drawn.size():
+                        n_drawn = int(blueprint_viewer.bells_drawn[i])
+                if n_b > n_drawn:
+                        _mk_label(sv, "сопел: %d (показаны %d)" % [
+                                n_b, n_drawn], 10, COL_SEC)
+                if is_bus:
                         var pm2 := _bp_f(bus.get("panels_m2"))
                         var pm_txt := "%s м²" % str(pm2)
-                        if pm2 <= 0.0:
+                        if pm2 <= 0.0 and blueprint_viewer != null:
                                 pm_txt = "референс %s м²" % str(
-                                        BP3D_PANELS_REF_M2)
-                        var n_r := int(_bp_f(bus.get("rover_count")))
-                        var r_txt := "%d" % n_r
-                        if n_r > BP3D_ROVER_CAP:
-                                r_txt = "%d (показаны %d)" % [n_r,
-                                        BP3D_ROVER_CAP]
-                        _mk_label(blueprint_3d_notes_v,
-                                "панели %s · роверы %s" % [pm_txt, r_txt],
-                                10, COL_SEC)
-                _mk_label(blueprint_3d_notes_v, "", 4, COL_SEC)
+                                        blueprint_viewer.BP3D_PANELS_REF_M2)
+                        var bw := _bp_f(bus.get("bus_kw"))
+                        var bw_txt := "%s кВт" % str(bw)
+                        if bw <= 0.0:
+                                bw_txt += " (без лимита)"
+                        _mk_label(sv, "ферма панелей %s · шина %s" % [
+                                pm_txt, bw_txt], 10, COL_SEC)
+                        var comms: Dictionary = bus.get("comms", {})
+                        var dish_d := _bp_f(comms.get("dish_m"))
+                        if dish_d > 0.0:
+                                # Эффективная площадь апертуры:
+                                # pi*(D/2)^2*0.63 — апертура-эффективность
+                                # Voyager HGA (TZ-COMMS, Class-A;
+                                # vnp_sim/universe/comms.py APERTURE_ETA).
+                                # Задокументированная конвенция отображения
+                                # над опубликованным dish_m (I-8: арифметика
+                                # отображения, не сим-логика).
+                                var dish_eff := PI * pow(dish_d * 0.5, 2) * 0.63
+                                _mk_label(sv,
+                                        "телем-блюдо D %.2f м · эфф. %.1f м² (%s)" % [
+                                                dish_d, dish_eff,
+                                                str(comms.get("band", ""))],
+                                        10, COL_SEC)
+                        var n_rv := int(_bp_f(bus.get("rover_count")))
+                        var rv_txt := "%d" % n_rv
+                        if blueprint_viewer != null and n_rv \
+                                        > blueprint_viewer.rovers_drawn \
+                                        and blueprint_viewer.rovers_drawn >= 0:
+                                rv_txt = "%d (показаны %d)" % [n_rv,
+                                        blueprint_viewer.rovers_drawn]
+                        var n_rb := int(_bp_f(bus.get("reactor_blocks")))
+                        var rb_txt := "%d шт." % n_rb
+                        if blueprint_viewer != null and n_rb \
+                                        > blueprint_viewer.reactors_drawn \
+                                        and blueprint_viewer.reactors_drawn >= 0:
+                                rb_txt = "%d шт. (показаны %d)" % [n_rb,
+                                        blueprint_viewer.reactors_drawn]
+                        _mk_label(sv, "реакторы %s · роверы %s" % [
+                                rb_txt, rv_txt], 10, COL_SEC)
+                if str(st.get("attribution", "")) != "":
+                        _mk_label(sv, str(st.get("attribution", "")), 10, COL_SEC)
+
+func _on_bp_stage_toggle(i: int) -> void:
+        _bp_stage_hidden[i] = not bool(_bp_stage_hidden.get(i, false))
+        if blueprint_viewer != null:
+                blueprint_viewer.set_stage_hidden(i, bool(_bp_stage_hidden[i]))
+        # The whole menu re-renders (the row dims, the glyph flips) -- the
+        # viewer keeps its meshes: the toggle is NOT shape-relevant
+        # telemetry, the rebuild signature does not move.
+        _render_blueprint()
 
 func _update_fleet_panel(fleet: Array) -> void:
         _last_fleet = fleet
@@ -3528,10 +3574,10 @@ func _update_fleet_panel(fleet: Array) -> void:
                                 key_l.add_theme_color_override(
                                         "font_color", Color(0.55, 0.78, 0.97))
                                 row.add_child(key_l)
-                        # N24: the engineering schematic of THIS probe.
+                        # N24/N26-A: the engineering schematic of THIS probe.
                         var bp_btn := Button.new()
-                        bp_btn.text = "▤"
-                        bp_btn.tooltip_text = "Чертёж зонда (ступени и массы)"
+                        bp_btn.text = BP_BTN_GLYPH
+                        bp_btn.tooltip_text = "Чертёж зонда"
                         bp_btn.add_theme_font_size_override("font_size", 11)
                         bp_btn.pressed.connect(
                                 func(): _on_blueprint_btn(sid))
@@ -5534,10 +5580,12 @@ func _build_summary_menu() -> void:
         # N25: карточка выбранного юнита тоже открывает чертёж — кнопка
         # под заголовком колонки (владелец 2026-12-18: кнопка в сводке
         # миссии). Неактивна без выбора и для погибших (телеметрии нет).
-        summary_card_btn = _mk_button("ЧЕРТЁЖ ЮНИТА", _on_summary_card_bp_btn)
-        summary_card_btn.add_theme_font_size_override("font_size", 12)
+        # N26-A: тот же единый квадратный глиф, что и везде (было
+        # «ЧЕРТЁЖ ЮНИТА»).
+        summary_card_btn = _mk_button(BP_BTN_GLYPH, _on_summary_card_bp_btn)
+        summary_card_btn.add_theme_font_size_override("font_size", 13)
         summary_card_btn.disabled = true
-        summary_card_btn.tooltip_text = "3D-модель и схема ступеней выбранного зонда"
+        summary_card_btn.tooltip_text = "Чертёж зонда"
         card_box.add_child(summary_card_btn)
         summary_card = RichTextLabel.new()
         summary_card.bbcode_enabled = true
@@ -5751,6 +5799,13 @@ func _set_summary_open(open: bool) -> void:
         summary_panel.visible = open
         if open and blueprint_panel != null:
                 blueprint_panel.visible = false
+                # N26-A: the summary taking the screen force-hides the
+                # card -- the hidden render target must stop drawing too
+                # (the pin stays; _on_blueprint_btn re-enables UPDATE_ALWAYS
+                # when the card reopens over the summary).
+                if blueprint_3d_vp != null:
+                        blueprint_3d_vp.render_target_update_mode = (
+                                SubViewport.UPDATE_DISABLED)
         if open:
                 # HUD прячется целиком: сводка ЗАМЕЩАЕТ весь экран, счётчик
                 # годов и инфо-панели не должны пробивать её фон (владелец
@@ -6793,11 +6848,11 @@ func _refresh_summary() -> void:
                         l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
                         row.add_child(l)
                         var b := Button.new()
-                        b.text = "ЧЕРТЁЖ"
+                        b.text = BP_BTN_GLYPH
                         b.add_theme_font_size_override("font_size", 11)
                         b.set_meta("ship_id", sid)
                         if ships.has(sid):
-                                b.tooltip_text = "3D-модель и схема ступеней зонда"
+                                b.tooltip_text = "Чертёж зонда"
                         else:
                                 # A dead or gone unit publishes no telemetry:
                                 # the button stays visible but honestly off.
@@ -7026,6 +7081,18 @@ func _navigate_keys(delta: float) -> void:
 
 
 func _unhandled_input(event: InputEvent) -> void:
+        # N26-A: an open blueprint card is the TOPMOST overlay — Esc
+        # closes ONLY it: the summary stays, the mode and the view level
+        # stay, nothing else fires (the old fallthrough let Esc switch
+        # modes/levels under the card). Any other stray input dies here
+        # too: the card is a full overlay, the scene behind it must not
+        # react while the owner reads the drawing.
+        if blueprint_panel != null and blueprint_panel.visible:
+                if event is InputEventKey and event.pressed \
+                                and event.keycode == KEY_ESCAPE:
+                        _on_blueprint_close()
+                        get_viewport().set_input_as_handled()
+                return
         # Меню-сводка открыто: Esc закрывает, остальной ввод съедает панель.
         if summary_open:
                 if event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:

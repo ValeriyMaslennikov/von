@@ -213,7 +213,14 @@ def test_client_check_runtime_green() -> None:
     # star hiding/restoration pin, the summary row buttons, the 3D stack
     # shape, the star-ball sizing pin r = min(0.35, 0.16*innermost orbit),
     # the close paths) -- the merged gate pins 22 in-scene checks.
-    assert "RESULTS: 22 passed, 0 failed" in proc.stdout, proc.stdout[-2000:]
+    # N26-A (blueprint overhaul): +5 -- own_world_3d isolation, the stage
+    # menu hide-toggle translucency cycle, Esc closing ONLY the card, the
+    # closed render target DISABLED, the unified blueprint glyph -> 27.
+    # NOTE for the merge: branch night26/menu (N26-D) grew its own counter
+    # from 22 -> 26; the merged tree reconciles both lists in ONE gate run
+    # (main agent's merge duty -- the pin count must be re-derived, not
+    # trusted from either side).
+    assert "RESULTS: 27 passed, 0 failed" in proc.stdout, proc.stdout[-2000:]
 
 
 def test_client_check_catches_a_planted_error() -> None:
