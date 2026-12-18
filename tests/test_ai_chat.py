@@ -186,5 +186,41 @@ def test_snapshot_msg_carries_ai_chat_block(monkeypatch) -> None:
     monkeypatch.setattr(ai_pkg, "AI_RUNTIME", False)
     snap2 = json.loads(s.snapshot_msg())
     assert snap2.get("agents", []) == []
-    blocks2 = {b["ship_id"]: b for b in snap2["ai_chat"]}
-    assert ship_id in blocks2 and blocks2[ship_id]["mode"] is True
+    # Night 25 (slice A) ride policy: UNCHANGED ai_chat content is OMITTED
+    # from the next snapshot -- the Godot client keeps the previous block
+    # on a missing key (only an explicit empty Array clears the feed).
+    assert "ai_chat" not in snap2
+    # The first snapshot of a JOINING viewer always carries the block.
+    snap3 = json.loads(s.snapshot_msg(force_ai_chat=True))
+    blocks3 = {b["ship_id"]: b for b in snap3["ai_chat"]}
+    assert ship_id in blocks3 and blocks3[ship_id]["mode"] is True
+
+
+def test_ai_chat_block_rides_only_on_change_or_heartbeat() -> None:
+    """Night 25 (slice A): the `ai_chat` snapshot-bloat fix.
+
+    Up to 30 entries x 500 chars PER chatting agent used to ride EVERY
+    snapshot at 10-20 Hz, forever. Now the block rides ONLY when its
+    serialized content changed since the last ride, or on the ~1 Hz
+    heartbeat (CHAT_HEARTBEAT_BEATS broadcasts); when skipped the key is
+    OMITTED (the client keeps the previous block -- main.gd null-guard).
+    """
+    s = _session()
+    # The first ride happens (content changed from "never sent") ...
+    assert s.ai_chat_payload() == []
+    # ... then unchanged content is omitted beat after beat:
+    assert s.ai_chat_payload() is None
+    assert s.ai_chat_payload() is None
+    # A content change (any chat line, here the closed gate's honest
+    # refusal) rides IMMEDIATELY:
+    s.ai_mode_cmd("ghost-9", True)
+    payload = s.ai_chat_payload()
+    assert payload and payload[0]["ship_id"] == "ghost-9"
+    assert s.ai_chat_payload() is None
+    # Heartbeat: after CHAT_HEARTBEAT_BEATS - 1 omitted broadcasts the
+    # block re-rides even without a change (a viewer never waits long).
+    for _ in range(s.CHAT_HEARTBEAT_BEATS - 1):
+        assert s.ai_chat_payload() is None
+    assert s.ai_chat_payload() == payload
+    # Force: the joining viewer's first snapshot always carries the block.
+    assert s.ai_chat_payload(force=True) == payload

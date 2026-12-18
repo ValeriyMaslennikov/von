@@ -1,13 +1,25 @@
-"""Gateway tests: in-process ASGI-level E2E, no HTTP server (ASTRO v3)."""
+"""Gateway tests: in-process ASGI-level E2E, no HTTP server (ASTRO v3).
+
+Night 25 (slice A, owner bug «долгий прогон виснет намертво»): the
+freeze suite -- a slow consumer must never be permanently discarded
+(the old Client.offer() -> False -> discard killed the viewer's feed
+while its socket stayed open), the loop stride must be capped by the
+measured per-tick cost (one sim.step call used to swallow tens of
+seconds), and a repeating beat error must produce ONE loud diagnosis
+without killing the process.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import time
+from types import SimpleNamespace
 
 import pytest
 
-from vnp_sim.gateway.server import create_app
+from vnp_sim.gateway import server
+from vnp_sim.gateway.server import Client, create_app
 from vnp_sim.world import mapgen
 
 
@@ -24,16 +36,25 @@ def _run(app, coro_factory, timeout: float = 120.0):
 class FakeSocket:
     """Raw ASGI websocket client: injects frames, records outgoing messages."""
 
-    def __init__(self, app) -> None:
+    def __init__(self, app, drain_delay: float = 0.0) -> None:
         self.app = app
+        # Night 25 (slice A): drain_delay > 0 emulates a slow consumer
+        # -- send() sleeps between frames, the sender task blocks in
+        # send_text and the client outbox grows. drain_delay = 0.0
+        # keeps the historical instant-drain behavior.
+        self.drain_delay = drain_delay
         self.incoming: asyncio.Queue = asyncio.Queue()
         self.sent: list[dict] = []
+        self.times: list[float] = []  # arrival wall time, aligned with sent
 
     async def receive(self):
         return await self.incoming.get()
 
     async def send(self, message: dict) -> None:
+        if self.drain_delay > 0.0:
+            await asyncio.sleep(self.drain_delay)
         self.sent.append(message)
+        self.times.append(time.monotonic())
 
     async def connect(self) -> None:
         self.task = asyncio.create_task(self.app(self._scope(), self.receive, self.send))
@@ -58,6 +79,13 @@ class FakeSocket:
             if m.get("type") == "websocket.send" and "text" in m:
                 out.append(json.loads(m["text"]))
         return out
+
+    def last_text_time(self) -> float | None:
+        """Arrival wall time of the most recent text frame (None if never)."""
+        for i in range(len(self.sent) - 1, -1, -1):
+            if self.sent[i].get("type") == "websocket.send" and "text" in self.sent[i]:
+                return self.times[i]
+        return None
 
     async def wait_for(self, predicate, tries: int = 600, delay: float = 0.03):
         for _ in range(tries):
@@ -182,3 +210,216 @@ async def _test_step_only_when_paused(app) -> None:
 def test_gateway_step_only_when_paused() -> None:
     app = create_app(seed=5, tps=50.0, bots=1)
     _run(app, _test_step_only_when_paused)
+
+
+# ---------- night 25 (slice A): the freeze repro suite ----------
+
+
+class _PaceStub:
+    """Duck-typed pacing view of SimSession for the pure helpers.
+
+    `_capped_stride` / `_record_step_cost` only touch `multiplier`,
+    `step_cost_ema` and `cost_measured`; a stub keeps their unit tests
+    free of a full SimState build (the pacing logic must stay pure).
+    """
+
+    def __init__(self, multiplier: float, cost: float, measured: bool = True) -> None:
+        self.multiplier = multiplier
+        self.step_cost_ema = cost
+        self.cost_measured = measured
+
+
+def test_capped_stride_cheap_ticks_allow_big_strides() -> None:
+    """Night 25 (slice A): at ~1 us/tick the wall budget (0.2 s) allows
+    200k ticks per beat, so the requested multiplier rides in full -- the
+    honest way to reach high sim rates is many cheap beats, not one giant
+    sim.step call that freezes the UI and the command queue."""
+    assert server._capped_stride(_PaceStub(1000.0, 1e-6), None) == 1000
+    assert server._capped_stride(_PaceStub(60.0, 0.0001), None) == 60
+
+
+def test_capped_stride_expensive_ticks_cap_under_budget() -> None:
+    """At 50 ms/tick one beat of `multiplier` ticks would take minutes;
+    the expected step must stay under BEAT_BUDGET_S -> 0.2/0.05 = 4."""
+    assert server._capped_stride(_PaceStub(1e6, 0.05), None) == 4
+    assert server._capped_stride(_PaceStub(1e6, 0.4), None) == 1
+
+
+def test_capped_stride_respects_transit_cap_and_floor() -> None:
+    # The exact-arrival cap still wins over the budget cap and the floor 1
+    # always holds (never a 0-tick step, never below the owner's slider).
+    assert server._capped_stride(_PaceStub(1e6, 1e-6), 37) == 37
+    assert server._capped_stride(_PaceStub(1e6, 0.05), 3) == 3
+    assert server._capped_stride(_PaceStub(60.0, 10.0), None) == 1
+    assert server._capped_stride(_PaceStub(1e6, 10.0), 7) == 1
+
+
+def test_capped_stride_warmup_seed_is_conservative() -> None:
+    """Before the FIRST measurement the seed cost caps beat 1 conservatively:
+    a huge slider must not stall an unmeasured sim for tens of seconds.
+    int(BEAT_BUDGET_S / STEP_COST_SEED) == 10 with the shipped constants."""
+    stride = server._capped_stride(_PaceStub(1e9, server.STEP_COST_SEED), None)
+    assert stride == int(server.BEAT_BUDGET_S / server.STEP_COST_SEED)
+    assert 1 <= stride <= 32
+
+
+def test_record_step_cost_bootstraps_then_smooths() -> None:
+    """The per-tick cost EMA: the first real measurement REPLACES the seed
+    (no slow ramp), later samples fold in with weight STEP_COST_EMA_W; a
+    zero-length or zero-stride sample is never folded in."""
+    s = _PaceStub(60.0, server.STEP_COST_SEED, measured=False)
+    server._record_step_cost(s, 0.5, 10)  # 50 ms/tick, replaces the seed
+    assert s.step_cost_ema == pytest.approx(0.05)
+    server._record_step_cost(s, 0.1, 10)  # 10 ms/tick pulls the EMA down
+    expected = 0.05 * (1.0 - server.STEP_COST_EMA_W) + 0.01 * server.STEP_COST_EMA_W
+    assert s.step_cost_ema == pytest.approx(expected)
+    guard = _PaceStub(60.0, 0.001)
+    server._record_step_cost(guard, 0.0, 10)  # degenerate: nothing to fold
+    server._record_step_cost(guard, 0.1, 0)
+    assert guard.step_cost_ema == pytest.approx(0.001)
+
+
+def test_overflowing_client_is_never_discarded() -> None:
+    """Night 25 (slice A) repro, part 1 -- the PERMANENT client discard.
+
+    Owner bug («всё зависает»): the OLD Client.offer() returned False when
+    the outbox was full and `_broadcast()` then REMOVED the client from the
+    broadcast set -- while its websocket stayed open and the sim kept
+    running, so the viewer never received another message: a permanently
+    frozen UI that looks exactly like a dead process. This test drives the
+    REAL `_broadcast` path into overflow; on the unfixed code it fails at
+    the `client in app.state.clients` assertion (verified on 87bd71d).
+    """
+    client = Client(ws=object())
+    for i in range(server.OUTBOX_MAX):
+        assert client.offer(json.dumps({"type": "space_snapshot", "tick": i}))
+    assert client.outbox.qsize() == server.OUTBOX_MAX
+    app = SimpleNamespace(state=SimpleNamespace(clients={client}))
+    newest = json.dumps({"type": "space_snapshot", "tick": 10**9})
+    server._broadcast(app, newest)
+    # NOT discarded: a slow consumer stays a client (old code: gone forever).
+    assert client in app.state.clients
+    # The overflow was resolved by shedding the OLDEST queued packets; the
+    # queue stays bounded and holds the newest messages...
+    assert client.outbox.qsize() == server.OUTBOX_MAX
+    assert client.dropped > 0
+    # ...so once the (fake) sender drains the backlog, the viewer's LAST
+    # message is the NEWEST state -- not a stale one, and never silence.
+    first = client.outbox.get_nowait()
+    assert json.loads(first)["tick"] != 0  # the oldest packet was shed
+    drained = [client.outbox.get_nowait() for _ in range(client.outbox.qsize())]
+    assert json.loads(drained[-1])["tick"] == 10**9
+
+
+async def _test_slow_consumer_soak(app, monkeypatch) -> None:
+    """Night 25 (slice A) repro, part 2 -- the freeze soak.
+
+    A viewer behind a slow socket, the time slider cranked high, a bounded
+    wall window. The old gateway froze dead on BOTH counts: the runaway
+    stride swallowed the loop (no commands answered, no snapshots sent) and
+    the first outbox overflow permanently discarded the viewer. The fixed
+    loop keeps beating, keeps answering, and sheds the backlog instead of
+    the client.
+    """
+    # Shrunk outbox: the production bound is 256; 16 pins the overflow
+    # inside a bounded window (the shed/discard decision is identical).
+    monkeypatch.setattr(server, "OUTBOX_MAX", 16)
+    session = app.state.session
+    sock = FakeSocket(app, drain_delay=0.05)  # viewer drains ~20 msg/s
+    await sock.connect()
+    sock.send_frame({"type": "set_time_scale", "multiplier": 1_000_000.0})
+    await sock.wait_for(lambda m: m.get("multiplier") == 1_000_000.0)
+    client = next(iter(app.state.clients))
+    # 2 s at a huge multiplier: the capped loop must keep beating (the
+    # multiplier echo above already proves beats + command answers; a
+    # fleet-_growth-dependent tick threshold would flake on first-deploy
+    # surface generation, so only "it stepped at all" is pinned here).
+    await asyncio.sleep(2.0)
+    assert session.sim.tick > 0
+    # Guaranteed overflow through the REAL broadcast path: the natural loop
+    # rate depends on the machine (the cap keeps every beat under budget),
+    # so a bounded burst pins the overflow inside the window.
+    for i in range(64):
+        server._broadcast(app, json.dumps({"type": "burst", "seq": i}))
+    assert client.outbox.qsize() == server.OUTBOX_MAX
+    assert client.dropped >= 64 - server.OUTBOX_MAX
+    await asyncio.sleep(3.0)
+    # 1) STILL a client: the old code discarded it here -> permanent freeze.
+    assert client in app.state.clients
+    # 2) STILL receiving: fresh traffic arrived recently (1.5 s covers the
+    #    full outbox drain at the fake socket's pace; the old code went
+    #    silent ~2 s before this point on the shrunk outbox).
+    last = sock.last_text_time()
+    assert last is not None and time.monotonic() - last < 1.5
+    # 3) The burst did not poison the feed: recent arrivals are LIVE loop
+    #    traffic -- the shed keeps the newest state at the queue tail, so
+    #    the backlog a slow viewer works through is bounded and recent
+    #    (old code: the client was already discarded in 1-2 above).
+    recent = sock.texts()[-5:]
+    assert any(m.get("type") in ("space_snapshot", "sim_event") for m in recent)
+    # 4) The loop still ANSWERS within the capped beat: pause lands and is
+    #    echoed back through the slow socket ("Ждём ответ шлюза" unstuck).
+    sock.send_frame({"type": "pause"})
+    paused = await sock.wait_for(
+        lambda m: m.get("type") == "space_snapshot" and m.get("paused") is True,
+        tries=100,
+        delay=0.05,
+    )
+    assert paused is not None
+
+
+def test_gateway_slow_consumer_soak_no_freeze(monkeypatch) -> None:
+    app = create_app(seed=25, tps=60.0, bots=1)
+    _run(app, lambda a: _test_slow_consumer_soak(a, monkeypatch))
+
+
+class _LogStub:
+    """Records structured log events (the beat-error counter test)."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, dict]] = []
+
+    def error(self, event: str, **kw) -> None:
+        self.events.append((event, kw))
+
+
+async def _test_loop_survives_repeating_beat_errors(app, monkeypatch, stub) -> None:
+    """Night 25 (slice A): the broad `except Exception` used to swallow a
+    repeating beat error forever -- the sim frozen while the process lived.
+    Now LOOP_ERROR_LIMIT consecutive failures raise ONE loud structured
+    diagnosis with the traceback; the loop limps on and the health endpoint
+    stays alive for diagnosis."""
+    session = app.state.session
+    sock = FakeSocket(app)
+    await sock.connect()
+    sim_cls = type(session.sim)
+    orig_step = sim_cls.step
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("night-25 planted beat failure")
+
+    monkeypatch.setattr(sim_cls, "step", _boom)
+    # ~100 failing beats at tps=50 (2 s, 2x margin on a slow machine): the
+    # loud diagnosis fires EXACTLY once, not once per beat.
+    await asyncio.sleep(2.0)
+    stuck = [e for e in stub.events if e[0] == "gateway_loop_stuck"]
+    assert len(stuck) == 1
+    assert "RuntimeError" in stuck[0][1]["traceback"]
+    assert stuck[0][1]["consecutive"] == server.LOOP_ERROR_LIMIT
+    first = next(e for e in stub.events if e[0] == "gateway_loop_error")
+    assert first[1]["consecutive"] == 1
+    # The health endpoint still answers while the beat is stuck.
+    health = next(r for r in app.routes if getattr(r, "path", "") == "/api/health")
+    assert (await health.endpoint())["ok"] is True
+    # Recovery: unplant the failure, the loop keeps ticking (never died).
+    monkeypatch.setattr(sim_cls, "step", orig_step)
+    frozen = session.sim.tick
+    snap = await sock.wait_for(lambda m: m["type"] == "space_snapshot" and m["tick"] > frozen)
+    assert snap["tick"] > frozen
+
+
+def test_gateway_loop_survives_repeating_beat_errors(monkeypatch) -> None:
+    stub = _LogStub()
+    monkeypatch.setattr(server, "log", stub)
+    app = create_app(seed=11, tps=50.0, bots=1)
+    _run(app, lambda a: _test_loop_survives_repeating_beat_errors(a, monkeypatch, stub))

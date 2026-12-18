@@ -2308,7 +2308,11 @@ func _on_space_snapshot(d: Dictionary) -> void:
         elif _ai_agents_expected():
                 _ai_agents = []
         # §58.9: the chat state rides the additive ai_chat key.
-        _on_ai_chat_blocks(d.get("ai_chat", []))
+        # Night 25 (slice A): the gateway OMITS the key while the block
+        # is unchanged (ride policy, ~1 Hz heartbeat) -- a MISSING key
+        # KEEPS the previous block (null below); only an explicit empty
+        # Array honestly clears the feed.
+        _on_ai_chat_blocks(d.get("ai_chat", null))
         var new_tick := float(int(d["tick"]))
         var step := new_tick - _tick_to
         if step > 0.0:
@@ -4550,7 +4554,11 @@ func _on_snapshot(d: Dictionary) -> void:
         elif _ai_agents_expected():
                 _ai_agents = []
         # §58.9: the chat state rides the additive ai_chat key.
-        _on_ai_chat_blocks(d.get("ai_chat", []))
+        # Night 25 (slice A): the gateway OMITS the key while the block
+        # is unchanged (ride policy, ~1 Hz heartbeat) -- a MISSING key
+        # KEEPS the previous block (null below); only an explicit empty
+        # Array honestly clears the feed.
+        _on_ai_chat_blocks(d.get("ai_chat", null))
         btn_pause.text = "Продолжить" if paused else "Пауза"
         hud_time.text = "Год %s" % fmt_years(float(d["tick"]) / TICKS_PER_YEAR)
         slider_label.text = "×%s · %s" % [_fmt_mult(multiplier), _rate_line()]
@@ -5557,6 +5565,11 @@ func _append_chat_local(dir_name: String, txt: String) -> void:
 
 
 func _on_ai_chat_blocks(blocks_v: Variant) -> void:
+        # Night 25 (slice A): an ABSENT ai_chat key (server ride policy)
+        # means "keep the previous block" -- only an explicit empty
+        # Array (a restart, a cleared history) clears the feed.
+        if blocks_v == null:
+                return
         if blocks_v is Array:
                 _ai_chat_blocks = blocks_v
         if ai_chat_panel != null and ai_chat_panel.visible:

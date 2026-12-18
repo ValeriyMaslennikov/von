@@ -10,10 +10,25 @@ Drives the multi-scale SimState (universe + fleet + focused surface):
 - commands: pause/resume/step/restart/set_speed/spawn (surface), the manual
   ship's travel_to/travel_to_planet/deploy/recall/build, spawn_bot, view_planet.
 
-Transport robustness: per-client outbox + sender task; the tick loop never
-awaits sockets; a failing tick/command is logged and skipped. Batch determinism
-(I-6) is defined on demo runs; gateway runs write an observation corpus under
-runs/realtime/.
+Transport robustness (night 25, slice A -- the owner's freeze report
+«долгий прогон виснет намертво»): per-client outbox + sender task; the tick
+loop never awaits sockets. A SLOW consumer is never discarded: on outbox
+overflow Client.offer() sheds the OLDEST queued packets (realtime snapshots
+are replaceable -- latest state wins); the old code permanently removed the
+client while its socket stayed open, so the viewer froze forever. Only a
+dead socket (the sender-task exception path) removes a client. The stride
+of one beat is capped by the measured per-tick cost (BEAT_BUDGET_S) so a
+single sim.step call cannot swallow the loop; high multipliers run many
+capped beats and real_tps/overloaded keep the reported rate honest. The
+additive `ai_chat` snapshot block rides only on content change or a ~1 Hz
+heartbeat -- the key is OMITTED otherwise and the Godot client keeps the
+previous block on a missing key. A beat that raises is skipped;
+LOOP_ERROR_LIMIT consecutive failures log ONE loud structured traceback
+while the loop keeps limping (/api/health stays alive for diagnosis; the
+process is never crashed by a repeating error). Batch determinism (I-6)
+is defined on demo runs; gateway runs write an observation corpus under
+runs/realtime/. Wall-clock pacing lives HERE, in the gateway loop, OUTSIDE
+the sim kernel (I-5 forbids clocks inside sim logic only).
 """
 
 from __future__ import annotations
@@ -22,6 +37,7 @@ import asyncio
 import json
 import os
 import time
+import traceback
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -51,24 +67,67 @@ TRANSIT_STEPS_TARGET = 240
 RATE_WINDOW_S = 1.0
 # Below this fraction of the requested tps the session flags itself overloaded.
 OVERLOAD_FRACTION = 0.90
+# Night 25 (slice A) -- loop pacing. Wall time is allowed HERE, in the
+# gateway loop, OUTSIDE the sim kernel (I-5 forbids clocks inside sim logic
+# only). BEAT_BUDGET_S: the stride of one beat is capped so the EXPECTED
+# sim.step call stays under this many seconds -- the loop must answer
+# commands and ship snapshots several times per second at ANY multiplier
+# (0.20 s gives ~5 responsive beats/s; the 0.15-0.25 s range is the agreed
+# slice-A budget).
+BEAT_BUDGET_S = 0.20
+# EMA weight of the newest per-tick cost sample (0..1).
+STEP_COST_EMA_W = 0.25
+# Conservative warm-up prior (seconds per tick) until the first measured
+# step replaces it: beat 1 runs at most int(BEAT_BUDGET_S / STEP_COST_SEED)
+# ticks, so a huge slider cannot stall an unmeasured sim for tens of seconds.
+STEP_COST_SEED = 0.02
+# Consecutive failing beats before ONE loud structured diagnosis is logged
+# (traceback included); the loop keeps limping, /api/health stays alive.
+LOOP_ERROR_LIMIT = 50
 
 log = structlog.get_logger("vnp_sim.gateway")
 
 
 class Client:
-    """One connected viewer: socket + bounded outbox fed by the tick loop."""
+    """One connected viewer: socket + bounded outbox fed by the tick loop.
+
+    Night 25 (slice A, owner bug «всё зависает»): a slow consumer is NEVER
+    discarded any more. The old offer() returned False on a full outbox and
+    _broadcast() then removed the client from the set -- the socket stayed
+    open, the sim kept running, but the viewer never received another
+    message: a permanently frozen UI that looked like a dead process (the
+    fleet grows over minutes, snapshots grow, a slow socket overflows, and
+    the first overflow was fatal). Realtime snapshots are REPLACABLE state:
+    on overflow the OLDEST queued packets are shed until the newest one
+    fits, so a slow viewer always converges to the LATEST state and lags by
+    at most OUTBOX_MAX broadcasts. Only a dead socket (the _client_sender
+    exception path) removes a client.
+    """
 
     def __init__(self, ws: WebSocket) -> None:
         self.ws = ws
         self.outbox: asyncio.Queue[str] = asyncio.Queue(maxsize=OUTBOX_MAX)
+        # Diagnostics: packets shed to keep this bounded outbox freshest-first.
+        self.dropped: int = 0
 
     def offer(self, message: str) -> bool:
-        """Non-blocking enqueue; False if the client is too slow (dropped)."""
-        try:
-            self.outbox.put_nowait(message)
-            return True
-        except asyncio.QueueFull:
-            return False
+        """Non-blocking enqueue; sheds the OLDEST packets on overflow.
+
+        Never drops a client for being slow (see class docstring): the
+        newest message is always queued, the queue stays bounded, and the
+        return value is always True (kept bool for the historical call
+        contract; the discard path is gone).
+        """
+        while True:
+            try:
+                self.outbox.put_nowait(message)
+                return True
+            except asyncio.QueueFull:
+                try:
+                    self.outbox.get_nowait()
+                except asyncio.QueueEmpty:  # pragma: no cover -- sync path
+                    return False  # degenerate unbounded race; never observed
+                self.dropped += 1
 
 
 class SimSession:
@@ -118,6 +177,19 @@ class SimSession:
         # §58.9: the AI-chat state lives in the SESSION, never in the sim
         # state (the kernel/golden slice are untouched); restart clears it.
         self.ai_chats: dict[str, dict] = {}
+        # Night 25 (slice A): pacing measurement for _capped_stride -- the
+        # per-tick cost EMA starts at the conservative STEP_COST_SEED prior
+        # and the first real measurement REPLACES it; a restart re-measures
+        # the rebuilt fleet honestly.
+        self.step_cost_ema = STEP_COST_SEED
+        self.cost_measured = False
+        # Night 25 (slice A): the ai_chat RIDE policy state -- the block
+        # rides a snapshot only on content change or on the heartbeat. The
+        # last serialized JSON detects changes cheaply; the counter counts
+        # snapshot broadcasts since the last ride (the loop ships exactly
+        # one snapshot per beat; command replies add extras).
+        self._ai_chat_last_json: str | None = None
+        self._ai_chat_beats = 0
 
     def restart(self, seed: int | None = None) -> None:
         bots = sum(1 for s in self.sim.ships.values() if s.is_bot)
@@ -205,6 +277,10 @@ class SimSession:
     CHAT_LOG_TAIL = 200  # entries kept per agent (session memory)
     CHAT_SNAPSHOT_TAIL = 30  # entries per agent in one snapshot
     CHAT_TEXT_MAX = 500  # characters of one log entry in the snapshot
+    # Night 25 (slice A): the block re-rides UNCHANGED snapshots this often
+    # (~1 Hz at the 10-20 tps loop pace) so a viewer can never miss it for
+    # long; between heartbeats it rides only when its content changed.
+    CHAT_HEARTBEAT_BEATS = 25
 
     def _chat_state(self, ship_id: str) -> dict:
         return self.ai_chats.setdefault(ship_id, {"mode": False, "log": []})
@@ -247,6 +323,33 @@ class SimSession:
                 }
             )
         return out
+
+    def ai_chat_payload(self, *, force: bool = False) -> list[dict] | None:
+        """The additive `ai_chat` block under its night-25 RIDE POLICY.
+
+        The block (up to CHAT_SNAPSHOT_TAIL entries x CHAT_TEXT_MAX chars
+        per chatting agent) used to ride EVERY snapshot at the loop pace --
+        with a fleet of chatting agents that is hundreds of KB, 10-20 times
+        per second, forever (the snapshot-bloat half of the freeze). Now it
+        rides ONLY when its serialized content changed since the last ride,
+        or on the ~1 Hz heartbeat (every CHAT_HEARTBEAT_BEATS broadcasts),
+        or when forced (the first snapshot of a joining viewer). When the
+        block is skipped the `ai_chat` KEY IS OMITTED -- the Godot client
+        keeps the previous block on a missing key (main.gd treats an absent
+        key as null; only an explicit empty Array clears the feed).
+        """
+        block = self.ai_chat_block()
+        serialized = json.dumps(block)
+        if (
+            force
+            or serialized != self._ai_chat_last_json
+            or self._ai_chat_beats >= self.CHAT_HEARTBEAT_BEATS
+        ):
+            self._ai_chat_last_json = serialized
+            self._ai_chat_beats = 0
+            return block
+        self._ai_chat_beats += 1
+        return None
 
     def ai_mode_cmd(self, ship_id: str, on: bool | None) -> None:
         """§58.9 ai_mode: toggle the chat mode for one agent."""
@@ -428,7 +531,10 @@ class SimSession:
         for t in list(ship.thoughts)[thoughts_before:][-3:]:
             st["log"].append(self._chat_entry("sim", f"мысль: {t.get('text', '')}"))
 
-    def snapshot_msg(self) -> str:
+    def snapshot_msg(self, *, force_ai_chat: bool = False) -> str:
+        """Snapshot JSON; the `ai_chat` key follows the night-25 ride policy
+        (ai_chat_payload): present on change/heartbeat/force, OMITTED
+        otherwise -- the client keeps the previous block on a missing key."""
         sim = self.sim
         if self.view_planet is not None:
             planet = sim.planet(self.view_planet)
@@ -458,34 +564,41 @@ class SimSession:
                     "planet_id": planet.id,
                     "hop_menus": hop_menus,
                     "agents": self._agents_block(),
-                    "ai_chat": self.ai_chat_block(),
                     # PHASE 10 slice 2 (additive, view-only): the technology
                     # ladder's proven-experiment status (TZ-SIM-DEEPENING §1).
                     "tech_progress": sim.tech_progress(),
                 }
             )
+            # Night 25 (slice A): ai_chat rides only on change/heartbeat
+            # (or force) -- the key is OMITTED otherwise.
+            ai_chat = self.ai_chat_payload(force=force_ai_chat)
+            if ai_chat is not None:
+                data["ai_chat"] = ai_chat
             return json.dumps(data)
         ships = tuple(s.to_view(sim.tick, sim) for s in sim.ships.values())
-        return json.dumps(
-            {
-                "type": "space_snapshot",
-                "protocol_version": PROTOCOL_VERSION,
-                "tick": sim.tick,
-                "years": round(sim.years, 4),
-                "paused": self.paused,
-                "tps": self.tps,
-                "real_tps": round(self.real_tps, 2),
-                "overloaded": self.overloaded,
-                "multiplier": self.multiplier,
-                "ships": ships,
-                "drones_in_transit": sim.drones_in_transit(),
-                "agents": self._agents_block(),
-                "ai_chat": self.ai_chat_block(),
-                # PHASE 10 slice 2 (additive, view-only): the technology
-                # ladder's proven-experiment status (TZ-SIM-DEEPENING §1).
-                "tech_progress": sim.tech_progress(),
-            }
-        )
+        snap = {
+            "type": "space_snapshot",
+            "protocol_version": PROTOCOL_VERSION,
+            "tick": sim.tick,
+            "years": round(sim.years, 4),
+            "paused": self.paused,
+            "tps": self.tps,
+            "real_tps": round(self.real_tps, 2),
+            "overloaded": self.overloaded,
+            "multiplier": self.multiplier,
+            "ships": ships,
+            "drones_in_transit": sim.drones_in_transit(),
+            "agents": self._agents_block(),
+            # PHASE 10 slice 2 (additive, view-only): the technology
+            # ladder's proven-experiment status (TZ-SIM-DEEPENING §1).
+            "tech_progress": sim.tech_progress(),
+        }
+        # Night 25 (slice A): ai_chat rides only on change/heartbeat (or
+        # force) -- the key is OMITTED otherwise.
+        ai_chat = self.ai_chat_payload(force=force_ai_chat)
+        if ai_chat is not None:
+            snap["ai_chat"] = ai_chat
+        return json.dumps(snap)
 
     def surface_world_info(self, planet_id: str) -> str:
         """Per-planet viewer packet: params + the true-scale survey chart.
@@ -568,9 +681,11 @@ class SimSession:
 
 
 def _broadcast(app: FastAPI, message: str) -> None:
+    # Night 25 (slice A): a full outbox no longer kills a client -- offer()
+    # sheds the oldest queued packets instead (see Client). Only a dead
+    # socket removes a client (the _client_sender exception path).
     for client in list(app.state.clients):
-        if not client.offer(message):
-            app.state.clients.discard(client)
+        client.offer(message)
 
 
 async def _client_sender(app: FastAPI, client: Client) -> None:
@@ -775,10 +890,28 @@ async def _run_loop(app: FastAPI) -> None:
     k/tps; if the PC cannot hold the beat, the loop runs flat-out and the
     measured rate + overload flag go into every snapshot so the viewer can
     honestly report the real years-per-second.
+
+    Night 25 (slice A, owner bug «всё зависает»): the stride of one beat is
+    capped by the MEASURED per-tick cost (_record_step_cost -> _capped_stride)
+    so the EXPECTED sim.step call stays under BEAT_BUDGET_S. The old loop
+    could spend tens of seconds inside ONE call at a high multiplier --
+    answering no commands and shipping no snapshots (frozen UI, the manual
+    AI agent stuck at «Ждём первый ответ шлюза…»). High multipliers are
+    reached honestly now: MANY capped beats per second; real_tps/overloaded
+    keep the rate report truthful (overloaded stays true when even stride 1
+    misses the beat). Wall time here is the GATEWAY loop, OUTSIDE the sim
+    kernel -- I-5 forbids clocks inside sim logic only. Above the cap the
+    owner directive still holds: WARP_FAST_THRESHOLD routes huge strides
+    to the sim's own bounded fast path, exactly as before.
+    A beat that raises is logged and skipped; LOOP_ERROR_LIMIT consecutive
+    failures log ONE loud structured diagnosis with the traceback, and the
+    loop keeps limping -- /api/health stays alive for diagnosis, the
+    process is never crashed by a repeating error.
     """
     next_beat = time.monotonic()
     win_t0 = next_beat
     win_steps = 0
+    consecutive_errors = 0
     while True:
         try:
             while not app.state.queue.empty():
@@ -789,17 +922,10 @@ async def _run_loop(app: FastAPI) -> None:
                 sim = session.sim
                 tick_before = sim.tick
                 remaining = sim.min_transit_remaining()
-                stride = max(1, int(session.multiplier))
-                if remaining is not None:
-                    # Never overshoot the next arrival (exact-arrival events).
-                    stride = min(stride, remaining)
-                # Owner directive (2026-12-01): the time slider must reach
-                # millions of years per second, so the multiplier is honored
-                # in full. Above WARP_FAST_THRESHOLD the sim itself switches
-                # to fast warp (surfaces/bot polls pause — documented class-C
-                # artifact; the viewer shows a warp notice). At research pace
-                # (multiplier <= threshold) everything stays live as before.
+                stride = _capped_stride(session, remaining)
+                step_t0 = time.monotonic()
                 sim.step(stride, extra_active_planet=session.view_planet)
+                _record_step_cost(session, time.monotonic() - step_t0, stride)
                 win_steps += 1
                 _measure_rate(
                     session, win_t0, win_steps, sim.tick - tick_before
@@ -811,8 +937,30 @@ async def _run_loop(app: FastAPI) -> None:
                 for pkt in _EVENT_OUT.drain():
                     _broadcast(app, pkt)
                 _broadcast(app, session.snapshot_msg())
+            consecutive_errors = 0
         except Exception as exc:
-            log.error("gateway_loop_error", error=str(exc))
+            # Night 25 (slice A): the old broad except swallowed a
+            # REPEATING error silently forever -- the sim froze while the
+            # process lived. Bounded counter now: the first failure logs
+            # with its consecutive number; the LOOP_ERROR_LIMIT-th in a row
+            # logs ONE loud structured diagnosis (traceback), then the
+            # counter stays quiet until a healthy beat resets it.
+            consecutive_errors += 1
+            if consecutive_errors == LOOP_ERROR_LIMIT:
+                log.error(
+                    "gateway_loop_stuck",
+                    consecutive=consecutive_errors,
+                    error=str(exc),
+                    traceback="".join(traceback.format_exception(exc)),
+                    hint="beat keeps failing; process alive for diagnosis "
+                    "via /api/health",
+                )
+            else:
+                log.error(
+                    "gateway_loop_error",
+                    error=str(exc),
+                    consecutive=consecutive_errors,
+                )
         session = app.state.session
         now = time.monotonic()
         next_beat += 1.0 / session.tps
@@ -822,6 +970,50 @@ async def _run_loop(app: FastAPI) -> None:
             # following beat forever and the honest rate never recovers.
             next_beat = now
         await asyncio.sleep(max(0.0, next_beat - now))
+
+
+def _capped_stride(session: SimSession, remaining: int | None) -> int:
+    """Night 25 (slice A): the stride for the next beat, honestly bounded.
+
+    Pure function (unit-tested in tests/test_gateway.py): the stride is
+    min(multiplier, exact-arrival cap, wall-budget cap), floored at 1. The
+    budget cap keeps the EXPECTED sim.step call under BEAT_BUDGET_S using
+    the measured per-tick cost EMA, so one beat cannot swallow the loop for
+    tens of seconds at a high multiplier; cheap ticks still honor the
+    multiplier in full (the honest path to high sim rates is many capped
+    beats, and if the PC cannot hold even stride 1 the session reports
+    overloaded=True).
+    """
+    stride = max(1, int(session.multiplier))
+    if remaining is not None:
+        # Never overshoot the next arrival (exact-arrival events).
+        stride = min(stride, int(remaining))
+    cost = session.step_cost_ema
+    if cost > 0.0:
+        stride = min(stride, max(1, int(BEAT_BUDGET_S / cost)))
+    return max(1, stride)
+
+
+def _record_step_cost(session: SimSession, duration_s: float, stride: int) -> None:
+    """Fold one measured sim.step call into the per-tick cost EMA.
+
+    The first real measurement REPLACES the conservative STEP_COST_SEED
+    prior (no slow ramp-up); later samples fold in with weight
+    STEP_COST_EMA_W. Monotonic wall time is the GATEWAY loop's own concern
+    (outside the sim kernel; I-5 forbids clocks inside sim logic only) --
+    the sim itself never sees a clock.
+    """
+    if stride <= 0 or duration_s <= 0.0:
+        return
+    per_tick = duration_s / stride
+    if session.cost_measured:
+        session.step_cost_ema = (
+            session.step_cost_ema * (1.0 - STEP_COST_EMA_W)
+            + per_tick * STEP_COST_EMA_W
+        )
+    else:
+        session.step_cost_ema = per_tick
+        session.cost_measured = True
 
 
 def _measure_rate(
@@ -874,7 +1066,10 @@ def create_app(
         yield
         task.cancel()
         for client in list(app.state.clients):
-            client.outbox.put_nowait("")
+            # Night 25 (slice A): offer(), not bare put_nowait -- the shed
+            # policy keeps slow clients in the set with FULL outboxes, and
+            # a bare put_nowait sentinel would raise QueueFull at shutdown.
+            client.offer("")
         app.state.session._close_corpus()
 
     app.router.lifespan_context = lifespan
@@ -908,7 +1103,10 @@ def create_app(
         # A client joining mid-surface-view needs the terrain FIRST.
         if session.view_planet is not None:
             client.offer(session.surface_world_info(session.view_planet))
-        client.offer(session.snapshot_msg())
+        # Night 25 (slice A): force the ai_chat block onto the first
+        # snapshot of a joining viewer (the ride policy omits unchanged
+        # content; a fresh client has no previous block to keep).
+        client.offer(session.snapshot_msg(force_ai_chat=True))
         try:
             while True:
                 raw = await ws.receive_text()
