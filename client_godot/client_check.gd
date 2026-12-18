@@ -74,6 +74,29 @@ func _frames(n: int) -> void:
 func _feed(key: String) -> void:
         main.call("_on_message", fixtures[key])
 
+## N26-A: recursive search for the per-stage hide-toggle button (meta
+## stage_idx == idx; skips rows queued for deletion — the menu rebuilds
+## on every toggle press, the stale row lives until end of frame).
+func _bp_find_toggle(under: Node, idx: int) -> Button:
+        for c in under.get_children():
+                if c is Button and not c.is_queued_for_deletion() \
+                                and c.has_meta("stage_idx") \
+                                and int(c.get_meta("stage_idx")) == idx:
+                        return c
+                var deeper: Button = _bp_find_toggle(c, idx)
+                if deeper != null:
+                        return deeper
+        return null
+
+## N26-A: every descendant node of `under` (the HUD fleet rows nest
+## HBox rows inside VBox group boxes inside the rows container).
+func _collect_descendants(under: Node) -> Array:
+        var out: Array = []
+        for c in under.get_children():
+                out.append(c)
+                out.append_array(_collect_descendants(c))
+        return out
+
 func _run() -> void:
         await _frames(30)
         # 1) universe_info: the star system must build.
@@ -355,8 +378,10 @@ func _run() -> void:
         # button of the fixture ship and PRESS it (a real Button press,
         # not a direct call), then assert: the card is visible ABOVE the
         # summary, the 3D stack built exactly (per-stage nodes: hull +
-        # bells + tank fill, the bus with panels/rovers), the callout
-        # column carries the stage labels. Close both.
+        # interstage collar (upper stages) + bells + tank fill, the bus
+        # with panel wings / the HGA dish / rovers / reactor blocks),
+        # the per-stage MENU column carries one block per stage with a
+        # hide-toggle. Then the N26-A pins, then close both.
         var sum_snap: Dictionary = fixtures["space_snapshot_blueprint"]
         var sum_ship: Dictionary = sum_snap.get("ships", [])[0]
         var sum_sid := str(sum_ship.get("id", ""))
@@ -387,21 +412,118 @@ func _run() -> void:
                 var stack_n: int = main.blueprint_3d_root.get_child_count()
                 var notes_n: int = main.blueprint_3d_notes_v.get_child_count()
                 # Exact shape pin (the owner's "no simplified models"):
-                # stage 0 node = hull + 2 bells + tank fill = 4;
-                # the bus node = hull + 1 bell + fill + 2 panels + 2
-                # rovers = 7.
+                # stage 0 node = hull + 2 bells + tank fill = 4 (no collar
+                # -- the bottom stage has no joint below);
+                # the bus node = hull + 1 bell + fill + interstage collar
+                # + 2 panel wings + 1 parabolic HGA dish + 2 rovers
+                # + 1 reactor block = 10.
                 var st0_n: int = main.blueprint_3d_root.get_child(0).get_child_count()
                 var bus_n: int = main.blueprint_3d_root.get_child(1).get_child_count()
+                var eye_pin: Button = _bp_find_toggle(
+                        main.blueprint_3d_notes_v, 0)
                 if main.blueprint_panel.visible and stack_n == 2 \
-                                and st0_n == 4 and bus_n == 7 and notes_n >= 5:
+                                and st0_n == 4 and bus_n == 10 and notes_n == 2 \
+                                and eye_pin != null:
                         ok("summary button opened the 3D blueprint",
-                                "stages=%d stage0=%d bus=%d callouts=%d" % [
+                                "stages=%d stage0=%d bus=%d menu rows=%d" % [
                                         stack_n, st0_n, bus_n, notes_n])
                 else:
                         bad("summary button opened the 3D blueprint",
-                                "vis=%s stages=%d stage0=%d bus=%d notes=%d" % [
+                                "vis=%s stages=%d stage0=%d bus=%d rows=%d eye=%s" % [
                                         main.blueprint_panel.visible, stack_n,
-                                        st0_n, bus_n, notes_n])
+                                        st0_n, bus_n, notes_n, str(eye_pin != null)])
+                # 9c-1) N26-A pin (a): the viewer SubViewport owns its
+                # World3D — the blueprint geometry physically cannot leak
+                # into the main world (owner bug: «чертёж посреди
+                # солнца»).
+                if main.blueprint_3d_vp.own_world_3d:
+                        ok("viewer SubViewport owns its world")
+                else:
+                        bad("viewer SubViewport owns its world")
+                # 9c-2) N26-A pin (d): the stage menu's hide-toggle. The
+                # first press makes the whole stage translucent (the
+                # hull material alpha < 0.5), the second press returns it
+                # to opaque — pressed through the real Button, the menu
+                # rebuilds in between so the button is re-found.
+                var alpha_shown: float = main.blueprint_viewer.stage_hull_alpha(0)
+                eye_pin.emit_signal("pressed")
+                await _frames(2)
+                var alpha_hidden: float = main.blueprint_viewer.stage_hull_alpha(0)
+                var eye_pin2: Button = _bp_find_toggle(
+                        main.blueprint_3d_notes_v, 0)
+                if eye_pin2 != null:
+                        eye_pin2.emit_signal("pressed")
+                await _frames(2)
+                var alpha_back: float = main.blueprint_viewer.stage_hull_alpha(0)
+                if abs(alpha_shown - 1.0) < 0.01 and alpha_hidden < 0.5 \
+                                and abs(alpha_back - 1.0) < 0.01:
+                        ok("the stage hide-toggle translucency cycles",
+                                "alpha %.2f -> %.2f -> %.2f" % [
+                                        alpha_shown, alpha_hidden, alpha_back])
+                else:
+                        bad("the stage hide-toggle translucency cycles",
+                                "alpha %.2f -> %.2f -> %.2f" % [
+                                        alpha_shown, alpha_hidden, alpha_back])
+                # 9c-3) N26-A pin (b): Esc with the card open (and the
+                # summary open UNDER it) closes ONLY the card — the
+                # summary stays, the mode and the view level do not move
+                # (the old fallthrough switched modes/levels).
+                var mode_before: String = main.mode
+                var level_before: String = main.view_level
+                var esc := InputEventKey.new()
+                esc.keycode = KEY_ESCAPE
+                esc.pressed = true
+                main.call("_unhandled_input", esc)
+                await _frames(2)
+                if not main.blueprint_panel.visible \
+                                and main.summary_panel.visible \
+                                and main.mode == mode_before \
+                                and main.view_level == level_before:
+                        ok("Esc closes only the blueprint card",
+                                "mode=%s level=%s summary still open" % [
+                                        main.mode, main.view_level])
+                else:
+                        bad("Esc closes only the blueprint card",
+                            "vis=%s summary=%s mode=%s->%s level=%s->%s" % [
+                                        main.blueprint_panel.visible,
+                                        main.summary_panel.visible,
+                                        mode_before, main.mode,
+                                        level_before, main.view_level])
+                # 9c-4) N26-A pin (c): the closed card's render target is
+                # DISABLED — the hidden viewport burns no frames (the
+                # meshes stay in the isolated world, they render nowhere).
+                if main.blueprint_3d_vp.render_target_update_mode \
+                                == SubViewport.UPDATE_DISABLED:
+                        ok("closed card stops its render target")
+                else:
+                        bad("closed card stops its render target")
+                # 9c-5) N26-A pin (e): the ONE blueprint glyph in all three
+                # entry points — the HUD fleet row button, the summary
+                # ship row button (the pressed one) and the unit-card
+                # button.
+                var hud_glyph := ""
+                for hud_row in _collect_descendants(main.fleet_rows):
+                        if hud_row is HBoxContainer:
+                                for hc in (hud_row as Container).get_children():
+                                        if hc is Button \
+                                                        and str((hc as Button).tooltip_text) == "Чертёж зонда":
+                                                hud_glyph = str((hc as Button).text)
+                if hud_glyph == main.BP_BTN_GLYPH \
+                                and str(row_btn.text) == main.BP_BTN_GLYPH \
+                                and str(main.summary_card_btn.text) == main.BP_BTN_GLYPH:
+                        ok("blueprint glyph unified across the three entries",
+                                "hud=%s rows=%s card=%s" % [hud_glyph,
+                                str(row_btn.text),
+                                str(main.summary_card_btn.text)])
+                else:
+                        bad("blueprint glyph unified across the three entries",
+                                "hud=%s rows=%s card=%s" % [hud_glyph,
+                                str(row_btn.text),
+                                str(main.summary_card_btn.text)])
+                # Re-open so the ORIGINAL close pin below still exercises
+                # the explicit close-from-the-summary path.
+                main.call("_on_blueprint_btn", sum_sid)
+                await _frames(2)
                 main.call("_on_blueprint_close")
                 await _frames(2)
                 if not main.blueprint_panel.visible:
