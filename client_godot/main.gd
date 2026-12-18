@@ -16,6 +16,10 @@ extends Node3D
 
 const WS_URL := "ws://127.0.0.1:8765/ws"
 const TICKS_PER_YEAR := 525600.0
+# N25-C: the client-side merged chat history cap (the gateway sends only
+# a 30-entry tail per snapshot; the client keeps the whole conversation it
+# has seen so a shorter tail never blanks the feed).
+const CHAT_HIST_MAX := 200
 const PICK_RADIUS_PX := 26.0
 const TRAIL_LEN := 300
 
@@ -236,6 +240,16 @@ var _ai_chat_force_scroll := false       # snap to bottom once after open
 var _ai_chat_wait_deadline_ms := 0       # ai_mode watchdog: when the gateway
                                          # must have answered by (0 = none)
 var _ai_chat_wait_warned := false        # one honest diagnostic per open
+var _ai_chat_retry_deadline_ms := 0      # N25-C: ONE stale ai_mode re-send
+                                         # (~1.2 s after the open) when the
+                                         # first send was silently lost
+var _ai_chat_retried := false           # the retry fires at most once/open
+var _ai_chat_history: Array = []         # N25-C: the merged feed, append-only
+                                         # by (tick, dir, text), cap CHAT_HIST_MAX
+var _ai_chat_history_ship := ""          # the ship the history belongs to
+var _ai_chat_copy_flash: Dictionary = {}  # N25-C: {btn, until_ms} -- the
+                                         # «СКОПИРОВАНО» flash of one bubble's
+                                         # copy button, restored in _process
 # N24 (TZ-PROBE-BLUEPRINT): the engineering schematic overlay -- the stage
 # stack of the pinned probe, strictly from the snapshot's `blueprint` block
 # (zero client physics; every number is the sim's own ledger).
@@ -481,6 +495,12 @@ func _ready() -> void:
 
 
 func _process(delta: float) -> void:
+        # N25-C: the chat-open resilience is TIME-driven -- a gateway that
+        # omits the ai_chat key between changes (or goes silent entirely)
+        # must not leave the owner staring at «Ждём первый ответ шлюза…»,
+        # and a flashed copy button must fade back on its own.
+        _ai_chat_wait_tick()
+        _chat_copy_flash_restore()
         # DRONE-F: transient command-result notice.
         if _drone_msg_left > 0.0:
                 _drone_msg_left -= delta
@@ -2307,8 +2327,9 @@ func _on_space_snapshot(d: Dictionary) -> void:
                 _ai_agents_ever = true
         elif _ai_agents_expected():
                 _ai_agents = []
-        # §58.9: the chat state rides the additive ai_chat key.
-        _on_ai_chat_blocks(d.get("ai_chat", []))
+        # §58.9: the chat state rides the additive ai_chat key (N25-C: the
+        # key may be absent between changes -- null keeps the previous).
+        _on_ai_chat_blocks(d.get("ai_chat"))
         var new_tick := float(int(d["tick"]))
         var step := new_tick - _tick_to
         if step > 0.0:
@@ -4549,8 +4570,9 @@ func _on_snapshot(d: Dictionary) -> void:
                 _ai_agents_ever = true
         elif _ai_agents_expected():
                 _ai_agents = []
-        # §58.9: the chat state rides the additive ai_chat key.
-        _on_ai_chat_blocks(d.get("ai_chat", []))
+        # §58.9: the chat state rides the additive ai_chat key (N25-C: the
+        # key may be absent between changes -- null keeps the previous).
+        _on_ai_chat_blocks(d.get("ai_chat"))
         btn_pause.text = "Продолжить" if paused else "Пауза"
         hud_time.text = "Год %s" % fmt_years(float(d["tick"]) / TICKS_PER_YEAR)
         slider_label.text = "×%s · %s" % [_fmt_mult(multiplier), _rate_line()]
@@ -5459,7 +5481,11 @@ func _on_ai_chat_btn() -> void:
                 _ai_chat_force_scroll = true
                 _ai_chat_wait_deadline_ms = 0
                 _ai_chat_wait_warned = false
+                _ai_chat_retry_deadline_ms = 0
+                _ai_chat_retried = false
                 _chat_local_tail.clear()
+                _ai_chat_history.clear()
+                _ai_chat_history_ship = ""
                 _chat_clear_log()
                 _render_ai_chat_line(
                         "system",
@@ -5480,6 +5506,15 @@ func _on_ai_chat_btn() -> void:
         # running one), possibly an old build without the chat bridge.
         _ai_chat_wait_deadline_ms = Time.get_ticks_msec() + 6000
         _ai_chat_wait_warned = false
+        # N25-C client-side resilience: ONE early retry of ai_mode (~1.2 s)
+        # covers a silently lost first send; NOT a loop -- the deeper
+        # transport fix (slow clients dropped by the gateway) belongs to the
+        # gateway side, the 6 s watchdog above stays the honest diagnostic.
+        _ai_chat_retry_deadline_ms = Time.get_ticks_msec() + 1200
+        _ai_chat_retried = false
+        if _ai_chat_history_ship != ai_chat_ship:
+                _ai_chat_history_ship = ai_chat_ship
+                _ai_chat_history.clear()
         _chat_local_tail.clear()
         _send({"type": "ai_mode", "ship_id": ai_chat_ship, "on": true})
         ai_chat_panel.visible = true
@@ -5557,8 +5592,17 @@ func _append_chat_local(dir_name: String, txt: String) -> void:
 
 
 func _on_ai_chat_blocks(blocks_v: Variant) -> void:
-        if blocks_v is Array:
-                _ai_chat_blocks = blocks_v
+        # N25-C + slice-A contract: the gateway may OMIT the ai_chat key
+        # between real changes -- null (absent) keeps the previous block; an
+        # EMPTY array keeps it too (the merged history owns the feed now, an
+        # honest «nothing to publish» must never blank the open chat); a
+        # present array replaces the block and merges into the history.
+        if blocks_v == null or not (blocks_v is Array):
+                return
+        var blocks: Array = blocks_v
+        if blocks.is_empty() and not _ai_chat_blocks.is_empty():
+                return
+        _ai_chat_blocks = blocks
         if ai_chat_panel != null and ai_chat_panel.visible:
                 _render_ai_chat()
 
@@ -5575,32 +5619,35 @@ func _render_ai_chat() -> void:
                 # Watchdog (owner 2026-12-12): an open chat with NO gateway
                 # block at all must never sit silent — after the deadline
                 # one honest diagnostic line explains the likely cause.
+                # (N25-C: the same check also ticks in _process, so a
+                # gateway that stops answering entirely still speaks.)
                 if ai_chat_panel.visible and ai_chat_ship != "" \
                         and _ai_chat_wait_deadline_ms > 0 \
                         and Time.get_ticks_msec() >= _ai_chat_wait_deadline_ms \
                         and not _ai_chat_wait_warned:
-                        _ai_chat_wait_warned = true
-                        _append_chat_local(
-                                "system",
-                                "ШЛЮЗ НЕ ОТВЕТИЛ на включение чата (6 с). "
-                                + "Частая причина: работает СТАРЫЙ процесс "
-                                + "шлюза — start_von.bat переиспользует его "
-                                + "(«Gateway already running»). Закройте окно "
-                                + "«vnp-sim gateway» (или stop_von.bat) и "
-                                + "запустите start_von.bat заново.")
+                        _ai_chat_fire_watchdog()
                 _ai_chat_mode = false
                 _chat_refresh_mode_btn()
                 # Same rebuild gate as the real branch below: the waiting
                 # stub must not clear+re-render itself ~20x/s.
-                var esig := "empty|%s|%d|%s" % [
+                var esig := "empty|%s|%d|%s|%d" % [
                         ai_chat_ship, _chat_local_tail.size(),
-                        str(_ai_chat_wait_warned)]
+                        str(_ai_chat_wait_warned), _ai_chat_history.size()]
                 if esig == _ai_chat_feed_sig:
                         return
                 _ai_chat_feed_sig = esig
-                _chat_set_feed("system", "Ждём первый ответ шлюза…",
-                        "ЧАТ С АГЕНТОМ %s" % ai_chat_ship, false)
-                _render_chat_tail([])
+                if _ai_chat_history.is_empty():
+                        _chat_set_feed("system", "Ждём первый ответ шлюза…",
+                                "ЧАТ С АГЕНТОМ %s" % ai_chat_ship, false)
+                        _render_chat_tail(_ai_chat_history)
+                        return
+                # N25-C: the merged history owns the feed — a temporarily
+                # missing block (nothing published for this agent right
+                # now) must not blank the conversation the owner reads.
+                _chat_set_feed("chat", "",
+                        "ЧАТ С АГЕНТОМ %s · ждём шлюз" % ai_chat_ship, false)
+                _render_history_bubbles()
+                _render_chat_tail(_ai_chat_history)
                 return
         _ai_chat_mode = bool(block.get("mode", false))
         _ai_chat_wait_deadline_ms = 0     # answered: the watchdog stands down
@@ -5612,12 +5659,18 @@ func _render_ai_chat() -> void:
         var verdict_v: Variant = block.get("verdict", null)
         var verdict := "" if verdict_v == null else str(verdict_v)
         var chat_log: Array = block.get("log", [])
+        # N25-C: the gateway tail (30 entries) merges into the client-side
+        # history — the bubbles render from the history, never straight
+        # from the tail, so a shorter tail cannot blank the feed.
+        _chat_history_merge(chat_log)
         # The feed rebuilds ONLY when something actually changed: this runs
         # on every snapshot (~20 Hz), and a full clear+rebuild yanked the
-        # scroll under a reading owner (bug 2026-12-12, «ужасно» UX).
-        var sig := "%s|%s|%s|%s|%d|%s|%d" % [
+        # scroll under a reading owner (bug 2026-12-12, «ужасно» UX). The
+        # signature hashes the RECENT history CONTENT (tick/dir/text/full),
+        # not just the count: a changed full response rebuilds the feed.
+        var sig := "%s|%s|%s|%s|%s|%s|%d" % [
                 ai_chat_ship, str(_ai_chat_mode), str(alive), st,
-                chat_log.size(), verdict, _chat_local_tail.size(),
+                verdict, _chat_history_sig(), _chat_local_tail.size(),
         ]
         if sig == _ai_chat_feed_sig:
                 return
@@ -5626,20 +5679,11 @@ func _render_ai_chat() -> void:
                 "chat", "",
                 "ЧАТ С АГЕНТОМ %s · %s%s" % [
                         ai_chat_ship, st, "" if alive else " · ПОТЕРЯН"],
-                chat_log.is_empty())
-        if chat_log.is_empty():
-                _render_chat_tail(chat_log)
-                return
-        for e in chat_log:
-                var ev: Dictionary = e
-                _render_ai_chat_line(
-                        str(ev.get("dir", "system")),
-                        str(ev.get("text", "")),
-                        int(ev.get("tick", -1)),
-                )
+                _ai_chat_history.is_empty())
+        _render_history_bubbles()
         if verdict != "":
                 _render_ai_chat_line("system", "последний вердикт мира: %s" % verdict, -1)
-        _render_chat_tail(chat_log)
+        _render_chat_tail(_ai_chat_history)
 
 
 func _chat_set_feed(mode: String, stub_txt: String, title: String,
@@ -5678,11 +5722,169 @@ func _render_chat_tail(block_log: Array) -> void:
         _chat_local_tail = fresh
 
 
-func _render_ai_chat_line(dir_name: String, txt: String, tick: int) -> void:
+func _ai_chat_wait_tick() -> void:
+        # N25-C: TIME-driven chat-open resilience. The deadline is armed in
+        # _on_ai_chat_btn; while it stands, ONE stale re-send of ai_mode
+        # (~1.2 s) covers a silently lost first send — NOT a loop — and the
+        # 6 s watchdog fires its single honest diagnostic even when the
+        # gateway went silent entirely (no snapshots = no render calls).
+        # peer == null = the fixture harness (no live gateway by design).
+        if _ai_chat_wait_deadline_ms <= 0 or ai_chat_ship == "":
+                return
+        if peer == null or not (ai_chat_panel != null and ai_chat_panel.visible):
+                return
+        var now := Time.get_ticks_msec()
+        if not _ai_chat_retried and _ai_chat_retry_deadline_ms > 0 \
+                        and now >= _ai_chat_retry_deadline_ms:
+                _ai_chat_retried = true
+                _send({"type": "ai_mode", "ship_id": ai_chat_ship, "on": true})
+        if now >= _ai_chat_wait_deadline_ms and not _ai_chat_wait_warned:
+                _ai_chat_fire_watchdog()
+
+
+func _ai_chat_fire_watchdog() -> void:
+        # The single honest diagnostic of the 6 s watchdog. Extracted so the
+        # time-driven tick and _render_ai_chat fire it exactly once (the
+        # _ai_chat_wait_warned flag is the guard, callers check it first).
+        _ai_chat_wait_warned = true
+        _append_chat_local(
+                "system",
+                "ШЛЮЗ НЕ ОТВЕТИЛ на включение чата (6 с). "
+                + "Частая причина: работает СТАРЫЙ процесс "
+                + "шлюза — start_von.bat переиспользует его "
+                + "(«Gateway already running»). Закройте окно "
+                + "«vnp-sim gateway» (или stop_von.bat) и "
+                + "запустите start_von.bat заново.")
+
+
+func _chat_entry_key(e: Dictionary) -> String:
+        # The merge key of one chat entry: (tick, dir, text). The text is the
+        # SHORT summary — two renders of the same server entry collide on
+        # purpose; an identical text at a DIFFERENT tick stays a separate
+        # entry (a re-pasted reply must not vanish from the feed).
+        return "%s|%s|%s" % [str(e.get("tick", -1)),
+                str(e.get("dir", "system")), str(e.get("text", ""))]
+
+
+func _chat_history_merge(block_log: Array) -> void:
+        # N25-C: the gateway sends only the TAIL of its per-agent log; the
+        # client keeps the whole conversation it has seen, append-only by
+        # (tick, dir, text), capped at CHAT_HIST_MAX. This is the honest fix
+        # for the blanking feed: a shorter tail (or a temporarily omitted
+        # block) merges to «nothing new» instead of wiping the bubbles.
+        if _ai_chat_history_ship != ai_chat_ship:
+                _ai_chat_history_ship = ai_chat_ship
+                _ai_chat_history.clear()
+        var seen := {}
+        for e in _ai_chat_history:
+                seen[_chat_entry_key(e)] = true
+        for e in block_log:
+                var key := _chat_entry_key(e)
+                if not seen.has(key):
+                        seen[key] = true
+                        _ai_chat_history.append((e as Dictionary).duplicate())
+        while _ai_chat_history.size() > CHAT_HIST_MAX:
+                _ai_chat_history.pop_front()
+
+
+func _chat_history_sig() -> String:
+        # Content signature of the RECENT history (the gateway tail window
+        # is 30 entries; anything older than this view is immutable). The
+        # `full` field participates (its hash + the short text hash), so a
+        # CHANGED full response forces a rebuild even when the entry count
+        # and the short text stay the same.
+        var out := "%d|" % _ai_chat_history.size()
+        var from: int = maxi(0, _ai_chat_history.size() - 36)
+        for i in range(from, _ai_chat_history.size()):
+                var e: Dictionary = _ai_chat_history[i]
+                out += "%s.%s.%d.%d;" % [str(e.get("tick", -1)),
+                        str(e.get("dir", "system")),
+                        str(e.get("text", "")).hash(),
+                        str(e.get("full", "")).hash()]
+        return out
+
+
+func _render_history_bubbles() -> void:
+        # N25-C: the merged client-side history IS the feed — every bubble
+        # renders from here (with its optional `full` text), the gateway's
+        # short tail only feeds _chat_history_merge.
+        for e in _ai_chat_history:
+                var ev: Dictionary = e
+                _render_ai_chat_line(
+                        str(ev.get("dir", "system")),
+                        str(ev.get("text", "")),
+                        int(ev.get("tick", -1)),
+                        str(ev.get("full", "")))
+
+
+func _chat_copy_button(payload: String) -> Button:
+        # N25-C (owner directive 2026-12-18: a copy button next to every
+        # chat bubble, like a modern neural-chat UI): copies the FULL
+        # response when the entry carries one, else the visible text.
+        var b := Button.new()
+        b.text = "КОПИРОВАТЬ"
+        b.add_theme_font_size_override("font_size", 9)
+        b.add_theme_color_override("font_color", Color(0.62, 0.70, 0.86))
+        b.add_theme_color_override("font_hover_color", Color(0.80, 0.88, 1.0))
+        b.add_theme_color_override("font_pressed_color", Color(0.45, 0.55, 0.75))
+        b.add_theme_stylebox_override(
+                "normal", _chat_style(Color(0.09, 0.11, 0.17, 1.0),
+                        Color(0.30, 0.38, 0.55, 0.45), 6, 3))
+        b.add_theme_stylebox_override(
+                "hover", _chat_style(Color(0.12, 0.15, 0.23, 1.0),
+                        Color(0.40, 0.50, 0.72, 0.6), 6, 3))
+        b.add_theme_stylebox_override(
+                "pressed", _chat_style(Color(0.07, 0.09, 0.14, 1.0),
+                        Color(0.36, 0.46, 0.66, 0.6), 6, 3))
+        b.pressed.connect(_on_chat_copy_pressed.bind(payload, b))
+        return b
+
+
+func _on_chat_copy_pressed(payload: String, btn: Button) -> void:
+        # The click: clipboard + the least-noisy feedback (the button itself
+        # flashes «СКОПИРОВАНО» and fades back in _process; no extra system
+        # lines, the feed stays clean).
+        DisplayServer.clipboard_set(payload)
+        btn.text = "СКОПИРОВАНО"
+        btn.add_theme_color_override("font_color", Color(0.55, 0.90, 0.64))
+        btn.add_theme_stylebox_override(
+                "normal", _chat_style(Color(0.10, 0.24, 0.15, 1.0),
+                        Color(0.36, 0.72, 0.48, 0.7), 6, 3))
+        _ai_chat_copy_flash = {
+                "btn": btn,
+                "until_ms": Time.get_ticks_msec() + 1600,
+        }
+
+
+func _chat_copy_flash_restore() -> void:
+        # Fade the flashed copy button back (one pending flash is plenty —
+        # a newer click simply re-arms the same slot).
+        if _ai_chat_copy_flash.is_empty():
+                return
+        if Time.get_ticks_msec() < int(_ai_chat_copy_flash.get("until_ms", 0)):
+                return
+        var btn: Button = _ai_chat_copy_flash.get("btn")
+        _ai_chat_copy_flash = {}
+        if btn == null or not is_instance_valid(btn):
+                return
+        btn.text = "КОПИРОВАТЬ"
+        btn.add_theme_color_override("font_color", Color(0.62, 0.70, 0.86))
+        btn.add_theme_stylebox_override(
+                "normal", _chat_style(Color(0.09, 0.11, 0.17, 1.0),
+                        Color(0.30, 0.38, 0.55, 0.45), 6, 3))
+
+
+func _render_ai_chat_line(dir_name: String, txt: String, tick: int,
+                full_text := "") -> void:
         # One modern chat bubble (owner 2026-12-11): a rounded panel with a
         # colored role accent on the left edge, a small role/time header and
         # the message body. Plain text (bbcode off): LLM replies carry
         # markdown fences and JSON — nothing may break the renderer.
+        # N25-C (owner 2026-12-18): the header row also carries a small
+        # «КОПИРОВАТЬ» button (full response when present, else the visible
+        # text), and a non-empty `full_text` renders BELOW the summary as a
+        # monospace, selectable, scroll-capped block — the FULL protocol
+        # response lives right in the chat, copyable with one click.
         if ai_chat_log_v == null:
                 return
         var who := "СИСТЕМА"
@@ -5713,11 +5915,17 @@ func _render_ai_chat_line(dir_name: String, txt: String, tick: int) -> void:
         var head := who
         if tick >= 0:
                 head += "  ·  %.2f г" % (float(tick) / TICKS_PER_YEAR)
+        var head_row := HBoxContainer.new()
+        head_row.add_theme_constant_override("separation", 6)
+        v.add_child(head_row)
         var hl := Label.new()
         hl.text = head
         hl.add_theme_font_size_override("font_size", 10)
         hl.add_theme_color_override("font_color", who_col)
-        v.add_child(hl)
+        hl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+        head_row.add_child(hl)
+        head_row.add_child(_chat_copy_button(
+                full_text if full_text != "" else txt))
         var body := RichTextLabel.new()
         body.bbcode_enabled = false
         body.fit_content = true
@@ -5728,6 +5936,33 @@ func _render_ai_chat_line(dir_name: String, txt: String, tick: int) -> void:
         body.size_flags_horizontal = Control.SIZE_EXPAND_FILL
         body.custom_minimum_size = Vector2(0, 18)
         v.add_child(body)
+        if full_text != "":
+                # The FULL protocol response (N25-C): monospace, selectable
+                # (selection_enabled), scroll-capped so one 10-20 KB JSON
+                # never eats the feed. Plain text only (bbcode off) — the
+                # JSON must never break the renderer.
+                var full_label := RichTextLabel.new()
+                full_label.bbcode_enabled = false
+                full_label.selection_enabled = true
+                full_label.fit_content = false
+                full_label.scroll_active = true
+                full_label.scroll_following = false
+                full_label.custom_minimum_size = Vector2(0, 200)
+                full_label.text = full_text
+                var mono := SystemFont.new()
+                mono.font_names = PackedStringArray([
+                        "monospace", "DejaVu Sans Mono", "Consolas", "Menlo"])
+                full_label.add_theme_font_override("normal_font", mono)
+                full_label.add_theme_font_override("bold_font", mono)
+                full_label.add_theme_font_override("italics_font", mono)
+                full_label.add_theme_font_size_override("normal_font_size", 11)
+                full_label.add_theme_color_override(
+                        "default_color", Color(0.80, 0.86, 0.93))
+                full_label.add_theme_stylebox_override(
+                        "normal", _chat_style(Color(0.04, 0.05, 0.08, 1.0),
+                                Color(0.22, 0.30, 0.44, 0.35), 6, 6))
+                full_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+                v.add_child(full_label)
         ai_chat_log_v.add_child(bubble)
         if ai_chat_panel != null and ai_chat_panel.visible:
                 call_deferred("_chat_scroll_bottom")

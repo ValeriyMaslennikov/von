@@ -13,8 +13,11 @@ extends Node
 ## (the agents/ai_chat carriers) -> world_info (chart) -> region_info (the
 ## 3D section) -> snapshot (surface state) -> lineage_info -> sim_event ->
 ## ai_prompt (the 58.3.1 clipboard package) -> space_snapshot again (the
-## mode switch back). Then FRAMES_OF_SOAK idle frames with re-feeds to
-## exercise the interpolation/_process machinery, then the verdict.
+## mode switch back; step 9c then opens the agent chat and pins the N25-C
+## full-response bubble: the `full` field rendered whole + a «КОПИРОВАТЬ»
+## button per bubble + the merged feed surviving a re-feed). Then
+## FRAMES_OF_SOAK idle frames with re-feeds to exercise the
+## interpolation/_process machinery, then the verdict.
 ##
 ## Self-test mode: pass the user arg `--plant-error` and the harness
 ## deliberately dereferences a missing method AFTER a healthy feed -- the
@@ -233,6 +236,75 @@ func _run() -> void:
                         ok("blueprint card closes")
                 else:
                         bad("blueprint card closes")
+        # 9c) N25-C (owner directive 2026-12-18: the FULL protocol response
+        # must live in the chat, copyable): open the agent chat and prove the
+        # wire shape the N25-C gateway publishes -- the ai_chat block carries
+        # an entry WITH a `full` field (the whole response: verdict header +
+        # the fresh observation JSON + the copy hint); the bubble RENDERS
+        # that full text (the monospace block) and every bubble carries a
+        # «КОПИРОВАТЬ» button; a re-feed must not blank the merged feed.
+        main.call("_on_ai_chat_btn")
+        await _frames(3)
+        var cc_ship: String = str(main.ai_chat_ship)
+        var cc_full_len := 0
+        var cc_full_bubbles := 0
+        var cc_copy_btns := 0
+        var cc_hist: int = main._ai_chat_history.size()
+        if cc_ship == "" or not main.ai_chat_panel.visible:
+                bad("chat opens for the full-response check",
+                        "ship=%s vis=%s" % [cc_ship, main.ai_chat_panel.visible])
+        else:
+                for b in main._ai_chat_blocks:
+                        if str(b.get("ship_id", "")) == cc_ship:
+                                for e in b.get("log", []):
+                                        if "full" in e:
+                                                cc_full_len = int(
+                                                        str(e.get("full", "")).length())
+                if cc_full_len > 5000:
+                        ok("chat block carries the full response",
+                                "%d chars" % cc_full_len)
+                else:
+                        bad("chat block carries the full response",
+                                "full_len=%d" % cc_full_len)
+                for bubble in main.ai_chat_log_v.get_children():
+                        var cc_box: Container = bubble.get_child(0)
+                        for w in cc_box.get_children():
+                                if w is RichTextLabel \
+                                                and str((w as RichTextLabel).text).find(
+                                                        "НАБЛЮДЕНИЕ СЛЕДУЮЩЕГО ЦИКЛА") >= 0 \
+                                                and str((w as RichTextLabel).text).find(
+                                                        "\"protocol\": 1") >= 0:
+                                        cc_full_bubbles += 1
+                                if w is HBoxContainer:
+                                        for hw in (w as Container).get_children():
+                                                if hw is Button and str(
+                                                                (hw as Button).text).find(
+                                                                "КОПИРОВАТЬ") >= 0:
+                                                        cc_copy_btns += 1
+                if cc_full_bubbles == 1 and cc_copy_btns >= 1:
+                        ok("full response rendered with copy buttons",
+                                "full_bubbles=%d copy_btns=%d" % [
+                                        cc_full_bubbles, cc_copy_btns])
+                else:
+                        bad("full response rendered with copy buttons",
+                                "full_bubbles=%d copy_btns=%d" % [
+                                        cc_full_bubbles, cc_copy_btns])
+                # The re-feed must keep the merged feed (N25-C history merge:
+                # a shorter/identical tail is «nothing new», never a blank).
+                _feed("space_snapshot")
+                await _frames(5)
+                if main._ai_chat_history.size() >= cc_hist \
+                                and main.ai_chat_log_v.get_child_count() > 0:
+                        ok("re-feed keeps the merged chat feed",
+                                "%d history, %d bubbles" % [
+                                        main._ai_chat_history.size(),
+                                        main.ai_chat_log_v.get_child_count()])
+                else:
+                        bad("re-feed keeps the merged chat feed",
+                                "hist=%d bubbles=%d" % [
+                                        main._ai_chat_history.size(),
+                                        main.ai_chat_log_v.get_child_count()])
+                main.call("_on_ai_chat_close")
         # 10) the soak: FRAMES_OF_SOAK idle frames with periodic re-feeds
         # (interpolation, honest-rate EMA, the _process machinery).
         var f := 0
