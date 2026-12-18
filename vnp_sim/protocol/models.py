@@ -48,6 +48,14 @@ class Command(_Frozen):
         "ai_mode",  # {ship_id, on} -- toggle the chat mode for an agent
         "ai_prompt",  # {ship_id} -- build the fresh paste-ready package
         "ai_chat",  # {ship_id, text} -- the owner's pasted reply
+        # N25 (TZ-AI-API): named API keys + per-probe bindings -- the
+        # gateway itself calls the bound provider (the auto-pilot loop).
+        # The key VALUE rides the command ONCE and lives in session memory
+        # only; only the NAME is ever published back (I-9).
+        "api_key_set",  # {name, key, base_url?, model?, prompt_variant?}
+        "api_key_remove",  # {name} -- unbinds its ships honestly
+        "api_key_bind",  # {ship_id, name} -- auto-pilot for that probe
+        "api_key_unbind",  # {ship_id} -- release the probe back to manual
     ]
     seed: int | None = None
     ticks_per_second: float | None = None
@@ -71,6 +79,14 @@ class Command(_Frozen):
     text: str | None = None
     # §58.9 ai_mode: toggle the chat mode for one agent.
     on: bool | None = None
+    # N25 api_key_set: the NAMED key record. `key` is the secret value --
+    # it must NEVER be echoed back in any snapshot/chat/event (I-9);
+    # base_url/model/prompt_variant default to the z.ai registry profile.
+    name: str | None = None
+    key: str | None = None
+    base_url: str | None = None
+    model: str | None = None
+    prompt_variant: str | None = None  # "full" (default) | "compact"
 
 
 class StarView(_Frozen):

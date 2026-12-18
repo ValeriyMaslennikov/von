@@ -151,9 +151,12 @@ def test_manual_backend_poller_and_timeout(ai_sim) -> None:
     assert seen and seen[0].name == ship.id
 
 
-def test_api_backend_refuses_without_endpoint() -> None:
-    ab = ai_backend.ApiBackend("prompt")
-    with pytest.raises(RuntimeError, match="no endpoint"):
+def test_api_backend_refuses_without_key() -> None:
+    # N25 (TZ-AI-API): the stub became the REAL wire; the loud-refusal pin
+    # survives the swap -- an entry with NO key value must fail LOCALLY
+    # with a SAFE message (never a silent 401 round trip, never the key).
+    ab = ai_backend.ApiBackend({"key": ""})
+    with pytest.raises(ai_backend.ApiBackendError, match="ключ не задан"):
         ab.decide({})
 
 

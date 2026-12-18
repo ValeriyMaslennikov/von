@@ -86,16 +86,16 @@ def load_system_prompt(
     return text
 
 
-def build_prompt_package(prompt: str, observation: dict[str, Any]) -> str:
-    """The ONE paste-ready text: prompt + observation + the final ask.
+def build_user_message(observation: dict[str, Any]) -> str:
+    """The USER half of the package: the observation JSON + the final ask.
 
-    The owner copies this whole block into the external chat; the block
-    is self-contained (the external LLM has never seen the repo).
+    N25 (TZ-AI-API): the chat-API backend sends the SAME block as the
+    `user` message that build_prompt_package embeds below its `---`
+    separator -- ONE source for both the copy-paste bridge and the wire,
+    so the two cannot drift apart.
     """
     obs_json = json.dumps(observation, ensure_ascii=False, indent=1)
     return (
-        f"{prompt}\n\n"
-        "---\n\n"
         "# ТЕКУЩЕЕ НАБЛЮДЕНИЕ (observation)\n\n"
         "```json\n"
         f"{obs_json}\n"
@@ -103,6 +103,15 @@ def build_prompt_package(prompt: str, observation: dict[str, Any]) -> str:
         "Проанализируй observation и ответь РОВНО ОДНИМ JSON-конвертом "
         "действия по правилам выше (раздел 6). Без пояснений вне JSON.\n"
     )
+
+
+def build_prompt_package(prompt: str, observation: dict[str, Any]) -> str:
+    """The ONE paste-ready text: prompt + observation + the final ask.
+
+    The owner copies this whole block into the external chat; the block
+    is self-contained (the external LLM has never seen the repo).
+    """
+    return f"{prompt}\n\n---\n\n{build_user_message(observation)}"
 
 
 def _candidate_objects(text: str) -> list[str]:
@@ -180,6 +189,7 @@ __all__ = [
     "PROMPT_MARKER_LEGACY",
     "PROMPT_VARIANTS",
     "build_prompt_package",
+    "build_user_message",
     "extract_envelope",
     "load_system_prompt",
 ]

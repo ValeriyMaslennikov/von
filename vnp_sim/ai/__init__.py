@@ -8,7 +8,9 @@ instructions.md §58 (ЧАСТЬ XXVI) is the ТЗ this package implements:
 - backend.py -- PolicyBackend + RuleBackend (the deterministic fleet
   pilots, thoughts templated), ManualBackend (the file-queue loop: the
   owner or the developer-agent drives the probe WITHOUT an API key),
-  ApiBackend (the stub for a future external LLM);
+  ApiBackend (N25: the REAL OpenAI-compatible wire the gateway's
+  auto-pilot loop drives with a NAMED session key; keys never live in
+  this repo -- I-9);
 - runtime.py -- the AgentRuntime glue: records thoughts + effectiveness
   counters on the ships, one hook inside the sim's bot polling;
 - memory.py -- the agent's long-term memory skeleton (what the agent has

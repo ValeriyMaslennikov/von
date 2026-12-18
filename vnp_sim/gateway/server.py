@@ -83,8 +83,12 @@ STEP_COST_EMA_W = 0.25
 STEP_COST_SEED = 0.02
 # Consecutive failing beats before ONE loud structured diagnosis is logged
 # (traceback included); the loop keeps limping, /api/health stays alive.
-LOOP_ERROR_LIMIT = 50
-
+LOOP_ERROR_LIMIT = 50# N25 (TZ-AI-API): the AUTO-PILOT decision cadence, SIM ticks (I-5: no wall
+# clocks inside the kernel; the gateway-side scheduler is the honest clock).
+# Reuses the §58.5 manual cadence (scripts/ai_manual_server.py DECIDE_STRIDE
+# = 3600 ticks) so a bound probe thinks on the same clock the owner's
+# copy-paste loop used; wall time between decisions scales with the slider.
+API_DECIDE_STRIDE_TICKS = 3600
 log = structlog.get_logger("vnp_sim.gateway")
 
 
@@ -128,6 +132,22 @@ class Client:
                 except asyncio.QueueEmpty:  # pragma: no cover -- sync path
                     return False  # degenerate unbounded race; never observed
                 self.dropped += 1
+
+
+class _PreDecidedBackend:
+    """One-shot backend that returns an envelope decided elsewhere.
+
+    The N25 auto-pilot decides in a WORKER THREAD (the network call), then
+    replays the envelope through ai.runtime.step -- the ONE accepted
+    observe->validate->thoughts path -- instead of growing a second
+    validation implementation. decide() ignores its observation: the
+    envelope was built from a FRESH observation on the event loop."""
+
+    def __init__(self, envelope: dict[str, Any]) -> None:
+        self._envelope = envelope
+
+    def decide(self, observation: dict[str, Any]) -> dict[str, Any]:
+        return self._envelope
 
 
 class SimSession:
@@ -189,8 +209,23 @@ class SimSession:
         # snapshot broadcasts since the last ride (the loop ships exactly
         # one snapshot per beat; command replies add extras).
         self._ai_chat_last_json: str | None = None
-        self._ai_chat_beats = 0
-
+        self._ai_chat_beats = 0        # N25 (TZ-AI-API): the NAMED key store + per-probe bindings, session
+        # memory ONLY. api_keys: name -> {"key", "base_url", "model",
+        # "prompt_variant"} -- the VALUE never leaves this dict (I-9: no
+        # snapshot, chat line, event or corpus write carries it; the blocks
+        # publish the NAME at most). api_bindings: ship_id -> key name.
+        self.api_keys: dict[str, dict] = {}
+        self.api_bindings: dict[str, str] = {}
+        self.api_notice: str = ""  # the last key-op verdict (honest, no values)
+        self._api_inflight: set[str] = set()  # per-ship: at most ONE call
+        self._api_last_fire: dict[str, int] = {}  # ship_id -> schedule tick
+        self._api_tasks: set[asyncio.Task] = set()  # strong refs while pending
+        # The RULE-pilot handover: a bound probe must be driven by ITS LLM,
+        # not fought by the deterministic pilot every 60 ticks. On bind the
+        # gateway parks ship.bot here (the kernel's _run_bot_decisions then
+        # skips the ship -- an existing check, no kernel change); unbind
+        # restores the pilot exactly as it was (session-level, reversible).
+        self._api_suspended_bots: dict[str, Any] = {}
     def restart(self, seed: int | None = None) -> None:
         bots = sum(1 for s in self.sim.ships.values() if s.is_bot)
         self._close_corpus()
@@ -270,7 +305,23 @@ class SimSession:
 
         if not AI_RUNTIME:
             return []
-        return [agent_view(s) for s in self.sim.ships.values()]
+        # N25: each agent carries the NAME of its bound API key ("" when
+        # none) -- the client renders the per-probe "ключ: ..." label.
+        # I-9: the VALUE is never published, only the name.
+        return [
+            {**agent_view(s), "api_key": self.api_bindings.get(s.id, "")}
+            for s in self.sim.ships.values()
+        ]
+
+    def api_keys_block(self) -> dict:
+        """The additive `api_keys` snapshot block: NAMES ONLY (I-9). The
+        key VALUE never rides any snapshot; `notice` is the last key-op
+        verdict (honest feedback for the Godot API-keys section; no
+        values). Bindings are published per-agent in the agents block."""
+        return {
+            "keys": sorted(self.api_keys),
+            "notice": self.api_notice,
+        }
 
     # ---------------- AI chat (§58.9: the CHAT bridge) ----------------
 
@@ -519,70 +570,325 @@ class SimSession:
                 )
             )
             return
-        if action:
-            try:
-                self.sim.dispatch_bot_action(ship.id, action)  # ONE path (I-1)
-            except Exception as exc:
-                # H1 (night 23): containment parity with the bot loop -- a
-                # failing action is reported honestly, never kills the chat.
-                st["log"].append(
-                    self._chat_entry(
-                        "system", f"ошибка runtime: {type(exc).__name__}: {exc}"
-                    )
-                )
-                return
-            atype = str((action or {}).get("type") or "hold-course")
-            # None verdict = the world ACCEPTED the action (a refusal always
-            # carries its reason); the wording stays honest for the owner.
-            verdict_txt = (
-                "принят (отказов нет)"
-                if ship.last_result is None
-                else str(ship.last_result)
-            )
-            # N25-C (owner directive 2026-12-18: "ответ симуляции нельзя
-            # получить" -- the chat used to answer with one short line and
-            # the owner never saw the protocol response): after an EXECUTED
-            # action (accepted or refused alike) the sim's real answer for
-            # the next cycle is the FRESH observation. ONE entry carries
-            # it whole: the short summary text stays as it was, the `full`
-            # field is the copyable response -- verdict header + the exact
-            # §58.3.1 view the next cycle would send + the copy hint.
+        # No action came out of the reply (empty/unparsed) -> the honest
+        # hold-course line; the world verdicts + §60 memory are the SHARED
+        # tail (N25: the auto-pilot loop reuses it verbatim).
+        # N25-C: the MANUAL paste path carries the FULL protocol response
+        # (the owner copies it back into the external LLM chat); the N25-D
+        # auto-pilot answers the same question through the API itself, so
+        # its entries stay short (snapshot discipline: one full rides).
+        self._ai_execute(ship, st, action, with_full=True)
+        for t in list(ship.thoughts)[thoughts_before:][-3:]:
+            st["log"].append(self._chat_entry("sim", f"мысль: {t.get('text', '')}"))
+
+    def _ai_execute(
+        self,
+        ship: Any,
+        st: dict,
+        action: dict[str, Any] | None,
+        prefix: str = "",
+        with_full: bool = False,
+    ) -> None:
+        """The SHARED §58.9 execution tail (the chat paste AND the N25
+        auto-pilot): run the returned action through dispatch_bot_action --
+        ONE public path (I-1) -- then log the world's verdict and feed the
+        agent memory (§60). H1 containment: a failing action is one honest
+        chat line, never a crash of the chat, the loop or the fleet.
+        `with_full` (the manual paste): the verdict entry also carries the
+        copyable FULL protocol response (N25-C) -- the fresh observation
+        JSON the owner pastes into the external LLM chat as continuation."""
+        if not action:
             st["log"].append(
                 self._chat_entry(
                     "sim",
-                    f"действие: {atype}; вердикт мира: {verdict_txt}",
-                    full=self._ai_chat_full_response(ship, atype, verdict_txt),
+                    f"{prefix}действие не исполнено: держим текущий курс",
                 )
             )
-            # §60: the CHAT agent evolves like the RULE one -- the world's
-            # verdict feeds the memory (refusal weights + experiment ledger).
-            from vnp_sim.ai import memory as ai_mem
-
-            if ship.last_result is not None:
-                ai_mem.remember_refusal(ship, str(ship.last_result))
-            if atype == "build" and isinstance((action or {}).get("design"), dict):
-                ai_mem.remember_experiment(
-                    ship,
-                    action["design"],
-                    ship.last_result,
-                    tick=int(self.sim.tick),
-                )
-                st["log"].append(
-                    self._chat_entry(
-                        "sim",
-                        "эксперимент записан в память агента (design → вердикт)",
-                    )
-                )
-        else:
-            # No action came out of the reply (empty/unparsed): the honest
-            # line -- the world simply holds the course, nothing executed.
+            return
+        try:
+            self.sim.dispatch_bot_action(ship.id, action)  # ONE path (I-1)
+        except Exception as exc:
             st["log"].append(
                 self._chat_entry(
-                    "sim", "действие не исполнено: держим текущий курс"
+                    "system",
+                    f"{prefix}ошибка runtime: {type(exc).__name__}: {exc}",
                 )
             )
-        for t in list(ship.thoughts)[thoughts_before:][-3:]:
-            st["log"].append(self._chat_entry("sim", f"мысль: {t.get('text', '')}"))
+            return
+        atype = str((action or {}).get("type") or "hold-course")
+        # None verdict = the world ACCEPTED the action (a refusal always
+        # carries its reason); the wording stays honest for the owner.
+        verdict_txt = (
+            "принят (отказов нет)"
+            if ship.last_result is None
+            else str(ship.last_result)
+        )
+        st["log"].append(
+            self._chat_entry(
+                "sim",
+                f"{prefix}действие: {atype}; вердикт мира: {verdict_txt}",
+                full=(
+                    self._ai_chat_full_response(ship, atype, verdict_txt)
+                    if with_full
+                    else None
+                ),
+            )
+        )
+        # §60: the agent evolves on the world's verdict -- the refusal
+        # weights + the experiment ledger (chat and auto-pilot alike).
+        from vnp_sim.ai import memory as ai_mem
+
+        if ship.last_result is not None:
+            ai_mem.remember_refusal(ship, str(ship.last_result))
+        if atype == "build" and isinstance((action or {}).get("design"), dict):
+            ai_mem.remember_experiment(
+                ship,
+                action["design"],
+                ship.last_result,
+                tick=int(self.sim.tick),
+            )
+            st["log"].append(
+                self._chat_entry(
+                    "sim",
+                    f"{prefix}эксперимент записан в память агента (design → вердикт)",
+                )
+            )
+
+    # ---------------- N25: named API keys + bindings (session memory) ----
+
+    def api_key_set_cmd(
+        self,
+        name: str,
+        key: str,
+        base_url: str | None = None,
+        model: str | None = None,
+        prompt_variant: str | None = None,
+    ) -> None:
+        """api_key_set: store/overwrite one NAMED key entry. Empty name or
+        empty key value refuses honestly (the notice says so); a duplicate
+        name is an UPDATE. The value lives in session memory only (I-9)."""
+        from vnp_sim.ai.backend import DEFAULT_BASE_URL, DEFAULT_MODEL
+
+        name = str(name or "").strip()
+        if not name:
+            self.api_notice = "отказ: пустое имя ключа"
+            return
+        if not str(key or "").strip():
+            self.api_notice = f"отказ: ключ {name} пуст — значение не сохранено"
+            return
+        variant = str(prompt_variant or "full").strip()
+        if variant not in ("full", "compact"):
+            self.api_notice = (
+                f"отказ: вариант промпта должен быть full или compact ({variant!r})"
+            )
+            return
+        existed = name in self.api_keys
+        self.api_keys[name] = {
+            "key": str(key),
+            "base_url": str(base_url or "").strip() or DEFAULT_BASE_URL,
+            "model": str(model or "").strip() or DEFAULT_MODEL,
+            "prompt_variant": variant,
+        }
+        verb = "обновлён" if existed else "сохранён"
+        self.api_notice = (
+            f"ключ {name} {verb} (модель {self.api_keys[name]['model']})"
+        )
+
+    def api_key_remove_cmd(self, name: str) -> None:
+        """api_key_remove: drop a key. A key that is still bound cannot
+        authorize anything, so its ships UNBIND honestly -- every affected
+        probe gets one system line in its chat."""
+        name = str(name or "").strip()
+        if not name:
+            self.api_notice = "отказ: пустое имя ключа"
+            return
+        if name not in self.api_keys:
+            self.api_notice = f"ключ {name} не найден"
+            return
+        del self.api_keys[name]
+        bound = [sid for sid, k in self.api_bindings.items() if k == name]
+        for sid in bound:
+            self._api_release(
+                sid,
+                f"ключ {name} удалён — автопилот отключён, зонд снова в ручном чате",
+            )
+        tail = f"; автопилот отключён у {len(bound)}" if bound else ""
+        self.api_notice = f"ключ {name} удалён{tail}"
+
+    def api_key_bind_cmd(self, ship_id: str, name: str) -> None:
+        """api_key_bind: one probe -> one named key (the auto-pilot loop).
+        Gate/refusal discipline follows ai_mode_cmd: the closed runtime
+        gate and unknown ships/keys answer with honest chat lines."""
+        from vnp_sim.ai import AI_RUNTIME
+
+        ship_id = str(ship_id or "").strip()
+        name = str(name or "").strip()
+        st = self._chat_state(ship_id)
+        if not AI_RUNTIME:
+            st["log"].append(
+                self._chat_entry(
+                    "system",
+                    "runtime ИИ выключен — запустите шлюз с VON_AI_RUNTIME=1; "
+                    "привязка не выполнена",
+                )
+            )
+            self.api_notice = "runtime ИИ выключен — привязка не выполнена"
+            return
+        if ship_id not in self.sim.ships:
+            st["log"].append(
+                self._chat_entry("system", f"агент {ship_id} не найден во флоте")
+            )
+            self.api_notice = f"агент {ship_id} не найден"
+            return
+        if not name or name not in self.api_keys:
+            st["log"].append(
+                self._chat_entry(
+                    "system", f"ключ {name or '—'} не найден в списке ключей"
+                )
+            )
+            self.api_notice = f"ключ {name or '—'} не найден"
+            return
+        self.api_bindings[ship_id] = name
+        ship = self.sim.ships[ship_id]
+        handover = ""
+        if getattr(ship, "bot", None) is not None:
+            self._api_suspended_bots[ship_id] = ship.bot
+            ship.bot = None  # the kernel's own check skips the probe now
+            handover = "; rule-пилот снят с руля (вернуть — отвязать ключ)"
+        # Due at the NEXT pump beat (no stored fire tick): the owner sees
+        # within seconds whether the pasted key actually works.
+        self._api_last_fire.pop(ship_id, None)
+        st["log"].append(
+            self._chat_entry(
+                "system",
+                f"ключ {name} привязан к {ship_id}: автопилот решает каждые "
+                f"{API_DECIDE_STRIDE_TICKS} тиков, действия и вердикты — "
+                f"в этом чате{handover}",
+            )
+        )
+        self.api_notice = f"ключ {name} привязан к {ship_id}"
+
+    def _api_release(self, ship_id: str, line: str) -> None:
+        """Drop the binding + restore the parked rule pilot (one honest
+        chat line rides the caller's wording)."""
+        self.api_bindings.pop(ship_id, "")
+        self._api_last_fire.pop(ship_id, None)
+        bot = self._api_suspended_bots.pop(ship_id, None)
+        ship = self.sim.ships.get(ship_id)
+        if bot is not None and ship is not None:
+            ship.bot = bot  # the deterministic pilot takes the helm back
+        st = self._chat_state(ship_id)
+        st["log"].append(self._chat_entry("system", line))
+        self.api_notice = line
+
+    def api_key_unbind_cmd(self, ship_id: str) -> None:
+        """api_key_unbind: release the probe back to the manual chat (the
+        parked rule pilot, if any, takes the helm again)."""
+        ship_id = str(ship_id or "").strip()
+        st = self._chat_state(ship_id)
+        if ship_id not in self.api_bindings:
+            st["log"].append(
+                self._chat_entry("system", f"к {ship_id} ключ не привязан")
+            )
+            self.api_notice = f"к {ship_id} ключ не привязан"
+            return
+        name = self.api_bindings[ship_id]
+        self._api_release(
+            ship_id,
+            f"ключ {name} отвязан от {ship_id} — управление снова через чат",
+        )
+
+    # ---------------- N25: the AUTO-PILOT loop (sim-time scheduler) -------
+
+    def api_pilot_pump(self) -> None:
+        """Schedule due auto-pilot decisions for bound probes (one call per
+        API_DECIDE_STRIDE_TICKS of SIM time; I-5). Called by the gateway
+        beat right after sim.step: it never blocks (the LLM call runs in a
+        worker thread), never double-fires one ship (a per-ship in-flight
+        set) and does nothing when the AI runtime gate is closed."""
+        from vnp_sim.ai import AI_RUNTIME
+
+        if not AI_RUNTIME or not self.api_bindings:
+            return
+        tick = int(self.sim.tick)
+        for ship_id, key_name in list(self.api_bindings.items()):
+            if ship_id in self._api_inflight:
+                continue  # at most ONE in-flight call per ship
+            last = self._api_last_fire.get(ship_id)
+            if last is not None and tick - last < API_DECIDE_STRIDE_TICKS:
+                continue
+            ship = self.sim.ships.get(ship_id)
+            if ship is None:
+                # The probe died while bound: prune the binding honestly.
+                del self.api_bindings[ship_id]
+                self._api_last_fire.pop(ship_id, None)
+                self._api_suspended_bots.pop(ship_id, None)
+                self._chat_state(ship_id)["log"].append(
+                    self._chat_entry(
+                        "system",
+                        f"агент {ship_id} не найден — привязка ключа снята",
+                    )
+                )
+                continue
+            if key_name not in self.api_keys:
+                continue  # removed mid-flight: the task line covers it
+            self._api_last_fire[ship_id] = tick
+            self._api_inflight.add(ship_id)
+            task = asyncio.create_task(self._api_decide_task(ship_id, key_name))
+            self._api_tasks.add(task)  # keep a strong ref while pending
+            task.add_done_callback(self._api_tasks.discard)
+
+    async def _api_decide_task(self, ship_id: str, key_name: str) -> None:
+        """One in-flight auto-pilot decision: observe -> the LLM call IN A
+        WORKER THREAD (the tick loop never awaits the network) -> the SAME
+        accepted path as the chat paste (ai.runtime.step ->
+        dispatch_bot_action, I-1) -> the chat log shows the action and the
+        world's verdict. Every failure is ONE honest chat line; the loop,
+        the fleet and the key store survive anything the provider does."""
+        try:
+            ship = self.sim.ships.get(ship_id)
+            entry = self.api_keys.get(key_name)
+            st = self._chat_state(ship_id)
+            if ship is None or entry is None:
+                st["log"].append(
+                    self._chat_entry(
+                        "system",
+                        f"агент {ship_id} не найден — решение не исполнено"
+                        if ship is None
+                        else f"ключ {key_name} удалён — решение не исполнено",
+                    )
+                )
+                return
+            from vnp_sim.ai.backend import ApiBackend
+            from vnp_sim.ai.protocol import build_observation
+            # The observation is built ON the event loop thread (serialized
+            # with sim.step -- a consistent read); ONLY the network call
+            # leaves for the worker thread.
+            obs = build_observation(self.sim, ship)
+            backend = ApiBackend(entry)
+            try:
+                envelope = await asyncio.to_thread(backend.decide, obs)
+            except Exception as exc:
+                # ApiBackendError carries a SAFE message (no key, no auth
+                # header); extract_envelope's ValueError is safe too.
+                st["log"].append(
+                    self._chat_entry(
+                        "system",
+                        f"[авто {key_name}] запрос не прошёл: "
+                        f"{type(exc).__name__}: {exc}",
+                    )
+                )
+                return
+            from vnp_sim.ai.runtime import step as ai_step
+
+            adapter = _PreDecidedBackend(envelope)
+            thoughts_before = len(ship.thoughts)
+            action = ai_step(self.sim, ship, adapter)
+            self._ai_execute(ship, st, action, prefix=f"[авто {key_name}] ")
+            for t in list(ship.thoughts)[thoughts_before:][-3:]:
+                st["log"].append(self._chat_entry("sim", f"мысль: {t.get('text', '')}"))
+        finally:
+            self._api_inflight.discard(ship_id)
 
     def _ai_chat_full_response(self, ship: Any, atype: str, verdict_txt: str) -> str:
         """N25-C: the FULL protocol response for the chat log -- the verdict
@@ -671,7 +977,7 @@ class SimSession:
                     "planet_id": planet.id,
                     "hop_menus": hop_menus,
                     "agents": self._agents_block(),
-                    # PHASE 10 slice 2 (additive, view-only): the technology
+                    "api_keys": self.api_keys_block(),                    # PHASE 10 slice 2 (additive, view-only): the technology
                     # ladder's proven-experiment status (TZ-SIM-DEEPENING §1).
                     "tech_progress": sim.tech_progress(),
                 }
@@ -696,6 +1002,7 @@ class SimSession:
             "ships": ships,
             "drones_in_transit": sim.drones_in_transit(),
             "agents": self._agents_block(),
+            "api_keys": self.api_keys_block(),
             # PHASE 10 slice 2 (additive, view-only): the technology
             # ladder's proven-experiment status (TZ-SIM-DEEPENING §1).
             "tech_progress": sim.tech_progress(),
@@ -706,7 +1013,6 @@ class SimSession:
         if ai_chat is not None:
             snap["ai_chat"] = ai_chat
         return json.dumps(snap)
-
     def surface_world_info(self, planet_id: str) -> str:
         """Per-planet viewer packet: params + the true-scale survey chart.
 
@@ -981,6 +1287,22 @@ async def _apply_command(app: FastAPI, cmd: Command) -> None:
         _broadcast(app, session.ai_prompt_cmd(str(cmd.ship_id or "")))
     elif cmd.type == "ai_chat":
         session.ai_chat_cmd(str(cmd.ship_id or ""), str(cmd.text or ""))
+    elif cmd.type == "api_key_set":
+        # N25: the NAMED key store (session memory; I-9 -- the value never
+        # rides a snapshot/log/event back). The client is a remote control.
+        session.api_key_set_cmd(
+            str(cmd.name or ""),
+            str(cmd.key or ""),
+            cmd.base_url,
+            cmd.model,
+            cmd.prompt_variant,
+        )
+    elif cmd.type == "api_key_remove":
+        session.api_key_remove_cmd(str(cmd.name or ""))
+    elif cmd.type == "api_key_bind":
+        session.api_key_bind_cmd(str(cmd.ship_id or ""), str(cmd.name or ""))
+    elif cmd.type == "api_key_unbind":
+        session.api_key_unbind_cmd(str(cmd.ship_id or ""))
     _publish_events(session)
     for pkt in _EVENT_OUT.drain():
         _broadcast(app, pkt)
@@ -1040,6 +1362,10 @@ async def _run_loop(app: FastAPI) -> None:
                 if time.monotonic() - win_t0 >= RATE_WINDOW_S:
                     win_t0 = time.monotonic()
                     win_steps = 0
+                # N25: the auto-pilot scheduler rides SIM time (I-5) -- the
+                # pump checks the bound probes' due ticks each beat and
+                # never blocks (the LLM call leaves for a worker thread).
+                session.api_pilot_pump()
                 _publish_events(session)
                 for pkt in _EVENT_OUT.drain():
                     _broadcast(app, pkt)
