@@ -210,8 +210,10 @@ def test_client_check_runtime_green() -> None:
     )
     # N24: the gate grew two blueprint-card steps (11 -> 13 in-scene pins);
     # N25: +5 more (the system-view star hiding/restoration pin, the summary
-    # row buttons, the 3D stack shape, the close paths, 13 -> 18).
-    assert "RESULTS: 18 passed, 0 failed" in proc.stdout, proc.stdout[-2000:]
+    # row buttons, the 3D stack shape, the close paths, 13 -> 18); the
+    # star-ball sizing pin (r = min(0.35, 0.16*innermost orbit), the 0.35
+    # cap was the silent first cut) grew the gate 18 -> 19.
+    assert "RESULTS: 19 passed, 0 failed" in proc.stdout, proc.stdout[-2000:]
 
 
 def test_client_check_catches_a_planted_error() -> None:

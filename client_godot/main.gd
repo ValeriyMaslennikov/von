@@ -1766,9 +1766,17 @@ func _select_star(star_id: String, animate := true) -> void:
         # blazing look stays with the corona sprite, the ball is the
         # honest body under it. No planets -> no orbit to clear, the
         # 0.35 cap keeps a modest body.
+        # The innermost orbit of THIS star's own planets: the `planets`
+        # dict was cleared above and is only filled further below, so the
+        # scan reads all_planets with the same star filter as the planet
+        # builder uses (the first cut read the empty dict and the ball
+        # silently fell to the 0.35 cap for EVERY system).
         var inner_r := INF
-        for pid_orb in planets:
-                inner_r = minf(inner_r, float(planets[pid_orb]["orbit_r"]))
+        for pid_orb in all_planets:
+                var p_orb: Dictionary = all_planets[pid_orb]
+                if str(p_orb["star_id"]) != star_id:
+                        continue
+                inner_r = minf(inner_r, _orbit_display_r(float(p_orb["a_au"])))
         var ball_r := minf(0.35, 0.16 * inner_r)
         stars[star_id]["sys_ball_r"] = ball_r
         var star_ball := MeshInstance3D.new()

@@ -106,6 +106,25 @@ func _run() -> void:
                 bad("system view hides the galaxy stars, galaxy restores",
                         "hidden=%s sys=%s back=%s" % [str(all_hidden),
                         str(sys_vis), str(all_back)])
+        # 1b2) The system-view central ball is sized against THIS system's
+        # own innermost orbit (owner 2026-12-18): r = min(0.35,
+        # 0.16 * innermost_orbit_r), orbit = 1.1 + 1.35*a_au. The fixture
+        # sol's nearest planet sits at a=0.199 AU -> orbit 1.369 -> the
+        # pin wants r=0.219, NOT the 0.35 cap -- the ball must read
+        # small-but-blazing with the innermost ring clearly clear of it.
+        var want_ball := INF
+        for p_v in main.all_planets.values():
+                if str(p_v["star_id"]) == "sol":
+                        want_ball = minf(want_ball,
+                                1.1 + 1.35 * float(p_v["a_au"]))
+        want_ball = minf(0.35, 0.16 * want_ball)
+        var got_ball: float = main.stars["sol"]["sys_ball_r"]
+        if abs(got_ball - want_ball) < 0.001:
+                ok("system star ball sized by the innermost orbit",
+                        "r=%.3f (cap 0.35)" % got_ball)
+        else:
+                bad("system star ball sized by the innermost orbit",
+                        "r=%.3f want %.3f" % [got_ball, want_ball])
         # 2) space_snapshot: the tick state + the agents + the chat blocks.
         _feed("space_snapshot")
         await _frames(10)
