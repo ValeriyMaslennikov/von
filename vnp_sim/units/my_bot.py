@@ -1056,10 +1056,6 @@ class Bot:
                     design["dry_kg"], v_orb_birth, thrust_child, g_birth,
                     ue_child, stages_child, "landing",
                 )
-                asc = self._surface_ticket(
-                    design["dry_kg"], v_orb_birth, thrust_child, g_birth,
-                    ue_child, stages_child, "ascent",
-                )
                 if land is not None:
                     # Ночь 25: посадочная доля (взлёт — ISRU-заправка
                     # ребёнка на поверхности, не бак родителя).
