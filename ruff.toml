@@ -29,6 +29,9 @@ known-first-party = ["vnp_sim"]
 "tests/test_ai_manual.py" = ["RUF001", "RUF002", "RUF003"]
 "tests/test_ai_evolution.py" = ["RUF001", "RUF002", "RUF003"]
 "tests/test_ai_chat.py" = ["RUF001", "RUF002", "RUF003"]
+# N25 (TZ-AI-API): the key-op diagnostics the tests pin verbatim are the
+# gateway's Russian chat lines (same precedent as the AI-test files above).
+"tests/test_api_keys.py" = ["RUF001", "RUF002", "RUF003"]
 # Night 17 (the freeze-mobilization pins) documents its scenes in Russian
 # comments/docstrings -- the same precedent as the AI-test files above.
 # Night 20: the pins moved verbatim out of test_universe.py into

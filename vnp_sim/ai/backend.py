@@ -12,9 +12,19 @@
   timeout is an honest skip (a reflect thought: "решение не поступило").
   This is the "ИИ -- сам агент-разработчик" mode: the developer-agent (or
   the owner, by hand) plays the probe's AI without an API key.
-- ApiBackend: the stub for an external LLM (§58.3.4 system prompt). The
-  request shape is fixed; the transport raises until the owner supplies a
-  real endpoint (no keys in this repo, ever).
+- ApiBackend: the REAL external-LLM wire (N25, TZ-AI-API; the registry:
+  docs/LLM-PROVIDERS-2026-12.md). OpenAI-compatible POST {base_url}/chat/
+  completions with `Authorization: Bearer <key>`: system = the §58.3.4
+  prompt (full/compact variant -- a key-entry knob), user = the SAME
+  observation block the copy-paste bridge ships (manual.build_user_message),
+  temperature 0, one request per decision. The reply runs through
+  manual.extract_envelope (markdown fences tolerated). Keys NEVER live in
+  this repo: the gateway stores them in SESSION memory only (the owner
+  pastes them in the Godot UI) and hands a key ENTRY dict to this backend;
+  the key value never enters any snapshot, chat log, event, corpus write or
+  exception message (invariant I-9 -- the errors carry the provider's HTTP
+  status/timeout class, never the header). `transport` is injectable: the
+  default `http_transport` does the sync httpx call, tests swap the wire.
 """
 
 from __future__ import annotations
@@ -32,6 +42,67 @@ from vnp_sim.ai.protocol import VON_AI_PROTOCOL, parse_envelope
 # CLI loop passes its own poller instead of wall-clock waits (no wall
 # clocks enter the sim kernel -- this is the OUTER loop only).
 MANUAL_TIMEOUT_S = 120.0
+
+# ---------------- the API backend (N25, TZ-AI-API) ----------------
+# One request budget: a free-tier chat completion answers well inside this;
+# a timeout is an honest ApiBackendError, never a hang of the worker thread.
+API_TIMEOUT_S = 60.0
+# Registry defaults (docs/LLM-PROVIDERS-2026-12.md §2): z.ai GLM-4.7-Flash,
+# permanently free, 200K context, OpenAI-compatible endpoint.
+DEFAULT_BASE_URL = "https://api.z.ai/api/paas/v4/"
+DEFAULT_MODEL = "glm-4.7-flash"
+
+
+class ApiBackendError(RuntimeError):
+    """A SAFE transport failure: the message carries the HTTP status, the
+    timeout class or the provider's error excerpt -- NEVER the key value or
+    the Authorization header (I-9). The gateway logs the message verbatim
+    into the probe's chat; a raised error is the honest "no action" path."""
+
+
+def http_transport(key_entry: dict[str, str], payload: dict) -> str:
+    """The default wire: one SYNCHRONOUS OpenAI-compatible chat completion.
+
+    Module-level (not a method) so tests replace the whole wire with a fake
+    transport and the real network never touches CI. Runs inside the
+    gateway's worker thread (asyncio.to_thread) -- the tick loop never
+    blocks on the network.
+    """
+    import httpx
+
+    base_url = str(key_entry.get("base_url") or DEFAULT_BASE_URL).rstrip("/")
+    try:
+        resp = httpx.post(
+            f"{base_url}/chat/completions",
+            headers={
+                "Authorization": f"Bearer {key_entry.get('key', '')}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=API_TIMEOUT_S,
+        )
+    except httpx.TimeoutException as exc:
+        raise ApiBackendError(
+            f"таймаут запроса ({API_TIMEOUT_S:.0f} с; {type(exc).__name__})"
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise ApiBackendError(f"ошибка транспорта: {type(exc).__name__}") from exc
+    if resp.status_code != 200:
+        # The provider's own error body is safe to quote (it has never seen
+        # the key); keep it short so one bad gateway cannot flood the chat.
+        raise ApiBackendError(
+            f"HTTP {resp.status_code}: {resp.text[:160]!r}"
+        )
+    try:
+        body = resp.json()
+        content = body["choices"][0]["message"]["content"]
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise ApiBackendError(
+            "ответ без choices[0].message.content (не OpenAI-совместимый?)"
+        ) from exc
+    if not isinstance(content, str) or not content.strip():
+        raise ApiBackendError("пустой ответ модели")
+    return content
 
 
 class PolicyBackend:
@@ -310,35 +381,70 @@ class ChatBackend(PolicyBackend):
 
 
 class ApiBackend(PolicyBackend):
-    """The external-LLM stub (§58.3.4). No keys live in this repo.
+    """The external LLM behind one NAMED key entry (gateway session memory).
 
-    The request shape is fixed NOW so the transport can be swapped in
-    without touching the protocol: POST {system_prompt, observation} ->
-    {envelope}. Until the owner supplies an endpoint, every call fails
-    loudly (the runtime converts it to a reflect thought).
+    `key_entry` is the gateway's store record: {"key": str, "base_url": str,
+    "model": str, "prompt_variant": "full"|"compact"}. The repo carries no
+    keys by design (I-9); the owner pastes them into the Godot API-keys
+    section and they live in SimSession memory until restart.
+
+    decide() builds the OpenAI-compatible chat request (system = the §58.3.4
+    prompt of the entry's variant, user = the observation block + the final
+    ask, temperature 0) and hands it to the transport. The default transport
+    (`http_transport`) does the sync httpx POST; tests inject a fake. The
+    reply text goes through manual.extract_envelope (markdown fences and
+    prose tolerated) -> the §58.3.2 envelope; the CALLER (the gateway's
+    auto-pilot task) executes it through the accepted runtime path.
     """
 
-    def __init__(self, system_prompt: str, endpoint: str = "") -> None:
-        self.system_prompt = system_prompt
-        self.endpoint = endpoint
+    def __init__(
+        self,
+        key_entry: dict[str, str],
+        transport: Callable[[dict[str, str], dict], str] | None = None,
+    ) -> None:
+        if not isinstance(key_entry, dict):
+            raise ApiBackendError(
+                "key entry must be a dict {key, base_url, model, prompt_variant}"
+            )
+        self.key_entry = dict(key_entry)
+        self.transport = transport if transport is not None else http_transport
 
     def decide(self, observation: dict[str, Any]) -> dict[str, Any]:
-        if not self.endpoint:
-            raise RuntimeError(
-                "ApiBackend: no endpoint configured (set VON_AI_API_ENDPOINT; "
-                "the repo carries no keys by design)"
-            )
-        raise NotImplementedError(
-            "ApiBackend transport lands when the owner supplies an LLM endpoint"
+        if not str(self.key_entry.get("key") or "").strip():
+            # Loud local refusal beats a guaranteed 401 round trip; the
+            # message names NO secret (I-9) -- there is none to name.
+            raise ApiBackendError("ключ не задан (пустое значение)")
+        from vnp_sim.ai.manual import (
+            build_user_message,
+            extract_envelope,
+            load_system_prompt,
         )
+
+        variant = str(self.key_entry.get("prompt_variant") or "full")
+        system_prompt = load_system_prompt(variant=variant)
+        payload = {
+            "model": str(self.key_entry.get("model") or DEFAULT_MODEL),
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": build_user_message(observation)},
+            ],
+            "temperature": 0.0,
+        }
+        content = self.transport(self.key_entry, payload)
+        return extract_envelope(content)
 
 
 __all__ = [
+    "API_TIMEOUT_S",
+    "DEFAULT_BASE_URL",
+    "DEFAULT_MODEL",
     "MANUAL_TIMEOUT_S",
     "ApiBackend",
+    "ApiBackendError",
     "ChatBackend",
     "ManualBackend",
     "PolicyBackend",
     "RuleBackend",
+    "http_transport",
     "rule_thoughts",
 ]
