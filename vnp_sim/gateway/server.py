@@ -982,6 +982,16 @@ class SimSession:
                     # PHASE 10 slice 2 (additive, view-only): the technology
                     # ladder's proven-experiment status (TZ-SIM-DEEPENING §1).
                     "tech_progress": sim.tech_progress(),
+                    # N26-D (owner 2026-12-19: «удобство слежения за всем
+                    # процессом»): the surface snapshot now carries the two
+                    # session facts the process menu needs -- the run SEED and
+                    # the time multiplier (the space snapshot always had the
+                    # multiplier; the surface branch did not, so the client's
+                    # pace line silently fell back to the default x60 in a
+                    # surface view). Additive view-only keys (I-8): numbers
+                    # the session already computed, no sim logic here.
+                    "seed": self.seed,
+                    "multiplier": self.multiplier,
                 }
             )
             # Night 25 (slice A): ai_chat rides only on change/heartbeat
@@ -1008,6 +1018,11 @@ class SimSession:
             # PHASE 10 slice 2 (additive, view-only): the technology
             # ladder's proven-experiment status (TZ-SIM-DEEPENING §1).
             "tech_progress": sim.tech_progress(),
+            # N26-D (owner 2026-12-19): the run SEED rides every snapshot
+            # so the process menu can show «сид 42» without a new message
+            # type. Additive view-only key (I-8): a session field the
+            # gateway already holds, published verbatim.
+            "seed": self.seed,
         }
         # Night 25 (slice A): ai_chat rides only on change/heartbeat (or
         # force) -- the key is OMITTED otherwise.
