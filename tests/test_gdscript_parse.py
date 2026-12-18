@@ -212,8 +212,12 @@ def test_client_check_runtime_green() -> None:
     # N25-C: +3 chat full-response steps. N25-B: +6 more (the system-view
     # star hiding/restoration pin, the summary row buttons, the 3D stack
     # shape, the star-ball sizing pin r = min(0.35, 0.16*innermost orbit),
-    # the close paths) -- the merged gate pins 22 in-scene checks.
-    assert "RESULTS: 22 passed, 0 failed" in proc.stdout, proc.stdout[-2000:]
+    # the close paths) -- the merged gate pinned 22 in-scene checks.
+    # N26-C (TZ-SIM-MENU): +8 sim-menu pins (the summary button, the form
+    # fields, the me-block card, the spawn-request builder, the restart
+    # command builder, the peer hot-swap + client-state reset, the re-fed
+    # universe_info rebuild, the Esc chain) -- the merged gate pins 30.
+    assert "RESULTS: 30 passed, 0 failed" in proc.stdout, proc.stdout[-2000:]
 
 
 def test_client_check_catches_a_planted_error() -> None:

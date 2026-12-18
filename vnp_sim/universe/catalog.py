@@ -467,16 +467,34 @@ def _solar_legacy() -> bool:
     return os.environ.get("VON_SOLAR_LEGACY", "0") == "1"
 
 
-def build_universe(seed: int) -> tuple[dict[str, Star], dict[str, tuple[Planet, ...]]]:
+def build_universe(
+    seed: int,
+    galaxy_seed: int | None = None,
+    galaxy_stars: int | None = None,
+) -> tuple[dict[str, Star], dict[str, tuple[Planet, ...]]]:
     """Stars (static real data) + planets -> (stars, by_star).
 
     Default: the REAL Solar System (solar.py) + occurrence-based exo
     worlds for the neighbors. VON_SOLAR_LEGACY=1 restores the pre-N24
     generation byte-identically (the differential anchor of the slice).
+
+    N26-C (TZ-SIM-MENU): the galaxy mode may be selected by EXPLICIT
+    parameters -- they OVERRIDE the VON_GALAXY_* environment when present
+    and NEVER mutate it (galaxy_settings stays the env path of the CLI;
+    os.environ is process-global and mutating it from a command would be
+    dishonest). galaxy_seed None = no explicit directive (the env path
+    decides, exactly as before); >0 = the seeded field with that seed;
+    galaxy_stars is clamped to the same honest 4..200 bounds.
     """
-    # N24-G (galaxy.py, owner opt-in): a seeded generated field replaces
-    # the real neighbors when VON_GALAXY_SEED is set (Sol stays real).
     if not _solar_legacy():
+        if galaxy_seed is not None and int(galaxy_seed) > 0:
+            # N26-C: the explicit parameter wins over the environment.
+            from vnp_sim.universe.galaxy import build_galaxy
+
+            n = 32 if galaxy_stars is None else max(4, min(200, int(galaxy_stars)))
+            return build_galaxy(int(galaxy_seed), n)
+        # N24-G (galaxy.py, owner opt-in): a seeded generated field replaces
+        # the real neighbors when VON_GALAXY_SEED is set (Sol stays real).
         from vnp_sim.universe.galaxy import galaxy_settings
 
         gseed, n_stars = galaxy_settings()

@@ -47,6 +47,10 @@ const SPECTRAL := {
 }
 
 var peer: WebSocketPeer
+# N26-C (TZ-SIM-MENU): адрес АКТИВНОГО шлюза — меняется при переключении
+# между параллельными симуляциями; WS_URL остаётся стартовым первичным
+# (его меню запоминает как источник списка симуляций).
+var ws_url := WS_URL
 var retry_clock := 0.0
 
 # ---- universe data ----
@@ -215,6 +219,12 @@ var agent_thoughts: RichTextLabel
 var btn_summary: Button
 var summary_open := false
 var _summary_refresh_clock := 0.0
+# N26-C (TZ-SIM-MENU): меню симуляций — перезапуск текущей с параметрами
+# Вселенной и ПАРАЛЛЕЛЬНЫЕ прогоны (директива владельца 2026-12-19).
+# Вся логика — в отдельном узле client_godot/sim_menu.gd; здесь только
+# маленькие хуки с маркером «N26-C» (кнопка, open/close, Esc, сброс).
+var sim_menu: CanvasLayer
+var sim_menu_btn: Button
 # PHASE 8 (§58.6): the AI agents' thought rings from the snapshot's additive
 # "agents" block; view-only (I-8) -- the client renders them verbatim.
 var _ai_agents: Array = []
@@ -531,6 +541,11 @@ func _ready() -> void:
         overlay_layer.add_child(overlay)
         add_child(overlay_layer)
         _build_summary_menu()
+        # N26-C (TZ-SIM-MENU): меню симуляций — отдельный слой-узел; вся
+        # логика в sim_menu.gd, здесь только ссылка на себя (пульт).
+        sim_menu = load("res://sim_menu.gd").new()
+        sim_menu.main = self
+        add_child(sim_menu)
         _connect_ws()
 
 
@@ -1335,7 +1350,7 @@ func _connect_ws() -> void:
         # without a map (bug 2026-12-04).
         peer.set_inbound_buffer_size(16 * 1024 * 1024)
         peer.set_outbound_buffer_size(4 * 1024 * 1024)
-        if peer.connect_to_url(WS_URL) != OK:
+        if peer.connect_to_url(ws_url) != OK:
                 hud_time.text = "нет шлюза — запустите start_von.bat"
 
 
@@ -1709,6 +1724,11 @@ func _star_ball_material(col: Color) -> StandardMaterial3D:
 
 
 func _on_universe_info(d: Dictionary) -> void:
+        # N26-C (TZ-SIM-MENU): повторный universe_info за сессию = рестарт
+        # или переключение на другую симуляцию — меню сбрасывает состояние
+        # пульта ДО того, как этот обработчик построит новую вселенную.
+        if sim_menu != null:
+                sim_menu.on_universe_rebuilt()
         for key in stars.keys():
                 stars[key]["node"].queue_free()
         stars.clear()
@@ -5490,6 +5510,14 @@ func _build_summary_menu() -> void:
         var spacer := Control.new()
         spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
         head.add_child(spacer)
+        # N26-C (TZ-SIM-MENU): кнопка «МЕНЮ СИМУЛЯЦИЙ» — переход к перезапуску
+        # с параметрами и параллельным прогонам (вся логика — sim_menu.gd).
+        # Рядом с «Закрыть» — всегда виден в шапке Сводки.
+        sim_menu_btn = _mk_button("МЕНЮ СИМУЛЯЦИЙ", _on_sim_menu_btn)
+        sim_menu_btn.tooltip_text = (
+                "Перезапуск симуляции с параметрами Вселенной (сид, галактика, "
+                + "звёзды) и параллельные прогоны")
+        head.add_child(sim_menu_btn)
         head.add_child(_mk_button("Закрыть (Esc)", _on_summary_close))
         # Мета-строка ПОД заголовком (владелец 2026-12-08: зажатая inline-года
         # строка читалась как наложение на шапку; своя строка — чистая
@@ -5738,6 +5766,12 @@ func _summary_column(parent: Control, title: String, min_w: float) -> VBoxContai
 
 func _on_summary_btn() -> void:
         _set_summary_open(true)
+
+
+func _on_sim_menu_btn() -> void:
+        # N26-C (TZ-SIM-MENU): открыть меню симуляций из Сводки.
+        if sim_menu != null:
+                sim_menu.open()
 
 
 func _on_summary_close() -> void:
@@ -7026,6 +7060,15 @@ func _navigate_keys(delta: float) -> void:
 
 
 func _unhandled_input(event: InputEvent) -> void:
+        # N26-C (TZ-SIM-MENU): меню симуляций открыто — Esc закрывает ТОЛЬКО
+        # его (set_input_as_handled), остальной ввод съедает панель меню.
+        # Координация ночи 26: блок N26-A (вьюер чертежа) живёт НЕПОСРЕДСТВЕННО
+        # ПЕРЕД этим блоком; сам этот блок — ПЕРЕД веткой summary_open.
+        if sim_menu != null and sim_menu.is_open():
+                if event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
+                        sim_menu.close()
+                        get_viewport().set_input_as_handled()
+                return
         # Меню-сводка открыто: Esc закрывает, остальной ввод съедает панель.
         if summary_open:
                 if event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
