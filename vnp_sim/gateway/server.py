@@ -54,6 +54,7 @@ from vnp_sim.universe import sim as simmod
 from vnp_sim.universe.catalog import SPECTRAL_COLOR_HEX
 from vnp_sim.universe.sim import SimState
 from vnp_sim.world import deposits as deposits_mod
+from vnp_sim.world import mapgen as mapgen_mod
 
 DEFAULT_TPS = 10.0
 MIN_TPS = 0.5
@@ -282,6 +283,22 @@ class SimSession:
                 "radius_km": p.radius_km,
                 "temp_c": p.temp_c,
                 "resource_rich": p.resource_rich,
+                # N26 (TZ-UNIVERSE-REALISM): additive planetology keys -- the
+                # client paints ONLY what the sim publishes (I-8): the ball
+                # tint (the body's own telescopic color, derived from the
+                # chemistry/atmosphere facts), the class facts for the info
+                # panel. PROTOCOL_VERSION unchanged (additive keys, the
+                # established convention of TZ-AI-AGENT section 8).
+                "body_class": p.body_class,
+                "landable": p.landable,
+                "atmosphere": p.atmosphere,
+                "atmosphere_composition": p.atmosphere_composition,
+                "surface_pressure_bar": p.surface_pressure_bar,
+                "tectonics": p.tectonics,
+                "geology": p.geology,
+                "landscape": p.landscape,
+                "tint": p.tint,
+                "real": p.real,
             }
             for planets in sim.planets_by_star.values()
             for p in planets
@@ -1053,6 +1070,22 @@ class SimSession:
                     "age_gyr": world.params.age_gyr,
                     "landscape": world.params.landscape,
                     "resource_rich": world.params.resource_rich,
+                    # N26: the viewed body's own planetology (additive keys;
+                    # legacy surfaces carry ""/() and the client hides the
+                    # rows it does not know).
+                    "tectonics": world.params.tectonics,
+                    "atmosphere": (
+                        world.params.atmosphere
+                        if world.params.atmosphere is not None
+                        else mapgen_mod.atmosphere_for(
+                            world.params.radius_km,
+                            world.params.gravity_ms2,
+                            float(world.params.temp_c),
+                        )
+                    ),
+                    "chemistry": [
+                        [name, wt] for name, wt in world.params.chemistry
+                    ],
                 },
                 # True-scale survey chart (web Mercator, base64 PNG).
                 "map_png": base64.b64encode(png).decode("ascii"),

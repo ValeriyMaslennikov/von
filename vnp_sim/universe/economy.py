@@ -614,6 +614,14 @@ class EconomyMixin:
         the planet's orbital period (catalog.kepler_period_years) -- a
         world-layer import of vnp_sim.universe would violate the P1 layer
         contract. Gate closed: the caller never reaches this helper.
+
+        N26 (TZ-UNIVERSE-REALISM): the ledger carries the body's own hazard
+        PROFILE (atmosphere class / composition / pressure -- the same facts
+        get_surface passes the surface world), so the fleet's chain-flux
+        weather and the surface units' weather are the SAME physical ledger
+        of the SAME body: a 92-bar CO2 deck dims the flux permanently here
+        too, not only on the ground. A body without a measured composition
+        (every legacy world) passes the historical martian-analog shape.
         """
         from vnp_sim.universe.catalog import kepler_period_years
         from vnp_sim.world import weather as weather_mod
@@ -628,7 +636,18 @@ class EconomyMixin:
             years = kepler_period_years(
                 planet.a_au, star.mass_solar if star else 1.0
             )
-            led = weather_mod.WeatherLedger(self.seed, planet_id, years * 365.25)
+            led = weather_mod.WeatherLedger(
+                self.seed,
+                planet_id,
+                years * 365.25,
+                atmosphere=(
+                    planet.atmosphere
+                    if planet.atmosphere_composition != ""
+                    else None
+                ),
+                composition=planet.atmosphere_composition,
+                pressure_bar=planet.surface_pressure_bar,
+            )
             cache[planet_id] = led
         return led
 

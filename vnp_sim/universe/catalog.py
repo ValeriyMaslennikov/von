@@ -50,7 +50,7 @@ from dataclasses import dataclass
 from vnp_sim.core.rng import RngRegistry, stream_seed
 from vnp_sim.core.si import TICKS_PER_YEAR as TICKS_PER_YEAR  # re-export (P1-T1)
 from vnp_sim.universe import solar
-from vnp_sim.world import terrain
+from vnp_sim.world import geochem, terrain
 
 AU_PER_LY = 63_241.077  # 1 light-year in astronomical units
 
@@ -140,6 +140,14 @@ class Planet:
     real: bool = False
     note: str = ""
 
+    # --- N26 (TZ-UNIVERSE-REALISM, night 26): the crust chemistry channel --
+    # (constituent, wt%) pairs -- measured tables for real bodies (geochem.
+    # REAL_CHEMISTRY: NSSDC/CRC/JSC/MESSENGER/Venera/Dawn anchors), measured-
+    # band draws for seeded worlds (geochem.draw_*). Empty = unknown/legacy:
+    #   a body without chemistry keeps the flat night-25 behavior everywhere
+    #   (deposits, palette, tint), byte-identical.
+    chemistry: tuple[tuple[str, float], ...] = ()
+
     # ---------------- PHASE 6 completion: derived planetology ----------------
     # Both are DERIVED (no stored field, no draw): the fingerprint and every
     # replay stay byte-identical, the facts compute from the seeded data.
@@ -189,6 +197,28 @@ class Planet:
         """A solid surface exists to land ON (gas giants: no)."""
         return self.body_class == "rocky"
 
+    @property
+    def tint(self) -> str:
+        """The body's telescopic color as '#rrggbb' ("" = unknown/legacy).
+
+        DERIVED from the chemistry + atmosphere facts (geochem.body_tint):
+        no stored field, no draws -- replays stay byte-identical. The
+        thick-atmosphere veil, the CH4-blue envelopes and the measured
+        giant deck colors all derive from the same table the deposits and
+        the survey palette read. Presentation-only (the client ball/HUD).
+        """
+        if not self.chemistry:
+            return ""
+        return geochem.rgb_to_hex(
+            geochem.body_tint(
+                self.chemistry,
+                self.landscape,
+                self.atmosphere,
+                self.body_class,
+                self.atmosphere_composition,
+            )
+        )
+
 
 # Real nearby stars (masses/luminosities/distances rounded; RA/Dec approximate).
 STARS: tuple[Star, ...] = (
@@ -232,6 +262,13 @@ def real_sol_planets(rngs: RngRegistry) -> tuple[Planet, ...]:
     heavily-cratered regime; Earth's actively recycled crust reads young
     (craters are erased); Venus was globally resurfaced ~0.3-1 Gyr ago
     (the episodic class).
+
+    Night 26: each measured body also carries its CRUST CHEMISTRY table
+    (geochem.REAL_CHEMISTRY -- the TZ section 1 anchors: Mars JSC
+    FeO 19-22/TiO2 0.8-0.9/Al2O3 6-7, Earth CRC oxide-converted, Mercury
+    MESSENGER S/Mg-rich Fe-poor, Venus Venera 13/14 basalt, Ceres Dawn
+    hydrated, the giants' NSSDC envelopes). Constants, NO draws: every
+    phase/richness stream below replays byte-identically.
     """
     bodies = []
     for b in solar.REAL_BODIES:
@@ -269,6 +306,7 @@ def real_sol_planets(rngs: RngRegistry) -> tuple[Planet, ...]:
                 moons=b.moons,
                 real=True,
                 note=b.note,
+                chemistry=geochem.REAL_CHEMISTRY[b.id],
             )
         )
     return tuple(bodies)
@@ -303,6 +341,38 @@ def _terran_density(r_earth: float) -> float:
     """
     rho = 5514.0 * r_earth**0.584
     return min(8000.0, max(3300.0, rho))
+
+
+# Night 26: the seeded tectonic class model (Class-B, honest N=2 note: the
+# only measured large rocky bodies with hot interiors are Earth (plate-
+# active) and Venus (episodic); the small measured ones (Mars 3.73,
+# Mercury 3.70 m/s2) are geologically dead). g >= 5 m/s2 -> one of the two
+# active classes (50/50, the measured sample); below -> the ancient crust.
+_TECTONIC_ACTIVE_G = 5.0
+
+
+def _exo_tectonics(rng, gravity_ms2: float, body_class: str, r_earth: float) -> str:
+    """The seeded tectonic class from the body's own physics.
+
+    Giants/mini-Neptunes carry "none"/"ancient"-by-convention: no solid
+    plate record exists through an envelope (their maps are refused by
+    nature anyway, and the class never drives economy there).
+    """
+    if body_class != "rocky":
+        return "none"
+    if r_earth >= 2.0:
+        return "ancient"  # a volatile hull: no plate machinery to model
+    if gravity_ms2 >= _TECTONIC_ACTIVE_G:
+        return "plate-active" if rng.random() < 0.5 else "episodic"
+    return "ancient"
+
+
+# The seeded surface pressures (Class-B bands from the measured veils):
+# thin -> around the Mars archetype (0.0064 bar measured); thick -> the
+# three measured thick rocky veils (Earth 1.014, Titan 1.45, Venus 92 bar)
+# span two decades -- log-uniform inside that band.
+_THIN_PRESSURE_BAR = (0.001, 0.08)
+_THICK_PRESSURE_BAR = (0.3, 90.0)
 
 
 def _draw_size_class(rng, a_au: float, snow_line_au: float) -> tuple[str, float, float]:
@@ -353,12 +423,22 @@ def generate_exo_planets(
     P<100 d, giants rare). The count simplification is Class-C and
     registered in the TZ. Shared by the real-neighbor generation and
     the seeded galaxy mode (galaxy.py).
+
+    Night 26: every seeded body also draws its planetology -- crust
+    chemistry, atmosphere composition string, surface pressure and
+    tectonic class -- from a SEPARATE named stream ``chem:<star id>``.
+    The ``planets:<star>`` prefix (count/radius/phase/temperature/richness)
+    is untouched: the night-24 draws replay byte-identically while the
+    bodies gain their own measured-band composition (geochem.py).
     """
+    from vnp_sim.world.mapgen import atmosphere_for
+
     by_star: dict[str, tuple[Planet, ...]] = {}
     for star in stars:
         if star.id == "sol":
             continue  # the real bodies own Sol
         rng = rngs.get(f"planets:{star.id}")
+        crng = rngs.get(f"chem:{star.id}")  # N26 planetology stream
         if star.spectral == "M":
             n = int(rng.integers(1, 4))
         else:
@@ -387,6 +467,35 @@ def generate_exo_planets(
                     equilibrium_temp_c(a_au, star.luminosity_solar, albedo), 1)
                 landscape = "gas"
             gravity = round(terrain.gravity_ms2(radius_km, density), 3)
+            # --- N26 planetology (the chem:<star> stream; fixed order) ---
+            if body_class == "rocky":
+                chem = geochem.draw_rocky_chemistry(
+                    crng,
+                    icy=(landscape == "icy"),
+                    mini_neptune=(2.0 <= r_e < 4.0),
+                )
+                atm_class = atmosphere_for(radius_km, gravity, temp_c)
+                composition = geochem.composition_string(chem, atm_class, crng)
+                if atm_class == "thin":
+                    pressure = round(float(crng.uniform(*_THIN_PRESSURE_BAR)), 4)
+                elif atm_class == "thick":
+                    pressure = round(
+                        10.0 ** float(
+                            crng.uniform(
+                                math.log10(_THICK_PRESSURE_BAR[0]),
+                                math.log10(_THICK_PRESSURE_BAR[1]),
+                            )
+                        ),
+                        3,
+                    )
+                else:
+                    pressure = None
+                tectonics = _exo_tectonics(crng, gravity, body_class, r_e)
+            else:
+                chem = geochem.draw_gas_chemistry(crng, body_class)
+                composition = geochem.composition_string(chem, "thick", crng)
+                pressure = None
+                tectonics = "none"
             planets.append(
                 Planet(
                     id=f"{star.id}-p{i + 1}",
@@ -404,6 +513,10 @@ def generate_exo_planets(
                     gravity_ms2=gravity,
                     landscape=landscape,
                     body_class=body_class,
+                    atmosphere_composition=composition,
+                    surface_pressure_bar=pressure,
+                    tectonics=tectonics,
+                    chemistry=chem,
                 )
             )
         by_star[star.id] = tuple(planets)

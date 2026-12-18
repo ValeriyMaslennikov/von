@@ -103,7 +103,18 @@ class StarView(_Frozen):
 
 
 class PlanetView(_Frozen):
-    """A seeded planet with client-renderable ephemeris (ASTRO A-T01)."""
+    """A seeded planet with client-renderable ephemeris (ASTRO A-T01).
+
+    N26 (TZ-UNIVERSE-REALISM) additive planetology keys: every one has a
+    default so older payloads (and the regression fixtures) stay valid --
+    the established additive convention (PROTOCOL_VERSION unchanged; see
+    the gateway's universe_info builder, the live source of this shape).
+    ``tint`` is the body's own telescopic color ('#rrggbb', "" = unknown)
+    -- the client paints the system-view ball from it instead of a
+    temperature bucket; ``atmosphere`` is the retained-atmosphere class,
+    ``tectonics``/``geology`` the crust classes, the composition/pressure
+    the measured-or-derived atmosphere facts.
+    """
 
     id: str
     star_id: str
@@ -114,6 +125,16 @@ class PlanetView(_Frozen):
     radius_km: float
     temp_c: float
     resource_rich: float
+    body_class: str = "rocky"  # "rocky" | "gas" | "ice-giant"
+    landable: bool = True
+    atmosphere: str = ""  # "" | "thin" | "thick"
+    atmosphere_composition: str = ""
+    surface_pressure_bar: float | None = None
+    tectonics: str = ""  # "plate-active" | "episodic" | "ancient" | "none"
+    geology: str = "ancient"  # crater-statistics age class
+    landscape: str = "rocky"
+    tint: str = ""  # '#rrggbb' of the body's disk ("" = unknown/legacy)
+    real: bool = False  # a measured Solar-System body
 
 
 class UniverseInfo(_Frozen):
