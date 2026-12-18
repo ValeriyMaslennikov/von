@@ -87,6 +87,14 @@
   включена): `ore_kg`, `feedstock_kg`, `materials_kg` (по именам),
   `spares_kg`, `rigs` (число параллельных линий), `plant_wear` (0..1,
   износ завода), `panel_health` (0..1).
+- `isru` — состояние бортового p-smelter (только в ORBITING/LANDED):
+  `refine_ready_kg` — сколько `refine_propellant` конвертирует ПРЯМО
+  СЕЙЧАС; `rate_kg_per_tick` — скорость накопления пачки (падает с
+  износом панелей); `batch_started_tick` — тик последней плавки
+  (null = часы пачки стартуют первым вызовом, и он честно откажет).
+  Это расшифровка отказа `nothing_to_refine` от `refine_propellant`:
+  руда в трюме есть, а ready 0 — пачка ещё НЕ накопилась, ЖДИ, это не
+  «руда кончилась»; руды нет (`ship.hold_kg` 0) — добывай/грузи.
 - `last_result` — вердикт ТВОЕЙ ПОСЛЕДНЕЙ команды (null = успех/нет
   команд). Ключевой источник обратной связи.
 - `thoughts_recent` — твои последние мысли (до 10): помни, что ты уже
@@ -103,6 +111,10 @@
   прошлого цикла (каждое: `from`, `text`, `sent_years`, `arrive_tick`,
   `rate_bps`, `distance_au`). Одноразовое: при чтении очищается.
   Ты НЕ обязан отвечать — молчание легально, отвечать или нет, решаешь ты.
+- `lab_cycle` — только в лабораторном файл-мосте: номер решающего цикла
+  стенда (0 — стартовый пакет). Сверяй с прошлым пакетом: тот же номер =
+  ты перечитал СТАРЫЙ файл, не решай по нему; продублируй номер в
+  конверте (`"lab_cycle": <число>`) — стенд сверит свежесть ответа.
 
 Блок `ship`:
 
@@ -116,8 +128,15 @@
 - `depot_kg` — склад ПЛАНЕТЫ, на которой стоишь (только LANDED).
 - `landing_fuel_kg` / `ascent_fuel_kg` — честные «билеты» посадки и
   взлёта здесь и сейчас (с надбавкой за течь бака); null = физически
-  невозможно (тяга кластера не позволяет).
-- `can_land` / `can_ascend` — вмещается ли билет в текущий бак.
+  невозможно (тяга кластера не позволяет). `ascent_fuel_kg` — ХУДШИЙ
+  случай: взлёт с ПОЛНЫМ трюмом.
+- `can_land` / `can_ascend` — вмещается ли билет в текущий бак
+  (`can_ascend` — по худшему случаю, см. выше).
+- `ascent_fuel_partial_kg` / `can_ascend_partial` — тот же взлёт по
+  ФАКТИЧЕСКОМУ грузу сейчас (recall без догрузки). `can_ascend=false`
+  при `can_ascend_partial=true` — взлететь МОЖНО: сбрось балласт
+  (`jettison`/`refine`) или взлетай лёгким (`recall` с `hold_kg: 0`),
+  но с полным трюмом не поднимешься; оба false — копи топливо.
 - `engines`, `thrust_kn`, `engine`, `ue_effective_kms` — силовая установка
   (эффективная скорость истечения учитывает износ).
 - `engine_hours` / `engine_rated_hours`, `engine_worn` — ресурс двигателя;
@@ -145,10 +164,10 @@
 |---|---|---|---|
 | `travel_to_planet` | `planet_id` (из `targets`) | ORBITING; цель из меню | not_enough_fuel, already_there, invalid_target |
 | `deploy` | — | ORBITING → сесть на текущую планету | not_enough_fuel, engine_worn_out, no_solid_surface |
-| `recall` | `kg`? (необяз.) | LANDED → взлететь на орбиту | not_enough_fuel, engine_worn_out |
+| `recall` | `hold_kg`? (сколько руды догрузить из склада в трюм перед взлётом; не указано — весь склад до предела; `0` = взлёт без догрузки, по билету `ascent_fuel_partial_kg`) | LANDED → взлететь на орбиту | not_enough_fuel, engine_worn_out, too_heavy_to_lift |
 | `load_depot` | `kg`? (сколько забрать; не указано — всё) | LANDED; на складе есть груз | nothing_to_load |
 | `refine` | `kg`? | есть руда в трюме | nothing_to_refine |
-| `refine_propellant` | — | бортовой p-smelter: руда → топливо | nothing_to_refine, tank_full |
+| `refine_propellant` | — | бортовой p-smelter: руда → топливо ВРЕМЕННОЙ ПАЧКОЙ (за один вызов — накопившееся, см. `isru`) | nothing_to_refine (= трюм пуст ИЛИ пачка ещё не накопилась — различай по `isru.refine_ready_kg` и `ship.hold_kg`), tank_full |
 | `build` | `design`? (проект потомка; иначе текущий genome) | ORBITING/LANDED; завод свободен | not_enough_mass, fleet_limit |
 | `refine_ore` | `kg`? | PHASE 7: руда → обогащённый концентрат (feedstock) | no_feedstock→(нет руды), plant_busy |
 | `smelt_materials` | `material`, `kg`? | есть feedstock | unknown_material, no_feedstock, plant_busy |
@@ -265,8 +284,11 @@
 - Газовые гиганты (в карточке планеты класс "gas"): твёрдой поверхности
   НЕТ — посадка невозможна в принципе (no_solid_surface), это не поломка
   твоего корабля, а свойство планеты; орбита вокруг гиганта легальна.
-- ISRU: руда 1:1 в топливо (p-smelter); мощность от солнечного потока на
-  ТВОЕЙ орбите — дальше от звезды плавка идёт медленнее.
+- ISRU: руда 1:1 в топливо (p-smelter) ВРЕМЕННЫМИ ПАЧКАМИ: за один вызов
+  конвертируется rate × тики с последней плавки (см. `isru`; первый вызов
+  только запускает часы — это честный `nothing_to_refine`, не поломка).
+  Плавильная цепочка (`refine_ore` и далее) питается солнечным потоком
+  на ТВОЕЙ орбите — дальше от звезды идёт медленнее.
 - Производственная цепочка: руда → `refine_ore` → концентрат (выход =
   чистота коры, шлак за борт) → `smelt_materials` → материалы (титан
   1.2% коры, медь 0.15% — дефицит) → `fabricate_part` → запчасти/линии.
@@ -407,17 +429,27 @@ sol-p3 с билетом 210 т и affordable=true, last_result = null.
 Ускорение симуляции НЕ меняет физику: перелёты длятся годы, сверяй все
 «когда» только с `clock` и длительностями в `targets`.
 
-ЧИТАЙ: массы везде в кг. `ship` — твоя телеметрия (fuel/hold kg, билеты
-посадки/взлёта, износ, ровер, dv). `targets` — меню перелётов (только в
-ORBITING). `fleet` — карточки соседей. `chain` — промсклад.
+ЧИТАЙ: массы везде в кг. `ship` — твоя телеметрия (fuel/hold kg; билеты
+посадки/взлёта, где `ascent_fuel_kg`/`can_ascend` — ХУДШИЙ случай с
+полным трюмом, а `ascent_fuel_partial_kg`/`can_ascend_partial` — взлёт
+по ФАКТИЧЕСКОМУ грузу: can_ascend=false при partial=true = взлетай
+лёгким — сбрось балласт или `recall` с `hold_kg: 0`; износ, ровер, dv).
+`targets` — меню перелётов (только в ORBITING). `fleet` — карточки
+соседей. `chain` — промсклад. `isru` — пачка p-smelter:
+`refine_ready_kg` конвертируется сейчас (руда есть, ready 0 = пачка не
+накопилась — ЖДИ; `batch_started_tick` null = первый вызов запускает
+часы). `lab_cycle` (только в файл-мосте стенда): номер цикла — сверяй
+с прошлым пакетом (тот же = СТАРЫЙ файл, не решай по нему), дублируй в
+конверте — стенд проверит свежесть.
 `design_guide` — легальные поля проекта потомка. `comms` — твоя антенна:
 по каждому соседу дистанция/задержка света/`rate_bps` (null = линия
 физически мертва). `inbox` — входящие радиокадры (одноразовые; отвечать
 не обязан).
 
 ДЕЙСТВИЯ (`action.type`, аргументы строго как в observation):
-`travel_to_planet {planet_id}`; `deploy`; `recall {kg?}`;
-`load_depot {kg?}`; `refine {kg?}`; `refine_propellant`;
+`travel_to_planet {planet_id}`; `deploy`; `recall {hold_kg?}`;
+`load_depot {kg?}`; `refine {kg?}`; `refine_propellant` (пачка по
+`isru`: nothing_to_refine при руде в трюме = пачка не накопилась, жди);
 `build {design?}`; `refine_ore {kg?}`; `smelt_materials {material, kg?}`;
 `fabricate_part {kind}`; `repair_panels`; `reseal_tank`;
 `overhaul_plant`; `refit`; `jettison {kg?}`; `jettison_stage`;

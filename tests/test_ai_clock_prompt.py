@@ -84,7 +84,13 @@ def test_full_variant_self_contained_and_carries_the_radio() -> None:
     assert PROMPT_MARKER not in full
     assert PROMPT_MARKER_COMPACT not in full
     for needle in ("transmit", "clock", "inbox", "comms", "dt_ticks",
-                   "link_too_long", "no_solid_surface"):
+                   "link_too_long", "no_solid_surface",
+                   # N25 (TZ-AI-MULTIAGENT section 6): the honest-leftover
+                   # vocabulary -- the isru time batch, both ascent tickets,
+                   # the lab bridge cycle; hold_kg is the recall argument
+                   # the dispatcher really reads (the old table said kg).
+                   "isru", "refine_ready_kg", "ascent_fuel_partial_kg",
+                   "can_ascend_partial", "lab_cycle", "hold_kg"):
         assert needle in full, f"full prompt lost {needle!r}"
     # the vocabulary: every ACTION_TYPES entry is named
     from vnp_sim.ai.protocol import ACTION_TYPES
@@ -100,7 +106,10 @@ def test_compact_variant_is_a_tight_self_sufficient_contract() -> None:
     # the same essentials, none dropped:
     for needle in ("transmit", "clock", "inbox", "last_result",
                    "travel_to_planet", "recycle_scrap", "drone_send",
-                   "build", "refit", "perceive|plan|act|reflect"):
+                   "build", "refit", "perceive|plan|act|reflect",
+                   # N25: the same honest-leftover vocabulary, compact form
+                   "isru", "ascent_fuel_partial_kg", "lab_cycle",
+                   "hold_kg"):
         assert needle in compact, f"compact prompt lost {needle!r}"
 
 
