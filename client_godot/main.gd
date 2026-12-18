@@ -1656,10 +1656,28 @@ func _select_star(star_id: String, animate := true) -> void:
         stars[star_id]["sys_sprite"] = star_sprite
         # The same volumetric body for the system view (the sprite is the
         # corona; the ball is the star itself).
+        # Owner 2026-12-18 (star scale): the system-view ball is sized
+        # against THIS system's own innermost orbit -- min(0.35,
+        # 0.16 * innermost_orbit_r). With _orbit_display_r(a) = 1.1 +
+        # 1.35*a the ball never reaches a sixth of Mercury's ring, so
+        # the star reads as the small-but-blazing center and every
+        # planet as a distinct orbiting body (the old fixed 0.5 ball
+        # touched the inner orbits). DISPLAY SCALE, the established
+        # convention of this file: orbit distances are compressed by
+        # _orbit_display_r and the star is NOT drawn to true scale (a
+        # to-scale Sun would be ~2 px at the system fit distance); the
+        # blazing look stays with the corona sprite, the ball is the
+        # honest body under it. No planets -> no orbit to clear, the
+        # 0.35 cap keeps a modest body.
+        var inner_r := INF
+        for pid_orb in planets:
+                inner_r = minf(inner_r, float(planets[pid_orb]["orbit_r"]))
+        var ball_r := minf(0.35, 0.16 * inner_r)
+        stars[star_id]["sys_ball_r"] = ball_r
         var star_ball := MeshInstance3D.new()
         var sbm := SphereMesh.new()
-        sbm.radius = 0.5
-        sbm.height = 1.0
+        sbm.radius = ball_r
+        sbm.height = ball_r * 2.0
         sbm.radial_segments = 32
         sbm.rings = 16
         star_ball.mesh = sbm
@@ -1702,6 +1720,15 @@ func _select_star(star_id: String, animate := true) -> void:
         for pid2 in planets:
                 _refresh_orbit(pid2)
         system_root.visible = view_level == "system"
+        # Star-scale consistency for a freshly built view (owner
+        # 2026-12-18): the galaxy star bodies are scene members only in
+        # the galaxy view. _switch_level owns the flip on nav; this also
+        # covers the non-animated paths -- the initial build and a
+        # universe_info that arrives while a system view is open
+        # (gateway restart mid-view) -- so a fresh view can never leak
+        # the hidden/visible state from the previous one.
+        for sid_vis in stars:
+                stars[sid_vis]["node"].visible = view_level == "galaxy"
         if animate:
                 _switch_level("system")
 
@@ -1730,6 +1757,16 @@ func _switch_level(level: String) -> void:
         view_level = level
         btn_nav.text = "Система" if level == "galaxy" else "Галактика"
         system_root.visible = level == "system"
+        # Owner 2026-12-18 (star scale): inside a system view the other
+        # stars are light-years away -- physically they are not scene
+        # members at all, but their galaxy bodies (ball + glow, screen-
+        # constant) floated among the planets at comparable visual
+        # distances and read as extra planets. The system's own star is
+        # drawn by system_root's copy at the same position, so EVERY
+        # galaxy star node hides for the whole system stay and returns
+        # only with the galaxy view.
+        for sid in stars:
+                stars[sid]["node"].visible = level == "galaxy"
         for sid in ships:
                 ships[sid]["trail"] = PackedVector3Array()
         if level == "system" and selected_star != "" and stars.has(selected_star):
@@ -2421,7 +2458,14 @@ func _render_space() -> void:
                 var star_ball: MeshInstance3D = stars[selected_star].get("sys_ball", null)
                 if star_ball != null:
                         star_ball.position = spos2
-                        star_ball.scale = Vector3.ONE * maxf(sworld, 0.001)
+                        # The system star's BODY is a world-scale object
+                        # sized against this system's innermost orbit (see
+                        # _select_star, owner 2026-12-18), so it is NOT
+                        # rescaled with camera distance like the corona
+                        # sprite: at any zoom it stays a sixth of the
+                        # innermost ring and can never swallow the inner
+                        # planets again.
+                        star_ball.scale = Vector3.ONE
         # Ships: 3D model, constant screen size, oriented along motion.
         for sid in ships:
                 var entry: Dictionary = ships[sid]
@@ -6354,8 +6398,15 @@ func _pick_at(screen_pos: Vector2) -> void:
                                 best = pid
                                 best_kind = "planet"
                                 best_dist = d
-        # 2) stars — always checked before ships.
+        # 2) stars — always checked before ships. In the SYSTEM view the
+        #    other stars are light-years away and their nodes are hidden
+        #    (owner 2026-12-18, star scale) — only the selected star stays
+        #    clickable: its system_root copies sit exactly there, and the
+        #    click toggles back to the galaxy. Hidden stars must not win
+        #    clicks from "empty" sky either.
         for sid in star_order:
+                if view_level == "system" and sid != selected_star:
+                        continue
                 var scr := _screen_pos_of(stars[sid]["node"].position)
                 if scr.x < -100:
                         continue
