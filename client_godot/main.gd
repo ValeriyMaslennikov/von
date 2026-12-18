@@ -711,6 +711,27 @@ func _fmt_mult(m: float) -> String:
         return "%.1f млрд" % (m / 1000000000.0)
 
 
+## N27: three-significant-digit display formatting (92.3, 1.75, 0.0061).
+## GDScript's % operator has NO %g specifier -- the N26 pressure line
+## («%.3g бар») crashed the planet HUD on every snapshot with
+## "String formatting error: unsupported format character". The
+## magnitude band picks a supported fixed-point form instead; pure
+## display, no data changes.
+func _fmt_sig3(v: float) -> String:
+        var a := absf(v)
+        if a >= 100.0:
+                return "%.0f" % v
+        if a >= 10.0:
+                return "%.1f" % v
+        if a >= 1.0:
+                return "%.2f" % v
+        if a >= 0.01:
+                return "%.3f" % v
+        if a >= 0.0001:
+                return "%.4f" % v
+        return "%.6f" % v
+
+
 func _rate_per_sec() -> float:
         # Sim years per one wall second at the current pace (the owner must see it).
         return tps * multiplier / TICKS_PER_YEAR
@@ -3014,7 +3035,7 @@ func _upd_space_hud(d: Dictionary) -> void:
                         var pres = p.get("surface_pressure_bar", null)
                         var pres_txt := ""
                         if pres is float or pres is int:
-                                pres_txt = " · %.3g бар" % float(pres)
+                                pres_txt = " · %s бар" % _fmt_sig3(float(pres))
                         lines += "  атмосфера: %s — %s%s\n" % [atm_txt, comp, pres_txt]
                 var tect := str(p.get("tectonics", ""))
                 if tect != "":
