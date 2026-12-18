@@ -281,17 +281,34 @@ class SimSession:
     # (~1 Hz at the 10-20 tps loop pace) so a viewer can never miss it for
     # long; between heartbeats it rides only when its content changed.
     CHAT_HEARTBEAT_BEATS = 25
+    # N25-C (owner directive 2026-12-18: the FULL protocol response must
+    # live in the chat): the optional `full` text of an entry -- the fresh
+    # observation JSON rides WHOLE, so one manual chat adds at most ~1x this
+    # cap per agent per snapshot (the LAST full-carrying entry only), not
+    # per log entry. The short `text` stays capped by CHAT_TEXT_MAX.
+    CHAT_FULL_MAX = 24000
 
     def _chat_state(self, ship_id: str) -> dict:
         return self.ai_chats.setdefault(ship_id, {"mode": False, "log": []})
 
-    def _chat_entry(self, dir_: str, text: Any, tick: int | None = None) -> dict:
+    def _chat_entry(
+        self, dir_: str, text: Any, tick: int | None = None, full: str | None = None
+    ) -> dict:
+        """One log entry. `text` is the short (<= CHAT_TEXT_MAX) summary the
+        snapshot tail always carries; the optional `full` (N25-C) is the
+        whole copyable response attached only when it differs from the short
+        text (a short paste is its own full text -- no duplicate payload)."""
         t = str(text)
-        return {
+        entry = {
             "dir": dir_,
             "text": t[: self.CHAT_TEXT_MAX],
             "tick": int(self.sim.tick if tick is None else tick),
         }
+        if full is not None:
+            f = str(full)
+            if f != entry["text"]:
+                entry["full"] = f[: self.CHAT_FULL_MAX]
+        return entry
 
     def ai_chat_block(self) -> list[dict]:
         """The additive `ai_chat` snapshot block (§58.9): chat state per
@@ -304,7 +321,14 @@ class SimSession:
         the client saw an empty feed and could not tell WHY. A closed
         gate must still SPEAK: chats with log entries are emitted whether
         or not AI_RUNTIME is on (the gate still governs the agents/thoughts
-        block and whether actions execute)."""
+        block and whether actions execute).
+
+        N25-C snapshot size discipline: the optional `full` text is
+        serialized ONLY for the LAST full-carrying entry per agent -- the
+        newest response is the one the owner must copy; older fulls stay
+        in the session memory and ride as their short text. Without this,
+        one manual session would pin ~20 KB per executed cycle into every
+        snapshot (the tail holds 30 entries)."""
         out = []
         for ship_id, st in self.ai_chats.items():
             if len(st["log"]) > self.CHAT_LOG_TAIL:
@@ -312,6 +336,19 @@ class SimSession:
             if not st["mode"] and not st["log"]:
                 continue
             ship = self.sim.ships.get(ship_id)
+            log_tail = st["log"][-self.CHAT_SNAPSHOT_TAIL :]
+            last_full = max(
+                (i for i, e in enumerate(log_tail) if "full" in e), default=-1
+            )
+            if last_full >= 0:
+                log_tail = [
+                    (
+                        e
+                        if i == last_full or "full" not in e
+                        else {k: v for k, v in e.items() if k != "full"}
+                    )
+                    for i, e in enumerate(log_tail)
+                ]
             out.append(
                 {
                     "ship_id": ship_id,
@@ -319,7 +356,7 @@ class SimSession:
                     "alive": ship is not None,
                     "state": (ship.state if ship is not None else ""),
                     "verdict": (ship.last_result if ship is not None else None),
-                    "log": st["log"][-self.CHAT_SNAPSHOT_TAIL :],
+                    "log": log_tail,
                 }
             )
         return out
@@ -462,7 +499,11 @@ class SimSession:
             )
             return
         st["mode"] = True  # chatting with an agent implies the chat mode
-        st["log"].append(self._chat_entry("owner", text))
+        # N25-C: the owner's pasted reply used to be truncated to
+        # CHAT_TEXT_MAX forever -- keep the WHOLE paste in `full` so the
+        # owner can copy his own reply back (it rides the snapshot while it
+        # is the last full-carrying entry, e.g. when nothing executed).
+        st["log"].append(self._chat_entry("owner", text, full=text))
         from vnp_sim.ai.backend import ChatBackend
         from vnp_sim.ai.runtime import step as ai_step
 
@@ -498,8 +539,20 @@ class SimSession:
                 if ship.last_result is None
                 else str(ship.last_result)
             )
+            # N25-C (owner directive 2026-12-18: "ответ симуляции нельзя
+            # получить" -- the chat used to answer with one short line and
+            # the owner never saw the protocol response): after an EXECUTED
+            # action (accepted or refused alike) the sim's real answer for
+            # the next cycle is the FRESH observation. ONE entry carries
+            # it whole: the short summary text stays as it was, the `full`
+            # field is the copyable response -- verdict header + the exact
+            # §58.3.1 view the next cycle would send + the copy hint.
             st["log"].append(
-                self._chat_entry("sim", f"действие: {atype}; вердикт мира: {verdict_txt}")
+                self._chat_entry(
+                    "sim",
+                    f"действие: {atype}; вердикт мира: {verdict_txt}",
+                    full=self._ai_chat_full_response(ship, atype, verdict_txt),
+                )
             )
             # §60: the CHAT agent evolves like the RULE one -- the world's
             # verdict feeds the memory (refusal weights + experiment ledger).
@@ -531,10 +584,64 @@ class SimSession:
         for t in list(ship.thoughts)[thoughts_before:][-3:]:
             st["log"].append(self._chat_entry("sim", f"мысль: {t.get('text', '')}"))
 
+    def _ai_chat_full_response(self, ship: Any, atype: str, verdict_txt: str) -> str:
+        """N25-C: the FULL protocol response for the chat log -- the verdict
+        header, the FRESH §58.3.1 observation (the exact view the NEXT
+        cycle would send, built AFTER the action executed) and one short
+        copy instruction. The owner pastes this whole block into the
+        external LLM chat as the continuation. Pure view (I-8): no sim
+        state is computed here beyond the protocol's own observation."""
+        from vnp_sim.ai.protocol import build_observation
+
+        header = (
+            "ПОЛНЫЙ ОТВЕТ СИМУЛЯЦИИ\n"
+            f"действие: {atype}; вердикт мира: {verdict_txt}"
+        )
+        # PEEK, do not CONSUME: _bot_observation clears ship.last_result
+        # (one-shot feedback). The verdict still belongs to the next real
+        # decision cycle -- the deterministic pilot's decide or the next
+        # manual prompt -- and to the snapshot's verdict field; swallowing
+        # it here would render a just-refused action as accepted in the
+        # block header. The observation itself already carries the verdict
+        # in obs["last_result"], so the LLM sees it exactly once here too.
+        last_result = getattr(ship, "last_result", None)
+        try:
+            obs = build_observation(self.sim, ship)
+            obs_json = json.dumps(obs, ensure_ascii=False, indent=2)
+        except Exception as exc:  # belt-and-braces: the chat never dies
+            ship.last_result = last_result
+            return (
+                f"{header}\n\n"
+                f"наблюдение недоступно: {type(exc).__name__}: {exc}\n"
+                "нажмите «КОПИРОВАТЬ ПРОМПТ» — он несёт то же свежее "
+                "наблюдение."
+            )
+        ship.last_result = last_result
+        if len(obs_json) > self.CHAT_FULL_MAX - len(header) - 600:
+            # Honest overflow: never slice the JSON mid-way (a broken
+            # envelope the owner would paste back); point at the prompt
+            # button -- it carries the SAME fresh observation.
+            return (
+                f"{header}\n\n"
+                f"полный ответ не помещается в чат ({len(obs_json)} символов). "
+                "нажмите «КОПИРОВАТЬ ПРОМПТ» — пакет несёт то же свежее "
+                "наблюдение."
+            )
+        return (
+            f"{header}\n\n"
+            "НАБЛЮДЕНИЕ СЛЕДУЮЩЕГО ЦИКЛА (observation):\n\n"
+            "```json\n"
+            f"{obs_json}\n"
+            "```\n\n"
+            "Скопируйте ЭТОТ блок целиком (кнопка «КОПИРОВАТЬ» у пузыря) и "
+            "вставьте во внешнюю нейросеть как продолжение диалога."
+        )
+
     def snapshot_msg(self, *, force_ai_chat: bool = False) -> str:
         """Snapshot JSON; the `ai_chat` key follows the night-25 ride policy
         (ai_chat_payload): present on change/heartbeat/force, OMITTED
         otherwise -- the client keeps the previous block on a missing key."""
+
         sim = self.sim
         if self.view_planet is not None:
             planet = sim.planet(self.view_planet)

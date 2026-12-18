@@ -5,7 +5,11 @@ Pinned here: the ChatBackend's forgiving extraction on the ACCEPTED
 runtime path (ai.runtime.step -> dispatch_bot_action, I-1), the gateway
 session's chat state machine (ai_mode / ai_prompt / ai_chat), the gate
 discipline (closed gate = honest system lines, empty snapshot block),
-and the Command schema extension.
+the Command schema extension, and the N25-C full-response pins (owner
+directive 2026-12-18): after an EXECUTED action the sim entry carries the
+WHOLE protocol response in `full` (verdict header + the fresh observation
+JSON + the copy hint), the snapshot trims `full` to the LAST full-carrying
+entry per agent, and the owner's pasted reply keeps its full text.
 """
 
 from __future__ import annotations
@@ -40,6 +44,30 @@ def _fenced_envelope(ship_id: str, action: dict | None = None) -> str:
         + json.dumps(envelope, ensure_ascii=False)
         + "\n```\n\nПояснение вне JSON."
     )
+
+
+def _padded_envelope(ship_id: str, action: dict | None = None) -> str:
+    """A paste LONGER than CHAT_TEXT_MAX -- the N25-C owner entry must keep
+    its full text while the short `text` carries the 500-char head."""
+    return (
+        _fenced_envelope(ship_id, action)
+        + "\n\n"
+        + (
+            "Я тщательно взвесил телеметрию, остатки топлива и расписание "
+            "следующего окна запуска; разбор проведён по всем пунктам "
+            "оперативного контракта. "
+        )
+        * 8
+    )
+
+
+def _full_observation(full_text: str) -> dict:
+    """The observation JSON embedded in a full-response text (N25-C)."""
+    import re
+
+    m = re.search(r"```json\n(.*?)\n```", full_text, re.S)
+    assert m, "the full response carries no fenced observation"
+    return json.loads(m.group(1))
 
 
 # ---------------- ChatBackend ----------------
@@ -156,6 +184,155 @@ def test_closed_gate_is_honest_and_block_speaks(monkeypatch) -> None:
     assert blk["mode"] is False          # the gate refused: mode stays OFF
     assert blk["alive"] is True
     assert any("выключен" in e["text"] for e in blk["log"])
+
+
+# ---------------- N25-C: the FULL protocol response in the chat --------
+
+
+def test_full_response_entry_after_executed_action(monkeypatch) -> None:
+    """Owner 2026-12-18: the chat must answer with the FULL protocol
+    response, not one short line. After an EXECUTED action the sim entry
+    keeps its short summary text AND carries `full`: the verdict header,
+    the fresh §58.3.1 observation (the exact view the next cycle would
+    send, built AFTER the action) and the copy instruction."""
+    monkeypatch.setattr(ai_pkg, "AI_RUNTIME", True)
+    s = _session()
+    ship_id = next(iter(s.sim.ships))
+    ship = s.sim.ships[ship_id]
+    s.ai_chat_cmd(ship_id, _fenced_envelope(ship_id))
+    sim_entries = [e for e in s.ai_chats[ship_id]["log"] if e["dir"] == "sim"]
+    full_entries = [e for e in sim_entries if "full" in e]
+    # exactly ONE full-carrying response entry, and the short text stays
+    # the old one-line summary (unchanged old behavior, test d of N25-C)
+    assert len(full_entries) == 1
+    resp = full_entries[0]
+    assert resp["text"] == (
+        f"действие: deploy; вердикт мира: {ship.last_result or 'принят (отказов нет)'}"
+    )
+    assert len(resp["text"]) <= 500
+    full = resp["full"]
+    assert "ПОЛНЫЙ ОТВЕТ СИМУЛЯЦИИ" in full
+    assert "действие: deploy" in full and "вердикт мира:" in full
+    assert "НАБЛЮДЕНИЕ СЛЕДУЮЩЕГО ЦИКЛА" in full
+    assert "вставьте во внешнюю нейросеть" in full
+    # the embedded JSON is the fresh post-action protocol view: whole and
+    # parseable, the same ship the owner is chatting with
+    obs = _full_observation(full)
+    assert obs["protocol"] == 1
+    assert obs["ship"]["id"] == ship_id
+    assert obs["tick"] == int(s.sim.tick)
+    assert obs["design_guide"]["can_build"] == (ship.state == "ORBITING")
+
+
+def test_full_response_after_refused_action(monkeypatch) -> None:
+    """A REFUSED executed action answers with the full response too: the
+    header names the world's verdict and the observation carries it in
+    obs["last_result"] -- the owner pastes the refusal onward instead of
+    learning about it from a 40-char line."""
+    monkeypatch.setattr(ai_pkg, "AI_RUNTIME", True)
+    s = _session()
+    ship_id = next(iter(s.sim.ships))
+    before = s.sim.ships[ship_id].rover_planet_id
+    # deploy while the craft is not in orbit: the world refuses honestly
+    s.ai_chat_cmd(
+        ship_id,
+        _fenced_envelope(
+            ship_id, {"type": "build", "design": {"engine": "no-such", "stages": 9}}
+        ),
+    )
+    ship = s.sim.ships[ship_id]
+    verdict = ship.last_result
+    assert verdict is not None, "the session must produce a real refusal"
+    assert before == ship.rover_planet_id  # nothing actually executed
+    resp = next(e for e in reversed(s.ai_chats[ship_id]["log"]) if "full" in e)
+    assert f"действие: build; вердикт мира: {verdict}" in resp["full"]
+    obs = _full_observation(resp["full"])
+    assert obs["last_result"] == verdict
+
+
+def test_snapshot_rides_full_only_for_last_entry(monkeypatch) -> None:
+    """N25-C snapshot size discipline: the `full` text is ephemeral -- the
+    block serializes it ONLY for the LAST full-carrying entry per agent;
+    older entries keep their short text (one manual session must not pin
+    ~20 KB per executed cycle into every snapshot)."""
+    monkeypatch.setattr(ai_pkg, "AI_RUNTIME", True)
+    s = _session()
+    ship_id = next(iter(s.sim.ships))
+    for _ in range(2):
+        s.ai_chat_cmd(ship_id, _fenced_envelope(ship_id))
+        s.sim.step()
+    log = s.ai_chats[ship_id]["log"]
+    session_fulls = [e for e in log if "full" in e]
+    assert len(session_fulls) == 2  # the session memory keeps BOTH whole
+    blk = next(b for b in s.ai_chat_block() if b["ship_id"] == ship_id)
+    riding = [e for e in blk["log"] if "full" in e]
+    assert len(riding) == 1  # only the newest one rides
+    assert riding[0]["full"] == session_fulls[-1]["full"]
+    # nothing AFTER the riding entry may carry a full (it is the LAST
+    # full-carrying one, whatever short lines follow it)
+    ride_idx = blk["log"].index(riding[0])
+    assert not any("full" in e for e in blk["log"][ride_idx + 1 :])
+    # the older response keeps its short summary, its full stripped
+    older = [e for e in blk["log"] if e["text"].startswith("действие:")]
+    assert len(older) == 2
+    assert "full" not in older[0] and "full" in older[1]
+
+
+def test_owner_entry_keeps_full_pasted_text(monkeypatch) -> None:
+    """N25-C: the owner's pasted LLM reply used to be truncated to 500
+    chars forever. The session log keeps the WHOLE paste in `full` (the
+    owner may want to copy it back); the short `text` stays the head."""
+    monkeypatch.setattr(ai_pkg, "AI_RUNTIME", True)
+    s = _session()
+    ship_id = next(iter(s.sim.ships))
+    paste = _padded_envelope(ship_id)
+    assert len(paste) > 500
+    s.ai_chat_cmd(ship_id, paste)
+    owner = next(
+        e for e in reversed(s.ai_chats[ship_id]["log"]) if e["dir"] == "owner"
+    )
+    assert owner["text"] == paste[: s.CHAT_TEXT_MAX]
+    assert owner["full"] == paste
+    # that paste EXECUTED, so the sim's full response follows it in the log
+    # and the owner full stays server-side (the snapshot rides the newest).
+    # A LONG GARBAGE paste executes nothing -> the owner entry IS the last
+    # full-carrying one, so its full text rides the snapshot block and the
+    # owner can copy his own paste back from the chat.
+    garbage = (
+        "Нейросеть передумала и ответила длинной прозой без единого "
+        "JSON-объекта: " * 12
+    )
+    assert len(garbage) > 500
+    s.ai_chat_cmd(ship_id, garbage)
+    blk = next(b for b in s.ai_chat_block() if b["ship_id"] == ship_id)
+    riding = [e for e in blk["log"] if "full" in e]
+    assert len(riding) == 1
+    assert riding[0]["dir"] == "owner"
+    assert riding[0]["full"] == garbage
+
+
+def test_short_summary_unchanged_for_old_behavior(monkeypatch) -> None:
+    """The N25-C changes must not alter the old log contract: short texts
+    stay 1-2 line summaries capped at CHAT_TEXT_MAX, the old verdict line
+    and the honest 'не исполнено' hold line keep their exact wording."""
+    monkeypatch.setattr(ai_pkg, "AI_RUNTIME", True)
+    s = _session()
+    ship_id = next(iter(s.sim.ships))
+    s.ai_chat_cmd(ship_id, _fenced_envelope(ship_id))
+    s.ai_chat_cmd(ship_id, "проза без конверта")
+    texts = [e["text"] for e in s.ai_chats[ship_id]["log"]]
+    assert any(
+        t == "действие: deploy; вердикт мира: принят (отказов нет)" for t in texts
+    )
+    assert "действие не исполнено: держим текущий курс" in texts
+    assert all(len(t) <= s.CHAT_TEXT_MAX for t in texts)
+    # the hold line (no action executed) carries no full text: the sim's
+    # answer there is the refusal itself, not a fresh observation
+    hold = next(
+        e for e in s.ai_chats[ship_id]["log"]
+        if e["text"].startswith("действие не исполнено")
+    )
+    assert "full" not in hold
 
 
 def test_command_schema_accepts_ai_chat_types() -> None:
