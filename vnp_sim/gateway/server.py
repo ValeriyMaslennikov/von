@@ -22,7 +22,10 @@ single sim.step call cannot swallow the loop; high multipliers run many
 capped beats and real_tps/overloaded keep the reported rate honest. The
 additive `ai_chat` snapshot block rides only on content change or a ~1 Hz
 heartbeat -- the key is OMITTED otherwise and the Godot client keeps the
-previous block on a missing key. A beat that raises is skipped;
+previous block on a missing key. The additive `events_history` snapshot key
+(N27-D) rides the same way (change/force only): a bounded 128-event ring
+of the run's past so a console joining mid-run can seed its tape. A beat
+that raises is skipped;
 LOOP_ERROR_LIMIT consecutive failures log ONE loud structured traceback
 while the loop keeps limping (/api/health stays alive for diagnosis; the
 process is never crashed by a repeating error). Batch determinism (I-6)
@@ -286,6 +289,14 @@ class SimSession:
                     break
         self.view_planet = None
         self._open_corpus()
+        # N27-D (leftover 6): the bounded world-event history ring (session
+        # state, NOT sim state). _build runs on __init__ AND restart, so a
+        # rebuilt run starts with an empty ring -- the new run's past is not
+        # the old run's past (the client resets its tape on the rebuild
+        # through the same universe_info hook).
+        self._events_history: list[dict] = []
+        self._events_history_seq = 0
+        self._events_history_ridden = 0
         # §58.9: the AI-chat state lives in the SESSION, never in the sim
         # state (the kernel/golden slice are untouched); restart clears it.
         self.ai_chats: dict[str, dict] = {}
@@ -319,6 +330,40 @@ class SimSession:
         # skips the ship -- an existing check, no kernel change); unbind
         # restores the pilot exactly as it was (session-level, reversible).
         self._api_suspended_bots: dict[str, Any] = {}
+
+    # N27-D (night 27, leftover 6): the bounded WORLD-EVENT HISTORY ring --
+    # the last EVENTS_HISTORY_MAX sim_event payloads (tick + kind + data,
+    # EXACTLY the shape the stream already publishes), kept in the GATEWAY
+    # session so a console connecting mid-run can seed its tape with the
+    # run's past (the additive `events_history` snapshot key). Gateway
+    # state only: the sim's own event flow (drain -> bus -> stream) is
+    # untouched; a burst larger than the ring sheds the OLDEST rows (the
+    # same tail-wins discipline as the broadcast cap in _publish_events).
+    EVENTS_HISTORY_MAX = 128
+
+    def note_history_event(self, tick: int, kind: str, data: dict) -> None:
+        """Append one already-published event payload to the history ring."""
+        self._events_history.append({"tick": int(tick), "kind": kind, "data": data})
+        self._events_history_seq += 1
+        if len(self._events_history) > self.EVENTS_HISTORY_MAX:
+            del self._events_history[: len(self._events_history) - self.EVENTS_HISTORY_MAX]
+
+    def events_history_payload(self, *, force: bool = False) -> list[dict] | None:
+        """The additive `events_history` snapshot block under its RIDE POLICY.
+
+        The loop broadcasts a fresh snapshot EVERY beat (it does not diff
+        them), so a 128-row block riding unconditionally would pin ~20 KB
+        to every snapshot. Like `ai_chat` (night 25), the block rides only
+        when new events joined the ring since the last ride, or when
+        forced (the first snapshot of a joining viewer); the KEY IS OMITTED
+        otherwise -- the client keeps its tape, and an old gateway without
+        the key leaves the client exactly as it was before night 27.
+        """
+        if force or self._events_history_seq != self._events_history_ridden:
+            self._events_history_ridden = self._events_history_seq
+            return list(self._events_history)
+        return None
+
     def restart(
         self,
         seed: int | None = None,
@@ -1073,10 +1118,13 @@ class SimSession:
             "вставьте во внешнюю нейросеть как продолжение диалога."
         )
 
-    def snapshot_msg(self, *, force_ai_chat: bool = False) -> str:
+    def snapshot_msg(
+        self, *, force_ai_chat: bool = False, force_events_history: bool = False
+    ) -> str:
         """Snapshot JSON; the `ai_chat` key follows the night-25 ride policy
-        (ai_chat_payload): present on change/heartbeat/force, OMITTED
-        otherwise -- the client keeps the previous block on a missing key."""
+        (ai_chat_payload) and `events_history` the N27-D change/force policy
+        (events_history_payload): present on change/force, OMITTED otherwise
+        -- the client keeps the previous state on a missing key."""
 
         sim = self.sim
         if self.view_planet is not None:
@@ -1128,6 +1176,12 @@ class SimSession:
             ai_chat = self.ai_chat_payload(force=force_ai_chat)
             if ai_chat is not None:
                 data["ai_chat"] = ai_chat
+            # N27-D (leftover 6): the bounded world-event history (the run's
+            # past) rides as ONE additive key under the change/force policy
+            # -- the process-menu tape can seed from it on a mid-run join.
+            events_history = self.events_history_payload(force=force_events_history)
+            if events_history is not None:
+                data["events_history"] = events_history
             return json.dumps(data)
         ships = tuple(s.to_view(sim.tick, sim) for s in sim.ships.values())
         snap = {
@@ -1158,6 +1212,12 @@ class SimSession:
         ai_chat = self.ai_chat_payload(force=force_ai_chat)
         if ai_chat is not None:
             snap["ai_chat"] = ai_chat
+        # N27-D (leftover 6): same additive `events_history` key as the
+        # surface branch (the client polls both kinds through the same
+        # note_snapshot hook).
+        events_history = self.events_history_payload(force=force_events_history)
+        if events_history is not None:
+            snap["events_history"] = events_history
         return json.dumps(snap)
     def surface_world_info(self, planet_id: str) -> str:
         """Per-planet viewer packet: params + the true-scale survey chart.
@@ -1289,6 +1349,12 @@ def _publish_events(session: SimSession) -> None:
         session.bus.publish(
             SimEvent(episode_id=session.episode_id, tick=tick, kind=kind, data=event)
         )
+        # N27-D (leftover 6): the gateway keeps a BOUNDED copy of the SAME
+        # payload it just put on the stream (tick + kind + data, the exact
+        # sim_event shape) -- gateway connection state, zero sim changes:
+        # drain/bus/packet flow above is untouched, the ring only mirrors
+        # what was already published (see note_history_event).
+        session.note_history_event(tick, kind, event)
         packets.append(
             json.dumps(
                 {
@@ -1958,7 +2024,12 @@ def create_app(
         # Night 25 (slice A): force the ai_chat block onto the first
         # snapshot of a joining viewer (the ride policy omits unchanged
         # content; a fresh client has no previous block to keep).
-        client.offer(session.snapshot_msg(force_ai_chat=True))
+        # N27-D (leftover 6): force `events_history` the same way -- a
+        # console joining a LIVE run seeds its tape with the run's past
+        # here (the change policy would wait for the next world event).
+        client.offer(
+            session.snapshot_msg(force_ai_chat=True, force_events_history=True)
+        )
         try:
             while True:
                 raw = await ws.receive_text()

@@ -795,6 +795,83 @@ func _run() -> void:
         main.ws_url = main.WS_URL
         menu._switch_pending_port = 0
         await _frames(2)
+        # 9e) N27-D (night 27, leftovers 8 + 6, ONE BLOCK): the process
+        # menu's PAUSE pin and the events_history tape-seed pins. The
+        # peer-switch reset above cleared the live tape, so the feeds here
+        # start from an empty _event_log exactly like a console that just
+        # joined a run: (a) the paused snapshot must render the ПАУЗА
+        # state with the honest pace lines; (b) a snapshot WITH the
+        # additive `events_history` key must seed the tape with the run's
+        # past (the gateway's 128-event ring), deduping the row the live
+        # sim_event stream already delivered; (c) a re-feed of the history
+        # key must NOT duplicate anything (identity+tick dedupe); (d) the
+        # plain space_snapshot (key ABSENT) must leave the seeded tape
+        # byte-identical -- the old-gateway behavior. refresh() is driven
+        # explicitly: the menu's own 2 Hz repaint is not frame-deterministic
+        # in a headless sprint.
+        _feed("space_snapshot_paused")
+        await _frames(5)
+        main.call("_on_process_menu_btn")
+        await _frames(3)
+        if main.process_menu.open:
+                ok("process menu opens for the pause scenario")
+        else:
+                bad("process menu opens for the pause scenario")
+        var pm_pace2: String = main.process_menu.pace_label.text
+        if pm_pace2.find("ПАУЗА") >= 0 and pm_pace2.find("честно:") >= 0 \
+                        and pm_pace2.find("шлюз:") >= 0 \
+                        and pm_pace2.find("идёт") < 0:
+                ok("paused run renders ПАУЗА with honest pace lines",
+                                pm_pace2.substr(0, 90))
+        else:
+                bad("paused run renders ПАУЗА with honest pace lines",
+                                pm_pace2.substr(0, 120))
+        _feed("sim_event")
+        await _frames(3)
+        _feed("space_snapshot_history")
+        await _frames(3)
+        main.process_menu.refresh()
+        await _frames(2)
+        var pm_ev2: String = main.process_menu.events_label.text
+        var tape_n: int = main._event_log.size()
+        var n_arrived: int = pm_ev2.count("ARRIVED")
+        if tape_n == 3 and pm_ev2.find("SHIP_SPAWNED") >= 0 \
+                        and pm_ev2.find("SHIP_DEPARTED") >= 0 \
+                        and n_arrived == 1 \
+                        and pm_ev2.find("ARRIVED") < pm_ev2.find("SHIP_DEPARTED"):
+                ok("events_history seeds the tape with the run's past",
+                                "%d rows, %d ARRIVED (newest on top)" % [
+                                                tape_n, n_arrived])
+        else:
+                bad("events_history seeds the tape with the run's past",
+                                "rows=%d arrived=%d spawned=%d departed=%d" % [
+                                                tape_n, n_arrived,
+                                                pm_ev2.find("SHIP_SPAWNED"),
+                                                pm_ev2.find("SHIP_DEPARTED")])
+        _feed("space_snapshot_history")
+        await _frames(3)
+        main.process_menu.refresh()
+        await _frames(2)
+        if main._event_log.size() == 3 \
+                        and main.process_menu.events_label.text.count("ARRIVED") == 1:
+                ok("history re-feed dedupes by identity+tick",
+                                "log stays %d rows" % main._event_log.size())
+        else:
+                bad("history re-feed dedupes by identity+tick",
+                                "log=%d rows" % main._event_log.size())
+        _feed("space_snapshot")
+        await _frames(3)
+        main.process_menu.refresh()
+        await _frames(2)
+        if main._event_log.size() == 3 \
+                        and main.process_menu.events_label.text.find("SHIP_SPAWNED") >= 0:
+                ok("snapshot without events_history leaves the tape unchanged",
+                                "log stays %d rows" % main._event_log.size())
+        else:
+                bad("snapshot without events_history leaves the tape unchanged",
+                                "log=%d rows" % main._event_log.size())
+        main.call("_on_process_menu_close")
+        await _frames(2)
         # 10) the soak: FRAMES_OF_SOAK idle frames with periodic re-feeds
         # (interpolation, honest-rate EMA, the _process machinery).
         var f := 0
