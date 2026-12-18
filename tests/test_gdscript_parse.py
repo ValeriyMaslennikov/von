@@ -209,9 +209,9 @@ def test_client_check_runtime_green() -> None:
         + (proc.stdout + proc.stderr)[-2000:]
     )
     # N24: the gate grew two blueprint-card steps (11 -> 13 in-scene pins);
-    # N25: +4 more (the summary row buttons, the 3D stack shape, the close
-    # paths, 13 -> 17).
-    assert "RESULTS: 17 passed, 0 failed" in proc.stdout, proc.stdout[-2000:]
+    # N25: +5 more (the system-view star hiding/restoration pin, the summary
+    # row buttons, the 3D stack shape, the close paths, 13 -> 18).
+    assert "RESULTS: 18 passed, 0 failed" in proc.stdout, proc.stdout[-2000:]
 
 
 def test_client_check_catches_a_planted_error() -> None:

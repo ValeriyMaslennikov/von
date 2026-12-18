@@ -82,6 +82,30 @@ func _run() -> void:
                         main.all_planets.size()])
         else:
                 bad("universe_info built the system")
+        # 1b) N25 star scale (owner 2026-12-18: other stars merged with the
+        # planets): flipping into the system view must HIDE every galaxy
+        # star node (they are light-years away, not scene members), and
+        # flipping back must restore them. The central star's system copy
+        # (system_root) stays visible as the blazing center.
+        main.call("_switch_level", "system")
+        await _frames(5)
+        var all_hidden := true
+        for sid_v in main.stars:
+                if main.stars[sid_v]["node"].visible:
+                        all_hidden = false
+        var sys_vis: bool = main.system_root.visible
+        main.call("_switch_level", "galaxy")
+        await _frames(5)
+        var all_back := true
+        for sid_b in main.stars:
+                if not main.stars[sid_b]["node"].visible:
+                        all_back = false
+        if all_hidden and sys_vis and all_back:
+                ok("system view hides the galaxy stars, galaxy restores")
+        else:
+                bad("system view hides the galaxy stars, galaxy restores",
+                        "hidden=%s sys=%s back=%s" % [str(all_hidden),
+                        str(sys_vis), str(all_back)])
         # 2) space_snapshot: the tick state + the agents + the chat blocks.
         _feed("space_snapshot")
         await _frames(10)
