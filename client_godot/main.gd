@@ -236,6 +236,24 @@ var _ai_chat_force_scroll := false       # snap to bottom once after open
 var _ai_chat_wait_deadline_ms := 0       # ai_mode watchdog: when the gateway
                                          # must have answered by (0 = none)
 var _ai_chat_wait_warned := false        # one honest diagnostic per open
+# N25 (TZ-AI-API): the named API-key manager -- the owner pastes a key right
+# in the chat panel, NAMES it and BINDS it to a probe; the gateway itself
+# calls the bound provider (the auto-pilot loop). View-only data (I-8): the
+# snapshot's `api_keys` block carries NAMES ONLY and the key VALUE never
+# comes back (I-9) -- the client is a remote control, never an HTTP client.
+var _api_key_names: Array = []            # snapshot "api_keys".keys (names)
+var _api_notice := ""                     # the last key-op verdict (honest)
+var _ai_key_by_ship := {}                 # ship_id -> bound key NAME
+var _api_keys_ui_sig := ""                # rebuild gate (20 Hz snapshots)
+var api_keys_box: VBoxContainer          # the collapsible API-КЛЮЧИ section
+var api_keys_toggle: Button
+var api_keys_status: Label
+var api_key_name_in: LineEdit
+var api_key_value_in: LineEdit
+var api_key_model_in: LineEdit
+var api_key_url_in: LineEdit
+var api_key_prompt_opt: OptionButton
+var api_key_bind_menu: OptionButton
 # N24 (TZ-PROBE-BLUEPRINT): the engineering schematic overlay -- the stage
 # stack of the pinned probe, strictly from the snapshot's `blueprint` block
 # (zero client physics; every number is the sim's own ledger).
@@ -2309,6 +2327,10 @@ func _on_space_snapshot(d: Dictionary) -> void:
                 _ai_agents = []
         # §58.9: the chat state rides the additive ai_chat key.
         _on_ai_chat_blocks(d.get("ai_chat", []))
+        # N25: the per-agent binding NAMES ride the agents block; the key
+        # list + the honest notice ride the api_keys block.
+        _ai_agents_updated()
+        _on_api_keys_block(d.get("api_keys", {}))
         var new_tick := float(int(d["tick"]))
         var step := new_tick - _tick_to
         if step > 0.0:
@@ -2976,9 +2998,12 @@ func _update_fleet_panel(fleet: Array) -> void:
         _last_fleet = fleet
         var sig := ""
         for s in fleet:
-                sig += "%s|%s|%s|%d|%d;" % [
+                # N25: the bound key NAME is part of the signature -- a new
+                # binding must rebuild the row even when the fleet is calm.
+                sig += "%s|%s|%s|%d|%d|%s;" % [
                         str(s["id"]), str(s["state"]), str(s["planet_id"]),
                         int(float(s["fuel_kg"])), int(float(s["hold_kg"])),
+                        str(_ai_key_by_ship.get(str(s["id"]), "")),
                 ]
         if sig == _fleet_sig:
                 return
@@ -3065,6 +3090,15 @@ func _update_fleet_panel(fleet: Array) -> void:
                         pct.add_theme_font_size_override("font_size", 11)
                         pct.add_theme_color_override("font_color", COL_SEC)
                         row.add_child(pct)
+                        # N25: which key drives this probe (empty = manual).
+                        var key_name := str(_ai_key_by_ship.get(sid, ""))
+                        if key_name != "":
+                                var key_l := Label.new()
+                                key_l.text = "ключ: %s" % key_name
+                                key_l.add_theme_font_size_override("font_size", 11)
+                                key_l.add_theme_color_override(
+                                        "font_color", Color(0.55, 0.78, 0.97))
+                                row.add_child(key_l)
                         # N24: the engineering schematic of THIS probe.
                         var bp_btn := Button.new()
                         bp_btn.text = "▤"
@@ -4551,6 +4585,10 @@ func _on_snapshot(d: Dictionary) -> void:
                 _ai_agents = []
         # §58.9: the chat state rides the additive ai_chat key.
         _on_ai_chat_blocks(d.get("ai_chat", []))
+        # N25: the per-agent binding NAMES ride the agents block; the key
+        # list + the honest notice ride the api_keys block.
+        _ai_agents_updated()
+        _on_api_keys_block(d.get("api_keys", {}))
         btn_pause.text = "Продолжить" if paused else "Пауза"
         hud_time.text = "Год %s" % fmt_years(float(d["tick"]) / TICKS_PER_YEAR)
         slider_label.text = "×%s · %s" % [_fmt_mult(multiplier), _rate_line()]
@@ -5177,6 +5215,65 @@ func _build_summary_menu() -> void:
         chat_btns.add_child(_chat_accent_button(
                 "ОТПРАВИТЬ  ▶", _on_ai_chat_send,
                 Color(0.25, 0.30, 0.62), Color(0.94, 0.95, 1.0)))
+        # N25 (TZ-AI-API): секция именованных ключей в подвале чата. Владелец
+        # вставляет ключ прямо здесь, называет его и привязывает к зонду —
+        # шлюз сам зовёт провайдера (автопилот), действия и вердикты пишутся
+        # в этот же чат. Значение ключа уходит в сессию шлюза и НИКОГДА не
+        # возвращается обратно (I-9): снапшоты несут только имена.
+        api_keys_toggle = _mk_button("▼ API-КЛЮЧИ (автопилот)", _on_api_keys_toggle)
+        chat_v.add_child(api_keys_toggle)
+        api_keys_box = VBoxContainer.new()
+        api_keys_box.visible = false
+        api_keys_box.add_theme_constant_override("separation", 6)
+        chat_v.add_child(api_keys_box)
+        api_keys_status = Label.new()
+        api_keys_status.add_theme_font_size_override("font_size", 12)
+        api_keys_status.add_theme_color_override("font_color", COL_TEXT)
+        api_keys_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+        api_keys_box.add_child(api_keys_status)
+        var ak_add := HBoxContainer.new()
+        ak_add.add_theme_constant_override("separation", 6)
+        api_keys_box.add_child(ak_add)
+        api_key_name_in = LineEdit.new()
+        api_key_name_in.placeholder_text = "имя ключа"
+        api_key_name_in.custom_minimum_size = Vector2(120, 0)
+        ak_add.add_child(api_key_name_in)
+        api_key_value_in = LineEdit.new()
+        api_key_value_in.placeholder_text = "ключ (вставьте значение)"
+        api_key_value_in.secret = true
+        api_key_value_in.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+        ak_add.add_child(api_key_value_in)
+        ak_add.add_child(_mk_button("ДОБАВИТЬ", _on_api_key_add))
+        var ak_opt := HBoxContainer.new()
+        ak_opt.add_theme_constant_override("separation", 6)
+        api_keys_box.add_child(ak_opt)
+        _mk_label(ak_opt, "модель:", 11, COL_SEC)
+        api_key_model_in = LineEdit.new()
+        api_key_model_in.placeholder_text = "glm-4.7-flash"
+        api_key_model_in.custom_minimum_size = Vector2(140, 0)
+        ak_opt.add_child(api_key_model_in)
+        _mk_label(ak_opt, "base_url:", 11, COL_SEC)
+        api_key_url_in = LineEdit.new()
+        api_key_url_in.placeholder_text = "https://api.z.ai/api/paas/v4/"
+        api_key_url_in.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+        ak_opt.add_child(api_key_url_in)
+        _mk_label(ak_opt, "промпт:", 11, COL_SEC)
+        api_key_prompt_opt = OptionButton.new()
+        api_key_prompt_opt.add_item("полный")
+        api_key_prompt_opt.add_item("компактный")
+        api_key_prompt_opt.add_theme_font_size_override("font_size", 11)
+        ak_opt.add_child(api_key_prompt_opt)
+        var ak_bind := HBoxContainer.new()
+        ak_bind.add_theme_constant_override("separation", 6)
+        api_keys_box.add_child(ak_bind)
+        _mk_label(ak_bind, "агент этого чата →", 11, COL_SEC)
+        api_key_bind_menu = OptionButton.new()
+        api_key_bind_menu.add_theme_font_size_override("font_size", 12)
+        api_key_bind_menu.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+        ak_bind.add_child(api_key_bind_menu)
+        ak_bind.add_child(_mk_button("ПРИВЯЗАТЬ", _on_api_key_bind))
+        ak_bind.add_child(_mk_button("ОТВЯЗАТЬ", _on_api_key_unbind))
+        ak_bind.add_child(_mk_button("УДАЛИТЬ КЛЮЧ", _on_api_key_remove))
 
 
 func _summary_column(parent: Control, title: String, min_w: float) -> VBoxContainer:
@@ -5385,6 +5482,9 @@ func _refresh_summary_agents() -> void:
                 var state_txt := "%s · %s · %s" % [id, role, state]
                 if fit != "":
                         state_txt += " · эффект %s" % fit
+                var bkey := str(a.get("api_key", ""))
+                if bkey != "":
+                        state_txt += " · ключ: %s" % bkey
                 cur.set_text(0, state_txt)
                 cur.set_tooltip_text(0, last_txt)
                 cur.set_metadata(0, id)
@@ -5561,6 +5661,133 @@ func _on_ai_chat_blocks(blocks_v: Variant) -> void:
                 _ai_chat_blocks = blocks_v
         if ai_chat_panel != null and ai_chat_panel.visible:
                 _render_ai_chat()
+
+
+# ---------- N25 (TZ-AI-API): the named API-keys manager (auto-pilot) --------
+
+
+func _ai_agents_updated() -> void:
+        # The per-probe binding NAMES ride the agents block; keep the local
+        # lookup fresh so the fleet rows and the status lines stay honest.
+        _ai_key_by_ship.clear()
+        for a in _ai_agents:
+                var k := str(a.get("api_key", ""))
+                if k != "":
+                        _ai_key_by_ship[str(a.get("ship_id", ""))] = k
+
+
+func _on_api_keys_block(block_v: Variant) -> void:
+        # The additive api_keys block: NAMES ONLY + the honest notice (the
+        # key VALUE never rides a snapshot -- I-9).
+        if block_v is Dictionary:
+                _api_key_names = Array(block_v.get("keys", []))
+                _api_notice = str(block_v.get("notice", ""))
+        _refresh_api_keys_ui()
+
+
+func _refresh_api_keys_ui() -> void:
+        if api_keys_status == null:
+                return
+        # One rebuild per real change (the snapshots arrive ~20 Hz; the old
+        # feed-rebuild bug class must not return here).
+        var sig := "%s|%s|%s" % [
+                str(_api_key_names), _api_notice, str(_ai_key_by_ship)]
+        if sig == _api_keys_ui_sig:
+                return
+        _api_keys_ui_sig = sig
+        var lines := []
+        if _api_key_names.is_empty():
+                lines.append("ключей нет — добавьте первый (имя + значение)")
+        for n in _api_key_names:
+                var bound_to := ""
+                for sid in _ai_key_by_ship:
+                        if str(_ai_key_by_ship[sid]) == str(n):
+                                bound_to = str(sid)
+                                break
+                lines.append("ключ %s%s" % [str(n),
+                        (" → " + bound_to) if bound_to != "" else " (свободен)"])
+        if ai_chat_ship != "":
+                var open_key := str(_ai_key_by_ship.get(ai_chat_ship, ""))
+                if open_key != "":
+                        lines.append("агент этого чата управляется ключом: %s"
+                                % open_key)
+                else:
+                        lines.append("агент этого чата без ключа (ручной режим)")
+        if _api_notice != "":
+                lines.append(_api_notice)
+        api_keys_status.text = "\n".join(lines)
+        if api_key_bind_menu != null:
+                var keep := api_key_bind_menu.selected
+                api_key_bind_menu.clear()
+                for n in _api_key_names:
+                        api_key_bind_menu.add_item(str(n))
+                if keep >= 0 and keep < api_key_bind_menu.item_count:
+                        api_key_bind_menu.select(keep)
+                elif api_key_bind_menu.item_count > 0:
+                        # Zero clicks: a fresh key is pre-selected for ПРИВЯЗАТЬ.
+                        api_key_bind_menu.select(0)
+
+
+func _on_api_keys_toggle() -> void:
+        if api_keys_box == null:
+                return
+        api_keys_box.visible = not api_keys_box.visible
+        api_keys_toggle.text = ("▲ API-КЛЮЧИ (автопилот)"
+                if api_keys_box.visible else "▼ API-КЛЮЧИ (автопилот)")
+
+
+func _on_api_key_add() -> void:
+        if api_key_name_in == null or api_key_value_in == null:
+                return
+        var kname := api_key_name_in.text.strip_edges()
+        var kval := api_key_value_in.text.strip_edges()
+        if kname == "" or kval == "":
+                api_keys_status.text = "нужны ИМЯ и КЛЮЧ — заполните оба поля"
+                return
+        var variant := "full" if api_key_prompt_opt.selected <= 0 else "compact"
+        _send({
+                "type": "api_key_set",
+                "name": kname,
+                "key": kval,
+                "model": api_key_model_in.text.strip_edges(),
+                "base_url": api_key_url_in.text.strip_edges(),
+                "prompt_variant": variant,
+        })
+        # The value leaves for the gateway for good; never keep a copy here.
+        api_key_value_in.text = ""
+        api_key_name_in.text = ""
+        api_keys_status.text = "ключ «%s» отправлен на шлюз…" % kname
+
+
+func _api_selected_key_name() -> String:
+        if api_key_bind_menu == null or api_key_bind_menu.selected < 0:
+                return ""
+        return str(api_key_bind_menu.get_item_text(api_key_bind_menu.selected))
+
+
+func _on_api_key_bind() -> void:
+        if ai_chat_ship == "":
+                api_keys_status.text = "откройте чат агента — привязка идёт к его зонду"
+                return
+        var kname := _api_selected_key_name()
+        if kname == "":
+                api_keys_status.text = "выберите ключ в списке (или добавьте новый)"
+                return
+        _send({"type": "api_key_bind", "ship_id": ai_chat_ship, "name": kname})
+
+
+func _on_api_key_unbind() -> void:
+        if ai_chat_ship == "":
+                return
+        _send({"type": "api_key_unbind", "ship_id": ai_chat_ship})
+
+
+func _on_api_key_remove() -> void:
+        var kname := _api_selected_key_name()
+        if kname == "":
+                api_keys_status.text = "выберите удаляемый ключ в списке"
+                return
+        _send({"type": "api_key_remove", "name": kname})
 
 
 func _render_ai_chat() -> void:
