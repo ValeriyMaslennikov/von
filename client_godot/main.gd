@@ -531,6 +531,10 @@ func _ready() -> void:
         overlay_layer.add_child(overlay)
         add_child(overlay_layer)
         _build_summary_menu()
+        # N26-D (владелец 2026-12-19: «удобство слежения за всем процессом,
+        # также должно быть меню»): сборка оверлея МЕНЮ ПРОЦЕССА — весь его
+        # код в process_menu.gd (свой CanvasLayer 22), здесь только хук.
+        _setup_process_menu()
         _connect_ws()
 
 
@@ -2547,6 +2551,11 @@ func _on_space_snapshot(d: Dictionary) -> void:
         _sync_fleet(d["ships"])
         _sync_transit_drones(d.get("drones_in_transit", []))
         _upd_space_hud(d)
+        # N26-D (меню процесса): снапшот уходит и в оверлей-кэш — его поля
+        # (real_tps/overloaded/seed/tech_progress/multiplier) клиент сам не
+        # хранит; закрытое меню тоже получает свежие числа.
+        if process_menu != null:
+                process_menu.note_snapshot(d)
 
 
 func _screen_pos_of(world: Vector3) -> Vector2:
@@ -5217,6 +5226,11 @@ func _on_snapshot(d: Dictionary) -> void:
                         cell_km, cell_km / 5.0,
                 ]
         hud_info.text = txt
+        # N26-D (меню процесса): поверхностный снапшот — тот же кэш
+        # (real_tps/overloaded/seed/multiplier): меню честно показывает темп
+        # и в режиме 3D-участка, где space-снапшоты не приходят.
+        if process_menu != null:
+                process_menu.note_snapshot(d)
 
 
 func _clear_units() -> void:
@@ -5512,6 +5526,17 @@ func _build_summary_menu() -> void:
         # RichTextLabel и кнопки туда физически не влезали). Путь тот же,
         # что у карточки флота HUD: _on_blueprint_btn(sid).
         var flights_box := _summary_column(cols, "ПОЛЁТЫ И СОСТОЯНИЕ", 360.0)
+        # N26-D (эргономика сводки, владелец 2026-12-19): длинная секция
+        # полётов сворачивается одной кнопкой в узкую колонку — место
+        # отдают древу, карточке и событиям; состояние живёт в
+        # summary_flights_collapsed (хук ниже, в блоке N26-D).
+        summary_flights_toggle = Button.new()
+        summary_flights_toggle.text = "▾ список полётов"
+        summary_flights_toggle.flat = true
+        summary_flights_toggle.add_theme_font_size_override("font_size", 12)
+        summary_flights_toggle.add_theme_color_override("font_color", COL_SEC)
+        summary_flights_toggle.pressed.connect(_on_summary_flights_toggle)
+        flights_box.add_child(summary_flights_toggle)
         summary_rows_scroll = ScrollContainer.new()
         summary_rows_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
         summary_rows_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
@@ -5661,6 +5686,13 @@ func _build_summary_menu() -> void:
         chat_btns.add_child(_chat_accent_button(
                 "ОТПРАВИТЬ  ▶", _on_ai_chat_send,
                 Color(0.25, 0.30, 0.62), Color(0.94, 0.95, 1.0)))
+        # N26-D (владелец 2026-12-19: «удобство слежения за всем процессом,
+        # также должно быть меню»): кнопка МЕНЮ ПРОЦЕССА рядом с секцией
+        # API-КЛЮЧЕЙ — сама строка API-КЛЮЧЕЙ не трогается (зона другого
+        # агента: туда встанет «МЕНЮ СИМУЛЯЦИЙ», сольёт майн-агент).
+        # Открытие/закрытие — хуки ниже, вся панель — process_menu.gd.
+        process_menu_btn = _mk_button("МЕНЮ ПРОЦЕССА", _on_process_menu_btn)
+        chat_v.add_child(process_menu_btn)
         # N25 (TZ-AI-API): секция именованных ключей в подвале чата. Владелец
         # вставляет ключ прямо здесь, называет его и привязывает к зонду —
         # шлюз сам зовёт провайдера (автопилот), действия и вердикты пишутся
@@ -6772,13 +6804,18 @@ func _refresh_summary() -> void:
                         row.add_theme_constant_override("separation", 6)
                         var sid := str(e.get("id", ""))
                         var alive := bool(e.get("alive", false))
-                        var txt := "%s · %s · %s" % [
+                        # N26-D (читаемость строк юнитов, владелец 2026-12-19):
+                        # имя и состояние выровнены по ширине (тот же приём, что
+                        # в hud_info), а телеметрия — отдельной строкой с
+                        # отступом: колонки чисел читаются по вертикали и
+                        # длинный маршрут больше не ломает строку.
+                        var txt := "%-17s %-13s %s" % [
                                 _human_name(sid),
                                 _lineage_state_text(e),
                                 _lineage_route_text(e),
                         ]
                         if alive:
-                                txt += "  топливо %.1f т · гр %.1f т · панели %d%%" % [
+                                txt += "\n        топливо %.1f т · груз %.1f т · панели %d%%" % [
                                         float(e.get("fuel_kg", 0.0)) / 1000.0,
                                         float(e.get("hold_kg", 0.0)) / 1000.0,
                                         int(round(float(e.get("panel_health", 1.0)) * 100.0)),
@@ -7026,6 +7063,22 @@ func _navigate_keys(delta: float) -> void:
 
 
 func _unhandled_input(event: InputEvent) -> void:
+        # N26 (владелец 2026-12-19: «меню» + эскейп-стек оверлеев). ПОЛНЫЙ
+        # стек закрытия Esc, сверху вниз — каждый уровень закрывает ТОЛЬКО
+        # себя, глотает Esc (set_input_as_handled) и возвращается:
+        #   1. ЧЕРТЁЖ (вьюер N26-A) — агент A вставит свой блок в САМОЕ
+        #      НАЧАЛО функции, ВЫШЕ блока N26-D ниже;
+        #   2. МЕНЮ ПРОЦЕССА (N26-D) — блок сразу под этим комментарием;
+        #   3. МЕНЮ СИМУЛЯЦИЙ (N26-C) — другой агент вставит свой блок
+        #      ПОСЛЕ блока N26-D (маркеры координируются, сольёт майн-агент);
+        #   4. ЧАТ (§58.9) → СВОДКА — существующая ветка summary_open ниже.
+        # N26-D: меню процесса открыто → Esc закрывает только его.
+        if process_menu != null and process_menu.open \
+                        and event is InputEventKey and event.pressed \
+                        and event.keycode == KEY_ESCAPE:
+                _on_process_menu_close()
+                get_viewport().set_input_as_handled()
+                return
         # Меню-сводка открыто: Esc закрывает, остальной ввод съедает панель.
         if summary_open:
                 if event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
@@ -7363,4 +7416,58 @@ func _pick_at(screen_pos: Vector2) -> void:
                         _switch_level("galaxy")
                 else:
                         _select_star(best)
+
+
+# ============== N26-D: МЕНЮ ПРОЦЕССА (process_menu.gd) ==============
+# Владелец 2026-12-19: «потрудись над удобством слежения за всем процессом,
+# также должно быть меню». ЗДЕСЬ только тонкие хуки (кнопка в сводке,
+# открытие/закрытие, кэш снапшотов, свёртка полётов): сами узлы, слои и
+# рендер секций живут в process_menu.gd (CanvasLayer 22: НАД сводкой (20),
+# ПОД вьюером чертежа (25) — комментарий о стеке оверлеев там же).
+# Члены объявлены одним блоком в конце файла, чтобы ханки N26-D не
+# пересекались с зонами агентов A (чертёж) и C (меню симуляций).
+
+var process_menu: Node = null
+var process_menu_btn: Button = null
+var summary_flights_toggle: Button = null
+var summary_flights_collapsed := false
+
+
+func _setup_process_menu() -> void:
+        # Хук N26-D из _ready: единственная точка сборки оверлея. Скрипт
+        # грузится по пути (а не preload-константой), чтобы этот файл не знал
+        # класса process_menu.gd — слияние между ветками остаётся текстовым.
+        var pm_script: Script = load("res://process_menu.gd")
+        process_menu = pm_script.new()
+        add_child(process_menu)
+        process_menu.setup(self)
+
+
+func _on_process_menu_btn() -> void:
+        # Открытие из сводки (кнопка рядом с API-КЛЮЧАМИ). Сводка остаётся
+        # ПОД оверлеем: её 1 Гц насос lineage_info продолжает питать и меню
+        # (флот/события), снапшоты — через note_snapshot в обоих хендлерах.
+        if process_menu != null:
+                process_menu.set_open(true)
+
+
+func _on_process_menu_close() -> void:
+        # Закрытие (Esc-стек — см. комментарий в _unhandled_input, кнопки
+        # «Закрыть (Esc)» и «◀ Сводка» оверлея).
+        if process_menu != null:
+                process_menu.set_open(false)
+
+
+func _on_summary_flights_toggle() -> void:
+        # N26-D (эргономика сводки): свёртка длинной секции полётов — узкая
+        # колонка отдаёт ширину древу/карточке/событиям.
+        summary_flights_collapsed = not summary_flights_collapsed
+        summary_rows_scroll.visible = not summary_flights_collapsed
+        summary_flights_toggle.text = (
+                "▸ полёты (свёрнуто)" if summary_flights_collapsed
+                else "▾ список полётов")
+        var col_panel: PanelContainer = summary_rows_scroll.get_parent().get_parent()
+        col_panel.custom_minimum_size = (
+                Vector2(170.0, 0.0) if summary_flights_collapsed
+                else Vector2(360.0, 0.0))
 

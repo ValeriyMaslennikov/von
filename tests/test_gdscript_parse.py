@@ -213,7 +213,10 @@ def test_client_check_runtime_green() -> None:
     # star hiding/restoration pin, the summary row buttons, the 3D stack
     # shape, the star-ball sizing pin r = min(0.35, 0.16*innermost orbit),
     # the close paths) -- the merged gate pins 22 in-scene checks.
-    assert "RESULTS: 22 passed, 0 failed" in proc.stdout, proc.stdout[-2000:]
+    # N26-D: +4 (the process-menu button present, the overlay opening, the
+    # sections rendered from the fed telemetry, the Esc closing ONLY the
+    # menu) -- 26 in-scene checks.
+    assert "RESULTS: 26 passed, 0 failed" in proc.stdout, proc.stdout[-2000:]
 
 
 def test_client_check_catches_a_planted_error() -> None:
