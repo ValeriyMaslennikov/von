@@ -5634,6 +5634,13 @@ func _build_summary_menu() -> void:
         var spacer := Control.new()
         spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
         head.add_child(spacer)
+        # N26-D (ночь 26, владелец: «потрудись над удобством слежения за
+        # процессом»): второй вход в МЕНЮ ПРОЦЕССА — всегда видимый, в шапке
+        # Сводки (первый остаётся в подвале ИИ-чата рядом с API-КЛЮЧИ).
+        var process_menu_hdr_btn := _mk_button("МЕНЮ ПРОЦЕССА", _on_process_menu_btn)
+        process_menu_hdr_btn.tooltip_text = (
+                "Темп и здоровье прогона, флот, вехи и события — одним экраном")
+        head.add_child(process_menu_hdr_btn)
         # N26-C (TZ-SIM-MENU): кнопка «МЕНЮ СИМУЛЯЦИЙ» — переход к перезапуску
         # с параметрами и параллельным прогонам (вся логика — sim_menu.gd).
         # Рядом с «Закрыть» — всегда виден в шапке Сводки.
