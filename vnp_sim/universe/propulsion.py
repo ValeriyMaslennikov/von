@@ -845,7 +845,7 @@ ASCENT_TWR_FILL_MIN = 1.15
 # Night 25 (owner directive 2026-12-18: "modern technology CAN build a
 # rocket that lifts off from Earth and even from heavier planets -- more
 # powerful rockets, more fuel, staging"): the cap rises 3 -> 30 MODULES,
-# on real-hardware clustering evidence, NOT a gameplay knob:
+# on real-hardware clustering evidence, not a tuning knob:
 #   - N1 (USSR, 1969-1972) mounted 30 NK-15 engines in its first stage;
 #   - Saturn V's first stage carried 5 F-1 engines (33.4 MN liftoff);
 #   - Falcon 9 flies 9 Merlins; SLS Block 1 stacks 4 RS-25 + 2 solids;

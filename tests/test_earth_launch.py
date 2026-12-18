@@ -233,6 +233,61 @@ def test_the_bot_finds_a_liftable_design_on_earth(real_env):
     assert land[1] < tank and asc[1] < tank
 
 
+# ---------------- 2b. the bot escapes the too-heavy bay ----------------
+
+
+def test_the_bot_refines_the_unliftable_excess_on_earth(real_env):
+    """The honest Earth miner's cycle (night 25): a LANDED probe whose bay
+    exceeds what its stack can lift (the seed NTP craft at a 340 t bay: the
+    ascent ticket at dry+hold is None, T@hold 1.52 < the pool-weighted bar;
+    the empty bay lifts at T 3.56) converts the EXCESS ore into propellant
+    (the mass moves hold -> tank: the former ballast becomes the working
+    fluid of the climb) and then the recall flies. This is the branch that
+    broke the evo too_heavy_to_lift loop (859 -> 125 refusals in the same
+    403-year real-universe window; the remainder is the bay-cap boundary
+    churn between rover deliveries).
+
+    Derived from the honest scene (seed 42, the real Earth): dry 254 t,
+    bay 340/340 t, fuel 117/900 t; the mirror liftable cap is
+    ~173.5 t; the first refine moves ~166.5 t (hold - cap, tank-clamped)."""
+    sim = SimState.create(seed=42)
+    ship = _orbiting_mother(sim, "M-1")
+    # Land light (a full 400 t bay cannot land on Earth either -- the
+    # honest ticket refuses; the miner's way is to descend empty), then
+    # fill the bay the way the rover grind does (the depot cycle
+    # compressed).
+    ship.hold_kg = 0.0
+    assert sim.deploy(ship.id) is True
+    ship.hold_kg = 340_000.0
+    from vnp_sim.units.my_bot import Bot
+
+    bot = Bot(ship_id=ship.id, intel=sim._intel, rng=DeterministicRng(None), genome=None)
+    o = bot._norm(sim._bot_observation(ship))
+    lift_cap = bot._liftable_hold_kg(o)
+    assert lift_cap is not None
+    # Printed from the honest bisection of the mirror tickets (the scene's
+    # dry 260 t + the boarding rover's 6 t body, 4 uniform NTP stages,
+    # 2 modules): ~246.7 t of bay still lifts; the full 340 t bay does not
+    # (the rover boards at recall -- the mirror prices the dry the craft
+    # will actually ignite with).
+    assert lift_cap == pytest.approx(246_700.0, rel=0.02)
+    assert lift_cap < ship.hold_kg - 1.0
+
+    action = bot.decide(sim._bot_observation(ship))
+    assert isinstance(action, dict) and action["type"] == "refine"
+    kg = action["kg"]
+    # The excess goes to the tank (the mass moves, it never vanishes).
+    assert kg == pytest.approx(min(ship.hold_kg - lift_cap,
+                                   ship.fuel_cap_kg - ship.fuel_kg), rel=0.01)
+    hold_before, fuel_before = ship.hold_kg, ship.fuel_kg
+    assert sim.refine(ship.id, kg) is True
+    assert ship.hold_kg == pytest.approx(hold_before - kg, rel=1e-6)
+    assert ship.fuel_kg == pytest.approx(fuel_before + kg, rel=1e-6)
+    # The lightened bay now lifts: the honest recall flies.
+    assert sim.recall(ship.id, hold_kg=0.0) is True
+    assert ship.state == "ORBITING"
+
+
 # ---------------- 3. the end-to-end Earth cycle ----------------
 
 

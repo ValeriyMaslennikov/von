@@ -69,6 +69,9 @@ STALL_POLLS = 24 * 30                  # 30 суток без роста скл�
 ROVER_IDLE_POLLS = 3
 EPS_KG = 1_000.0               # абсолютный запас сверх расчётной стоимости перелёта
 ROVER_BUILD_KG = 7_500.0       # цена печати ровера из трюма (6 т x 1.25 — тонаж 2026-12-04)
+ROVER_BODY_KG = 6_000.0         # зеркала BODY_MASS_KG среды: ровер возвращается
+                               # в сухие книги при recall (ночь 25: билет
+                               # поднимаемого трюма обязан это учитывать)
 
 _K_SYS = math.exp(2.0 * CRUISE_SYS_KMS / UE_KMS) - 1.0     # ≈ 0.4918
 _K_STAR = math.exp(2.0 * CRUISE_STAR_KMS / UE_KMS) - 1.0   # ≈ 3.4817
@@ -824,6 +827,56 @@ class Bot:
 
     # --- Сидим на планете ---
 
+    def _liftable_hold_kg(self, o):
+        """Максимальный трюм, при котором взлётный билет ещё существует
+        (ночь 25). Зеркальные билеты самой среды (_surface_ticket), бисекция
+        по грузу: dry+hold+pool против тяги кластера. None — не взлетает и
+        пустым (too_heavy без вариантов: нужен другой чертёж/мир)."""
+        ship = o["ship"]
+        birth = self.by_id.get(ship["planet"]) or {}
+        g = _num(birth.get("g"), 0.0)
+        v_orb = _num(birth.get("v_orb"), 0.0)
+        # The recall BOARDS the rover before ignition: its body mass returns
+        # to the dry books (the deploy removed it) -- the mirror must price
+        # the ascent on the dry the craft will actually ignite with.
+        # The ONE rover craft of this ship (the model's per-ship unit):
+        # it boards at recall only when it is HERE (an away rover stays).
+        rinfo = ship.get("rover_info") or {}
+        rovers_aboard = (
+            1
+            if isinstance(rinfo, dict)
+            and str(rinfo.get("planet_id", "")) == str(ship.get("planet", ""))
+            else 0
+        )
+        d = max(1.0, (_num(self.dry, 0.0) or 0.0)
+                + rovers_aboard * ROVER_BODY_KG)
+        # The bot's OWN ship: the family/modules from the observation, the
+        # stage count from its genome snapshot (the observation publishes
+        # modules_mounted, not the stage count).
+        ue, thrust, stages = self._design_basis(
+            {"engine": ship.get("engine", DEFAULT_ENGINE),
+             "engines": int(_num(ship.get("modules_mounted", 1), 1) or 1),
+             "stages": int(_num(self.genome0.get("stages"), 1) or 1)}
+        )
+        if g <= 0.0 or v_orb <= 0.0 or thrust <= 0.0 or ue <= 0.0:
+            return None
+        if self._surface_ticket(d, v_orb, thrust, g, ue, stages, "ascent") \
+                is None:
+            return None  # not even the empty bay lifts here
+        hi = max(1.0, float(ship.get("hold_cap", 0.0)))
+        if self._surface_ticket(d + hi, v_orb, thrust, g, ue, stages,
+                                "ascent") is not None:
+            return hi  # the full bay lifts fine
+        lo = 0.0
+        for _ in range(40):  # 1 kg precision on any sane bay
+            mid = 0.5 * (lo + hi)
+            if self._surface_ticket(d + mid, v_orb, thrust, g, ue, stages,
+                                     "ascent") is not None:
+                lo = mid
+            else:
+                hi = mid
+        return lo
+
     def _planned_hold_kg(self, o):
         """Сколько руды реально нужно в трюме на этот вылет (команда recall).
 
@@ -864,6 +917,21 @@ class Bot:
         ascent = ship.get("ascent_fuel")
         if hold > 0.0 and ascent is not None and ascent > 0.0 and fuel < ascent:
             return {"type": "refine"}
+        # Ночь 25 (директива «Земля — не плохая колыбель», evo-свидетель:
+        # 859 too_heavy_to_lift за 403 года на реальной Земле): полный
+        # трюм НЕ поднимается (билет too_heavy), пустой — да. Честный
+        # выход реального носителя: часть руды перегоняем в ТОПЛИВО
+        # (масса уходит из трюма в бак — то, что было балластом, станет
+        # рабочим телом подъёма), оставшийся трюм = полезный груз.
+        if hold > 0.0:
+            lift_cap = self._liftable_hold_kg(o)
+            if lift_cap is not None and lift_cap < hold - 1.0:
+                space = min(
+                    hold - lift_cap,
+                    max(0.0, ship["fuel_cap"] - fuel),
+                )
+                if space > 0.0:
+                    return {"type": "refine", "kg": space}
         # Ровер telegrafирует «в памяти не осталось месторождений» —
         # честный сигнал выработанной планеты: ждать склада бессмысленно.
         info = ship.get("rover_info") or {}

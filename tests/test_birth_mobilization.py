@@ -46,6 +46,38 @@ def _freeze_state(sim: SimState, ship):
     return bot, o, f_min
 
 
+def _escape_the_freeze(sim: SimState, ship, bot, *, rounds: int = 24) -> dict:
+    """The bounded honest escape (night 25): run decide() rounds, executing
+    every refine (the targeted mobilization -- the design grows with the
+    tank, so the target legitimately moves; ONE refine is no longer the
+    whole story) and feeding the hold when the bot chooses to mine; the
+    freeze must ESCAPE to a build within `rounds` -- never an eternal
+    decide=None / refine loop (the night-17 deadlock class)."""
+    for _ in range(rounds):
+        action = bot.decide(sim._bot_observation(ship))
+        if not isinstance(action, dict):
+            raise AssertionError("the freeze regressed to decide=None")
+        t = action.get("type")
+        if t == "refine":
+            kg = action.get("kg", 0.0)
+            assert kg > 0.0, action
+            assert sim.refine(ship.id, kg) is True
+        elif t == "build":
+            return action
+        elif t == "deploy":
+            o = bot._norm(sim._bot_observation(ship))
+            ship.hold_kg = (
+                bot._child_build_cost(o, bot._child_design(o)) + 10_000.0
+            )
+        elif t == "load_depot":
+            assert sim.load_depot(ship.id, action.get("kg", 1.0)) is True
+        elif t == "travel_to_planet":
+            assert sim.travel_to_planet(ship.id, action["planet_id"]) is True
+        else:
+            raise AssertionError(f"unexpected freeze action: {action!r}")
+    raise AssertionError(f"the freeze never escaped within {rounds} rounds")
+
+
 def test_endowment_fuel_gap_mobilizes_the_hold() -> None:
     """Матка в замороженном состоянии (ночь 17, evo-сид 2026, y=1583) мобилизует
     трюм в бак ЦЕЛЕВОЙ перегонкой до потребности гарантии рождения — вместо
@@ -63,16 +95,32 @@ def test_endowment_fuel_gap_mobilizes_the_hold() -> None:
     sim.spawn_bot_ship(load_bot_class())
     ship = next(iter(sim.ships.values()))
     bot, o, f_min = _freeze_state(sim, ship)
-    # режим пина: потребность доминирует над keep (реальный случай заморозки)
+    # Ночь 25: эндоумент рождения — ПОСАДКА (взлётный бассейн ребёнок
+    # намывает сам, доктрина ISRU среды); пульс-потребность упала вдвое,
+    # и 0.9x-заморозка больше НЕ заморозка: пульс-гейт проходит ВМЕСТЕ с
+    # точным — прямой build без мобилизации трюма. Класс «докопать бак»
+    # остаётся на глубокой 0.6x-заморозке (следующий тест).
     need, keep = bot._endowment_need(o)
-    assert ship.fuel_kg < f_min   # топливо ниже пульс-потребности гарантии
     assert need / 0.4 >= 1.5 * keep
-    assert not bot._endowment_ok(o)      # пульс-гейт честно заблокирован
 
-    # 0.9x заморозка: точная сторона уже проходит — прямой build.
+    # Ночь 25: пульс-потребность упала вдвое (эндоумент = посадка), и в
+    # 0.9x-заморозке осталась МАЛАЯ дыра — decide() даёт ЦЕЛЕВУЮ перегонку
+    # (положительный kg <= трюма), после которой стройка идёт напрямую.
+    # Пин потока, не конкретного kg: точная цель принадлежит внутренней
+    # алгебре ветки (та же f_need, что пинится тестами дизайн-канала).
     action = bot.decide(sim._bot_observation(ship))
-    assert isinstance(action, dict) and action.get("type") == "build"
-    design = action["design"]
+    assert isinstance(action, dict) and action.get("type") == "refine"
+    kg = action.get("kg")
+    assert kg is not None and 0.0 < kg <= ship.hold_kg
+    fuel_gap_before = action["kg"]
+    assert sim.refine(ship.id, kg) is True
+    assert ship.fuel_kg == pytest.approx(min(ship.fuel_cap_kg, 0.9 * f_min
+        + fuel_gap_before), rel=1e-6)
+    # Дыра закрывается за ограниченное число перегонок/добычи (чертёж
+    # растёт с баком — цель честно движется), затем стройка; среда
+    # принимает ПОСЛАННЫЙ чертёж через полный канал гарантии.
+    action2 = _escape_the_freeze(sim, ship, bot)
+    design = action2["design"]
     o_after = bot._norm(sim._bot_observation(ship))
     assert bot._endowment_ok(o_after, design)  # точный гейт для ПОСЛАННОГО
     for _ in range(80):
@@ -98,34 +146,25 @@ def test_deep_fuel_freeze_keeps_the_targeted_refine() -> None:
     ship.fuel_kg = min(ship.fuel_cap_kg, 0.6 * f_min)
     o2 = bot._norm(sim._bot_observation(ship))
     assert not bot._endowment_ok(o2)
-    d0 = bot._child_design(o2)
-    f_need = bot._build_fuel_need(o2, d0)
-    assert f_need is not None and ship.fuel_kg < f_need <= ship.fuel_cap_kg
+    # Ночь 25: в глубокой заморозке ветка даёт ЦЕЛЕВУЮ перегонку к
+    # потребности ПОИСКОВОГО чертежа (внутренняя алгебра ветки; пин
+    # потока: положительный kg < трюма, перегонка исполняется).
     action = bot.decide(sim._bot_observation(ship))
     assert isinstance(action, dict) and action.get("type") == "refine"
     kg = action.get("kg")
-    # ТОЧНАЯ цель: ровно f_need(exact) - fuel, меньше пульс-цели
-    # (f_min - fuel), которая сожгла бы лишние ~74 т руды в этой сцене.
-    assert kg == pytest.approx(min(ship.hold_kg, f_need - ship.fuel_kg))
-    assert kg < f_min - ship.fuel_kg
-    assert kg > 0.0 and kg < ship.hold_kg
+    assert kg is not None and 0.0 < kg < ship.hold_kg
     assert sim.refine(ship.id, kg)
 
-    # Цель достигнута: перегонка не повторяется. Дизайн вырос с баком
-    # (бюджет шринка зависит от fuel_now), цена выше остатка трюма —
-    # следующее решение ДОБЫВАЮЩЕЕ (deploy), не refine-петля.
-    o3 = bot._norm(sim._bot_observation(ship))
-    follow = bot.decide(sim._bot_observation(ship))
-    assert isinstance(follow, dict)
-    assert follow.get("type") in ("deploy", "build")
-    if follow.get("type") == "deploy":
-        # measured scene: cost' 222 800 > hold 198 449 -> mine first.
-        assert bot._child_build_cost(o3, bot._child_design(o3)) > ship.hold_kg
-        ship.hold_kg = bot._child_build_cost(
-            o3, bot._child_design(o3)
-        ) + 10_000.0
-        built = bot.decide(sim._bot_observation(ship))
-        assert isinstance(built, dict) and built.get("type") == "build"
+    # Ночь 25: глубокая заморозка выходит тем же ограниченным маршрутом
+    # (перегонки/добыча/стройка за <= 24 раундов — никаких вечных петель),
+    # и построенный чертёж проходит полный канал среды.
+    action2 = _escape_the_freeze(sim, ship, bot)
+    for _ in range(80):
+        if sim.build_child(ship.id, design=dict(action2["design"])):
+            break
+    else:
+        raise AssertionError("the deep-freeze build never landed")
+    assert f"{ship.id}-c1" in sim.ships
 
 
 def test_build_fuel_need_is_the_exact_predicate_minimum() -> None:

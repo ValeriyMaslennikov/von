@@ -207,7 +207,12 @@ def test_recycle_stage_books_typed_alloy_and_mixed(alloy_sim) -> None:
     # The partition invariant on the EXTENDED partition.
     assert partitions_total(st) == pytest.approx(child.hold_kg, rel=1e-9)
     ev = [e for e in sim.drain_events() if e["event"] == "STAGE_RECYCLED"]
-    assert ev and ev[0]["recycled_kg"] == pytest.approx(share, rel=1e-6)
+    # The event field's contract is a 0.1-kg round (fleet.py). The pre-N25
+    # redraw chain landed the fixture child's struct dry exactly on the
+    # grid by luck; the night-25 chain (the bus-first launch pricing +
+    # the landing-endowment contract) lands it off-grid (39740.847..) --
+    # so the pin now exercises the rounding contract itself.
+    assert ev and ev[0]["recycled_kg"] == pytest.approx(round(share, 1), rel=1e-12)
 
 
 def test_uniform_recycle_stays_untyped_byte_identical(monkeypatch) -> None:
