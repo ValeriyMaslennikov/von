@@ -1122,6 +1122,11 @@ func _build_hud() -> void:
                 12, COL_SEC)
         var bp_3d_h := HBoxContainer.new()
         bp_3d_h.add_theme_constant_override("separation", 6)
+        # Top HALF of the card (owner's layout): the 3D view and the 2D
+        # schema both EXPAND with equal stretch, so the model takes the
+        # upper half and the engineering schema scrolls below.
+        bp_3d_h.size_flags_vertical = Control.SIZE_EXPAND_FILL
+        bp_3d_h.size_flags_stretch_ratio = 1.1
         bp_v.add_child(bp_3d_h)
         var bp_3d_holder := PanelContainer.new()
         bp_3d_holder.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -1168,6 +1173,7 @@ func _build_hud() -> void:
         _mk_label(bp_v, "СТЕК СТУПЕНЕЙ (снизу вверх — как реальный носитель)", 12, COL_SEC)
         var bp_scroll := ScrollContainer.new()
         bp_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+        bp_scroll.size_flags_stretch_ratio = 1.0
         bp_v.add_child(bp_scroll)
         blueprint_stack_v = VBoxContainer.new()
         blueprint_stack_v.size_flags_horizontal = Control.SIZE_EXPAND_FILL
