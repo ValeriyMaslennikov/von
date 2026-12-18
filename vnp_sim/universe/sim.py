@@ -3255,6 +3255,10 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # the physics refusal, not a fuel shortage.
         landing_fuel = ascent_fuel = None
         can_land = can_ascend = None
+        # N25 (gap 4): the current-hold ascent ticket (None in TRANSIT --
+        # the same convention as the neighbor fields).
+        ascent_fuel_now = None
+        can_ascend_now = None
         if ship.state in ("ORBITING", "LANDED"):
             planet = self._ship_planet(ship)
             if not planet.landable:
@@ -3289,6 +3293,25 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             )
             can_ascend = (
                 ascent_ticket is not None and ship.fuel_kg + 1e-9 >= ascent_fuel
+            )
+            # N25 (TZ-AI-MULTIAGENT section 6, gap 4): the SAME climb priced
+            # at the hold aboard RIGHT NOW. The kernel's recall() burns the
+            # ACTUAL stack (dry + hold at ignition, fleet.py) while the
+            # ticket above quotes the worst case (full bay) -- the night-24
+            # lab pilots could not tell "shed mass / fly light" from
+            # "stranded forever" and burned a thinking cycle on the fear.
+            # Same leak surcharge convention as the neighbor tickets; the
+            # old fields keep their names and semantics (additive only).
+            ascent_now_ticket = surface_burn_ticket(
+                ship.dry_kg + ship.hold_kg, v_orb, thrust_sur, g_ms2,
+                ue_sur, stages_sur, phase="ascent",
+            )
+            ascent_fuel_now = ascent_now_ticket[1] if ascent_now_ticket else None
+            if ascent_fuel_now is not None:
+                ascent_fuel_now *= 1.0 + ship.tank_leak_frac
+            can_ascend_now = (
+                ascent_now_ticket is not None
+                and ship.fuel_kg + 1e-9 >= ascent_fuel_now
             )
         obs: dict[str, Any] = {
             "tick": self.tick,
@@ -3402,6 +3425,13 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 "ascent_fuel_kg": None if ascent_fuel is None else round(ascent_fuel, 1),
                 "can_land": can_land,
                 "can_ascend": can_ascend,
+                # N25 (gap 4): the ascent priced at the CURRENT hold (the
+                # kernel's recall with no extra load) -- additive; can_ascend
+                # above stays the worst-case verdict (a full bay aboard).
+                "ascent_fuel_partial_kg": (
+                    None if ascent_fuel_now is None else round(ascent_fuel_now, 1)
+                ),
+                "can_ascend_partial": can_ascend_now,
             },
             # --- EVO-V1: the design channel (bot may propose a child build) ---
             "genome": ship.genome.as_dict(),

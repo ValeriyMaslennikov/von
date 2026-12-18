@@ -180,6 +180,48 @@ def build_observation(sim: Any, ship: Any) -> dict[str, Any]:
             "планируй только по этим часам, а не по числу сообщений"
         ),
     }
+    from vnp_sim.universe import sim as sim_mod
+
+    # N25 (TZ-AI-MULTIAGENT section 6, gap 3): the p-smelter's TIME BATCH --
+    # the honest state behind the ambiguous nothing_to_refine. The smelter
+    # converts rate x elapsed per call (SHIP_ISRU_KG_PER_TICK x panel health
+    # x ticks since the last refine_propellant); the FIRST call only starts
+    # the clock and is honestly refused. The lab run of night 24 hit this
+    # twice: with ore in the hold a pilot cannot tell "come back later"
+    # from "there is genuinely nothing". Published ONLY where the smelter
+    # can legally run (ORBITING/LANDED -- the Э3 conditional-field lesson:
+    # unchanged scenarios keep their key sets), and it is the AI layer's
+    # OWN view: the kernel is untouched (I-1) and the bot contract is
+    # unchanged. The ready number mirrors the kernel's conv EXACTLY --
+    # min(tank space, hold, rate x elapsed) -- because the observation and
+    # the action fire in the same tick (no sim time passes between them).
+    if str(getattr(ship, "state", "")) in ("ORBITING", "LANDED"):
+        rate = sim_mod.SHIP_ISRU_KG_PER_TICK * float(
+            getattr(ship, "panel_health", 0.0)
+        )
+        started = getattr(ship, "refine_tick", -1)
+        started = int(started) if isinstance(started, int) and started >= 0 else None
+        elapsed = 0 if started is None else max(0, tick - started)
+        ready = max(
+            0.0,
+            min(
+                float(getattr(ship, "fuel_cap_kg", 0.0))
+                - float(getattr(ship, "fuel_kg", 0.0)),
+                float(getattr(ship, "hold_kg", 0.0)),
+                rate * elapsed,
+            ),
+        )
+        obs["isru"] = {
+            "refine_ready_kg": round(ready, 3),
+            "rate_kg_per_tick": round(rate, 6),
+            "batch_started_tick": started,
+            "note": (
+                "refine_propellant конвертирует ровно refine_ready_kg; "
+                "0 при руде в трюме = пачка ещё не накопилась, жди "
+                "(batch_started_tick null = первый вызов запускает часы); "
+                "скорость падает с износом панелей"
+            ),
+        }
     obs["role"] = ship_role(ship)
     obs["thoughts_recent"] = ring
     obs["memory"] = dict(getattr(ship, "ai_memory", {}) or {})
@@ -189,7 +231,6 @@ def build_observation(sim: Any, ship: Any) -> dict[str, Any]:
     # world still validates every field (I-1); this only tells the agent
     # what the vocabulary IS. The build cost itself is NOT knowable
     # before the validator runs -- the refusal is the honest feedback.
-    from vnp_sim.universe import sim as sim_mod
     from vnp_sim.universe.reproduction import ENGINE_CLUSTER_MAX, TRAIT_KEYS
 
     obs["design_guide"] = {
