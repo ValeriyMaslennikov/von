@@ -95,6 +95,33 @@ _OCTAVES = ((3, 1.00), (6, 0.50), (12, 0.25), (24, 0.12), (48, 0.06))
 # prefers them (basalt is iron/titanium rich) -- see deposits.py.
 _MARE_SCALE = 2
 _MARE_SHARE = 0.28  # share of the surface covered by mare provinces
+# Episodic-resurfacing worlds are MOSTLY volcanic plains: Magellan global
+# mapping puts ~80% of Venus in volcanic/plain units (Ivanov & Head 2011,
+# "Global geological map of Venus", Planet. Space Sci. 59; the TZ's
+# episodic class IS the Venus analog) -- the plain share replaces the
+# 28% lunar-style mare share for that tectonic class.
+_EPISODIC_PLAIN_SHARE = 0.80
+
+# Preserved-crater depletion by tectonic class (night 26, Class-B bands
+# from the measured crater inventories):
+#   ancient / unknown ("", the legacy default) -> 1.0: the model was
+#     CALIBRATED on the ancient crusts (the Moon/Mercury/Mars record).
+#   plate-active -> 0.03: Earth's confirmed impact inventory (~190
+#     structures, ~70 of them >20 km) sits ~two orders of magnitude below
+#     the lunar density -- plate subduction plus erosion erase the record
+#     (Grieve & Shoemaker 1994, "The geological record of impacts").
+#   episodic -> 0.08: Venus preserves ~940 craters >1.5 km planet-wide
+#     (Herrick & Phillips 1994 inventory; global resurfacing ~0.3-1 Gyr
+#     ago) -- roughly a hundredfold below the ancient crust.
+_CRATER_DEPLETION = {"": 1.0, "ancient": 1.0, "plate-active": 0.03, "episodic": 0.08}
+# Thick atmospheres erode bowls by aeolian infill even on an otherwise
+# ancient crust (no plate recycling needed): Mars -- a THIN veil -- keeps
+# its ancient saturation (depletion 1.0, the measured record), while a
+# Titan/Venus-class thick veil fills craters over Gyr. Class-B band; the
+# known thick-atmosphere rocky bodies (Venus, Titan) are NOT
+# ancient-crust worlds, so the exact ancient+thick factor is unmeasured --
+# a conservative half, flagged as an honest band estimate.
+_THICK_AIR_EROSION = 0.5
 
 # Regional roughness channel: the grid cell is 40-180 km wide, far too coarse
 # for slope alone to decide trafficability (real 30-degree slopes live at
@@ -133,6 +160,16 @@ class SurfaceParams:
 
     Defaults model an Earth's-Moon-like airless body. The catalog builds one
     per planet from its radius, density and equilibrium temperature.
+
+    Night 26 (TZ-UNIVERSE-REALISM): the planetology channels -- ``tectonics``
+    ("plate-active" | "episodic" | "ancient" | "" for legacy/unknown),
+    ``atmosphere`` (None = derive by the retention model; "" | "thin" |
+    "thick" = a known class, measured for real bodies) and ``chemistry``
+    (crust oxide wt% pairs, vnp_sim/world/geochem.py) -- parameterize the
+    terrain synthesis, the survey palette and the deposit scaling. All
+    three default to "unknown": a surface built without them is
+    BYTE-IDENTICAL to the night-25 generator (the VON_SOLAR_LEGACY=1
+    differential and every historical SurfaceParams() call shape).
     """
 
     radius_km: float = 1737.4
@@ -141,6 +178,9 @@ class SurfaceParams:
     age_gyr: float = 4.5
     resource_rich: float = 1.0
     landscape: str = "rocky"  # "hot" | "rocky" | "icy"
+    tectonics: str = ""  # "plate-active" | "episodic" | "ancient" | ""
+    atmosphere: str | None = None  # None = derive; "" | "thin" | "thick"
+    chemistry: tuple[tuple[str, float], ...] = ()  # (oxide, wt%) pairs
 
     @property
     def cell_km(self) -> tuple[float, float]:
@@ -249,10 +289,31 @@ def generate_surface(
     # (deposits.py) and darkens the viewer palette.
     # The mask is RELATIVE to the planet's own noise (top share): a fixed
     # threshold on a 6^3 lattice is unstable across seeds (sample mean drifts).
+    # Night 26: an episodically resurfaced crust is MOSTLY volcanic plains
+    # (Venus ~80%, Magellan; _EPISODIC_PLAIN_SHARE) -- the tectonic class
+    # sets the share, unknown/ancient keeps the lunar-calibrated 28%.
     mare_noise = _value_noise3(points, _MARE_SCALE, rngs.get("terrain:mare"))
-    mare = (mare_noise > np.quantile(mare_noise, 1.0 - _MARE_SHARE)).reshape(width, height)
+    plain_share = (
+        _EPISODIC_PLAIN_SHARE if params.tectonics == "episodic" else _MARE_SHARE
+    )
+    mare = (mare_noise > np.quantile(mare_noise, 1.0 - plain_share)).reshape(width, height)
     heights[mare] -= 0.35  # km: mare floors sit below the highlands
     heights[mare] *= 0.82  # and are smoother
+
+    # Night 26, plate-active crust: RIDGES. The one measured plate-active
+    # body (Earth) reads as orogenic chains -- linear rough belts where the
+    # plates meet -- on top of the generic fBm. A ridged-transform octave
+    # (1 - |2n-1|)^2 is the standard ridged-multifractal construction
+    # (Musgrave's "ridge noise", the textbook mountain-chain shape):
+    # sharp crests, dead valleys, chain-like at the grid scale. Consumes
+    # its OWN stream ("terrain:ridge") so only plate-active worlds pay.
+    if params.tectonics == "plate-active":
+        ridge_noise = _value_noise3(points, 12, rngs.get("terrain:ridge"))
+        ridged = ((1.0 - np.abs(2.0 * ridge_noise - 1.0)) ** 2).reshape(width, height)
+        # Orogenic belts stand ~1-3 km over their surroundings (the Andes/
+        # Himalaya rise 2-5 km above the foreland plains): ~12% of the
+        # gravity relief at this grid resolution reads as chains, not domes.
+        heights += ridged * relief_km_for(params.gravity_ms2) * 0.12
 
     # Regional roughness: crater-rim boosts + local relief of the heightmap.
     rim = np.zeros((width, height), dtype=np.float32)
@@ -285,11 +346,25 @@ def generate_craters(
     The ONLY rng consumer of the "craters" stream (three draws per crater:
     position, position, size), so every renderer can re-draw the same list at
     its own resolution without touching the stream again (invariant I-3).
+
+    Night 26: the PRESERVED population is tectonics-dependent (see
+    _CRATER_DEPLETION) -- an active crust erases its record, the ancient
+    crusts keep it. Legacy/unknown tectonics deplete by exactly 1.0, so
+    every historical surface draws the identical list.
     """
     rng = rngs.get("craters")
     cell_lon_km, _cell_lat_km = params.cell_km
     area_factor = (width * height) / (DEFAULT_WIDTH * DEFAULT_HEIGHT)
-    n = int(_CRATER_COUNT_REF * area_factor * (0.5 + params.age_gyr / _CRATER_AGE_REF_GYR))
+    depletion = _CRATER_DEPLETION.get(params.tectonics, 1.0)
+    if params.tectonics and params.atmosphere == "thick":
+        # a thick veil erodes even an ancient crust (aeolian infill)
+        depletion *= _THICK_AIR_EROSION
+    n = int(
+        _CRATER_COUNT_REF
+        * area_factor
+        * (0.5 + params.age_gyr / _CRATER_AGE_REF_GYR)
+        * depletion
+    )
     d_min_km = min(_CRATER_DMIN_KM, 0.5 * cell_lon_km)
     d_max_km = min(_CRATER_DMAX_KM, 3.0 * cell_lon_km)
     craters: list[tuple[float, float, float]] = []

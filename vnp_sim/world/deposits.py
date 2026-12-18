@@ -15,6 +15,7 @@ from typing import NamedTuple
 import numpy as np
 
 from vnp_sim.core.rng import RngRegistry
+from vnp_sim.world import geochem
 from vnp_sim.world.terrain import passable_mask
 
 # The three MVP resource kinds (PLAN.md 4.3; names aligned with spec 2.4).
@@ -45,6 +46,35 @@ _BLOB_FLOOR = 5.0  # kg per cell below which a cell is "depleted" for agents
 # mine -> refinery -> starship chain alive without teleporting rovers.
 _BASE_ABUNDANCE = {"regolith": 1500.0, "metal_ore": 3000.0, "silicates": 2200.0}
 
+# Night 26 (TZ-UNIVERSE-REALISM): the per-BODY chemistry channel. The
+# constants above were one flat value for every world -- implicitly
+# calibrated at a median basaltic crust. The measured spread (Mercury
+# FeO <1 .. Mars FeO ~20.5 wt%, TZ section 1) says ore mass must scale
+# with the body's own crust (geochem.metal_scale / silicate_scale):
+# a Mars-class dust is iron-RICH, a Mercury-class S/Mg crust is
+# Fe-poor. An empty chemistry (every legacy/unknown body) keeps the
+# scale at exactly 1.0 -> the pre-N26 grid, byte-identical (the
+# VON_SOLAR_LEGACY=1 differential and all historical call shapes).
+def _kind_scale(kind: str, chemistry: tuple[tuple[str, float], ...]) -> float:
+    if not chemistry:
+        return 1.0
+    if kind == "metal_ore":
+        return geochem.metal_scale(chemistry)
+    if kind == "silicates":
+        return geochem.silicate_scale(chemistry)
+    return 1.0  # regolith: fines blanket every landable body
+
+
+def _kind_concentration(kind: str, chemistry: tuple[tuple[str, float], ...]) -> float:
+    """Ore share in the rock, from the crust's own oxide share (clamped)."""
+    base = KIND_CONCENTRATION[kind]
+    scale = _kind_scale(kind, chemistry)
+    if kind == "metal_ore":
+        return float(np.clip(base * scale, 0.02, 0.85))
+    if kind == "silicates":
+        return float(np.clip(base * scale, 0.02, 0.60))
+    return base
+
 
 class DepositField(NamedTuple):
     """Scalar facts of one deposit field; abundance lives in the grid."""
@@ -61,6 +91,7 @@ def generate_deposits(
     terrain: np.ndarray,
     mare: np.ndarray | None = None,
     resource_rich: float = 1.0,
+    chemistry: tuple[tuple[str, float], ...] = (),
 ) -> tuple[list[DepositField], np.ndarray, np.ndarray]:
     """Generate deposit fields -> (fields, id_grid, abundance_grid).
 
@@ -69,7 +100,10 @@ def generate_deposits(
     whole sphere [x=lon, y=lat]: blobs wrap across the antimeridian, and
     metal ore prefers mare basalt provinces (lunar maria are iron/titanium
     rich). `resource_rich` scales the number of fields (a rich planet has
-    more deposits, not denser ones).
+    more deposits, not denser ones). Night 26: `chemistry` (crust oxide
+    pairs) scales the per-kind mass and concentration with the body's own
+    measured/derived crust (see _kind_scale); empty -> the flat legacy
+    values, byte-identical.
     """
     width, height = terrain.shape
     id_grid = np.full((width, height), -1, dtype=np.int16)
@@ -86,6 +120,8 @@ def generate_deposits(
     rng = rngs.get("deposits")
     next_id = 0
     for kind in RESOURCE_KINDS:
+        scale = _kind_scale(kind, chemistry)
+        conc = _kind_concentration(kind, chemistry)
         target = max(1, round(_FIELDS_PER_KIND[kind] * area_scale))
         placed = 0
         attempts = 0
@@ -103,7 +139,7 @@ def generate_deposits(
                 kind=kind,
                 center=(cx, cy),
                 hardness=KIND_HARDNESS[kind],
-                concentration=KIND_CONCENTRATION[kind],
+                concentration=conc,
             )
             for dx in range(-_BLOB_RADIUS, _BLOB_RADIUS + 1):
                 for dy in range(-_BLOB_RADIUS, _BLOB_RADIUS + 1):
@@ -117,7 +153,7 @@ def generate_deposits(
                     if frac <= 0.0:
                         continue
                     jitter = 0.75 + 0.5 * float(rng.random())
-                    kg = _BASE_ABUNDANCE[kind] * frac * jitter
+                    kg = _BASE_ABUNDANCE[kind] * scale * frac * jitter
                     if kg < _BLOB_FLOOR:
                         continue
                     id_grid[x, y] = next_id

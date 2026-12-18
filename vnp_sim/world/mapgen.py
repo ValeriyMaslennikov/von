@@ -41,6 +41,7 @@ import numpy as np
 
 from vnp_sim.core.rng import RngRegistry, stream_seed
 from vnp_sim.world import deposits as deposits_mod
+from vnp_sim.world import geochem as geochem_mod
 from vnp_sim.world import terrain as terrain_mod
 
 # --- Map geometry (web Mercator square, like every slippy-map viewer) ---
@@ -383,6 +384,26 @@ def _deposit_tint_equirect(
         ).astype(np.uint8)
 
 
+def _palette_stops_for(params: terrain_mod.SurfaceParams) -> np.ndarray:
+    """The survey-chart color stops for THIS body (N26: chemistry-driven).
+
+    A body that carries its crust chemistry (real bodies: Class-A tables;
+    seeded worlds: measured-band draws, geochem.py) paints in its OWN hues
+    -- the oxides blend into the mineral endmembers, so an FeO-rich dust
+    reads rust-red and an Al2O3-rich crust reads light feldspathic gray.
+    Every legacy/unknown body (empty chemistry) keeps the fixed per-
+    landscape palettes byte-identically.
+    """
+    if params.chemistry:
+        return np.array(
+            geochem_mod.palette_stops(params.chemistry, params.landscape),
+            dtype=np.float32,
+        )
+    return np.array(
+        _PALETTES.get(params.landscape, _PALETTES["rocky"]), dtype=np.float32
+    )
+
+
 def _terrain_rgb(
     heights: np.ndarray,
     shade: np.ndarray,
@@ -394,7 +415,7 @@ def _terrain_rgb(
     floors. No per-cell class boundaries: the chart reads as physiography,
     not as the mining grid (classes stay in the patch and the HUD).
     """
-    stops = np.array(_PALETTES.get(params.landscape, _PALETTES["rocky"]), dtype=np.float32)
+    stops = _palette_stops_for(params)
     width, height = heights.shape
     h_lo = float(heights.min())
     h_span = max(1e-6, float(heights.max()) - h_lo)
@@ -427,7 +448,7 @@ def _terrain_rgb(
         icy = np.abs(lat) > 78.0
     else:
         icy = np.zeros((1, height), dtype=bool)
-    ice_col = np.array(_PALETTES["rocky"][4], dtype=np.float32)
+    ice_col = np.array(stops[4], dtype=np.float32)
     icy_w = np.broadcast_to(icy.astype(np.float32), (width, height))[..., None]
     icy_f = icy_w * 0.75  # (W, H, 1)
     col = col * (1.0 - icy_f) + ice_col[None, None, :] * icy_f
@@ -865,6 +886,18 @@ def region_patch(
     #     at a cell centre. -1 = barren, else the deposit field id.
     ore = surface.deposit_ids[np.ix_(ix, iy)].astype(np.int16)
 
+    # Night 26: a body with KNOWN planetology (params.atmosphere is not
+    # None) publishes its OWN retained-atmosphere class -- the measured
+    # fact outranks the class-C escape model exactly where they disagree
+    # (a 92-bar CO2 deck is "thick", whatever its 464 C equilibrium says).
+    # None (every legacy/unknown body) keeps the model, byte-identical.
+    atmosphere_class = (
+        params.atmosphere
+        if params.atmosphere is not None
+        else atmosphere_for(
+            params.radius_km, params.gravity_ms2, float(params.temp_c)
+        )
+    )
     return {
         "planet_id": planet_id,
         "cx": int(cx),
@@ -876,9 +909,15 @@ def region_patch(
         "radius_km": params.radius_km,
         "gravity_ms2": params.gravity_ms2,
         "landscape": params.landscape,
-        "atmosphere": atmosphere_for(
-            params.radius_km, params.gravity_ms2, float(params.temp_c)
-        ),
+        "atmosphere": atmosphere_class,
+        # N26: the body's own palette + tectonic class ride the payload
+        # (additive keys -- the client paints ONLY what the sim publishes,
+        # I-8; a legacy payload without chemistry omits them and the
+        # client falls back to its per-landscape mirror).
+        "tectonics": params.tectonics,
+        "palette": [geochem_mod.rgb_to_hex(s) for s in _palette_stops_for(params)]
+        if params.chemistry
+        else None,
         # Marker for the client's stream router (lod payloads are neighbours,
         # not the camera's centre section).
         "lod": bool(lod),

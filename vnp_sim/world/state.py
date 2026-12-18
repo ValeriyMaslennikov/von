@@ -145,6 +145,11 @@ class WorldState:
         self._weather = None  # lazy: WeatherLedger once the period is known
         self._weather_period_days: float | None = None
         self._weather_planet_id: str | None = None
+        # Night 26: the body's own atmosphere facts (set_weather_period);
+        # None/"" keep the martian-analog ledger of the historical shapes.
+        self._weather_atmosphere: str | None = None
+        self._weather_composition: str = ""
+        self._weather_pressure_bar: float | None = None
         # Physical size of one grid cell (km). The equirectangular grid is
         # 2:1 (width = 2*height), so x and y cells match at the equator.
         # Rover travel time is distance / speed, not a fixed number of
@@ -168,7 +173,14 @@ class WorldState:
         # frozen-fleet diagnosis). The site stays fixed afterwards.
         self.deposit_fields, self.deposit_ids, self.deposit_abundance = (
             deposits_mod.generate_deposits(
-                rngs, self.terrain, mare=self.mare, resource_rich=self.params.resource_rich
+                rngs,
+                self.terrain,
+                mare=self.mare,
+                resource_rich=self.params.resource_rich,
+                # Night 26: the body's own crust chemistry scales ore mass
+                # (empty tuple on every legacy/unknown body -> scale 1.0,
+                # byte-identical grid).
+                chemistry=self.params.chemistry,
             )
         )
         self.landing_site = terrain_mod.pick_landing_site(
@@ -228,20 +240,43 @@ class WorldState:
         if self._weather_period_days is None or self._weather_planet_id is None:
             return
         self._weather = weather.WeatherLedger(
-            self._env_seed, self._weather_planet_id, self._weather_period_days
+            self._env_seed,
+            self._weather_planet_id,
+            self._weather_period_days,
+            atmosphere=self._weather_atmosphere,
+            composition=self._weather_composition,
+            pressure_bar=self._weather_pressure_bar,
         )
 
-    def set_weather_period(self, planet_id: str, period_days: float) -> None:
+    def set_weather_period(
+        self,
+        planet_id: str,
+        period_days: float,
+        atmosphere: str | None = None,
+        composition: str = "",
+        pressure_bar: float | None = None,
+    ) -> None:
         """Attach the planet's local year (ENV-1); builds the ledger lazily.
 
         Called by the fleet's surface seam (get_surface) which knows the
         planet's orbital period. Gate closed: nothing is built, the method
         is a no-op (every historical run stays byte-identical).
+
+        Night 26: the optional planetology channel (``atmosphere`` = the
+        retained-atmosphere class, ``composition`` = the fact string,
+        ``pressure_bar`` = measured/derived surface pressure) selects the
+        ledger's HAZARD PROFILE (weather.py). None keeps the original
+        martian-analog behavior for every legacy call shape -- the pinned
+        env streams of the battery's legacy worlds replay byte-identically.
         """
         if not weather.ENV_STOCH or self._env_seed is None:
             return
         self._weather_period_days = float(period_days)
         self._weather_planet_id = str(planet_id)
+        # Planetology of the SAME body (stored before the ledger builds).
+        self._weather_atmosphere = atmosphere
+        self._weather_composition = composition
+        self._weather_pressure_bar = pressure_bar
         self._ensure_weather()
 
     def weather_now(self) -> weather.WeatherState | None:
@@ -1684,6 +1719,11 @@ class WorldState:
                 "age_gyr": self.params.age_gyr,
                 "resource_rich": self.params.resource_rich,
                 "landscape": self.params.landscape,
+                # Night 26 planetology channels (absent in old saves ->
+                # the SurfaceParams defaults -> byte-identical replay).
+                "tectonics": self.params.tectonics,
+                "atmosphere": self.params.atmosphere,
+                "chemistry": [list(pair) for pair in self.params.chemistry],
             },
             "mare": self.mare.tolist(),
             "rough": self.rough.tolist(),
@@ -1736,11 +1776,17 @@ class WorldState:
         # ENV-1: the weather parameters ride ONLY when a ledger exists (the
         # gate-open path) -- a gate-closed save stays byte-identical. The
         # ledger itself is rebuilt on load (it replays deterministically).
+        # N26: the body's own hazard-profile inputs (atmosphere class /
+        # composition / pressure) ride the same block -- a reloaded ledger
+        # must replay the SAME profile, not fall back to the martian analog.
         if getattr(self, "_weather", None) is not None:
             d["weather"] = {
                 "env_seed": self._env_seed,
                 "planet_id": self._weather_planet_id,
                 "period_days": self._weather_period_days,
+                "atmosphere": self._weather_atmosphere,
+                "composition": self._weather_composition,
+                "pressure_bar": self._weather_pressure_bar,
             }
         return d
 
@@ -1750,7 +1796,14 @@ class WorldState:
             raise ValueError(f"unsupported world version: {data['world_version']}")
         world = cls.__new__(cls)
         world._rngs = RngRegistry.from_state(data["rng_state"])
-        world.params = terrain_mod.SurfaceParams(**data["params"])
+        params = dict(data["params"])
+        # Night 26: JSON brings the chemistry back as lists of lists; the
+        # frozen dataclass wants tuple pairs (old saves lack the key ->
+        # the default () -> byte-identical replay).
+        params["chemistry"] = tuple(
+            (str(pair[0]), float(pair[1])) for pair in params.get("chemistry", [])
+        )
+        world.params = terrain_mod.SurfaceParams(**params)
         world.width = int(data["width"])
         world.height = int(data["height"])
         world.mare = np.asarray(data["mare"], dtype=bool)
@@ -1808,4 +1861,11 @@ class WorldState:
         world._weather = None
         world._weather_period_days = wdata.get("period_days") if wdata else None
         world._weather_planet_id = wdata.get("planet_id") if wdata else None
+        # Night 26: the hazard-profile inputs (absent in pre-N26 saves ->
+        # the defensive martian-analog defaults -- the historical shape).
+        world._weather_atmosphere = wdata.get("atmosphere") if wdata else None
+        world._weather_composition = (
+            str(wdata.get("composition", "")) if wdata else ""
+        )
+        world._weather_pressure_bar = wdata.get("pressure_bar") if wdata else None
         return world

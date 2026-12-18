@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from vnp_sim.core.rng import generator, stream_seed
+from vnp_sim.world import geochem as geochem_mod
 
 # --- owner gate (PHASE 6/12 slice ENV-1): flip per run via VON_ENV_STOCH=1 ---
 ENV_STOCH: bool = os.environ.get("VON_ENV_STOCH", "0") == "1"
@@ -57,6 +58,35 @@ COLD_WAVES_PER_LOCAL_YEAR = 1.0
 # (REMS/MEDA nightly profiles; the band is the class-B winter excursion).
 COLD_DELTA_MIN, COLD_DELTA_MAX = -70.0, -30.0
 COLD_DUR_SOL_MIN, COLD_DUR_SOL_MAX = 5, 30  # inclusive bounds (integers)
+
+# --- Night 26 (TZ-UNIVERSE-REALISM): per-body hazard profiles ----------------
+#
+# The original model was a single martian analog (thin CO2 veil, dust
+# lifted by insolation gradients). Night 26 parameterizes the ledger by
+# the body's own retained atmosphere -- measured for real bodies (TZ
+# section 1), derived by the retention model for seeded worlds:
+#
+#   airless ("") -- no medium to lift dust or carry a cold front: the
+#     sol curve alone (the lunar/Mercurian regime); ZERO draws.
+#   thin -- the measured Mars calibration above, unchanged (the model
+#     IS the thin-veil analog).
+#   thick, venusian (CO2-dominant, >=10 bar) -- the PERMANENT global deck:
+#     Venus's surface light is ~1-3% of the orbital flux (Venera 9/10
+#     lander photometry; Seiff 1985 -- the diffuse trickle under 92 bar
+#     of cloud), a CONSTANT, not a stochastic event; ZERO draws (deep
+#     weather -- the deck's circulation -- is registry section 7).
+#   thick, other (Earth/Titan-class) -- CLOUD EVENTS: synoptic systems
+#     attenuate the surface insolation (overcast transmits ~40-90% of
+#     clear-sky, measured terrestrial meteorology -- class-B band) and
+#     the dense veil's thermal inertia damps the cold excursion (Venus's
+#     measured day-night range is < ~3 C; Earth cold snaps sit far above
+#     the martian band).
+CLOUDS_PER_LOCAL_YEAR = 4.0  # synoptic systems per local year (Earth-like tempo)
+CLOUD_DEPTH_MIN, CLOUD_DEPTH_MAX = 0.10, 0.45  # overcast attenuation share
+CLOUD_DUR_SOL_MIN, CLOUD_DUR_SOL_MAX = 2, 15  # inclusive bounds (integers)
+THICK_COLD_DELTA_MIN, THICK_COLD_DELTA_MAX = -12.0, -2.0  # inertia-damped band
+VENUSIAN_FLUX_MULT = 0.02  # the permanent-deck surface light share (Venera)
+_VENUSIAN_PRESSURE_BAR = 10.0  # >= this + CO2-dominant = the venusian regime
 
 SOL_TICKS = 1440  # one sol of surface ticks (the shared clock)
 
@@ -89,17 +119,51 @@ class WeatherLedger:
     storm hazard (arm the next start when none is pending -- one
     exponential interval draw; draw depth+duration when a storm STARTS),
     then the cold hazard (the same discipline). Any two ledgers with the
-    same (episode_seed, planet_id, period_days) produce byte-identical
-    sequences; a pickled ledger resumes from its exact draw state.
+    same (episode_seed, planet_id, period_days, atmosphere...) produce
+    byte-identical sequences; a pickled ledger resumes from its exact
+    draw state.
+
+    Night 26 hazard profiles (see the constants block): atmosphere=None
+    keeps the original single martian-analog model -- every historical
+    call shape and pinned env stream replays byte-identically; "" is the
+    airless calm (zero draws); "thin" is the same martian calibration;
+    "thick" splits into the venusian constant deck (CO2 >= 10 bar) and
+    the Earth/Titan-class cloud regime.
     """
 
-    def __init__(self, episode_seed: int, planet_id: str, period_days: float):
+    def __init__(
+        self,
+        episode_seed: int,
+        planet_id: str,
+        period_days: float,
+        atmosphere: str | None = None,
+        composition: str = "",
+        pressure_bar: float | None = None,
+    ):
         self._rng = generator(stream_seed(int(episode_seed), f"env:{planet_id}"))
         # The local year in sols (the seasonal cycle the frequencies scale
         # with): the planet's orbital period in days IS the sol count of the
         # class-B model (one sol = one local rotation = 1440 ticks).
         self._year_sols = max(1.0, float(period_days))
         self._sol = -1  # the last sol the ledger has priced
+        # The body's hazard profile (night 26): None -> the original single
+        # martian-analog model (the historical shape).
+        if atmosphere is None or atmosphere == "thin":
+            self._profile = "martian"
+        elif atmosphere == "":
+            self._profile = "airless"
+        elif (
+            pressure_bar is not None
+            and pressure_bar >= _VENUSIAN_PRESSURE_BAR
+            # The DOMINANT constituent, never a substring: the CO2-deck
+            # regime is Venus's (96.5% CO2 at 92 bar), while a 20-bar N2
+            # world whose fact line mentions "следы CO2" is a cloudy
+            # Earth/Titan-class veil, not a permanent deck.
+            and geochem_mod.dominant_gas(composition) == "CO2"
+        ):
+            self._profile = "venusian"
+        else:
+            self._profile = "cloudy"
         # Per-hazard state machine: the sol interval the event covers.
         self._storm_start = 0
         self._storm_end = -1  # inactive (start > end)
@@ -116,26 +180,51 @@ class WeatherLedger:
     # ---------------- the draw primitives (fixed order) ----------------
     def _arm_storm(self) -> None:
         """Draw the next storm: one interval draw now, parameters at start."""
-        gap = self._rng.exponential(self._year_sols / DUST_STORMS_PER_LOCAL_YEAR)
+        if self._profile == "cloudy":
+            rate, dmin, dmax, dur_lo, dur_hi = (
+                CLOUDS_PER_LOCAL_YEAR,
+                CLOUD_DEPTH_MIN,
+                CLOUD_DEPTH_MAX,
+                CLOUD_DUR_SOL_MIN,
+                CLOUD_DUR_SOL_MAX,
+            )
+        else:
+            rate, dmin, dmax, dur_lo, dur_hi = (
+                DUST_STORMS_PER_LOCAL_YEAR,
+                DUST_DEPTH_MIN,
+                DUST_DEPTH_MAX,
+                DUST_DUR_SOL_MIN,
+                DUST_DUR_SOL_MAX,
+            )
+        gap = self._rng.exponential(self._year_sols / rate)
         start = self._sol + 1 + int(gap)  # >= 1 clear sol after the gap
         # the parameters are drawn AT ARMING time (a fixed per-event draw
         # count keeps the stream order independent of query patterns)
-        depth = float(self._rng.uniform(DUST_DEPTH_MIN, DUST_DEPTH_MAX))
-        dur = int(self._rng.integers(DUST_DUR_SOL_MIN, DUST_DUR_SOL_MAX + 1))
+        depth = float(self._rng.uniform(dmin, dmax))
+        dur = int(self._rng.integers(dur_lo, dur_hi + 1))
         self._storm_start = start
         self._storm_end = start + dur
         self._storm_depth = depth
 
     def _arm_cold(self) -> None:
+        if self._profile == "cloudy":
+            dmin, dmax = THICK_COLD_DELTA_MIN, THICK_COLD_DELTA_MAX
+        else:
+            dmin, dmax = COLD_DELTA_MIN, COLD_DELTA_MAX
         gap = self._rng.exponential(self._year_sols / COLD_WAVES_PER_LOCAL_YEAR)
         start = self._sol + 1 + int(gap)
-        delta = float(self._rng.uniform(COLD_DELTA_MIN, COLD_DELTA_MAX))
+        delta = float(self._rng.uniform(dmin, dmax))
         dur = int(self._rng.integers(COLD_DUR_SOL_MIN, COLD_DUR_SOL_MAX + 1))
         self._cold_start = start
         self._cold_end = start + dur
         self._cold_delta = delta
 
     def _advance_to(self, sol: int) -> None:
+        # Airless/venusian worlds never draw: the profile is a constant of
+        # the body (no stochastic hazards exist there at this model's depth).
+        if self._profile in ("airless", "venusian"):
+            self._sol = max(self._sol, sol)
+            return
         while self._sol < sol:
             self._sol += 1
             # fixed order: the storm hazard first, the cold hazard second
@@ -148,6 +237,14 @@ class WeatherLedger:
     def at(self, sol: int) -> WeatherState:
         """Weather at a sol (forward-only; any replay sequence is identical)."""
         self._advance_to(int(sol))
+        if self._profile == "airless":
+            return _CLEAR
+        if self._profile == "venusian":
+            # The permanent deck: a CONSTANT dim trickle, not an event (the
+            # deep-atmosphere circulation lives in registry section 7).
+            return WeatherState(
+                flux_mult=VENUSIAN_FLUX_MULT, temp_delta_c=0.0, storm=False, cold=False
+            )
         storm = self._storm_start <= self._sol < self._storm_end
         cold = self._cold_start <= self._sol < self._cold_end
         if not storm and not cold:
@@ -166,6 +263,11 @@ class WeatherLedger:
 
 
 __all__ = [
+    "CLOUDS_PER_LOCAL_YEAR",
+    "CLOUD_DEPTH_MAX",
+    "CLOUD_DEPTH_MIN",
+    "CLOUD_DUR_SOL_MAX",
+    "CLOUD_DUR_SOL_MIN",
     "COLD_DELTA_MAX",
     "COLD_DELTA_MIN",
     "COLD_DUR_SOL_MAX",
@@ -179,6 +281,9 @@ __all__ = [
     "ENV_STOCH",
     "MARS_YEAR_DAYS",
     "SOL_TICKS",
+    "THICK_COLD_DELTA_MAX",
+    "THICK_COLD_DELTA_MIN",
+    "VENUSIAN_FLUX_MULT",
     "WeatherLedger",
     "WeatherState",
 ]

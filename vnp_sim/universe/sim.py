@@ -1963,6 +1963,11 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 "moons": list(p.moons),
                 "real": p.real,
                 "note": p.note,
+                # N26 (TZ-UNIVERSE-REALISM): the crust chemistry (public
+                # spectroscopy) and the derived telescopic tint. Additive
+                # keys -- legacy worlds carry [] / "" and no reader breaks.
+                "chemistry": [[name, wt] for name, wt in p.chemistry],
+                "tint": p.tint,
             }
             for planets in self.planets_by_star.values()
             for p in planets
@@ -2139,6 +2144,23 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     age_gyr=planet.age_gyr,
                     resource_rich=planet.resource_rich,
                     landscape=planet.landscape,
+                    # N26 (TZ-UNIVERSE-REALISM): the planetology channels --
+                    # tectonics drives the terrain synthesis (crater
+                    # preservation, ridges, volcanic-plains share), chemistry
+                    # drives the palette + deposit scaling, and a KNOWN
+                    # atmosphere class (real bodies + seeded worlds carry a
+                    # composition fact) outranks the class-C escape model
+                    # in the region payload (a 92-bar deck is "thick").
+                    # Legacy/unknown bodies (composition "", chemistry ())
+                    # pass the defaults -> byte-identical surfaces (the
+                    # VON_SOLAR_LEGACY=1 differential).
+                    tectonics=planet.tectonics,
+                    atmosphere=(
+                        planet.atmosphere
+                        if planet.atmosphere_composition != ""
+                        else None
+                    ),
+                    chemistry=planet.chemistry,
                 ),
                 width=self.size,
                 height=max(1, self.size // 2),
@@ -2158,7 +2180,22 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 years = kepler_period_years(
                     planet.a_au, star.mass_solar if star else 1.0
                 )
-                surface.set_weather_period(planet_id, years * 365.25)
+                # N26: the hazard PROFILE follows the body's own atmosphere
+                # (airless calm / martian thin dust / cloudy thick /
+                # venusian permanent deck) -- measured for real bodies,
+                # drawn for seeded ones; None keeps the martian-analog
+                # default of every legacy world (byte-identical streams).
+                surface.set_weather_period(
+                    planet_id,
+                    years * 365.25,
+                    atmosphere=(
+                        planet.atmosphere
+                        if planet.atmosphere_composition != ""
+                        else None
+                    ),
+                    composition=planet.atmosphere_composition,
+                    pressure_bar=planet.surface_pressure_bar,
+                )
             self.surfaces[planet_id] = surface
         return self.surfaces[planet_id]
 

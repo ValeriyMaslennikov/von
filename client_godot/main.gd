@@ -119,6 +119,7 @@ var world_h := 128
 var planet_info: Dictionary = {}
 var map_meta: Dictionary = {}
 var region: Dictionary = {}  # region_info payload: heights/terrain/ore
+var region_pal: Array = []  # N26: the region's own 5 terrain stops (payload)
 var region_heights: Array = []
 var region_terrain: Array = []
 var region_sub_km := 1.0
@@ -1906,13 +1907,21 @@ func _select_star(star_id: String, animate := true) -> void:
                 sphere.height = 0.2
                 mesh.mesh = sphere
                 var mat := StandardMaterial3D.new()
-                var tc: float = float(p["temp_c"])
-                if tc > 150.0:
-                        mat.albedo_color = Color(0.92, 0.45, 0.22)
-                elif tc > -40.0:
-                        mat.albedo_color = Color(0.34, 0.62, 0.86)
+                # N26 (night 26): the sim publishes each body's own telescopic
+                # tint (derived from its chemistry/atmosphere, '#rrggbb') --
+                # Mars reads rust, Venus cream, an icy giant cyan. The old
+                # temperature buckets stay as the legacy-payload fallback.
+                var tint := str(p.get("tint", ""))
+                if tint.length() >= 7 and tint.begins_with("#"):
+                        mat.albedo_color = Color(tint)
                 else:
-                        mat.albedo_color = Color(0.74, 0.80, 0.94)
+                        var tc: float = float(p["temp_c"])
+                        if tc > 150.0:
+                                mat.albedo_color = Color(0.92, 0.45, 0.22)
+                        elif tc > -40.0:
+                                mat.albedo_color = Color(0.34, 0.62, 0.86)
+                        else:
+                                mat.albedo_color = Color(0.74, 0.80, 0.94)
                 mat.emission_enabled = true
                 mat.emission = mat.albedo_color * 0.25
                 mesh.material_override = mat
@@ -2993,6 +3002,31 @@ func _upd_space_hud(d: Dictionary) -> void:
                         str(p["name"]), float(p["a_au"]), int(round(float(p["temp_c"]))),
                         float(p["period_years"]), float(p["resource_rich"]),
                 ]
+                # N26 (night 26): the sim publishes the body's own planetology
+                # (additive keys; absent on old payloads -> no extra lines).
+                var comp := str(p.get("atmosphere_composition", ""))
+                if comp != "":
+                        # NOTE: explicit String -- Dictionary.get() returns Variant
+                        # and `:=` inference from Variant is a strict-mode error.
+                        var atm_txt: String = {
+                                "": "без атмосферы", "thin": "тонкая", "thick": "плотная",
+                        }.get(str(p.get("atmosphere", "")), "")
+                        var pres = p.get("surface_pressure_bar", null)
+                        var pres_txt := ""
+                        if pres is float or pres is int:
+                                pres_txt = " · %.3g бар" % float(pres)
+                        lines += "  атмосфера: %s — %s%s\n" % [atm_txt, comp, pres_txt]
+                var tect := str(p.get("tectonics", ""))
+                if tect != "":
+                        # NOTE: explicit String, same Variant-inference rule.
+                        var tect_txt: String = {
+                                "plate-active": "тектоника плит",
+                                "episodic": "эпизодический вулканизм",
+                                "ancient": "древняя кора",
+                                "none": "без коры (гигант)",
+                        }.get(tect, "")
+                        if tect_txt != "":
+                                lines += "  геология: %s\n" % tect_txt
                 lines += "повторный клик — карта поверхности"
         if selected_ship != "" and ships.has(selected_ship):
                 lines += "\n" + _ship_card(ships[selected_ship]["data"])
@@ -3731,6 +3765,7 @@ func _on_world_info(d: Dictionary) -> void:
         btn_open_region.visible = mode == "planet_map"
         btn_open_region.disabled = false
         region = {}  # a new planet invalidates the old 3D section
+        region_pal = []  # N26: the old body's palette dies with its section
         region_heights = []
         region_terrain = []
         _clear_region()
@@ -3822,6 +3857,9 @@ func _on_region_info(d: Dictionary) -> void:
         _recenter_in_flight = false
         _pending_recenter = Vector2i(-1, -1)
         region = d
+        # N26: cache the body's own terrain stops once per section (the
+        # per-subcell color path is hot; the payload palette is the sim's).
+        region_pal = _payload_palette(d, str(d.get("landscape", "rocky")))
         region_heights = d["heights"]
         region_terrain = d["terrain"]
         region_sub_km = maxf(0.05, float(d.get("sub_km", 1.0)))
@@ -4075,7 +4113,7 @@ func _build_patch_mesh(p: Dictionary, root_pos: Vector3) -> ArrayMesh:
         var hs: Array = p.get("heights", [])
         var terr: Array = p.get("terrain", [])
         var landscape := str(p.get("landscape", "rocky"))
-        var palette := _landscape_palette(landscape)
+        var palette := _payload_palette(p, landscape)
         var verts := PackedVector3Array()
         var norms := PackedVector3Array()
         var cols := PackedColorArray()
@@ -4478,8 +4516,12 @@ func _patch_box_color(i: int, j: int) -> Color:
         # Presentation-only palette (mirror of mapgen._PALETTES): the subcell's
         # terrain code + slope shading from the true-aspect heights, tinted by
         # the ore field where the sim says a deposit lies.
-        var landscape := str(region.get("landscape", "rocky"))
-        var palette := _landscape_palette(landscape)
+        # N26: `region_pal` carries the BODY's own stops from the payload
+        # (chemistry-derived, I-8); an old payload falls back to the mirror.
+        var palette := (
+                region_pal if not region_pal.is_empty()
+                else _landscape_palette(str(region.get("landscape", "rocky")))
+        )
         var code := 0
         if not region_terrain.is_empty() and i >= 0 and i < region_terrain.size():
                 var row: Array = region_terrain[i]
@@ -4553,6 +4595,22 @@ func _landscape_palette(landscape: String) -> Array:
                 sky_top = Color(0.30, 0.40, 0.58)
                 sky_hor = Color(0.78, 0.86, 0.95)
         return [sky_top, sky_hor] + terrain
+
+
+## N26 (night 26): the sim paints each body from its own geochemistry, and
+## the 5 terrain stops ride the region payload (I-8: the client displays
+## only what the sim publishes). An old/legacy payload (no palette key, or
+## a null palette on a body the sim has not measured) falls back to the
+## per-landscape mirror above.
+func _payload_palette(payload: Dictionary, landscape: String) -> Array:
+        var stops = payload.get("palette", [])
+        if typeof(stops) == TYPE_ARRAY and stops.size() >= 5:
+                var base := _landscape_palette(landscape)
+                var out := [base[0], base[1]]
+                for hx in stops:
+                        out.append(Color(str(hx)))
+                return out
+        return _landscape_palette(landscape)
 
 
 ## One faceted boulder (flat-shaded displaced sphere, radius ~1): the ore
@@ -4696,7 +4754,13 @@ func _build_far_ring() -> void:
                 far_mesh.mesh = null
                 return
         var landscape := str(region.get("landscape", "rocky"))
-        var pal := _landscape_palette(landscape)
+        # N26: the ring paints from the BODY's own stops (the same payload
+        # palette as the section) -- the per-landscape mirror stays the
+        # legacy fallback, so the horizon never swaps hue at the seam.
+        var pal := (
+                region_pal if not region_pal.is_empty()
+                else _landscape_palette(landscape)
+        )
         var half_km := float(region.get("patch_km", 160.0)) * 0.5
         var r_out := float(radii[nr - 1])
         var verts := PackedVector3Array()
