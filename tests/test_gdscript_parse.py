@@ -212,16 +212,19 @@ def test_client_check_runtime_green() -> None:
     # N25-C: +3 chat full-response steps. N25-B: +6 more (the system-view
     # star hiding/restoration pin, the summary row buttons, the 3D stack
     # shape, the star-ball sizing pin r = min(0.35, 0.16*innermost orbit),
-    # the close paths) -- the merged gate pins 22 in-scene checks.
+    # the close paths) -- the base gate pinned 22 in-scene checks.
     # N26-A (blueprint overhaul): +5 -- own_world_3d isolation, the stage
     # menu hide-toggle translucency cycle, Esc closing ONLY the card, the
     # closed render target DISABLED, the unified blueprint glyph.
     # N26-D (process menu): +4 -- the process-menu button present, the
     # overlay opening, the sections rendered from the fed telemetry, the
-    # Esc closing ONLY the menu. The merged tree reconciles both lists in
-    # ONE gate run -> 31 in-scene checks (re-derived, not trusted from
-    # either side).
-    assert "RESULTS: 31 passed, 0 failed" in proc.stdout, proc.stdout[-2000:]
+    # Esc closing ONLY the menu.
+    # N26-C (TZ-SIM-MENU): +8 sim-menu pins (the summary button, the form
+    # fields, the me-block card, the spawn-request builder, the restart
+    # command builder, the peer hot-swap + client-state reset, the re-fed
+    # universe_info rebuild, the Esc chain). The merged tree re-derives
+    # the count in ONE gate run -> 39 in-scene checks.
+    assert "RESULTS: 39 passed, 0 failed" in proc.stdout, proc.stdout[-2000:]
 
 
 def test_client_check_catches_a_planted_error() -> None:

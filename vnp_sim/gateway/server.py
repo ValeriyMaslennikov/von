@@ -36,20 +36,25 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import socket
+import subprocess
+import sys
 import time
 import traceback
+import urllib.request
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import structlog
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
 from vnp_sim.core.events import EventBus, JsonlEventSink, SimEvent
 from vnp_sim.lineage.db import LineageRecorder
-from vnp_sim.protocol import PROTOCOL_VERSION, Command
+from vnp_sim.protocol import PROTOCOL_VERSION, Command, SimSpawnRequest
 from vnp_sim.universe import sim as simmod
 from vnp_sim.universe.catalog import SPECTRAL_COLOR_HEX
 from vnp_sim.universe.sim import SimState
@@ -89,7 +94,76 @@ LOOP_ERROR_LIMIT = 50# N25 (TZ-AI-API): the AUTO-PILOT decision cadence, SIM tic
 # = 3600 ticks) so a bound probe thinks on the same clock the owner's
 # copy-paste loop used; wall time between decisions scales with the slider.
 API_DECIDE_STRIDE_TICKS = 3600
+
+# N26-C (TZ-SIM-MENU, night 26): the CONTROL PLANE. One sim = ONE PROCESS
+# (an honest parallel run: no shared kernel state, zero risk to the
+# determinism anchors). The gateway the client is connected to can spawn
+# CHILD gateways as subprocesses and keeps their registry; children are
+# full independent sims that answer their own /ws + /api/health.
+CHILD_PORT_BASE = 8766  # the first child port (the primary lives on 8765)
+CHILD_PORT_SCAN = 64  # how many ports to probe for a free one
+CHILD_HEALTH_TIMEOUT_S = 15.0  # the honest start-up window (uvicorn + build)
+CHILD_HEALTH_POLL_S = 0.25  # poll cadence inside the window
+CHILD_HTTP_TIMEOUT_S = 1.0  # per-request HTTP timeout (health/liveness)
+# The repo root: the child runs `sys.executable -m vnp_sim` with this cwd so
+# it works BOTH from the editable install and from a plain checkout.
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 log = structlog.get_logger("vnp_sim.gateway")
+
+
+def _port_listening(port: int) -> bool:
+    """True when something already LISTENS on 127.0.0.1:port (occupied)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.3)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _fetch_json(url: str, timeout: float = CHILD_HTTP_TIMEOUT_S) -> dict | None:
+    """GET url -> the parsed JSON dict, or None on ANY transport/parse
+    failure (the lazy health probe of the control plane)."""
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            if not 200 <= int(getattr(resp, "status", 0)) < 300:
+                return None
+            raw = resp.read()
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _http_ok(url: str, timeout: float = CHILD_HTTP_TIMEOUT_S) -> bool:
+    """True when the URL answers a 2xx JSON dict within `timeout`."""
+    return _fetch_json(url, timeout) is not None
+
+
+def _resolve_galaxy_params(
+    galaxy_seed: int | None, galaxy_stars: int | None
+) -> tuple[int | None, int]:
+    """N26-C: resolve an EXPLICIT galaxy directive against the env defaults.
+
+    galaxy_seed None -> the env path decides (galaxy_settings: the CLI
+    default; VON_GALAXY_SEED=0/absent = mode off) -- the process
+    environment is only READ, never mutated;
+    galaxy_seed 0 -> mode OFF, overriding the env (the honest default
+    universe: the real neighborhood);
+    galaxy_seed > 0 -> mode ON with that seed, overriding the env.
+    galaxy_stars: explicit wins, else the env value, else the 32 default;
+    always clamped to the same honest 4..200 bounds as galaxy_settings.
+    """
+    from vnp_sim.universe.galaxy import galaxy_settings
+
+    env_seed, env_stars = galaxy_settings()
+    if galaxy_seed is None:
+        seed_r: int | None = env_seed
+    else:
+        seed_r = int(galaxy_seed) if int(galaxy_seed) > 0 else None
+    stars_r = (
+        max(4, min(200, int(galaxy_stars)))
+        if galaxy_stars is not None
+        else env_stars
+    )
+    return seed_r, stars_r
 
 
 class Client:
@@ -161,6 +235,8 @@ class SimSession:
         bots: int,
         bot_module: str,
         runs_root: Path,
+        galaxy_seed: int | None = None,
+        galaxy_stars: int | None = None,
     ) -> None:
         self.tps = float(tps)
         self.paused = False
@@ -175,12 +251,27 @@ class SimSession:
         self._bot_module = bot_module
         self._sink: JsonlEventSink | None = None
         self._lineage: LineageRecorder | None = None
+        # N26-C (TZ-SIM-MENU): the RESOLVED universe mode of this session --
+        # explicit parameters override the env when given (never mutate it);
+        # None seed = the real neighborhood, >0 = the seeded galaxy mode.
+        # restart() may change these; /api/sims publishes them.
+        self.galaxy_seed, self.galaxy_stars = _resolve_galaxy_params(
+            galaxy_seed, galaxy_stars
+        )
         self._build(seed, bots, bot_module)
 
     def _build(self, seed: int, bots: int, bot_module: str) -> None:
         self.seed = int(seed)
+        self.bots_started = int(bots)  # N26-C: /api/sims publishes the start
         self.bus = EventBus()
-        self.sim = SimState.create(self.seed)
+        # N26-C: the universe mode rides the session's RESOLVED params --
+        # build_universe takes them EXPLICITLY (the env path stays for the
+        # CLI; os.environ is never touched by a command).
+        self.sim = SimState.create(
+            self.seed,
+            galaxy_seed=self.galaxy_seed,
+            galaxy_stars=self.galaxy_stars,
+        )
         # All ships are autonomous probes (owner: this is a research
         # instrument, not a game — no manually driven drones exist).
         if bots > 0:
@@ -227,9 +318,30 @@ class SimSession:
         # skips the ship -- an existing check, no kernel change); unbind
         # restores the pilot exactly as it was (session-level, reversible).
         self._api_suspended_bots: dict[str, Any] = {}
-    def restart(self, seed: int | None = None) -> None:
+    def restart(
+        self,
+        seed: int | None = None,
+        galaxy_seed: int | None = None,
+        galaxy_stars: int | None = None,
+    ) -> None:
+        """Rebuild the whole universe; N26-C: with optional UNIVERSE params.
+
+        seed None = keep the current seed. galaxy_seed None = keep the
+        session's current universe mode (a plain restart changes nothing
+        about the universe); 0 = the honest OFF default (the real
+        neighborhood, overriding the env); >0 = the seeded galaxy mode
+        -- the explicit directive REPLACES the resolved session params.
+        The env is only ever READ (_resolve_galaxy_params), never mutated.
+        """
         bots = sum(1 for s in self.sim.ships.values() if s.is_bot)
         self._close_corpus()
+        if galaxy_seed is not None:
+            self.galaxy_seed, self.galaxy_stars = _resolve_galaxy_params(
+                galaxy_seed, galaxy_stars
+            )
+        elif galaxy_stars is not None and self.galaxy_seed is not None:
+            # stars-only adjustment inside the ON mode: keep the seed.
+            self.galaxy_stars = max(4, min(200, int(galaxy_stars)))
         self._build(
             seed if seed is not None else self.seed,
             bots=bots,
@@ -1231,7 +1343,13 @@ async def _apply_command(app: FastAPI, cmd: Command) -> None:
         if cmd.ticks_per_second is not None:
             session.tps = min(max(float(cmd.ticks_per_second), MIN_TPS), MAX_TPS)
     elif cmd.type == "restart":
-        session.restart(cmd.seed)
+        # N26-C (TZ-SIM-MENU): restart may carry explicit universe params
+        # (galaxy_seed/galaxy_stars; None = keep the current mode).
+        session.restart(
+            cmd.seed,
+            galaxy_seed=cmd.galaxy_seed,
+            galaxy_stars=cmd.galaxy_stars,
+        )
         _broadcast(app, session.universe_info())
     elif cmd.type == "set_time_scale":
         if cmd.multiplier is not None:
@@ -1489,6 +1607,47 @@ def _measure_rate(
     session.overloaded = session.real_tps < OVERLOAD_FRACTION * session.tps
 
 
+def _purge_child(app: FastAPI, port: int) -> None:
+    """Drop a DEAD child from the registry (close its log sink; the process
+    has already exited, so the Popen is only reaped)."""
+    entry = app.state.sims.pop(port, None)
+    if entry is None:
+        return
+    proc = entry["proc"]
+    try:
+        if proc.poll() is not None:
+            proc.wait(timeout=0)  # reap the zombie so pid stays honest
+    except Exception:
+        pass
+    try:
+        entry["log"].close()
+    except Exception:
+        pass
+
+
+def _shutdown_children(app: FastAPI) -> None:
+    """Lifespan teardown: the control plane OWNS its children -- a primary
+    that exits cleanly terminates them (a hard crash can leak them; that
+    honest limitation is documented in TZ-SIM-MENU)."""
+    for _port, entry in list(app.state.sims.items()):
+        proc = entry["proc"]
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        try:
+            entry["log"].close()
+        except Exception:
+            pass
+    app.state.sims.clear()
+
+
 def create_app(
     *,
     seed: int = 42,
@@ -1496,6 +1655,7 @@ def create_app(
     bots: int = 3,
     bot_module: str | None = None,
     runs_root: Path = Path("runs"),
+    port: int = 8765,
 ) -> FastAPI:
     """Build the gateway app. Batch mode never imports this module."""
     if bot_module is None:
@@ -1509,12 +1669,17 @@ def create_app(
     app.state.session = session
     app.state.clients: set[Client] = set()
     app.state.queue: asyncio.Queue[Command] = asyncio.Queue()
+    # N26-C (TZ-SIM-MENU): this gateway's own port (published in /api/sims)
+    # and the CHILD registry it owns as the control plane.
+    app.state.port = int(port)
+    app.state.sims: dict[int, dict] = {}
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         task = asyncio.create_task(_run_loop(app))
         yield
         task.cancel()
+        _shutdown_children(app)  # N26-C: owned children die with the parent
         for client in list(app.state.clients):
             # Night 25 (slice A): offer(), not bare put_nowait -- the shed
             # policy keeps slow clients in the set with FULL outboxes, and
@@ -1541,6 +1706,210 @@ def create_app(
             "warp": s.multiplier > simmod.WARP_FAST_THRESHOLD,
             "clients": len(app.state.clients),
         }
+
+    # ---------- N26-C (TZ-SIM-MENU): the REST control plane ----------
+
+    @app.get("/api/sims")
+    async def list_sims() -> dict[str, Any]:
+        """The registry this gateway owns: its OWN session + its children.
+
+        A child gateway serves the same route but its registry is EMPTY --
+        the LIST always comes from the PRIMARY (the client remembers which
+        one it is). `alive` is a LAZY /api/health probe (a hung process is
+        still an honest row, alive=false); a child whose PROCESS exited is
+        purged from the registry right here.
+        """
+        s: SimSession = app.state.session
+        me = {
+            "port": app.state.port,
+            "seed": s.seed,
+            "tps": s.tps,
+            "multiplier": s.multiplier,
+            "bots": s.bots_started,
+            "ships": len(s.sim.ships),
+            # galaxy: null = the real neighborhood; {seed, stars} = the mode.
+            "galaxy": (
+                None
+                if s.galaxy_seed is None
+                else {"seed": s.galaxy_seed, "stars": s.galaxy_stars}
+            ),
+            "years": round(s.sim.years, 3),
+            "tick": s.sim.tick,
+            "paused": s.paused,
+        }
+        live: list[int] = []
+        dead: list[int] = []
+        for port_no, entry in sorted(app.state.sims.items()):
+            if entry["proc"].poll() is not None:
+                dead.append(port_no)  # the process is gone: purge honestly
+            else:
+                live.append(port_no)
+        checks = await asyncio.gather(
+            *(
+                asyncio.to_thread(
+                    _fetch_json, f"http://127.0.0.1:{p}/api/health"
+                )
+                for p in live
+            )
+        )
+        children = [
+            {
+                "port": p,
+                "pid": app.state.sims[p]["pid"],
+                "params": app.state.sims[p]["params"],
+                "spawned_at": app.state.sims[p]["spawned_at"],
+                # alive: the health probe answered ok; years/tick: the child's
+                # OWN clock from that probe (honest live age, not a guess).
+                "alive": bool(health is not None and health.get("ok")),
+                "years": (
+                    None if health is None else health.get("years")
+                ),
+                "tick": (
+                    None if health is None else health.get("tick")
+                ),
+            }
+            for p, health in zip(live, checks, strict=True)
+        ]
+        for p in dead:
+            _purge_child(app, p)
+        return {"me": me, "children": children}
+
+    @app.post("/api/sims")
+    async def spawn_sim(req: SimSpawnRequest) -> Response:
+        """Spawn a PARALLEL sim: a fresh gateway PROCESS on a free port.
+
+        One sim = one process (the accepted N26-C decision): honest
+        parallelism, no shared kernel state, zero risk to the determinism
+        anchors. The child is `sys.executable -m vnp_sim gateway --port
+        <p> ...` with the galaxy mode passed through the ENV of the child
+        only (the parent's own environment is never mutated); this request
+        then WAITS (without blocking the event loop) for the child's
+        /api/health -- the honest wire proof -- and registers it.
+        """
+        s: SimSession = app.state.session
+        # Honest defaults: the session's own seed/tps; the CLI bots default.
+        seed = int(req.seed) if req.seed is not None else s.seed
+        tps = s.tps if req.tps is None else min(max(float(req.tps), MIN_TPS), MAX_TPS)
+        bots = 2 if req.bots is None else max(0, int(req.bots))
+        g_seed, g_stars = _resolve_galaxy_params(req.galaxy_seed, req.galaxy_stars)
+        port = 0
+        for cand in range(CHILD_PORT_BASE, CHILD_PORT_BASE + CHILD_PORT_SCAN):
+            if cand in app.state.sims:
+                continue
+            if not _port_listening(cand):
+                port = cand
+                break
+        if port == 0:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": (
+                        "нет свободного порта в диапазоне "
+                        f"{CHILD_PORT_BASE}..{CHILD_PORT_BASE + CHILD_PORT_SCAN - 1}"
+                    )
+                },
+            )
+        # The child env: the parent env with the RESOLVED galaxy mode made
+        # EXPLICIT -- on -> both VON_GALAXY_* vars; off -> both REMOVED so an
+        # inherited parent mode cannot sneak into a child asked to be OFF.
+        # (A COPY: the parent's own os.environ is never mutated. A None
+        # galaxy_seed resolves through _resolve_galaxy_params to the
+        # parent's env mode -- the honest CLI installation default.)
+        env = dict(os.environ)
+        if g_seed is None:
+            env.pop("VON_GALAXY_SEED", None)
+            env.pop("VON_GALAXY_STARS", None)
+        else:
+            env["VON_GALAXY_SEED"] = str(g_seed)
+            env["VON_GALAXY_STARS"] = str(g_stars)
+        argv = [
+            sys.executable,
+            "-m",
+            "vnp_sim",
+            "gateway",
+            "--port",
+            str(port),
+            "--seed",
+            str(seed),
+            "--tps",
+            str(tps),
+            "--bots",
+            str(bots),
+        ]
+        params = {
+            "seed": seed,
+            "galaxy_seed": g_seed,
+            "galaxy_stars": (g_stars if g_seed is not None else None),
+            "bots": bots,
+            "tps": tps,
+        }
+        # The child's stderr goes to a real file: a child that never answers
+        # must leave honest diagnostics, not a DEVNULL void.
+        session.runs_root.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
+        log_fh = (session.runs_root / f"child-{port}-{ts}.log").open("wb")
+        try:
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(_REPO_ROOT),
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=log_fh,
+            )
+        except OSError as exc:
+            log_fh.close()
+            return JSONResponse(
+                status_code=503,
+                content={"detail": f"не удалось запустить процесс: {exc}"},
+            )
+        app.state.sims[port] = {
+            "port": port,
+            "pid": proc.pid,
+            "params": params,
+            "spawned_at": datetime.now(UTC).isoformat(),
+            "proc": proc,
+            "log": log_fh,
+        }
+        health_url = f"http://127.0.0.1:{port}/api/health"
+        deadline = time.monotonic() + CHILD_HEALTH_TIMEOUT_S
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break  # the child died under our hands: stop polling
+            if await asyncio.to_thread(_http_ok, health_url):
+                log.info(
+                    "sim_child_up",
+                    port=port,
+                    pid=proc.pid,
+                    seed=seed,
+                    galaxy_seed=g_seed,
+                )
+                return {
+                    "port": port,
+                    "pid": proc.pid,
+                    "params": params,
+                }
+            await asyncio.sleep(CHILD_HEALTH_POLL_S)
+        # Honest failure: kill the child we own, drop the registry entry.
+        exit_code = proc.poll()
+        if exit_code is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        _purge_child(app, port)
+        if exit_code is not None:
+            detail = (
+                "дочерний шлюз умер при старте "
+                f"(код {exit_code}); журнал: runs/realtime/child-{port}-{ts}.log"
+            )
+        else:
+            detail = (
+                "дочерний шлюз не ответил /api/health за "
+                f"{CHILD_HEALTH_TIMEOUT_S:.0f} с; журнал: "
+                f"runs/realtime/child-{port}-{ts}.log"
+            )
+        return JSONResponse(status_code=503, content={"detail": detail})
 
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket) -> None:
@@ -1591,10 +1960,11 @@ def run_gateway(
     import uvicorn
 
     logging.getLogger("uvicorn").setLevel(log_level.upper())
-    app = create_app(seed=seed, tps=tps, bots=bots, bot_module=bot_module)
+    app = create_app(seed=seed, tps=tps, bots=bots, bot_module=bot_module, port=port)
     print("vnp-sim gateway (ASTRO v2)")
     print(f"  websocket : ws://{host}:{port}/ws")
     print(f"  health     : http://{host}:{port}/api/health")
+    print(f"  sims       : GET/POST http://{host}:{port}/api/sims (N26-C)")
     print(f"  seed={seed} tps={tps} probes={bots} (autonomous)")
     print("  viewer     : start VonViewer (via start_von.bat)")
     # ws="wsproto": uvicorn's `websockets`-based impl drops client->server

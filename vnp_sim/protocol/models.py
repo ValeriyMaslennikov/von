@@ -87,6 +87,36 @@ class Command(_Frozen):
     base_url: str | None = None
     model: str | None = None
     prompt_variant: str | None = None  # "full" (default) | "compact"
+    # N26-C (TZ-SIM-MENU): restart may carry explicit UNIVERSE parameters.
+    # galaxy_seed: None = not specified (the session keeps its current
+    # universe mode); 0 = the honest OFF default (the real neighborhood,
+    # overriding any env); >0 = the seeded galaxy mode with that seed.
+    # galaxy_stars: how many systems to generate, the same honest 4..200
+    # bounds as galaxy.py (clamped server-side, never a pydantic 422:
+    # an out-of-range value is CLAMPED like galaxy_settings, not rejected).
+    galaxy_seed: int | None = None
+    galaxy_stars: int | None = None
+
+
+class SimSpawnRequest(_Frozen):
+    """N26-C (TZ-SIM-MENU): the POST /api/sims body -- spawn a PARALLEL sim.
+
+    The gateway the client is connected to is the CONTROL PLANE: it spawns
+    a child gateway process on a free port (>= 8766) and keeps its registry.
+    The client is still a remote control (I-8): it never simulates, it asks.
+    The galaxy fields follow the Command.restart semantics (0 = the honest
+    OFF default, >0 = ON); None = not specified: the child inherits the
+    parent's OWN environment mode (VON_GALAXY_*, the CLI installation
+    default the primary itself resolved at startup) -- pinned in
+    tests/test_sim_control.py. The Godot form never sends None (it always
+    resolves the checkbox to an explicit 0 or seed).
+    """
+
+    seed: int | None = None
+    galaxy_seed: int | None = None
+    galaxy_stars: int | None = None
+    bots: int | None = None
+    tps: float | None = None
 
 
 class StarView(_Frozen):

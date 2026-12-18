@@ -1773,11 +1773,22 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
 
     scenario_id = "astro-v3"
 
-    def __init__(self, seed: int, size: int = terrain_mod.DEFAULT_WIDTH) -> None:
+    def __init__(
+        self,
+        seed: int,
+        size: int = terrain_mod.DEFAULT_WIDTH,
+        galaxy_seed: int | None = None,
+        galaxy_stars: int | None = None,
+    ) -> None:
         self.seed = int(seed)
         self.size = int(size)
         self.tick = 0  # epoch: the first-generation launch (owner directive)
-        self.stars, self.planets_by_star = build_universe(seed)
+        # N26-C (TZ-SIM-MENU): the universe is built by EXPLICIT parameters
+        # when given (overriding the VON_GALAXY_* env, never mutating it);
+        # None falls through to the env path exactly as before.
+        self.stars, self.planets_by_star = build_universe(
+            seed, galaxy_seed=galaxy_seed, galaxy_stars=galaxy_stars
+        )
         self.ships: dict[str, Ship] = {}
         self.surfaces: dict[str, Any] = {}
         # P1-T3: the boundary contract's lease registry. A lease REGISTERS the
@@ -1889,8 +1900,14 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         self.inbound: list[dict[str, Any]] = []
 
     @classmethod
-    def create(cls, seed: int, size: int = terrain_mod.DEFAULT_WIDTH) -> SimState:
-        return cls(seed, size)
+    def create(
+        cls,
+        seed: int,
+        size: int = terrain_mod.DEFAULT_WIDTH,
+        galaxy_seed: int | None = None,
+        galaxy_stars: int | None = None,
+    ) -> SimState:
+        return cls(seed, size, galaxy_seed=galaxy_seed, galaxy_stars=galaxy_stars)
 
     # ---------------- intel (the bots' starting scouting data) ----------------
     def _build_intel(self) -> dict[str, Any]:

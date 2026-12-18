@@ -15,8 +15,11 @@ extends Node
 ## ai_prompt (the 58.3.1 clipboard package) -> space_snapshot again (the
 ## mode switch back; step 9c then opens the agent chat and pins the N25-C
 ## full-response bubble: the `full` field rendered whole + a «КОПИРОВАТЬ»
-## button per bubble + the merged feed surviving a re-feed). Then
-## FRAMES_OF_SOAK idle frames with re-feeds to exercise the
+## button per bubble + the merged feed surviving a re-feed). Step 9d (N26-C,
+## night 26) then opens the SIMULATIONS MENU from the summary and pins the
+## spawn/restart request builders, the peer hot-swap of «ПЕРЕКЛЮЧИТЬСЯ»,
+## the client-state reset on a re-fed universe_info, and the Esc chain.
+## Then FRAMES_OF_SOAK idle frames with re-feeds to exercise the
 ## interpolation/_process machinery, then the verdict.
 ##
 ## Self-test mode: pass the user arg `--plant-error` and the harness
@@ -107,6 +110,17 @@ func _find_button(node: Node, label: String) -> Button:
                 var r := _find_button(c, label)
                 if r != null:
                         return r
+        return null
+
+## N26-C helper: the menu's buttons are built in code; find one by its
+## EXACT text (ЗАПУСТИТЬ ПАРАЛЛЕЛЬНО vs ПЕРЕЗАПУСТИТЬ are distinct).
+func _find_button_by_text(root: Node, label: String) -> Button:
+        if root is Button and (root as Button).text == label:
+                return root
+        for c in root.get_children():
+                var found: Button = _find_button_by_text(c, label)
+                if found != null:
+                        return found
         return null
 
 
@@ -621,6 +635,166 @@ func _run() -> void:
                 bad("summary closes",
                         "vis=%s mode=%s" % [main.summary_panel.visible,
                         main.mode])
+        # 9d) N26-C (TZ-SIM-MENU, night 26): the SIMULATIONS MENU pins. No
+        # live gateway runs here: the real HTTP answers would call the same
+        # apply_sims_payload hook these pins drive, the spawn POST fails
+        # honestly (there is no :8765 in the headless run) and the pins check
+        # the REQUEST the button built, the peer swap the row button made,
+        # the full client-state reset on a re-fed universe_info, and the Esc
+        # chain (menu closes first, the summary second).
+        main.call("_set_summary_open", true)
+        await _frames(5)
+        if main.sim_menu_btn != null and not main.sim_menu.is_open():
+                main.sim_menu_btn.emit_signal("pressed")
+                await _frames(3)
+        if main.sim_menu != null and main.sim_menu.is_open():
+                ok("summary carries the МЕНЮ СИМУЛЯЦИЙ button")
+        else:
+                bad("summary carries the МЕНЮ СИМУЛЯЦИЙ button")
+        var menu = main.sim_menu
+        if menu.new_seed_in != null and menu.new_gstars_in != null \
+                        and menu.rst_seed_in != null and menu.rst_gseed_in != null:
+                ok("sim menu forms carry the seed/stars fields")
+        else:
+                bad("sim menu forms carry the seed/stars fields")
+        # The current-sim card renders the /api/sims me-block verbatim.
+        menu.call("apply_sims_payload", {
+                "me": {
+                        "port": 8765, "seed": 42, "tps": 20.0, "bots": 3,
+                        "galaxy": {"seed": 777, "stars": 32},
+                        "years": 1.0, "tick": 555,
+                },
+        }, false)
+        await _frames(2)
+        if str(menu.card_l.text).find("42") >= 0 \
+                        and str(menu.card_l.text).find("777") >= 0:
+                ok("current-sim card renders the me-block",
+                        "seed 42, galaxy 777")
+        else:
+                bad("current-sim card renders the me-block",
+                        str(menu.card_l.text).substr(0, 120))
+        # The launch form builds the honest POST /api/sims body.
+        menu.new_seed_in.text = "99"
+        menu.new_galaxy_chk.button_pressed = true
+        menu.new_gseed_in.text = "4242"
+        menu.new_gstars_in.text = "24"
+        menu.new_bots_sp.value = 3
+        menu.new_tps_sp.value = 20.0
+        var launch_btn: Button = _find_button_by_text(menu, "ЗАПУСТИТЬ ПАРАЛЛЕЛЬНО")
+        if launch_btn != null:
+                launch_btn.emit_signal("pressed")
+                await _frames(2)
+        var want_req := {
+                "seed": 99, "galaxy_seed": 4242, "galaxy_stars": 24,
+                "bots": 3, "tps": 20.0,
+        }
+        var got_json = JSON.parse_string(menu.last_spawn_json)
+        # The JSON compare is a Godot-side STRING round-trip: JSON numbers
+        # parse back as floats, so a Dictionary == against an int-bearing
+        # want is type-fragile; the two stringify calls are identical
+        # key-sorted bytes for identical dicts.
+        if menu.last_spawn_request == want_req \
+                        and got_json is Dictionary \
+                        and menu.last_spawn_json == JSON.stringify(want_req) \
+                        and menu.last_spawn_url == "http://127.0.0.1:8765/api/sims":
+                ok("launch button builds the expected spawn request",
+                        menu.last_spawn_json)
+        else:
+                bad("launch button builds the expected spawn request",
+                        menu.last_spawn_json + " -> " + menu.last_spawn_url)
+        # The restart form builds the honest restart command.
+        menu.rst_seed_in.text = "7"
+        menu.rst_galaxy_chk.button_pressed = true
+        menu.rst_gseed_in.text = "777"
+        menu.rst_gstars_in.text = "12"
+        var restart_btn: Button = _find_button_by_text(menu, "ПЕРЕЗАПУСТИТЬ")
+        if restart_btn != null:
+                restart_btn.emit_signal("pressed")
+                await _frames(2)
+        var want_cmd := {
+                "type": "restart", "seed": 7,
+                "galaxy_seed": 777, "galaxy_stars": 12,
+        }
+        if menu.last_restart_command == want_cmd:
+                ok("restart form sends the parameterized restart command",
+                        JSON.stringify(menu.last_restart_command))
+        else:
+                bad("restart form sends the parameterized restart command",
+                        JSON.stringify(menu.last_restart_command))
+        # The row ПЕРЕКЛЮЧИТЬСЯ hot-swaps the active peer to the given port.
+        menu.call("apply_sims_payload", {
+                "me": {
+                        "port": 8765, "seed": 42, "tps": 20.0, "bots": 3,
+                        "galaxy": null, "years": 2.0, "tick": 1000,
+                },
+                "children": [
+                        {
+                                "port": 8799, "pid": 4242,
+                                "params": {"seed": 99, "galaxy_seed": 4242,
+                                        "galaxy_stars": 24, "bots": 3,
+                                        "tps": 20.0},
+                                "spawned_at": "2026-12-19T00:00:00",
+                                "alive": true, "years": 0.5, "tick": 50,
+                        },
+                ],
+        }, true)
+        await _frames(2)
+        var old_peer = main.peer
+        var switch_btn: Button = null
+        for row_c in menu.list_v.get_children():
+                if row_c is HBoxContainer:
+                        for rc in row_c.get_children():
+                                if rc is Button and not rc.disabled \
+                                                and int(rc.get_meta("port", -1)) == 8799:
+                                        switch_btn = rc
+        if switch_btn != null:
+                switch_btn.emit_signal("pressed")
+                await _frames(3)
+        if main.ws_url == "ws://127.0.0.1:8799/ws" and main.peer != null \
+                        and main.peer != old_peer and main.ships.is_empty():
+                ok("switch swaps the active peer and resets the client",
+                        main.ws_url)
+        else:
+                bad("switch swaps the active peer and resets the client",
+                        "ws=%s peer_swapped=%s ships=%d" % [main.ws_url,
+                        str(main.peer != old_peer), main.ships.size()])
+        # A re-fed universe_info = the new gateway's world arriving: the menu
+        # confirms the switch and the client rebuilds the universe cleanly.
+        _feed("universe_info")
+        await _frames(5)
+        _feed("space_snapshot")
+        await _frames(5)
+        if str(menu.status_l.text).find("8799") >= 0 \
+                        and main.stars.size() >= 1 and main.ships.size() >= 1:
+                ok("re-fed universe_info rebuilds after the switch",
+                        "stars=%d ships=%d" % [main.stars.size(),
+                        main.ships.size()])
+        else:
+                bad("re-fed universe_info rebuilds after the switch",
+                    "status=%s stars=%d ships=%d" % [menu.status_l.text,
+                    main.stars.size(), main.ships.size()])
+        # Esc chain: the FIRST Esc closes only the menu, the second the
+        # summary (the existing branch); pressed through _unhandled_input.
+        var esc_ev := InputEventKey.new()
+        esc_ev.keycode = KEY_ESCAPE
+        esc_ev.pressed = true
+        main.call("_unhandled_input", esc_ev)
+        await _frames(2)
+        var menu_closed: bool = not menu.is_open() and main.summary_open
+        main.call("_unhandled_input", esc_ev)
+        await _frames(2)
+        if menu_closed and not main.summary_open:
+                ok("Esc closes the sim menu first, the summary second")
+        else:
+                bad("Esc closes the sim menu first, the summary second",
+                        "menu_closed=%s summary=%s" % [str(menu_closed),
+                        str(main.summary_open)])
+        # HERMETIC (night 24) restore: the switch pin left a REAL peer trying
+        # the dead :8799 -- park the websocket branch again for the soak.
+        main.peer = null
+        main.ws_url = main.WS_URL
+        menu._switch_pending_port = 0
+        await _frames(2)
         # 10) the soak: FRAMES_OF_SOAK idle frames with periodic re-feeds
         # (interpolation, honest-rate EMA, the _process machinery).
         var f := 0
