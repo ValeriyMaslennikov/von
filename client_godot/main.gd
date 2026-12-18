@@ -247,9 +247,9 @@ var _ai_chat_retried := false           # the retry fires at most once/open
 var _ai_chat_history: Array = []         # N25-C: the merged feed, append-only
                                          # by (tick, dir, text), cap CHAT_HIST_MAX
 var _ai_chat_history_ship := ""          # the ship the history belongs to
-var _ai_chat_copy_flash: Dictionary = {}  # N25-C: {btn, until_ms} -- the
-                                         # «СКОПИРОВАНО» flash of one bubble's
-                                         # copy button, restored in _process
+var _ai_chat_copy_flash: Array = []      # N25-C: pending «СКОПИРОВАНО»
+                                         # flashes, one {btn, until_ms} per
+                                         # clicked bubble, restored in _process
 # N24 (TZ-PROBE-BLUEPRINT): the engineering schematic overlay -- the stage
 # stack of the pinned probe, strictly from the snapshot's `blueprint` block
 # (zero client physics; every number is the sim's own ledger).
@@ -5850,28 +5850,35 @@ func _on_chat_copy_pressed(payload: String, btn: Button) -> void:
         btn.add_theme_stylebox_override(
                 "normal", _chat_style(Color(0.10, 0.24, 0.15, 1.0),
                         Color(0.36, 0.72, 0.48, 0.7), 6, 3))
-        _ai_chat_copy_flash = {
+        _ai_chat_copy_flash.append({
                 "btn": btn,
                 "until_ms": Time.get_ticks_msec() + 1600,
-        }
+        })
+        if _ai_chat_copy_flash.size() > 8:
+                _ai_chat_copy_flash.pop_front()
 
 
 func _chat_copy_flash_restore() -> void:
-        # Fade the flashed copy button back (one pending flash is plenty —
-        # a newer click simply re-arms the same slot).
+        # Fade every flashed copy button back; each click keeps its OWN
+        # window (a newer click on another bubble must not strand the
+        # older one flashed forever -- the whole point of the array).
         if _ai_chat_copy_flash.is_empty():
                 return
-        if Time.get_ticks_msec() < int(_ai_chat_copy_flash.get("until_ms", 0)):
-                return
-        var btn: Button = _ai_chat_copy_flash.get("btn")
-        _ai_chat_copy_flash = {}
-        if btn == null or not is_instance_valid(btn):
-                return
-        btn.text = "КОПИРОВАТЬ"
-        btn.add_theme_color_override("font_color", Color(0.62, 0.70, 0.86))
-        btn.add_theme_stylebox_override(
-                "normal", _chat_style(Color(0.09, 0.11, 0.17, 1.0),
-                        Color(0.30, 0.38, 0.55, 0.45), 6, 3))
+        var now := Time.get_ticks_msec()
+        var live: Array = []
+        for f in _ai_chat_copy_flash:
+                var btn: Button = f.get("btn")
+                if now < int(f.get("until_ms", 0)):
+                        live.append(f)
+                        continue
+                if btn == null or not is_instance_valid(btn):
+                        continue
+                btn.text = "КОПИРОВАТЬ"
+                btn.add_theme_color_override("font_color", Color(0.62, 0.70, 0.86))
+                btn.add_theme_stylebox_override(
+                        "normal", _chat_style(Color(0.09, 0.11, 0.17, 1.0),
+                                Color(0.30, 0.38, 0.55, 0.45), 6, 3))
+        _ai_chat_copy_flash = live
 
 
 func _render_ai_chat_line(dir_name: String, txt: String, tick: int,
