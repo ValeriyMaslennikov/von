@@ -32590,6 +32590,1530 @@
  "_fixture_notes": {
   "source": "live gateway seed 42 (minimized: arrays trimmed, chart replaced by a tiny valid PNG, structure intact)",
   "space_snapshot_has_agents": true,
-  "space_snapshot_has_ai_chat": true
+  "space_snapshot_has_ai_chat": true,
+  "space_snapshot_blueprint": "N25: space_snapshot deep copy with the blueprint block baked into ships[0] (probe-01, designed 2-stage)"
+ },
+ "space_snapshot_blueprint": {
+  "type": "space_snapshot",
+  "protocol_version": 3,
+  "tick": 312390300,
+  "years": 594.3499,
+  "paused": false,
+  "tps": 20.0,
+  "real_tps": 20.32,
+  "overloaded": false,
+  "multiplier": 60.0,
+  "ships": [
+   {
+    "id": "probe-01",
+    "state": "LANDED",
+    "star_id": "sol",
+    "planet_id": "sol-p2",
+    "target_planet_id": "",
+    "depart_planet_id": "",
+    "depart_tick": 0,
+    "arrival_tick": 0,
+    "progress": null,
+    "wait_ticks": 0,
+    "in_window_wait": false,
+    "hold_kg": 0.0,
+    "hold_cap_kg": 340000.0,
+    "fuel_kg": 194502.2,
+    "fuel_cap_kg": 900000.0,
+    "engines": 2,
+    "rover_available": true,
+    "is_bot": true,
+    "children": 0,
+    "gen": 1,
+    "visited_stars_n": 1,
+    "color": "#4fc3f7",
+    "engine": "nuclear-thermal",
+    "stages": 4,
+    "stages_attached": 4,
+    "dry_kg": 254000.0,
+    "exhaust_velocity_kms": 8.7,
+    "ue_effective_kms": 8.72,
+    "engine_hours": 4.73,
+    "engine_rated_hours": 30.0,
+    "engine_worn": false,
+    "modules_ok": 2,
+    "modules_mounted": 2,
+    "tank_leak_pct": 0.0,
+    "leaked_kg": 0.0,
+    "bus_wear": 0.2346,
+    "panel_health": 0.5509,
+    "thrust_kn": 8880.0,
+    "dv_budget_kms": 9.5,
+    "speed_kms": 0.0,
+    "speed_reference": "on surface",
+    "phase": "landed",
+    "mass_kg": 448502.2,
+    "traits": {
+     "boldness": 0.5,
+     "drive": 0.5,
+     "patience": 0.5,
+     "curiosity": 0.5
+    },
+    "tech": 2,
+    "blueprint": {
+     "stages": [
+      {
+       "index": 0,
+       "role": "booster",
+       "family": "electric-ion",
+       "engines_n": 2,
+       "cluster_mass_kg": 12000.0,
+       "tank_shell_kg": 30000.0,
+       "propellant_cap_kg": 600000.0,
+       "structure_kg": 58000.0,
+       "mechanism_kg": 2000.0,
+       "engine_hours_avg": 0.0,
+       "state": "attached"
+      },
+      {
+       "index": 1,
+       "role": "bus",
+       "family": "nuclear-thermal",
+       "engines_n": 1,
+       "cluster_mass_kg": 32000.0,
+       "tank_shell_kg": 10000.0,
+       "propellant_cap_kg": 150000.0,
+       "structure_kg": 98000.0,
+       "mechanism_kg": 2800.0,
+       "engine_hours_avg": 1.5,
+       "state": "attached"
+      }
+     ],
+     "bus": {
+      "panels_m2": 400.0,
+      "bus_kw": 120.0,
+      "tank_material": "Ti-6Al-4V",
+      "rover_count": 2,
+      "reactor_blocks": 1,
+      "comms": {
+       "dish_m": 3.66,
+       "tx_w": 23.0,
+       "band": "X",
+       "note": "телем-стек в составе шины (Voyager-class, Class-A)"
+      }
+     },
+     "totals": {
+      "dry_kg": 240000.0,
+      "fuel_cap_kg": 750000.0,
+      "hold_cap_kg": 200000.0,
+      "stages": 2,
+      "stages_attached": 2,
+      "modules_mounted": 3,
+      "decomposed": true
+     }
+    }
+   },
+   {
+    "id": "probe-02",
+    "state": "LANDED",
+    "star_id": "sol",
+    "planet_id": "sol-p2",
+    "target_planet_id": "",
+    "depart_planet_id": "",
+    "depart_tick": 0,
+    "arrival_tick": 0,
+    "progress": null,
+    "wait_ticks": 0,
+    "in_window_wait": false,
+    "hold_kg": 0.0,
+    "hold_cap_kg": 340000.0,
+    "fuel_kg": 523908.9,
+    "fuel_cap_kg": 900000.0,
+    "engines": 2,
+    "rover_available": true,
+    "is_bot": true,
+    "children": 0,
+    "gen": 1,
+    "visited_stars_n": 1,
+    "color": "#ffb74d",
+    "engine": "nuclear-thermal",
+    "stages": 4,
+    "stages_attached": 4,
+    "dry_kg": 254000.0,
+    "exhaust_velocity_kms": 8.7,
+    "ue_effective_kms": 8.72,
+    "engine_hours": 0.08,
+    "engine_rated_hours": 30.0,
+    "engine_worn": false,
+    "modules_ok": 2,
+    "modules_mounted": 2,
+    "tank_leak_pct": 0.0,
+    "leaked_kg": 0.0,
+    "bus_wear": 0.0068,
+    "panel_health": 0.5509,
+    "thrust_kn": 8880.0,
+    "dv_budget_kms": 17.2,
+    "speed_kms": 0.0,
+    "speed_reference": "on surface",
+    "phase": "landed",
+    "mass_kg": 777908.9,
+    "traits": {
+     "boldness": 0.5,
+     "drive": 0.5,
+     "patience": 0.5,
+     "curiosity": 0.5
+    },
+    "tech": 2
+   },
+   {
+    "id": "probe-03",
+    "state": "LANDED",
+    "star_id": "sol",
+    "planet_id": "sol-p2",
+    "target_planet_id": "",
+    "depart_planet_id": "",
+    "depart_tick": 0,
+    "arrival_tick": 0,
+    "progress": null,
+    "wait_ticks": 0,
+    "in_window_wait": false,
+    "hold_kg": 0.0,
+    "hold_cap_kg": 340000.0,
+    "fuel_kg": 523908.9,
+    "fuel_cap_kg": 900000.0,
+    "engines": 2,
+    "rover_available": true,
+    "is_bot": true,
+    "children": 0,
+    "gen": 1,
+    "visited_stars_n": 1,
+    "color": "#81c784",
+    "engine": "nuclear-thermal",
+    "stages": 4,
+    "stages_attached": 4,
+    "dry_kg": 254000.0,
+    "exhaust_velocity_kms": 8.7,
+    "ue_effective_kms": 8.72,
+    "engine_hours": 0.08,
+    "engine_rated_hours": 30.0,
+    "engine_worn": false,
+    "modules_ok": 2,
+    "modules_mounted": 2,
+    "tank_leak_pct": 0.0,
+    "leaked_kg": 0.0,
+    "bus_wear": 0.0068,
+    "panel_health": 0.5509,
+    "thrust_kn": 8880.0,
+    "dv_budget_kms": 17.2,
+    "speed_kms": 0.0,
+    "speed_reference": "on surface",
+    "phase": "landed",
+    "mass_kg": 777908.9,
+    "traits": {
+     "boldness": 0.5,
+     "drive": 0.5,
+     "patience": 0.5,
+     "curiosity": 0.5
+    },
+    "tech": 2
+   }
+  ],
+  "drones_in_transit": [],
+  "agents": [
+   {
+    "ship_id": "probe-01",
+    "role": "quartermaster",
+    "state": "LANDED",
+    "current_thought": {
+     "tick": 312390300,
+     "ship_id": "probe-01",
+     "kind": "reflect",
+     "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+    },
+    "thoughts": [
+     {
+      "tick": 312388440,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388440,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388500,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388500,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388560,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388560,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388620,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388620,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388680,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388680,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388740,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388740,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388800,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388800,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388860,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388860,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388920,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388920,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388980,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388980,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389040,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312389040,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389100,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389100,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389160,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389160,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389220,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389220,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389280,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389280,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389340,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389340,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389400,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389400,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389460,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389460,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389520,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389520,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389580,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389580,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389640,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389640,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389700,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389700,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389760,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389760,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389820,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389820,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389880,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389880,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389940,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389940,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312390000,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312390000,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312390060,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312390060,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312390120,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312390120,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312390180,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312390180,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312390240,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312390240,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312390300,
+      "ship_id": "probe-01",
+      "kind": "perceive",
+      "text": "LANDED: топливо 195 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312390300,
+      "ship_id": "probe-01",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     }
+    ],
+    "counters": {
+     "decisions": {
+      "deploy": 17,
+      "none": 18894,
+      "recall": 30,
+      "refine": 44
+     },
+     "total": 18985,
+     "verdicts": {
+      "accepted": 18971,
+      "not_enough_fuel": 14
+     },
+     "recent": [
+      null,
+      null,
+      null
+     ]
+    },
+    "ai_fitness": -18.07
+   },
+   {
+    "ship_id": "probe-02",
+    "role": "engineer",
+    "state": "LANDED",
+    "current_thought": {
+     "tick": 312390300,
+     "ship_id": "probe-02",
+     "kind": "reflect",
+     "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+    },
+    "thoughts": [
+     {
+      "tick": 312388440,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388440,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388500,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388500,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388560,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388560,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388620,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388620,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388680,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388680,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388740,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388740,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388800,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388800,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388860,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388860,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388920,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388920,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388980,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388980,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389040,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312389040,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389100,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389100,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389160,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389160,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389220,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389220,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389280,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389280,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389340,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389340,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389400,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389400,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389460,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389460,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389520,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389520,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389580,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389580,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389640,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389640,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389700,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389700,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389760,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389760,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389820,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389820,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389880,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389880,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389940,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389940,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312390000,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312390000,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312390060,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312390060,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312390120,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312390120,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312390180,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312390180,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312390240,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312390240,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312390300,
+      "ship_id": "probe-02",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312390300,
+      "ship_id": "probe-02",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     }
+    ],
+    "counters": {
+     "decisions": {
+      "deploy": 1,
+      "none": 18984
+     },
+     "total": 18985,
+     "verdicts": {
+      "accepted": 18985
+     },
+     "recent": [
+      null,
+      null,
+      null
+     ]
+    },
+    "ai_fitness": 10.0
+   },
+   {
+    "ship_id": "probe-03",
+    "role": "engineer",
+    "state": "LANDED",
+    "current_thought": {
+     "tick": 312390300,
+     "ship_id": "probe-03",
+     "kind": "reflect",
+     "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+    },
+    "thoughts": [
+     {
+      "tick": 312388440,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388440,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388500,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388500,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388560,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388560,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388620,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388620,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388680,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388680,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388740,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388740,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388800,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388800,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388860,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388860,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388920,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388920,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312388980,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312388980,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389040,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 70 т."
+     },
+     {
+      "tick": 312389040,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 70 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389100,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389100,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389160,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389160,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389220,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389220,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389280,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389280,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389340,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389340,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389400,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389400,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389460,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389460,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389520,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389520,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389580,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389580,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389640,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389640,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389700,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389700,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389760,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389760,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389820,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389820,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389880,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389880,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312389940,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312389940,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312390000,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312390000,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312390060,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312390060,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312390120,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312390120,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312390180,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312390180,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312390240,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312390240,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     },
+     {
+      "tick": 312390300,
+      "ship_id": "probe-03",
+      "kind": "perceive",
+      "text": "LANDED: топливо 524 т, трюм 0 т, склад 72 т."
+     },
+     {
+      "tick": 312390300,
+      "ship_id": "probe-03",
+      "kind": "reflect",
+      "text": "Работаю на поверхности: склад 72 т, трюм 0 т — ровер продолжает добычу."
+     }
+    ],
+    "counters": {
+     "decisions": {
+      "deploy": 1,
+      "none": 18984
+     },
+     "total": 18985,
+     "verdicts": {
+      "accepted": 18985
+     },
+     "recent": [
+      null,
+      null,
+      null
+     ]
+    },
+    "ai_fitness": 10.0
+   }
+  ],
+  "ai_chat": [
+   {
+    "ship_id": "probe-01",
+    "mode": false,
+    "alive": true,
+    "state": "LANDED",
+    "verdict": null,
+    "log": [
+     {
+      "dir": "system",
+      "text": "промпт собран (25507 символов): скопирован в буфер обмена — вставьте его во внешнюю нейросеть",
+      "tick": 19980
+     },
+     {
+      "dir": "system",
+      "text": "промпт собран (25525 символов): скопирован в буфер обмена — вставьте его во внешнюю нейросеть",
+      "tick": 85080
+     },
+     {
+      "dir": "system",
+      "text": "промпт собран (25535 символов): скопирован в буфер обмена — вставьте его во внешнюю нейросеть",
+      "tick": 200400
+     },
+     {
+      "dir": "system",
+      "text": "промпт собран (25544 символов): скопирован в буфер обмена — вставьте его во внешнюю нейросеть",
+      "tick": 217860
+     }
+    ]
+   }
+  ],
+  "tech_progress": {
+   "tier": 2,
+   "experiments_proven": 0,
+   "experiments_required": {
+    "tier_3": 8,
+    "tier_4": 32
+   },
+   "milestones": {
+    "stars_reached": 1,
+    "generations": 1
+   },
+   "population_now": {
+    "stars": 1,
+    "generations": 1
+   },
+   "engine_maturity": {},
+   "engine_service_record": {
+    "nuclear-thermal": 35
+   },
+   "chain_service_record": {},
+   "processes_proven": {
+    "recycling": false,
+    "electronics": false,
+    "rover_builds": 0
+   }
+  }
  }
 }

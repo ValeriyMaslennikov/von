@@ -233,6 +233,74 @@ func _run() -> void:
                         ok("blueprint card closes")
                 else:
                         bad("blueprint card closes")
+        # 9c) N25 (owner 2026-12-18): the blueprint button in the MISSION
+        # SUMMARY + the 3D model of the stack. Feed the blueprint-baked
+        # snapshot FIXTURE (a real gateway-shaped message, not a runtime
+        # injection), open the summary, refresh the rows, find the row
+        # button of the fixture ship and PRESS it (a real Button press,
+        # not a direct call), then assert: the card is visible ABOVE the
+        # summary, the 3D stack built exactly (per-stage nodes: hull +
+        # bells + tank fill, the bus with panels/rovers), the callout
+        # column carries the stage labels. Close both.
+        var sum_snap: Dictionary = fixtures["space_snapshot_blueprint"]
+        var sum_ship: Dictionary = sum_snap.get("ships", [])[0]
+        var sum_sid := str(sum_ship.get("id", ""))
+        main.call("_on_message", sum_snap)
+        await _frames(5)
+        main.call("_set_summary_open", true)
+        await _frames(5)
+        main.call("_refresh_summary")
+        await _frames(3)
+        var row_btn: Button = null
+        var row_btn_n := 0
+        for row_c in main.summary_rows_v.get_children():
+                if row_c is HBoxContainer:
+                        for rc in row_c.get_children():
+                                if rc is Button and not rc.disabled:
+                                        row_btn_n += 1
+                                        if str(rc.get_meta("ship_id", "")) == sum_sid:
+                                                row_btn = rc
+        if row_btn_n >= 1 and row_btn != null:
+                ok("summary rows carry blueprint buttons",
+                        "%d live row buttons" % row_btn_n)
+        else:
+                bad("summary rows carry blueprint buttons",
+                        "buttons=%d found=%s" % [row_btn_n, str(row_btn != null)])
+        if row_btn != null:
+                row_btn.emit_signal("pressed")
+                await _frames(3)
+                var stack_n: int = main.blueprint_3d_root.get_child_count()
+                var notes_n: int = main.blueprint_3d_notes_v.get_child_count()
+                # Exact shape pin (the owner's "no simplified models"):
+                # stage 0 node = hull + 2 bells + tank fill = 4;
+                # the bus node = hull + 1 bell + fill + 2 panels + 2
+                # rovers = 7.
+                var st0_n: int = main.blueprint_3d_root.get_child(0).get_child_count()
+                var bus_n: int = main.blueprint_3d_root.get_child(1).get_child_count()
+                if main.blueprint_panel.visible and stack_n == 2 \
+                                and st0_n == 4 and bus_n == 7 and notes_n >= 5:
+                        ok("summary button opened the 3D blueprint",
+                                "stages=%d stage0=%d bus=%d callouts=%d" % [
+                                        stack_n, st0_n, bus_n, notes_n])
+                else:
+                        bad("summary button opened the 3D blueprint",
+                                "vis=%s stages=%d stage0=%d bus=%d notes=%d" % [
+                                        main.blueprint_panel.visible, stack_n,
+                                        st0_n, bus_n, notes_n])
+                main.call("_on_blueprint_close")
+                await _frames(2)
+                if not main.blueprint_panel.visible:
+                        ok("3D blueprint card closes from the summary")
+                else:
+                        bad("3D blueprint card closes from the summary")
+        main.call("_set_summary_open", false)
+        await _frames(5)
+        if not main.summary_panel.visible and main.mode == "space":
+                ok("summary closes")
+        else:
+                bad("summary closes",
+                        "vis=%s mode=%s" % [main.summary_panel.visible,
+                        main.mode])
         # 10) the soak: FRAMES_OF_SOAK idle frames with periodic re-feeds
         # (interpolation, honest-rate EMA, the _process machinery).
         var f := 0
