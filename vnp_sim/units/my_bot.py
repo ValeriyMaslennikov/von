@@ -471,20 +471,40 @@ class Bot:
             # (family, cluster, alive modules, the book's max hours and the
             # family's passport). Uniform craft: the key is absent -- the
             # empty list keeps the legacy predicates byte-identical.
+            # N27-C (program stage 5): each book also carries its mount
+            # state, its explicit structural mass and the environment's own
+            # `spent` read (the sequential burn book: the pool no longer
+            # covers the stage's designed share) -- the spent-stage cycle
+            # below decides strictly on these PUBLISHED fields.
             "stage_books": (
                 [
                     {
                         "family": str(b.get("family", "")),
+                        "state": str(b.get("state", "attached")),
                         "modules_mounted": max(0, int(_num(b.get("modules_mounted"), 0.0))),
                         "modules_alive": max(0, int(_num(b.get("modules_alive"), 0.0))),
                         "hours_max_h": max(0.0, _num(b.get("hours_max_h"), -1.0)),
                         "rated_hours_h": max(0.0, _num(b.get("rated_hours_h"), -1.0)),
+                        "dry_kg": max(0.0, _num(b.get("dry_kg"), 0.0)),
+                        "spent": bool(b.get("spent", False)),
                     }
                     for b in s.get("stage_books", [])
                     if isinstance(b, dict)
                 ]
                 if isinstance(s.get("stage_books"), list)
                 else []
+            ),
+            # N27-C: the stack counts (in-tuple attached / carried / firing)
+            # and the environment's OWN legality card for the stage verbs
+            # (published for designed stacks only; the defaults keep every
+            # uniform predicate byte-identical).
+            "stages_attached": max(0, int(_num(s.get("stages_attached"), 0.0))),
+            "stages_carried": max(0, int(_num(s.get("stages_carried"), 0.0))),
+            "stages_firing": max(0, int(_num(s.get("stages_firing"), 0.0))),
+            "stage_verbs": (
+                s.get("stage_verbs")
+                if isinstance(s.get("stage_verbs"), dict)
+                else {}
             ),
         }
         # EVO-V1: чертёж приходит в каждом опросе — обновляем физику, чтобы
@@ -568,12 +588,33 @@ class Bot:
                     "hops": max(0, int(_num(f.get("hops"), 0.0))),
                     "visited_stars_n": max(0, int(_num(stars, 0.0))),
                 })
+        # N27-C (program stage 5): the production chain's recycling state --
+        # the published gate verdict (processes_proven) and the scrap the
+        # stage cycle books (the untyped scrap_kg + the typed alloy table).
+        # The chain block rides the observation only while the production
+        # chain is on; absent -> the honest empty view (the gate is closed,
+        # there is nothing to recycle and the sim would refuse prod_chain_off).
+        chain = {}
+        raw_chain = obs.get("chain") if isinstance(obs, dict) else None
+        if isinstance(raw_chain, dict):
+            proven = raw_chain.get("processes_proven")
+            chain = {
+                "scrap_kg": max(0.0, _num(raw_chain.get("scrap_kg"), 0.0)),
+                "alloy_scrap": {
+                    str(m): max(0.0, _num(kg, 0.0))
+                    for m, kg in (raw_chain.get("alloy_scrap") or {}).items()
+                },
+                "recycling_proven": bool(
+                    proven.get("recycling") if isinstance(proven, dict) else False
+                ),
+            }
         return {
             "tick": int(_num(obs.get("tick"))) if isinstance(obs, dict) else 0,
             "ships_total": max(0, int(_num(obs.get("ships_total"), 1.0))) if isinstance(obs, dict) else 1,
             "last_result": obs.get("last_result") if isinstance(obs, dict) else None,
             "ship": ship,
             "fleet": fleet,
+            "chain": chain,
         }
 
     def _assign_role(self, o):
@@ -1508,6 +1549,21 @@ class Bot:
         ):
             need = min(hold, max(0.0, landing - fuel) * 1.1 + EPS_KG)
             return {"type": "refine", "kg": need}
+        # --- N27-C (program stage 5): SPENT-STAGE MANAGEMENT -----------------
+        # The post-ascent moment: parked in orbit with the pool below the
+        # bottom stage's designed propellant share, the stage's structure
+        # is dead mass every later burn carries (the same sequential book
+        # the environment's own staged tickets price sheds after its burn).
+        # The honest pilot cycle: demount it into the hold as production
+        # stock (recycle_stage, one poll per stage), then -- once the
+        # fleet PROVED the chain -- remelt the booked scrap into feedstock
+        # (recycle_scrap, the plant's own power-paced budget is the batch).
+        # Designed stacks ONLY: the uniform observation publishes no
+        # per-stage state at all, so a uniform pilot's decisions stay
+        # byte-identical (the slice-8 information boundary, not a guard).
+        stage_action = self._spent_stage_action(o)
+        if stage_action is not None:
+            return stage_action
         # 2026-12-04: цена копии — сумма компонент потомка x 1.25; точное
         # значение приходит в наблюдении (genome.build_cost_kg).
         # 2026-12-06: сравниваем с ЧЕРТЕЖОМ, который реально предложим
@@ -1674,6 +1730,54 @@ class Bot:
         # если она не светит, топливо ценнее мёртвого груза.
         if hold > 0.0 and fuel < MIN_FUEL_KG:
             return {"type": "refine"}
+        return None
+
+    # --- N27-C (program stage 5): the spent-stage management cycle ---------
+
+    def _spent_stage_action(self, o):
+        """СПЕНД-СТЕПЕНЬ: отработавшая нижняя ступень становится запасом.
+
+        Строго по ОПУБЛИКОВАННЫМ полям наблюдения (никаких чтений ядра):
+        cycle 1 -- recycle_stage: нижняя ступень со spent=true (бак уже не
+        покрывает её проектной доли: топливо израсходовано выжигами, которые
+        сама среда тарифицирует последовательной книгой «ступень жжёт свою
+        долю, затем сбрасывается») и state="attached" демонтируется в трюм
+        как производственный лом -- легальность и запас трюма уже посчитаны
+        средой в stage_verbs.recycle_stage (трюм не принимает массу -- бот
+        честно не предлагает; автобус не сбрасывается никогда);
+        cycle 2 -- recycle_scrap: когда флот ДОКАЗАЛ цепочку рециклинга
+        (chain.processes_proven.recycling) и лом на борту есть, переплавка
+        идёт пачкой САМОГО завода (kg опущен = бюджет мощности окна; никак
+        своих порогов бот не выдумывает), пер-сплавочно для типированного
+        alloy_scrap (без crust-разбавления, отсортированное имя для
+        детерминизма) и без material для нетипированного лома.
+
+        Юниформ-аппарат не получает НИ ОДНОГО из этих полей (срез 8: без
+        stage_books нет и per-ступенчатого состояния) -- его решения
+        побайтово прежние. Отстыкованную (carried) нижнюю ступень бот НЕ
+        трогает: отстыковка -- чужой осознанный выбор сохранить ступень для
+        повторной привязки (reattach_stage), не пустой балласт.
+        """
+        ship = o["ship"]
+        books = ship.get("stage_books") or []
+        if books:
+            bottom = books[0]
+            if bottom.get("spent") and bottom.get("state") == "attached":
+                verbs = ship.get("stage_verbs") or {}
+                rec = verbs.get("recycle_stage")
+                if isinstance(rec, dict) and rec.get("ok"):
+                    return {"type": "recycle_stage"}
+        chain = o.get("chain") or {}
+        if chain.get("recycling_proven"):
+            alloy = chain.get("alloy_scrap") or {}
+            material = next(
+                (m for m in sorted(alloy) if float(alloy[m]) > 0.0),
+                None,
+            )
+            if material is not None:
+                return {"type": "recycle_scrap", "material": material}
+            if float(chain.get("scrap_kg", 0.0) or 0.0) > 0.0:
+                return {"type": "recycle_scrap"}
         return None
 
     # --- EVO-V1: предложение чертёжа потомка ---
@@ -2548,6 +2652,50 @@ class Bot:
             if state in ("ORBITING", "LANDED") and ship["hold"] > 0.0:
                 return {"type": "jettison"}
             return None
+        if kind == "recycle_stage":
+            # N27-C (зеркало ночи-18/срез 8: тот же предикат, что и ветка
+            # _spent_stage_action -- иначе валидатор отбросил бы честное
+            # решение, а без него долбил бы отказами). Среда принимает
+            # демонтаж при attached > 1 и свободном месте под ЯВНУЮ массу
+            # ступени (books[0].dry_kg); решение бота -- только отработавшую
+            # (spent) ПРИЦЕПЛЕННУЮ нижнюю ступень designed-стека. Юниформ
+            # без stage_books не предлагает и не валидирует -- побайтово
+            # прежние решения.
+            books = ship.get("stage_books") or []
+            if not books:
+                return None
+            if state not in ("ORBITING", "TRANSIT", "LANDED"):
+                return None
+            if ship.get("stages_attached", 0) <= 1:
+                return None  # автобус не сбрасывается (last_stage)
+            bottom = books[0]
+            if not (bottom.get("spent") and bottom.get("state") == "attached"):
+                return None  # не отработавшая -- не трогаем
+            if ship["hold"] + _num(bottom.get("dry_kg")) > ship["hold_cap"] + 1e-9:
+                return None  # нет места (no_hold_space): не долбим отказом
+            return {"type": "recycle_stage"}
+        if kind == "recycle_scrap":
+            # N27-C: зеркало гейта процесса. Гейт -- ДОКАЗАННАЯ практика
+            # флота (chain.processes_proven.recycling, публикуется только
+            # при включённой цепочке); линия работает на орбите/поверхности;
+            # пер-сплавочная ветка требует лом ИМЕННО этого сплава, ветка
+            # без material -- нетипированный лом > 0. Бюджет мощности окна
+            # средой не публикуется: plant_busy остаётся честным разовым
+            # отказом самой среды, не порогом бота.
+            chain = o.get("chain") or {}
+            if not chain.get("recycling_proven"):
+                return None
+            if state not in ("ORBITING", "LANDED"):
+                return None
+            material = action.get("material")
+            if isinstance(material, str) and material:
+                alloy = chain.get("alloy_scrap") or {}
+                if float(alloy.get(material, 0.0) or 0.0) <= 0.0:
+                    return None  # нет лома этого сплава
+                return {"type": "recycle_scrap", "material": material}
+            if float(chain.get("scrap_kg", 0.0) or 0.0) <= 0.0:
+                return None  # нетипированного лома нет
+            return {"type": "recycle_scrap"}
         return None
 
     def _safe_fallback(self, obs):

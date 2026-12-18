@@ -23,6 +23,16 @@ Determinism (I-3/I-5): no draws anywhere -- the survey set only grows when
 a ship arrives. The gate: ``VON_PLANET_FOG=1`` for one run; shipped default
 OFF so the golden slice and today's intel shape are untouched. A permanent
 flip stays a dedicated owner decision.
+
+N27-C (program stage 5, VON-NEUMANN-RESEARCH-PROGRAM §5): the second home
+of this module is the AI-observation VIEW GLUE -- pure read-only helpers
+the sim calls from ``_bot_observation`` (the one source the RULE bot and
+the §58.3.1 AI packet both read). The stage-verb legality card, the
+per-stage engineering extras and the maintenance card mirror the kernel's
+OWN refusal predicates (fleet.py / economy.py) so a pilot can tell "this
+verb is legal here" from "this verb is refused and WHY" without paying a
+poll for the refusal. View-only: nothing here writes, nothing decides
+(the ground-truth firewall -- the environment publishes, the AI decides).
 """
 
 from __future__ import annotations
@@ -44,3 +54,240 @@ PLANET_FOG: bool = os.environ.get("VON_PLANET_FOG", "0") == "1"
 SURVEY_ERR0 = 0.30  # first-pass relative error
 SURVEY_TAU_DAYS = 20.0  # convergence time constant, sols
 SURVEY_EXACT_FRAC = 0.02  # below this the estimate snaps to the truth
+
+# --- N27-C (program stage 5): the stage/maintenance legality view ------------
+# Pure VIEW GLUE for _bot_observation (additive keys, designed stacks only --
+# the slice-8 contract keeps the uniform observation byte-identical). Every
+# predicate below MIRRORS the kernel's own refusal order so the published
+# reason is the refusal the action would actually cost a poll for.
+
+
+def _verb(ok: bool, reason: str | None, **extra):
+    """One verb card: {ok, reason} + any honest extras (cost/stock)."""
+    out = {"ok": bool(ok), "reason": None if ok else reason}
+    out.update(extra)
+    return out
+
+
+# The state sets the kernel itself referees by (fleet._shed_stage /
+# economy.recycle_scrap): the four stack verbs also work mid-flight, the
+# process/repair verbs are parked-only.
+_SHED_STATES = ("ORBITING", "TRANSIT", "LANDED")
+_PROC_STATES = ("ORBITING", "LANDED")
+
+
+def stage_book_extras(ship) -> list[dict]:
+    """Per attached stage: dry mass, fuel-share tank, mechanism mass, spent.
+
+    N27-C additive keys for each `stage_books` entry of a DESIGNED stack
+    (the uniform ship publishes no stage_books at all -- unchanged):
+
+    - ``dry_kg`` -- the stage's EXPLICIT structural mass (slice 2 object);
+      the mass a recycle_stage of THIS bottom stage would move into the hold;
+    - ``propellant_cap_kg`` -- the stage's designed share of the tank
+      (f_j x fuel_cap_kg; the pool is shared -- this is the design book,
+      the same number the shell attribution and the sequential burn
+      tickets read);
+    - ``mechanism_kg`` -- the separation mechanism's attributed mass
+      (SEPARATION_MECHANISM_FRACTION x dry_kg, the §6.5 p.2 property);
+    - ``spent`` -- the honest engineering read of the SEQUENTIAL burn book
+      the staged tickets price by (staged_delta_v_seq: a stage burns its
+      share, then sheds): stage j is spent when the pool can no longer
+      cover j's own share, i.e. fuel_kg <= sum of the propellant shares
+      ABOVE j. A spent stage's structure is dead mass every later burn
+      carries -- the pilot's recycle_stage/jettison_stage/keep decision.
+    """
+    structs = tuple(getattr(ship, "stage_structs", ()) or ())
+    attached = int(getattr(ship, "attached_stages", 0) or 0)
+    books = list(structs[: max(0, attached)])
+    caps = [float(getattr(s, "propellant_cap_kg", 0.0)) for s in books]
+    fuel = float(getattr(ship, "fuel_kg", 0.0))
+    out: list[dict] = []
+    for j, st in enumerate(books):
+        above = sum(caps[j + 1:])
+        out.append(
+            {
+                "dry_kg": round(float(st.dry_kg), 1),
+                "propellant_cap_kg": round(caps[j], 1),
+                "mechanism_kg": round(float(getattr(st, "mechanism_kg", 0.0)), 1),
+                "spent": bool(fuel + 1e-9 <= above),
+            }
+        )
+    return out
+
+
+def stage_verb_legality(sim, ship) -> dict[str, dict]:
+    """The five stack/recycling verbs: is each legal HERE and why not.
+
+    Mirrors the kernel's own refusal STRINGS, in the kernel's own check
+    order (fleet._shed_stage / fleet.detach_stage / fleet.reattach_stage /
+    economy.recycle_scrap), from read-only public state only:
+
+    - jettison_stage / recycle_stage: not_in_orbit | last_stage (the bus
+      is the craft), recycle additionally no_hold_space (the stage's
+      explicit dry_kg must fit the bay -- the hold cap referees);
+    - detach_stage: not_in_orbit | last_stage (no attached stage under the
+      bus to demount); reattach_stage: not_in_orbit | nothing_carried;
+    - recycle_scrap: prod_chain_off | not_in_orbit | process_not_proven
+      (the fleet's proven-practice gate: refine+smelt+fabricate >= 8 each)
+      | no_scrap (neither the untyped scrap nor any typed alloy_scrap).
+    The runtime power-pacing verdict (plant_busy) stays the action's own
+    honest one-shot feedback -- the card does not pre-price the window.
+    """
+    state = str(getattr(ship, "state", ""))
+    structs = tuple(getattr(ship, "stage_structs", ()) or ())
+    families = tuple(getattr(ship, "stage_families", ()) or ())
+    attached = int(getattr(ship, "attached_stages", 0) or 0)
+    carried = int(ship._carried_n())
+
+    # jettison_stage / recycle_stage (fleet._shed_stage): the bus never
+    # sheds; a "designed" single-family stack is uniform (len <= 1 check).
+    shed_ok = state in _SHED_STATES and attached > 1 and not (
+        families and len(families) <= 1
+    )
+    if not shed_ok:
+        if state not in _SHED_STATES:
+            shed_reason = "not_in_orbit"
+        else:
+            shed_reason = "last_stage"
+    else:
+        shed_reason = None
+
+    recycle_reason = shed_reason
+    recycle_mass = 0.0
+    if shed_ok and structs:
+        recycle_mass = float(structs[0].dry_kg)
+        if (
+            float(getattr(ship, "hold_kg", 0.0)) + recycle_mass
+            > float(getattr(ship, "hold_cap_kg", 0.0)) + 1e-9
+        ):
+            recycle_reason = "no_hold_space"
+
+    # detach_stage (fleet.detach_stage): only the bottom ATTACHED stage
+    # demounts, never the bus (the last index).
+    bottom_attached = None
+    for j, st in enumerate(structs[:attached]):
+        if getattr(st, "state", "attached") == "attached":
+            bottom_attached = j
+            break
+    if state not in _SHED_STATES:
+        detach_reason = "not_in_orbit"
+    elif not structs or bottom_attached is None or bottom_attached == len(structs) - 1:
+        detach_reason = "last_stage"
+    else:
+        detach_reason = None
+
+    # reattach_stage (fleet.reattach_stage): the LIFO mirror.
+    if state not in _SHED_STATES:
+        reattach_reason = "not_in_orbit"
+    elif carried == 0:
+        reattach_reason = "nothing_carried"
+    else:
+        reattach_reason = None
+
+    # recycle_scrap (economy.recycle_scrap): the proven-practice process
+    # gate, then the honest stock (untyped scrap OR any typed alloy).
+    from vnp_sim.engineering import production as _prod
+
+    scrap_reason = None
+    if not _prod.PROD_CHAIN:
+        scrap_reason = "prod_chain_off"
+    elif state not in _PROC_STATES:
+        scrap_reason = "not_in_orbit"
+    elif not _prod.recycling_proven(getattr(sim, "chain_service_record", None)):
+        scrap_reason = "process_not_proven"
+    else:
+        stocks = getattr(ship, "chain_stocks", None) or {}
+        scrap = float(stocks.get("scrap", 0.0) or 0.0)
+        alloy = {
+            m: float(v)
+            for m, v in (stocks.get("alloy_scrap", {}) or {}).items()
+            if float(v) > 1e-9
+        }
+        if scrap <= 1e-9 and not alloy:
+            scrap_reason = "no_scrap"
+
+    return {
+        "jettison_stage": _verb(shed_reason is None, shed_reason),
+        "recycle_stage": _verb(recycle_reason is None, recycle_reason),
+        "detach_stage": _verb(detach_reason is None, detach_reason),
+        "reattach_stage": _verb(reattach_reason is None, reattach_reason),
+        "recycle_scrap": _verb(scrap_reason is None, scrap_reason),
+    }
+
+
+def maintenance_legality(sim, ship) -> dict[str, dict]:
+    """The three repair/maintenance verbs: honest availability + price.
+
+    N27-C additive key inside the PROD_CHAIN-gated ``chain`` block (the
+    chain-off observation stays byte-identical by construction). Mirrors
+    economy.overhaul_plant / repair_panels / reseal_tank refusal orders and
+    publishes the PRICE each verb would charge from the hold today, so a
+    pilot can plan the stock before paying the poll:
+
+    - overhaul_plant: plant_qc_off | not_in_orbit | plant_fresh |
+      not_enough_mass; cost = OVERHAUL_ORE_FRACTION x dry_kg;
+    - repair_panels: prod_chain_off | not_in_orbit | panels_healthy |
+      no_spare_panel; cost = the panel lot for THIS craft's dry scale;
+    - reseal_tank: prod_chain_off | not_in_orbit | tank_sealed |
+      no_spare_seal_kit; cost = the tank's own seal-kit mass.
+    """
+    from vnp_sim.engineering import production as _prod
+    from vnp_sim.engineering import quality as _qual
+
+    state = str(getattr(ship, "state", ""))
+    stocks = getattr(ship, "chain_stocks", None) or {}
+    spares = stocks.get("spares", {}) or {}
+
+    # overhaul_plant (PLANT_QC is its own owner gate, not the chain's).
+    overhaul_cost = float(getattr(ship, "dry_kg", 0.0)) * _qual.OVERHAUL_ORE_FRACTION
+    if not _qual.PLANT_QC:
+        overhaul_reason = "plant_qc_off"
+    elif state not in _PROC_STATES:
+        overhaul_reason = "not_in_orbit"
+    elif float(getattr(ship, "plant_wear", 0.0)) <= 1e-6:
+        overhaul_reason = "plant_fresh"
+    elif float(getattr(ship, "hold_kg", 0.0)) < overhaul_cost:
+        overhaul_reason = "not_enough_mass"
+    else:
+        overhaul_reason = None
+
+    # repair_panels: the fabricated lot EMBEDS its electronics share; the
+    # panel mass scales with the craft (production.PANEL_PART_MASS_KG).
+    panel_kg = _prod.PANEL_PART_MASS_KG * max(
+        0.1, float(getattr(ship, "dry_kg", 0.0)) / _prod.SHIP_DRY_REF_KG
+    )
+    if not _prod.PROD_CHAIN:
+        panel_reason = "prod_chain_off"
+    elif state not in _PROC_STATES:
+        panel_reason = "not_in_orbit"
+    elif float(getattr(ship, "panel_health", 1.0)) >= 0.999:
+        panel_reason = "panels_healthy"
+    elif float(spares.get("panel_set", 0.0) or 0.0) + 1e-9 < panel_kg:
+        panel_reason = "no_spare_panel"
+    else:
+        panel_reason = None
+
+    # reseal_tank: the kit's mass is the tank's own (fleet._tank_seal_kit_kg).
+    kit_kg = float(sim._tank_seal_kit_kg(ship))
+    if not _prod.PROD_CHAIN:
+        seal_reason = "prod_chain_off"
+    elif state not in _PROC_STATES:
+        seal_reason = "not_in_orbit"
+    elif float(getattr(ship, "tank_leak_frac", 0.0)) <= 1e-12:
+        seal_reason = "tank_sealed"
+    elif float(spares.get("seal_kit", 0.0) or 0.0) + 1e-9 < kit_kg:
+        seal_reason = "no_spare_seal_kit"
+    else:
+        seal_reason = None
+
+    return {
+        "overhaul_plant": _verb(
+            overhaul_reason is None, overhaul_reason, cost_kg=round(overhaul_cost, 1)
+        ),
+        "repair_panels": _verb(
+            panel_reason is None, panel_reason, cost_kg=round(panel_kg, 1)
+        ),
+        "reseal_tank": _verb(seal_reason is None, seal_reason, cost_kg=round(kit_kg, 1)),
+    }
+

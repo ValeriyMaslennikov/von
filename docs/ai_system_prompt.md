@@ -86,7 +86,12 @@
 - `chain` — твой промышленный склад (если производственная цепочка
   включена): `ore_kg`, `feedstock_kg`, `materials_kg` (по именам),
   `spares_kg`, `rigs` (число параллельных линий), `plant_wear` (0..1,
-  износ завода), `panel_health` (0..1).
+  износ завода), `panel_health` (0..1); лом рециклинга — `scrap_kg`
+  (нетипированный) и `alloy_scrap` (типированный, по сплавам), гейт
+  процессов — `processes_proven`; карточка ТО — `maintenance`: по каждому
+  из `overhaul_plant`/`repair_panels`/`reseal_tank` честный вердикт
+  `{ok, reason, cost_kg}` (можно ли ЗДЕСЬ и чего это стоит из трюма
+  сегодня — планируй склад ДО того, как платить опросом).
 - `isru` — состояние бортового p-smelter (только в ORBITING/LANDED):
   `refine_ready_kg` — сколько `refine_propellant` конвертирует ПРЯМО
   СЕЙЧАС; `rate_kg_per_tick` — скорость накопления пачки (падает с
@@ -153,6 +158,33 @@
 - `dv_budget_kms` — суммарный бюджет Δv кластера.
 - `hops`, `visited_stars` — служебные данные навигации.
 - `design_guide` — схема проекта потомка для действия `build` (раздел 3.1).
+
+### 2.2. Ступени designed-стека: инженерная карточка (N27)
+
+Если ты — designed-стек (несколько ступеней с разными семьями), `ship`
+дополнительно несёт ИНЖЕНЕРНУЮ КАРТОЧКУ ступеней (юниформ-аппарат её не
+получает вовсе):
+
+- `stage_books[]` — по каждой ступени: `family`, `state` (`attached` —
+  в стеке, `carried` — отстыкована, летит пассивной массой), счётчики
+  модулей и часов, `dry_kg` — ЕЁ собственная конструкционная масса
+  (столько `recycle_stage` положит в трюм), и `spent` — отработала ли
+  ступень по последовательной книге выжигов: бак уже не покрывает её
+  проектную долю. `spent=true` на нижней `attached`-ступени = мёртвая
+  масса на каждом будущем билете: выбор пилота — `recycle_stage`
+  (демонтаж в трюм как лом), `jettison_stage` (сброс за борт) или
+  `detach_stage` (сохранить в перевозку для повторной привязки).
+- `stages_attached` / `stages_carried` / `stages_firing` — сколько ступеней
+  в стеке / отстыковано / реально жжёт.
+- `stage_verbs` — карточка легальности ПЯТИ ступенчатых глаголов
+  (`jettison_stage`, `recycle_stage`, `detach_stage`, `reattach_stage`,
+  `recycle_scrap`): по каждому `{ok, reason}` — ЭТО тот же вердикт, что
+  вернула бы среда на опрос (зеркало её собственных предикатов).
+  `ok=false` — не трать цикл на гарантированный отказ; `reason` — честная
+  причина (not_in_orbit, last_stage, no_hold_space, nothing_carried,
+  prod_chain_off, process_not_proven, no_scrap). Единственное, чего
+  карточка НЕ знает заранее — разовый пейсинг мощности (plant_busy):
+  линия может быть занята СЕЙЧАС.
 
 ## 3. Словарь действий (ЕДИНСТВЕННО допустимые `action.type`)
 
@@ -435,7 +467,14 @@ sol-p3 с билетом 210 т и affordable=true, last_result = null.
 по ФАКТИЧЕСКОМУ грузу: can_ascend=false при partial=true = взлетай
 лёгким — сбрось балласт или `recall` с `hold_kg: 0`; износ, ровер, dv).
 `targets` — меню перелётов (только в ORBITING). `fleet` — карточки
-соседей. `chain` — промсклад. `isru` — пачка p-smelter:
+соседей. `chain` — промсклад (+лом: `scrap_kg`/`alloy_scrap`,
+`processes_proven`; карточка ТО `maintenance` — по каждому из
+`overhaul_plant`/`repair_panels`/`reseal_tank` `{ok, reason, cost_kg}`).
+Designed-стек: `ship.stage_books[]` несут `state`/`dry_kg`/`spent`
+(отработала ступень = мёртвая масса: `recycle_stage` в трюм, либо
+`jettison_stage`/`detach_stage`), `stages_attached/carried/firing` и
+`stage_verbs` — зеркало легальности пяти ступенчатых глаголов `{ok,
+reason}` (ok=false — не долби отказ). `isru` — пачка p-smelter:
 `refine_ready_kg` конвертируется сейчас (руда есть, ready 0 = пачка не
 накопилась — ЖДИ; `batch_started_tick` null = первый вызов запускает
 часы). `lab_cycle` (только в файл-мосте стенда): номер цикла — сверяй

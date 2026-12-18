@@ -3313,6 +3313,19 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         last_result = ship.last_result
         ship.last_result = None  # one-shot feedback, delivered exactly once
         tech = tech_level(self)
+        # N27-C (program stage 5): the designed stack's engineering view
+        # glue (additive-only; the uniform path computes nothing, publishes
+        # nothing new -- the observation stays byte-identical).
+        _stage_extras: list[dict[str, Any]] = []
+        _stage_verbs: dict[str, Any] = {}
+        if ship._has_stage_books():
+            from vnp_sim.universe.observability import (
+                stage_book_extras,
+                stage_verb_legality,
+            )
+
+            _stage_extras = stage_book_extras(ship)
+            _stage_verbs = stage_verb_legality(self, ship)
         # --- DRONE-F: rover telemetry (the pilot's own asset) ---------------
         # A deployed rover is the ship's craft; its status is honest fleet
         # telemetry (not foreign truth). The hop menu lets the pilot dispatch
@@ -3466,6 +3479,13 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 # passport (the environment scanner's 1.0x criterion). The
                 # uniform ship block gains NO key (byte-identical; the
                 # evo fleets are uniform).
+                # N27-C (program stage 5): each book also carries its
+                # engineering mass (dry_kg / propellant_cap_kg /
+                # mechanism_kg / spent), the stack counts (attached /
+                # carried / firing) and the stage-verb legality card with
+                # the kernel's own honest refusal reasons -- still ONLY on
+                # a designed stack, still zero uniform keys (view glue:
+                # vnp_sim/universe/observability.py, read-only).
                 **(
                     {
                         "stage_families": list(
@@ -3488,6 +3508,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                                     / 3600.0,
                                     1,
                                 ),
+                                **_stage_extras[j],
                             }
                             for j, (st, fam) in enumerate(
                                 zip(
@@ -3497,6 +3518,10 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                                 )
                             )
                         ],
+                        "stages_attached": ship.attached_stages,
+                        "stages_carried": ship._carried_n(),
+                        "stages_firing": ship._firing_stages_n(),
+                        "stage_verbs": _stage_verbs,
                     }
                     if ship._has_stage_books()
                     else {}
@@ -3685,6 +3710,15 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             )
             if _rbuild > 1e-9:
                 obs["chain"]["rover_build_kg"] = round(_rbuild, 1)
+            # N27-C (program stage 5): the MAINTENANCE card -- the three
+            # repair verbs' honest availability, refusal reason and price
+            # (overhaul_plant / repair_panels / reseal_tank), the same
+            # predicates economy itself referees by. Additive key inside
+            # the chain-gated dict; the chain-off observation stays
+            # byte-identical by construction.
+            from vnp_sim.universe.observability import maintenance_legality
+
+            obs["chain"]["maintenance"] = maintenance_legality(self, ship)
         # --- N24 (TZ-COMMS): the radio. OWN hardware card, the per-peer
         # link table (physics-computed: distance/light delay/closed rate
         # -- never "intel"), and the ONE-SHOT inbox: frames delivered by
