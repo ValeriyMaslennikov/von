@@ -97,6 +97,19 @@ func _collect_descendants(under: Node) -> Array:
                 out.append_array(_collect_descendants(c))
         return out
 
+## N26-D: recursive search for a Button BY ITS TEXT (the МЕНЮ ПРОЦЕССА
+## button sits in the summary's chat footer; a direct child-index lookup
+## would break the moment another agent adds «МЕНЮ СИМУЛЯЦИЙ» nearby).
+func _find_button(node: Node, label: String) -> Button:
+        if node is Button and (node as Button).text == label:
+                return node
+        for c in node.get_children():
+                var r := _find_button(c, label)
+                if r != null:
+                        return r
+        return null
+
+
 func _run() -> void:
         await _frames(30)
         # 1) universe_info: the star system must build.
@@ -530,6 +543,76 @@ func _run() -> void:
                         ok("3D blueprint card closes from the summary")
                 else:
                         bad("3D blueprint card closes from the summary")
+        # 9d) N26-D (owner 2026-12-19: «удобство слежения за всем процессом,
+        # также должно быть меню»): the МЕНЮ ПРОЦЕССА flow. The button lives
+        # in the summary's chat footer next to API-КЛЮЧИ, so the honest
+        # press path goes through an OPEN chat; the overlay opens ABOVE the
+        # summary (layer 22 > 20); every section must render from the
+        # ALREADY-FED telemetry (the pace line with the N26-D snapshot seed,
+        # the fleet counters from the lineage fixture, the tech_progress
+        # milestones, the live event tail with the step-7 ARRIVED event);
+        # ONE Esc closes ONLY the menu — the chat under it survives (the
+        # documented close stack: чертёж → меню процесса → меню симуляций
+        # (N26-C) → чат → сводка).
+        main.call("_on_ai_chat_btn")
+        await _frames(3)
+        var pm_btn: Button = null
+        for w in main.summary_panel.get_children():
+                var pm_found := _find_button(w, "МЕНЮ ПРОЦЕССА")
+                if pm_found != null:
+                        pm_btn = pm_found
+        if pm_btn != null:
+                ok("process-menu button present in the summary")
+        else:
+                bad("process-menu button present in the summary")
+        if pm_btn != null:
+                pm_btn.emit_signal("pressed")
+                await _frames(5)
+                if main.process_menu.open \
+                                and main.process_menu.panel.visible:
+                        ok("process menu opens from the summary button")
+                else:
+                        bad("process menu opens from the summary button",
+                                        "open=%s" % str(main.process_menu.open))
+                var pm_pace: String = main.process_menu.pace_label.text
+                var pm_fleet: String = main.process_menu.fleet_label.text
+                var pm_mile: String = main.process_menu.milestones_label.text
+                var pm_ev: String = main.process_menu.events_label.text
+                var pm_pace_ok := pm_pace.find("лет/с") >= 0 \
+                                and pm_pace.find("сид: 42") >= 0
+                var pm_fleet_ok := pm_fleet.find("живых 3") >= 0 \
+                                and pm_fleet.find("макс. поколение") >= 0
+                var pm_mile_ok := pm_mile.find("уровень технологий") >= 0 \
+                                and pm_mile.find("звёзды: рекорд") >= 0
+                var pm_ev_ok := pm_ev.length() > 0 \
+                                and pm_ev.find("ARRIVED") >= 0
+                if pm_pace_ok and pm_fleet_ok and pm_mile_ok and pm_ev_ok:
+                        ok("process menu sections rendered from telemetry",
+                                        "pace %d · fleet %d · milestones %d · events %d chars" % [
+                                                pm_pace.length(), pm_fleet.length(),
+                                                pm_mile.length(), pm_ev.length()])
+                else:
+                        bad("process menu sections rendered from telemetry",
+                                        "pace=%s fleet=%s mile=%s ev=%s" % [
+                                                str(pm_pace_ok), str(pm_fleet_ok),
+                                                str(pm_mile_ok), str(pm_ev_ok)])
+                var esc_ev := InputEventKey.new()
+                esc_ev.keycode = KEY_ESCAPE
+                esc_ev.pressed = true
+                main.call("_unhandled_input", esc_ev)
+                await _frames(3)
+                if not main.process_menu.open \
+                                and main.ai_chat_panel.visible \
+                                and main.summary_open:
+                        ok("Esc closes only the process menu")
+                else:
+                        bad("Esc closes only the process menu",
+                                        "menu=%s chat=%s summary=%s" % [
+                                                str(main.process_menu.open),
+                                                str(main.ai_chat_panel.visible),
+                                                str(main.summary_open)])
+                main.call("_on_ai_chat_close")
+                await _frames(2)
         main.call("_set_summary_open", false)
         await _frames(5)
         if not main.summary_panel.visible and main.mode == "space":

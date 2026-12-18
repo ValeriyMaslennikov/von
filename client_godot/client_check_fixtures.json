@@ -30980,6 +30980,7 @@
   "real_tps": 20.32,
   "overloaded": false,
   "multiplier": 60.0,
+  "seed": 42,
   "ships": [
    {
     "id": "probe-01",
@@ -32613,7 +32614,8 @@
   "space_snapshot_has_agents": true,
   "space_snapshot_has_ai_chat": true,
   "space_snapshot_ai_chat_full": "N25-C: the probe-01 tail entries (chat mode on, prompt, pasted reply) were captured from a seed-42 replay at the fixture story's tick 217860 with the N25-C gateway; the sim entry's `full` field is the whole protocol response (verdict header + the fresh observation JSON + the copy hint) and rides as the LAST full-carrying entry (snapshot discipline: older fulls stay server-side)",
-    "space_snapshot_blueprint": "N25: space_snapshot deep copy with the blueprint block baked into ships[0] (probe-01, designed 2-stage)"
+    "space_snapshot_blueprint": "N25: space_snapshot deep copy with the blueprint block baked into ships[0] (probe-01, designed 2-stage)",
+  "space_snapshot_seed": "N26-D: the additive `seed` key mirrors the N26-D gateway (the process menu's pace section pins the run identity); every other key byte-identical to the live capture"
  },
  "space_snapshot_blueprint": {
   "type": "space_snapshot",
