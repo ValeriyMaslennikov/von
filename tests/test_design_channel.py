@@ -116,10 +116,14 @@ def _env_accepts(sim: SimState, ship, design, attempts: int = 80) -> bool:
 
 
 def test_pulse_wall_rescued_and_environment_accepts() -> None:
-    """sol-p1, ff=1.6: the legacy pulse gate says no (its k-transfer
-    overestimates the staged child by 1.29x), the exact environment
-    algebra says yes -- the channel mirrors the ENVIRONMENT, the build
-    goes through the full honest acceptance."""
+    """sol-p1, ff=1.6, night 25: the pulse-need re-derivation (the
+    birth endowment is the LANDING share now) dissolved the historical
+    pulse WALL in this scene -- the legacy k-transfer still overestimates
+    the exact landing tickets (~1.28x, pinned), but the halved bar no
+    longer clears the tank's endowment: the LEGACY gate passes, decide()
+    proposes the build and the environment accepts through the full
+    honest channel. The wall CLASS stays pinned by the mother-keep and
+    V-predicate tests."""
     sim = _sim()
     mom = _mother(sim, hold_kg=350_000.0)
     bot = _bot(sim, mom)
@@ -127,12 +131,14 @@ def test_pulse_wall_rescued_and_environment_accepts() -> None:
     d0 = bot._child_design(o)
     pulse_need, keep = bot._endowment_need(o)
     exact_need, _ = bot._endowment_need(o, d0)
-    # The wall is real: the pulse bar over the exact endowment...
-    assert pulse_need > 0.4 * mom.fuel_kg >= exact_need
-    # ...and the keep reserve is inside the tank (this is NOT a
-    # mother-keep wall -- the child side is the only blocker).
+    # The k-transfer overestimate survives (the pulse is an APPROXIMATION,
+    # still safely ABOVE the exact tickets -- never a discount)...
+    assert exact_need < pulse_need <= 1.3 * exact_need
+    # ...but the halved bar no longer walls the fat tank: the legacy gate
+    # passes alongside the exact one.
+    assert 0.4 * mom.fuel_kg >= pulse_need
     assert 1.5 * keep <= mom.fuel_cap_kg
-    assert not bot._endowment_ok(o)
+    assert bot._endowment_ok(o)
     assert bot._endowment_ok(o, d0)
     # The search certifies D0 itself (the exact judgment, rev.2.1)...
     assert bot._viable_design(o, d0) == d0
@@ -278,10 +284,19 @@ def test_designed_mother_endowment_prices_exact_tickets() -> None:
         d0["dry_kg"], v_orb, thrust, g, ue, int(d0["stages"]), "ascent"
     )
     assert land is not None and asc is not None
-    env_need = 1.25 * (land[1] + asc[1])
+    # Night 25 (owner directive: "Earth is not a bad cradle"): the birth
+    # contract is the LANDING ENDOWMENT + the ISRU-refill ascent -- the
+    # environment prices need = land (the parent endows the landing; the
+    # child mines its own ascent pool at the depot, the fleet's own
+    # doctrine), each burn must fit the child's tank. The pre-N25 single
+    # tank land+ascend reading (168,894 here) priced an Earth birth at
+    # ~925 t against every honest tank -- unbuildable by physics, not by
+    # the cradle.
+    env_need = 1.25 * land[1]
+    assert asc[1] + 1e-9 <= d0["fuel_frac"] * 450_000.0  # the refillable ascent fits the tank
     # The mirror converges to its documented 1.0 kg fixed-point tolerance
-    # (the environment iterates to 1e-6): the residue is ~1.6 kg on 169 t
-    # -- far inside the 1.25 margin; the exactness is asserted tightly.
+    # (the environment iterates to 1e-6): the residue is well inside the
+    # 1.25 margin; the exactness is asserted tightly.
     assert need == pytest.approx(env_need, abs=5.0)
     # And nowhere near the pre-fix pulse garbage.
     assert need < 10.0 * env_need
@@ -291,7 +306,11 @@ def test_uniform_mother_pulse_path_is_byte_identical() -> None:
     """The UNIFORM mother keeps the pulse path verbatim: the k-transfer
     formula reproduced in-test matches _endowment_need bit-for-bit (the
     designed-mother fix must not leak into the uniform legacy path --
-    witness d8e097c9 lives here)."""
+    witness d8e097c9 lives here).
+
+    Night 25: the formula lost its x2 -- the birth endowment is the
+    LANDING share now (the child mines its own ascent pool at the depot,
+    the fleet's ISRU doctrine); the k-transfer itself is untouched."""
     import math
 
     from vnp_sim.units.my_bot import _ue_of
@@ -308,7 +327,7 @@ def test_uniform_mother_pulse_path_is_byte_identical() -> None:
     ue_child = _ue_of(d0["engine"])
     k_child = math.expm1(math.log1p(k_land) * (bot.ue) / ue_child)
     assert need == pytest.approx(
-        d0["dry_kg"] * 2.0 * k_child * 1.25, rel=1e-12
+        d0["dry_kg"] * k_child * 1.25, rel=1e-12
     )
     assert keep == pytest.approx(landing, rel=1e-12)
 
@@ -407,15 +426,17 @@ def test_v4_chevron_rejects_the_mutation_border() -> None:
     ctx = (6.246, 5920.1, 0.0, 1e9, 320_000.0, 2, 5)
     ue_ion = 41.1
 
-    def make_bot(land_asc: float):
-        # The crafted closed form: both tickets return land_asc/2 each,
-        # so need = 1.25*land_asc exactly (the predicate's V2).
+    def make_bot(land_kg: float):
+        # The crafted closed form (night 25: the phases split): the LANDING
+        # ticket carries land_kg (the parent's endowment), the ascent a
+        # small pool that fits the tank (the ISRU-refill capability), so
+        # need = 1.25*land_kg exactly (the predicate's V2/V4).
         sim = _sim()
         mom = _mother(sim, hold_kg=350_000.0)
         bot = _bot(sim, mom)
 
         def ticket(final_mass, v_orb, thrust, g, ue, stages, phase):
-            return (v_orb, land_asc / 2.0)
+            return (v_orb, land_kg if phase == "landing" else 1_000.0)
 
         bot._surface_ticket = ticket
         return bot
@@ -429,10 +450,11 @@ def test_v4_chevron_rejects_the_mutation_border() -> None:
     assert cand[3] >= floor
     dv = bot._staged_dv_kms(cand[3], 0.35 * 450_000.0, ue_ion, 5)
     assert dv >= PROBE_MISSION_DV_KMS
-    # need above the chevron (0.9 * 0.35 * 450_000 = 141_750): refused.
+    # need above the chevron (0.9 * 0.35 * 450_000 = 141_750): refused
+    # (need = 1.25*120_000 = 150_000 -- the landing endowment alone now).
     assert not make_bot(150_000.0 / 1.25)._design_v(None, cand, ctx)
-    # need below the chevron: accepted.
-    assert make_bot(135_000.0 / 1.25)._design_v(None, cand, ctx)
+    # need below the chevron: accepted (1.25*108_000 = 135_000).
+    assert make_bot(108_000.0)._design_v(None, cand, ctx)
     assert mb.DESIGN_MUTATION_SIGMA == pytest.approx(0.10)
 
 
@@ -480,7 +502,10 @@ def test_legacy_default_calls_are_byte_identical() -> None:
     # search parameter routes to the exact algebra.
     d0 = bot._child_design(o)
     need_exact, keep = bot._endowment_need(o, d0)
-    assert need_exact == pytest.approx(252_136.0, rel=1e-3)
+    # Night 25 re-derivation: need = 1.25 * landing (the endowment; the
+    # ascent is the child's own ISRU refill) -- the land+ascend figure
+    # 252,136 became 127,132 (the landing share of the same tickets).
+    assert need_exact == pytest.approx(127_132.4, rel=1e-3)
     assert keep == pytest.approx(314_073.0, rel=1e-3)
 
 
@@ -535,11 +560,17 @@ def test_build_and_mobilization_judge_the_same_design() -> None:
     tank-up the build goes through the honest acceptance."""
     sim = _sim()
     mom = _mother(sim, hold_kg=350_000.0)
+    # 350 t sits ABOVE her own landing reserve (314 t -- the self-survival
+    # refine branch must stay quiet) and BELOW the night-25 build target
+    # f_need(d0) = max(1.25*land/0.4, 1.5*keep) = 471 t (the endowment is
+    # the LANDING share now; the keep side dominates this scene).
     mom.fuel_kg = 350_000.0
     bot = _bot(sim, mom)
     o = bot._norm(sim._bot_observation(mom))
     d0 = bot._child_design(o)
-    f_need = bot._build_fuel_need(o, d0)
+    star = bot._viable_design(o, d0)
+    assert star is not None  # night 25: d0 itself passes the new V set
+    f_need = bot._build_fuel_need(o, star)
     assert f_need is not None and 350_000.0 < f_need <= mom.fuel_cap_kg
     action = bot.decide(sim._bot_observation(mom))
     assert isinstance(action, dict) and action["type"] == "refine"
@@ -577,7 +608,11 @@ def test_no_discount_on_the_rescued_design() -> None:
         d0["dry_kg"], birth["v_orb"], thrust, birth["g"], ue, stages,
         "ascent",
     )
-    assert need_exact == pytest.approx(1.25 * (land[1] + asc[1]), rel=1e-12)
+    # Night 25: the certification = the full 1.25 margin over the env's
+    # LANDING endowment (the ascent is the child's ISRU refill, bounded
+    # by its own tank -- the capability is pinned by the caps assert).
+    assert need_exact == pytest.approx(1.25 * land[1], rel=1e-12)
+    assert asc[1] + 1e-9 <= d0["fuel_frac"] * 450_000.0
     cost = bot._child_build_cost(o, d0)
     assert cost == pytest.approx(d0["dry_kg"] * 1.25, rel=1e-9)
     # A hold one kilo short: honestly refused, the ore is not conjured.

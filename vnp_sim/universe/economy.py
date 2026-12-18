@@ -50,6 +50,7 @@ from vnp_sim.universe.propulsion import (
     fuel_for_dv,
     reactor_bank_chain,
     surface_burn_ticket,
+    surface_burn_ticket_seq,
 )
 
 if TYPE_CHECKING:  # hints only: a runtime sim import here would be a cycle
@@ -345,17 +346,33 @@ class EconomyMixin:
         # PHYS stage 10: the reserve is the honest ascent ticket of THIS
         # stack (real cluster thrust, gravity losses); a stack that cannot
         # lift at all keeps no reserve (it is grounded either way).
-        # Э3 facade: the bus stage performs the ascent (uniform: legacy args).
-        ue_sur, thrust_sur, stages_sur = ship.surface_burn_params()
-        reserve_ticket = surface_burn_ticket(
-            ship.dry_kg + ship.hold_kg,
-            low_orbit_speed_ms(planet),
-            thrust_sur,
-            surface_gravity_ms2(planet),
-            ue_sur,
-            stages_sur,
-            phase="ascent",
-        )
+        # Э3 facade: uniform ships keep the legacy args. Night 25: a
+        # DESIGNED stack prices its ascent BOTTOM-UP (the liftoff stage,
+        # surface_burn_ticket_seq) -- this reserve mirrors the ascend GATE
+        # to the gram, the same discipline the hop menu already carries.
+        basis = ship.ascent_burn_basis()
+        if basis is not None:
+            thrust_lift, _j_lift, ue_seq, fracs = basis
+            reserve_ticket = surface_burn_ticket_seq(
+                ship.dry_kg + ship.hold_kg,
+                low_orbit_speed_ms(planet),
+                thrust_lift,
+                surface_gravity_ms2(planet),
+                ue_seq,
+                fracs,
+                phase="ascent",
+            )
+        else:
+            ue_sur, thrust_sur, stages_sur = ship.surface_burn_params()
+            reserve_ticket = surface_burn_ticket(
+                ship.dry_kg + ship.hold_kg,
+                low_orbit_speed_ms(planet),
+                thrust_sur,
+                surface_gravity_ms2(planet),
+                ue_sur,
+                stages_sur,
+                phase="ascent",
+            )
         reserve = reserve_ticket[1] if reserve_ticket is not None else 0.0
         grant = max(0.0, min(surface.units[rid].fuel_cap_kg, ship.fuel_kg - reserve))
         ship.fuel_kg -= grant
@@ -1289,15 +1306,20 @@ class EconomyMixin:
             v_orb = low_orbit_speed_ms(planet)
             g_ms2 = surface_gravity_ms2(planet)
             # Э3/Э5 (TZ §3.7, Q1 approved conservative): the guarantee prices
-            # the configuration the child is BORN in ("as built"): the BUS
-            # stage (the landing/ascent stage of the design) must land and
-            # ascend the FULL stack. Uniform genomes: the legacy single-family
-            # pricing (bit-identical).
-            if child_genome.is_stage_designed:
+            # the configuration the child is BORN in ("as built"). The LANDING
+            # stays Q1: the BUS stage must land the FULL stack, non-staged.
+            # The ASCENT is night-25 physics (owner directive 2026-12-18:
+            # "staging -- Earth is not a bad cradle"): a DESIGNED child lifts
+            # off BOTTOM-UP like a real launch vehicle -- the liftoff stage
+            # (stage 0, fresh at birth) prices the climb's gravity losses,
+            # the fuel side walks the per-stage family sequence. Uniform
+            # genomes: the legacy single-family pricing (bit-identical).
+            child_is_designed = bool(child_genome.is_stage_designed)
+            if child_is_designed:
                 bus_spec = engine(child_genome.stage_engines[-1])
                 child_thrust = bus_spec.thrust_n * child_genome.engines
                 child_ue_ms = bus_spec.exhaust_velocity_ms
-                child_stages = 1  # the bus burns non-staged on the full stack
+                child_stages = 1  # the bus lands non-staged on the full stack
             else:
                 child_thrust = child_genome.thrust_kn * 1000.0
                 child_ue_ms = child_genome.ue_kms * 1000.0
@@ -1315,14 +1337,56 @@ class EconomyMixin:
                 child_genome.dry_kg, v_orb, child_thrust, g_ms2,
                 child_ue_ms, child_stages, phase="landing",
             )
-            asc_ticket = surface_burn_ticket(
-                child_genome.dry_kg, v_orb, child_thrust, g_ms2,
-                child_ue_ms, child_stages, phase="ascent",
-            )
+            if child_is_designed:
+                # The launch-vehicle launch pricing (night 25): the fresh
+                # child's SURFACE stage -- the bus, the leg carrier (the
+                # landing stage per Q1; no wear yet -- the catalog ue) --
+                # ignites first and prices the climb's gravity losses;
+                # the fuel side walks the family sequence REVERSED (bus
+                # first) with the genome's tank shares -- the same book
+                # the cruise burns walk, read in the stack's own geometry.
+                lift_spec = engine(child_genome.stage_engines[-1])
+                child_lift_thrust = lift_spec.thrust_n * child_genome.engines
+                child_ue_seq = tuple(
+                    engine(f).exhaust_velocity_ms
+                    for f in reversed(child_genome.stage_engines)
+                )
+                asc_ticket = surface_burn_ticket_seq(
+                    child_genome.dry_kg, v_orb, child_lift_thrust, g_ms2,
+                    child_ue_seq, child_genome.stage_fractions(),
+                    phase="ascent",
+                )
+            else:
+                asc_ticket = surface_burn_ticket(
+                    child_genome.dry_kg, v_orb, child_thrust, g_ms2,
+                    child_ue_ms, child_stages, phase="ascent",
+                )
             if land_ticket is None or asc_ticket is None:
                 child_stranded = True  # physically dead here: refuse the print
+            elif (
+                land_ticket[1] + 1e-9 > child_genome.fuel_cap_kg
+                or asc_ticket[1] + 1e-9 > child_genome.fuel_cap_kg
+            ):
+                # Night 25 (owner directive 2026-12-18: "staging, more fuel
+                # -- Earth is not a bad cradle"): the round trip is now the
+                # ISRU REFILL doctrine, not a single-tank demand -- but each
+                # BURN must still fit the child's own tank: a landing pool
+                # (or an ascent pool, once refilled from the surface depot)
+                # that cannot be held at all is a physically dead blueprint.
+                child_stranded = True
             else:
-                need_land = land_ticket[1] + asc_ticket[1]
+                # Night 25: the parent endows the LANDING burn (the child is
+                # born in orbit; the landing pool + nothing more must be
+                # aboard at arrival). The ASCENT pool is refilled from the
+                # birth world's own depot -- the fleet's ISRU doctrine, the
+                # exact cycle every bot runs at every depot (mine -> refine
+                # -> lift); no real Earth launch vehicle holds its round trip
+                # in one tank either (the 2026-12-07 land+ascend single-tank
+                # reading priced an Earth birth at ~925 t against a 720 t
+                # tank -- unbuildable by ANY honest design; the night-24
+                # "Earth is a bad cradle" verdict was this contract, not
+                # physics).
+                need_land = land_ticket[1]
                 # Reserve the parent's own landing fuel: the top-up may never
                 # strand the builder to feed the child.
                 ue_p, thrust_p, stages_p = ship.surface_burn_params()
@@ -1334,11 +1398,13 @@ class EconomyMixin:
                     parent_keep_ticket[1] if parent_keep_ticket else 0.0
                 )
                 spare = max(0.0, ship.fuel_kg - child_fuel - parent_keep)
-                headroom = min(spare, child_genome.fuel_cap_kg - child_fuel, need_land - child_fuel)
+                headroom = min(
+                    spare, child_genome.fuel_cap_kg - child_fuel, need_land - child_fuel
+                )
                 if headroom > 0.0:
                     child_fuel += headroom
                 if child_fuel + 1e-9 < need_land:
-                    child_stranded = True  # fed to the cap and still cannot land+ascend
+                    child_stranded = True  # fed to the cap and still cannot land
         except KeyError:
             # M2 (night 23): the birth guarantee (owner decision 2026-12-07)
             # must never be silently skipped: an unresolvable build site

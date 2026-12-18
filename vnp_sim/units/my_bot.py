@@ -167,7 +167,10 @@ ASCENT_MULT_CAP = 3.0
 LANDING_MULT_CAP = 2.0
 TWR_FILL_MIN = 1.15          # топливопровод не лъёт выше этого T (как у среды)
 TWR_DESIGN = 1.30            # проектный запас тяговооружённости стека потомка
-CLUSTER_MAX = 3              # модулей в кластере (ENGINE_CLUSTER_MAX среды)
+CLUSTER_MAX = 30             # модулей в кластере (зеркало ENGINE_CLUSTER_MAX
+                             # среды, ночь 25: 3 -> 30 на реальных кластерах --
+                             # N1 несла 30 двигателей, Saturn V пять F-1;
+                             # реальный band среда публикует в design_limits)
 # Замыкание корпуса (design_limits.cluster_ref среды; дубликат для старых
 # протоколов): шина масштабируется линейно от референс-зонда.
 BUS_REF_TOTAL_KG = 58_720.0
@@ -1057,14 +1060,19 @@ class Bot:
                     design["dry_kg"], v_orb_birth, thrust_child, g_birth,
                     ue_child, stages_child, "ascent",
                 )
-                if land is not None and asc is not None:
-                    k_child = (
-                        (land[1] + asc[1])
-                        / max(1.0, design["dry_kg"]) / 2.0
-                    )
+                if land is not None:
+                    # Ночь 25: посадочная доля (взлёт — ISRU-заправка
+                    # ребёнка на поверхности, не бак родителя).
+                    k_child = land[1] / max(1.0, design["dry_kg"])
             if k_child is None:
                 k_child = self._k_sys()
-        need = design["dry_kg"] * 2.0 * k_child * 1.25
+        # Ночь 25: эндоумент рождения — ПОСАДКА (взлётный бассейн ребёнок
+        # намывает сам с поверхности, доктрина ISRU среды). Старый x2.0
+        # (need = 2*dry*k*1.25) аппроксимировал land+ascend одним баком —
+        # контракт, который Земля (и любая честная тяжёлая колыбель)
+        # физически не даёт собрать; среда теперь дарит только посадку,
+        # пульс-перенос — её посадочная доля.
+        need = design["dry_kg"] * k_child * 1.25
         # Родитель отдаёт 40% бака и доливает до живучести (симулятор гарантирует,
         # что ребёнок сядет), но обязан оставить себе топливо на посадку.
         # РЕАЛИЗМ 2026-12-12: тот же контракт, что у среды (economy.build_child):
@@ -1121,7 +1129,15 @@ class Bot:
         # Safety factor: the parent must keep enough to land AND ascend (or at
         # least land + margin) after all top-ups. A mother that can't even land
         # is a wasted fleet slot.
-        return endowment >= need and (fuel - max(0.0, need - endowment)) >= 1.5 * parent_keep
+        # EPS both sides (night-25 finding): the observation rounds fuel to
+        # 0.1 kg while the keep side carries float dust -- a mother tanked
+        # EXACTLY to f_need was refused by 3e-8 kg forever (decide None, the
+        # epsilon-guarded refine refusing to loop). The same EPS_KG slack
+        # the hold/fuel comparisons already use.
+        return (
+            endowment + EPS_KG >= need
+            and (fuel - max(0.0, need - endowment)) + EPS_KG >= 1.5 * parent_keep
+        )
 
     def _child_build_cost(self, o, design=None):
         """Руда на СЛЕДУЮЩЕГО потомка — цена ТОГО чертежа, который бот реально
@@ -1178,20 +1194,26 @@ class Bot:
                 mass -= min(per_struct, mass)
         return dv
 
-    def _design_basis(self, design):
+    def _design_basis(self, design, phase="landing"):
         """(ue_kms, thrust_n, stages), по которым СРЕДА ценит ребёнка этого
         чертежа (E1/E7, ТЗ §3 rev.2): бот-чертёж БЕЗ stage_engines →
         uniform-ребёнок на ПЕРВИЧНОЙ семье чертежа (apply_design обнуляет
         stage-дизайн опущенных полей — семантика проверена исполнением);
-        чертёж СО stage_engines (внешний AI-канал) → designed-ребёнок,
-        билеты летит СТОКОВАЯ семья, неступенчато (stages=1)."""
+        чертёж СО stage_engines (внешний AI-канал) → designed-ребёнок.
+
+        Ночь 25 (фаза разделилась, как в среде): ПОСАДКУ летит СТОКОВАЯ
+        семья неступенчато (stages=1, Q1 среды); ВЗЛЁТ designed-ребёнка
+        среда теперь ценит СНИЗУ ВВЕРХ — НИЖНЯЯ семья (stage_engines[0])
+        возвращает тягу для гравитационных потерь, а топливная сторона
+        идёт последовательным ходом по семьям (_design_ascent_seq);
+        uniform-кандидаты не изменились ни в одной фазе."""
         n = int(_num(design.get("engines"), 1) or 1)
         fams = design.get("stage_engines")
         if isinstance(fams, (list, tuple)) and fams:
-            bus = str(fams[-1])
+            fam = str(fams[-1])
             return (
-                _ue_of(bus),
-                ENGINE_THRUST_KN.get(bus, 0.0) * 1000.0 * n,
+                _ue_of(fam),
+                ENGINE_THRUST_KN.get(fam, 0.0) * 1000.0 * n,
                 1,
             )
         fam = str(design.get("engine", DEFAULT_ENGINE))
@@ -1199,6 +1221,44 @@ class Bot:
             _ue_of(fam),
             ENGINE_THRUST_KN.get(fam, 0.0) * 1000.0 * n,
             int(_num(design.get("stages"), 1) or 1),
+        )
+
+    def _design_ascent_seq(self, design):
+        """(ue_kms_seq, fracs) designed-взлёта или None (uniform-чертёж:
+        легаси-билет одной семьи, как в среде). Зеркало
+        ascent_burn_basis среды (ночь 25): взлёт зажигает ПОВЕРХНОСТНУЮ
+        ступень — БУС (посадочная по Q1, она же несёт посадочные опоры) —
+        и идёт по стеку ВВЕРХ: семьи в ОБРАТНОМ порядке (бус первой),
+        доли бака — из stage_fuel_frac чертежа (нормировка среды:
+        пол 0.02, потом сумма в 1), тоже развёрнутые."""
+        fams = design.get("stage_engines")
+        if not (isinstance(fams, (list, tuple)) and fams):
+            return None
+        ue_seq = tuple(_ue_of(str(f)) for f in reversed(fams))
+        fracs = design.get("stage_fuel_frac")
+        if isinstance(fracs, (list, tuple)) and len(fracs) == len(fams):
+            raw = [max(0.02, float(x)) for x in fracs]
+            total = sum(raw)
+            fracs = (
+                tuple(x / total for x in reversed(raw)) if total > 0.0 else None
+            )
+        else:
+            fracs = None
+        return ue_seq, fracs
+
+    def _design_ascent_ticket(self, d, v_orb_ms, g_ms2, design):
+        """Взлётный билет чертежа: uniform → легаси-фикспойнт, designed →
+        seq-фикспойнт (зеркало surface_burn_ticket_seq среды, ночь 25)."""
+        seq = self._design_ascent_seq(design)
+        if seq is None:
+            ue, thrust, stages = self._design_basis(design, phase="ascent")
+            return self._surface_ticket(
+                d, v_orb_ms, thrust, g_ms2, ue, stages, "ascent"
+            )
+        ue, thrust, _stages = self._design_basis(design, phase="ascent")
+        ue_seq, fracs = seq
+        return self._surface_ticket_seq(
+            d, v_orb_ms, thrust, g_ms2, ue_seq, fracs, "ascent"
         )
 
     def _design_need_exact(self, o, design):
@@ -1210,19 +1270,27 @@ class Bot:
         birth = self.by_id.get(o["ship"]["planet"]) or {}
         g_birth = _num(birth.get("g"), 0.0)
         v_orb_birth = _num(birth.get("v_orb"), 0.0)
-        ue, thrust, stages = self._design_basis(design)
         d = max(1.0, _num(design.get("dry_kg"), 0.0))
+        # Ночь 25: фазы разведены как в среде (посадка — Q1/сток;
+        # взлёт designed — снизу вверх). Uniform-чертежи не изменились.
+        ue, thrust, stages = self._design_basis(design, "landing")
         if g_birth <= 0.0 or v_orb_birth <= 0.0 or thrust <= 0.0 or ue <= 0.0:
             return float("inf")
         land = self._surface_ticket(
             d, v_orb_birth, thrust, g_birth, ue, stages, "landing"
         )
-        asc = self._surface_ticket(
-            d, v_orb_birth, thrust, g_birth, ue, stages, "ascent"
-        )
+        asc = self._design_ascent_ticket(d, v_orb_birth, g_birth, design)
         if land is None or asc is None:
             return float("inf")
-        return 1.25 * (land[1] + asc[1])
+        # Ночь 25, зеркало нового контракта рождения среды: родитель
+        # дарит ПОСАДКУ (ребёнок родился на орбите), взлётный бассейн
+        # ребёнок намывает сам с поверхности (доктрина ISRU флота) —
+        # НО каждый жгут обязан влезать в его собственный бак: билет
+        # больше бака = физически мёртвый чертёж (child_stranded).
+        fuel_cap = _num(design.get("fuel_frac"), 1.0) * FUEL_CAP_KG
+        if land[1] + 1e-9 > fuel_cap or asc[1] + 1e-9 > fuel_cap:
+            return float("inf")
+        return 1.25 * land[1]
 
     def _design_v(self, o, cand, ctx):
         """Предикат жизнеспособности V1-V6 (ТЗ §4.1, rev.2) кандидата
@@ -1241,7 +1309,9 @@ class Bot:
         )
         if d + 1.0 < floor or d > dry_hi + 1.0:
             return False
-        # V1+V2: точные билеты (None — физический отказ).
+        # V1+V2: точные билеты (None — физический отказ); ночь 25: V2 —
+        # взлётная СПОСОБНОСТЬ (билет существует и влезает в бак ребёнка
+        # после поверхностной заправки ISRU), не цена кругового рейса.
         land = self._surface_ticket(
             d, v_orb, thrust, g, ue, stages, "landing"
         )
@@ -1250,7 +1320,11 @@ class Bot:
         )
         if land is None or asc is None:
             return False
-        need = 1.25 * (land[1] + asc[1])
+        if asc[1] + 1e-9 > (1.0 - DESIGN_MUTATION_SIGMA) * phi * FUEL_CAP_KG:
+            return False
+        # Ночь 25: эндоумент рождения = посадка (среда дарит посадочный
+        # бассейн; взлёт ребёнок намывает сам) + запас 1.25 среды.
+        need = 1.25 * land[1]
         # V4: бак ребёнка вмещает гарантию с шевроном мутации (±σ от среды).
         if need > (1.0 - DESIGN_MUTATION_SIGMA) * phi * FUEL_CAP_KG:
             return False
@@ -1521,7 +1595,13 @@ class Bot:
         if can_build and hold > 0.0 and not self._endowment_ok(o):
             f_need = self._build_fuel_need(o, search_design)
             if (f_need is not None and ship["fuel_cap"] + EPS_KG >= f_need
-                    and fuel + hold + EPS_KG >= f_need and fuel < f_need):
+                    and fuel + hold + EPS_KG >= f_need
+                    and fuel + EPS_KG < f_need):
+                # EPS on the thirst side too: at fuel == f_need up to a
+                # float residue the old bare `fuel < f_need` emitted an
+                # eternal ~0-kg refine (found by the night-25 mobilization
+                # re-scene: the mother tanks exactly to the target and the
+                # bot kept "refining" 5.8e-11 kg forever).
                 return {"type": "refine", "kg": min(hold, f_need - fuel)}
         if rover and ship["planet"] != self.bored and self._depot_target(o) > 0.0:
             return {"type": "deploy"}
@@ -1679,6 +1759,122 @@ class Bot:
         if dv is None:
             return None
         return (dv, pool)
+
+    # --- Ночь 25: seq-зеркала (designed-взлёт снизу вверх, как в среде) ---
+
+    def _surface_ticket_seq(self, final_mass_kg, v_orb_ms, thrust_n, g_ms2,
+                            ue_kms_seq, fracs, phase):
+        """Seq-фикспойнт-билет designed-взлёта (зеркало
+        surface_burn_ticket_seq среды): гравитационные потери по тяге
+        НИЖНЕЙ ступени на полном стеке зажигания (консервативно —
+        сбросы только поднимают T дальше), топливо — последовательный
+        ход по семьям (ue_kms_seq) с долями fracs. None — физический
+        отказ. Мемо-кэш: чистая функция аргументов, байт-в-байт."""
+        key = ("seq", final_mass_kg, v_orb_ms, thrust_n, g_ms2,
+               tuple(ue_kms_seq), tuple(fracs) if fracs else None, phase)
+        cache = self._surface_ticket_cache
+        _MISS = self._ticket_missing
+        hit = cache.get(key, _MISS)
+        if hit is not _MISS:
+            return hit
+        k_base = ASCENT_K if phase == "ascent" else LANDING_K
+        pool = self._staged_fuel_seq(
+            final_mass_kg, v_orb_ms / 1000.0, ue_kms_seq, fracs
+        )
+        result = None
+        if pool != float("inf"):
+            for _ in range(80):
+                dv = self._dv_surface(
+                    v_orb_ms, final_mass_kg + pool, thrust_n, g_ms2, k_base
+                )
+                if dv is None:
+                    break
+                new_pool = self._staged_fuel_seq(
+                    final_mass_kg, dv / 1000.0, ue_kms_seq, fracs
+                )
+                if new_pool == float("inf"):
+                    break
+                if abs(new_pool - pool) < 1.0:
+                    pool = new_pool
+                    break
+                pool = new_pool
+            else:
+                dv = self._dv_surface(
+                    v_orb_ms, final_mass_kg + pool, thrust_n, g_ms2, k_base
+                )
+                if dv is not None:
+                    result = (dv, pool)
+        if len(cache) >= 200_000:
+            cache.clear()
+        cache[key] = result
+        return result
+
+    def _staged_fuel_seq(self, final_mass_kg, dv_kms, ue_kms_seq, fracs):
+        """Ступенчатая цена по ПОСЛЕДОВАТЕЛЬНОСТИ семей (зеркало
+        staged_fuel_for_dv_seq среды): доля топлива и ue — свои у каждой
+        ступени, конструкция сбрасывается после каждой не-стоковой.
+        Мемо: чистая функция аргументов (байт-в-байт с прямой моделью)."""
+        key = ("seq", final_mass_kg, dv_kms, tuple(ue_kms_seq),
+               tuple(fracs) if fracs else None)
+        cache = self._staged_fuel_cache
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+        seq = tuple(float(u) for u in ue_kms_seq)
+        n = len(seq)
+        if not seq or dv_kms <= 0.0 or final_mass_kg <= 0.0:
+            return 0.0
+        shares = None
+        if fracs and len(fracs) == n:
+            # Зеркало normalize_fuel_fracs среды: пол 0.02, потом нормировка.
+            raw = [max(0.02, float(x)) for x in fracs]
+            total = sum(raw)
+            if total > 0.0:
+                shares = tuple(x / total for x in raw)
+        if shares is None:
+            shares = (1.0 / n,) * n
+        result = self._staged_fuel_seq_compute(
+            final_mass_kg, dv_kms, seq, shares
+        )
+        if len(cache) >= 200_000:
+            cache.clear()
+        cache[key] = result
+        return result
+
+    def _staged_fuel_seq_compute(self, final_mass_kg, dv_kms, ue_seq, shares):
+        """Бисекция по монотонной прямой seq-модели (как у среды)."""
+
+        def forward(fuel_kg):
+            per_struct = final_mass_kg / len(ue_seq)
+            mass = final_mass_kg + fuel_kg
+            dv = 0.0
+            for j, ue in enumerate(ue_seq):
+                if mass <= 0.0 or ue <= 0.0:
+                    break
+                burn = min(fuel_kg * shares[j], mass)
+                if burn <= 0.0:
+                    break
+                dv += ue * math.log(mass / (mass - burn))
+                mass -= burn
+                if j < len(ue_seq) - 1:
+                    mass -= min(per_struct, mass)
+            return dv
+
+        hi = max(1.0, final_mass_kg)
+        for _ in range(200):
+            if forward(hi) >= dv_kms:
+                break
+            hi *= 2.0
+        else:
+            return float("inf")
+        lo = 0.0
+        for _ in range(80):
+            mid = 0.5 * (lo + hi)
+            if forward(mid) < dv_kms:
+                lo = mid
+            else:
+                hi = mid
+        return 0.5 * (lo + hi)
 
     def _cluster_floor_dry(self, engine, n_eng, propellant_kg, rover_count):
         """Минимальная сухая масса, при которой корпус закрывается вокруг

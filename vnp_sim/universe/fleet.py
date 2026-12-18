@@ -57,6 +57,7 @@ from vnp_sim.universe.propulsion import (
     reactor_supply_w,
     safe_fill_cap_kg,
     surface_burn_ticket,
+    surface_burn_ticket_seq,
 )
 from vnp_sim.universe.propulsion import (
     ENGINES as ENGINE_ROSTER,
@@ -449,21 +450,45 @@ class FleetMixin:
         #    ticket is the fixed point "pool -> stack -> dv -> pool" exactly
         #    like the drone hop plan (PHYS stage 9). The old 1.3x constant
         #    masked unlaunchable stacks (T = 0.55-0.84 on catalog worlds).
-        ue_sur, thrust_sur, stages_sur = ship.surface_burn_params()
-        # PHASE 3-T: the climb runs at the throttled electric thrust (the
-        # ticket re-prices with F_eff; T <= K(T) honestly answers
-        # too_heavy_to_lift where thrust, not power, is the real limit).
-        if theta < 1.0 and ship.stage_family_electric(ship.bus_stage_index):
-            thrust_sur *= theta
-        ticket = surface_burn_ticket(
-            ship.dry_kg + ship.hold_kg,
-            low_orbit_speed_ms(planet),
-            thrust_sur,
-            g_ms2,
-            ue_sur,
-            stages_sur,
-            phase="ascent",
-        )
+        # Night 25 (owner directive: "staging -- Earth is not a bad
+        # cradle"): a DESIGNED stack lifts off BOTTOM-UP like a real
+        # launch vehicle -- the liftoff stage's thrust prices the climb's
+        # gravity losses, the fuel side walks the per-stage sequence
+        # (surface_burn_ticket_seq). Uniform ships keep the legacy
+        # single-family ticket bit-identically.
+        basis = ship.ascent_burn_basis()
+        if basis is not None:
+            thrust_lift, j_lift, ue_seq, fracs = basis
+            # PHASE 3-T (the liftoff stage's own family): the climb runs
+            # at the throttled electric thrust -- T <= K(T) honestly
+            # answers too_heavy_to_lift where thrust, not power, limits.
+            if theta < 1.0 and ship.stage_family_electric(j_lift):
+                thrust_lift *= theta
+            ticket = surface_burn_ticket_seq(
+                ship.dry_kg + ship.hold_kg,
+                low_orbit_speed_ms(planet),
+                thrust_lift,
+                g_ms2,
+                ue_seq,
+                fracs,
+                phase="ascent",
+            )
+        else:
+            ue_sur, thrust_sur, stages_sur = ship.surface_burn_params()
+            # PHASE 3-T: the climb runs at the throttled electric thrust (the
+            # ticket re-prices with F_eff; T <= K(T) honestly answers
+            # too_heavy_to_lift where thrust, not power, is the real limit).
+            if theta < 1.0 and ship.stage_family_electric(ship.bus_stage_index):
+                thrust_sur *= theta
+            ticket = surface_burn_ticket(
+                ship.dry_kg + ship.hold_kg,
+                low_orbit_speed_ms(planet),
+                thrust_sur,
+                g_ms2,
+                ue_sur,
+                stages_sur,
+                phase="ascent",
+            )
         if ticket is None:
             # No pitch program of this class can lift this stack here: the
             # honest answer is more thrust (a refit/bigger cluster) or less

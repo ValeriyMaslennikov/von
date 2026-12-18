@@ -841,7 +841,26 @@ ASCENT_TWR_FILL_MIN = 1.15
 # nuclear-pulse module (reports/STAGE-LAUNCH-PHYS9.md) -- the fleet would be
 # grounded forever. With a cluster the TWR becomes a DESIGN VARIABLE the
 # mother probe trades against dry mass per generation.
-ENGINE_CLUSTER_MAX = 3
+#
+# Night 25 (owner directive 2026-12-18: "modern technology CAN build a
+# rocket that lifts off from Earth and even from heavier planets -- more
+# powerful rockets, more fuel, staging"): the cap rises 3 -> 30 MODULES,
+# on real-hardware clustering evidence, NOT a gameplay knob:
+#   - N1 (USSR, 1969-1972) mounted 30 NK-15 engines in its first stage;
+#   - Saturn V's first stage carried 5 F-1 engines (33.4 MN liftoff);
+#   - Falcon 9 flies 9 Merlins; SLS Block 1 stacks 4 RS-25 + 2 solids;
+#   - one MODULE here is already a real engine pod (RS-25 = 1 engine,
+#     the NERVA quad = 4), so 30 modules is 30..120 real engines --
+#     the N1 class. Every cost stays: per-module mass (the engines alone
+#     of a 30-NTP cluster weigh 960 t), per-module printing hours, the
+#     V5 cluster floor in the design search. The cap is a domain BOUND,
+#     not free thrust: the ladder still buys every module at catalog
+#     mass. 3 was the PHYS-10 bookkeeping choice that made a 200 t probe
+#     UNLIFTABLE from Earth (T = 3*4.44 MN / (300 t * g_E) at the fill
+#     margin -- the honest ticket refused, 3739 too_heavy_to_lift in the
+#     night-24 real-universe run): real launch clusters are exactly how
+#     actual rockets lift such masses off Earth.
+ENGINE_CLUSTER_MAX = 30
 
 
 def ascent_k_factor(twr: float, k_base: float = ASCENT_K_BASE) -> float:
@@ -967,6 +986,61 @@ def surface_burn_ticket(
         new_pool = staged_fuel_for_dv(final_mass_kg, dv, ue_ms, stages)
         if math.isinf(new_pool):
             return None  # the dv is beyond any finite staged stack of this drive
+        if abs(new_pool - pool) < 1e-6:
+            pool = new_pool
+            break
+        pool = new_pool
+    else:
+        return None  # the fixed point did not settle: refuse (honest)
+    dv = dv_of(v_orb_ms, final_mass_kg + pool, thrust_n, g_ms2)
+    if math.isinf(dv):
+        return None
+    return (dv, pool)
+
+
+def surface_burn_ticket_seq(
+    final_mass_kg: float,
+    v_orb_ms: float,
+    thrust_n: float,
+    g_ms2: float,
+    ue_ms_seq: tuple[float, ...],
+    fracs: tuple[float, ...] | None = None,
+    phase: str = "ascent",
+) -> tuple[float, float] | None:
+    """The STAGED-SEQUENTIAL surface burn ticket (night 25, owner
+    directive: "staging -- combine existing technologies").
+
+    DESIGNED stacks (per-stage families) fly the way real launch vehicles
+    do: the BOTTOM stage ignites on the full attached stack, sheds, the
+    next fires... The gravity-loss side is priced at the LIFTOFF stage's
+    thrust on the FULL ignition mass (final + pool) -- the same
+    Meshchersky closed form as surface_burn_ticket; class-C CONSERVATIVE
+    for a staged program: shedding only RAISES T from the liftoff T
+    (mass falls faster than thrust), so pricing the whole climb at the
+    liftoff T pays MORE gravity loss than the true staged program -- the
+    honest direction (no free dv). Refusals: T <= K(T) (the liftoff
+    program cannot climb) or the sequential stack cannot buy the dv at
+    any finite pool (math.inf from staged_fuel_for_dv_seq).
+
+    The fuel side is the EXISTING per-stage sequential walk
+    (staged_fuel_for_dv_seq: each stage burns its share on the current
+    stack, sheds its structural share -- the same book the cruise burns
+    walk, Ship.staged_fuel). Uniform ships never take this path (their
+    legacy surface_burn_ticket stays bit-identical).
+    """
+    dv_of = ascent_dv_ms if phase == "ascent" else landing_dv_ms
+    if final_mass_kg <= 0.0 or not ue_ms_seq or v_orb_ms <= 0.0:
+        return None
+    pool = staged_fuel_for_dv_seq(final_mass_kg, v_orb_ms, ue_ms_seq, fracs)
+    if math.isinf(pool):
+        return None
+    for _ in range(80):
+        dv = dv_of(v_orb_ms, final_mass_kg + pool, thrust_n, g_ms2)
+        if math.isinf(dv):
+            return None
+        new_pool = staged_fuel_for_dv_seq(final_mass_kg, dv, ue_ms_seq, fracs)
+        if math.isinf(new_pool):
+            return None  # the dv is beyond any finite sequential stack
         if abs(new_pool - pool) < 1e-6:
             pool = new_pool
             break

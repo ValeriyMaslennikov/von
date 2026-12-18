@@ -209,7 +209,8 @@ class SimSession:
         # snapshot broadcasts since the last ride (the loop ships exactly
         # one snapshot per beat; command replies add extras).
         self._ai_chat_last_json: str | None = None
-        self._ai_chat_beats = 0        # N25 (TZ-AI-API): the NAMED key store + per-probe bindings, session
+        self._ai_chat_beats = 0
+        # N25 (TZ-AI-API): the NAMED key store + per-probe bindings, session
         # memory ONLY. api_keys: name -> {"key", "base_url", "model",
         # "prompt_variant"} -- the VALUE never leaves this dict (I-9: no
         # snapshot, chat line, event or corpus write carries it; the blocks
@@ -977,7 +978,8 @@ class SimSession:
                     "planet_id": planet.id,
                     "hop_menus": hop_menus,
                     "agents": self._agents_block(),
-                    "api_keys": self.api_keys_block(),                    # PHASE 10 slice 2 (additive, view-only): the technology
+                    "api_keys": self.api_keys_block(),
+                    # PHASE 10 slice 2 (additive, view-only): the technology
                     # ladder's proven-experiment status (TZ-SIM-DEEPENING §1).
                     "tech_progress": sim.tech_progress(),
                 }

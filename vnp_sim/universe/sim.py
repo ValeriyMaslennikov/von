@@ -151,6 +151,7 @@ from vnp_sim.universe.propulsion import (
     staged_fuel_for_dv,
     staged_fuel_for_dv_seq,
     surface_burn_ticket,
+    surface_burn_ticket_seq,
     ue_degradation_factor,
 )
 from vnp_sim.universe.propulsion import ENGINES as ENGINE_ROSTER
@@ -1374,14 +1375,61 @@ class Ship:
 
         Uniform ships: the legacy triple (ship.ue_ms, ship.thrust_n,
         ship.stages) -- bit-identical. Designed ships: the BUS stage performs
-        the surface burns on the full attached stack in NON-staged mode
-        (stages=1 -- the approved Q1 semantics: the landing/ascent stage's
-        own exhaust and thrust, the whole stack's mass honestly carried).
+        the LANDING burn on the full attached stack in NON-staged mode
+        (stages=1 -- the approved Q1 semantics: the landing stage's own
+        exhaust and thrust, the whole stack's mass honestly carried).
+        The night-25 ASCENT split (launch vehicles fly bottom-up) lives in
+        ascent_burn_basis(); this method stays the LANDING basis and the
+        uniform legacy facade, bit-identically for both.
         """
         if self.stage_families:
             bus = self.bus_stage_index
             return (self.stage_ue_ms(bus), self.stage_thrust_n(bus), 1)
         return (self.ue_ms, self.thrust_n, self.attached_stages)
+
+    def ascent_burn_basis(
+        self,
+    ) -> tuple[float, int, tuple[float, ...], tuple[float, ...] | None] | None:
+        """(thrust_liftoff_n, liftoff_stage_j, ue_seq_ms, fracs) the ASCENT
+        ticket prices with -- night 25 (owner directive 2026-12-18:
+        "staging, more powerful rockets -- Earth is NOT a bad cradle").
+
+        DESIGNED stacks only (uniform ships keep the legacy
+        surface_burn_params path bit-identically). The stack's own
+        geometry: the LANDING is flown by the BUS (the approved Q1
+        semantics -- the bus is the surface stage, the stage that
+        carries the legs and touches the ground; the repo's classic
+        architecture is "cruise family + surface bus"). The honest
+        ASCENT of the same stack therefore ignites THE SAME surface
+        stage first and burns UP the stack, shedding spent stages --
+        the launch-vehicle sequence read in the stack's own geometry:
+          - the LIFTOFF stage is the BUS (the highest attached index):
+            its cluster thrust prices the whole climb's gravity losses
+            (class-C CONSERVATIVE: shedding only raises T from the
+            liftoff T, see surface_burn_ticket_seq);
+          - the fuel side walks the per-stage ue sequence of the
+            ATTACHED set in REVERSED order (bus first) with the genome's
+            fuel shares renormalized over it -- the same per-stage book
+            the cruise burns walk (Ship.staged_fuel), reversed.
+        None when the stack has no designed firing set (the caller keeps
+        the legacy path for uniform ships).
+        """
+        if not self.stage_families:
+            return None
+        firing = self.burn_set_stages(None)
+        if not firing:
+            return None
+        j0 = int(firing[-1])  # the surface stage: the bus, the leg carrier
+        thrust = self.stage_thrust_n(j0)
+        ue_seq = tuple(self.stage_ue_ms(j) for j in reversed(firing))
+        fracs = None
+        all_fracs = self.genome.stage_fractions() if self.genome else None
+        if all_fracs:
+            picked = [all_fracs[j] for j in firing if j < len(all_fracs)]
+            total = sum(picked)
+            if total > 0.0:
+                fracs = tuple(f / total for f in reversed(picked))
+        return (thrust, j0, ue_seq, fracs)
 
     def staged_fuel(self, final_mass_kg: float, dv_ms: float) -> float:
         """The staged inverse ticket for a cruise burn (hop/travel/assist).
@@ -3277,10 +3325,22 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             )
             landing_fuel = landing_ticket[1] if landing_ticket else None
             # Ascent is quoted worst-case: return with a full cargo bay aboard.
-            ascent_ticket = surface_burn_ticket(
-                ship.dry_kg + ship.hold_cap_kg, v_orb, thrust_sur, g_ms2,
-                ue_sur, stages_sur, phase="ascent",
-            )
+            # Night 25: a DESIGNED stack quotes the BOTTOM-UP launch ticket
+            # (the liftoff stage's thrust, the per-stage sequence) -- the
+            # same basis the ascend gate flies; uniform ships keep the
+            # legacy single-family quote bit-identically.
+            _ascent_basis = ship.ascent_burn_basis()
+            if _ascent_basis is not None:
+                _t_lift, _j0, _ue_seq, _fracs = _ascent_basis
+                ascent_ticket = surface_burn_ticket_seq(
+                    ship.dry_kg + ship.hold_cap_kg, v_orb, _t_lift, g_ms2,
+                    _ue_seq, _fracs, phase="ascent",
+                )
+            else:
+                ascent_ticket = surface_burn_ticket(
+                    ship.dry_kg + ship.hold_cap_kg, v_orb, thrust_sur, g_ms2,
+                    ue_sur, stages_sur, phase="ascent",
+                )
             ascent_fuel = ascent_ticket[1] if ascent_ticket else None
             # PHYS stage 12 (§15): the quoted tickets carry the leak
             # surcharge (deploy/recall check priced + surcharge).
@@ -3302,10 +3362,17 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             # "stranded forever" and burned a thinking cycle on the fear.
             # Same leak surcharge convention as the neighbor tickets; the
             # old fields keep their names and semantics (additive only).
-            ascent_now_ticket = surface_burn_ticket(
-                ship.dry_kg + ship.hold_kg, v_orb, thrust_sur, g_ms2,
-                ue_sur, stages_sur, phase="ascent",
-            )
+            if _ascent_basis is not None:
+                _t_lift, _j0, _ue_seq, _fracs = _ascent_basis
+                ascent_now_ticket = surface_burn_ticket_seq(
+                    ship.dry_kg + ship.hold_kg, v_orb, _t_lift, g_ms2,
+                    _ue_seq, _fracs, phase="ascent",
+                )
+            else:
+                ascent_now_ticket = surface_burn_ticket(
+                    ship.dry_kg + ship.hold_kg, v_orb, thrust_sur, g_ms2,
+                    ue_sur, stages_sur, phase="ascent",
+                )
             ascent_fuel_now = ascent_now_ticket[1] if ascent_now_ticket else None
             if ascent_fuel_now is not None:
                 ascent_fuel_now *= 1.0 + ship.tank_leak_frac

@@ -281,7 +281,13 @@ def test_designed_mutation_stays_designed_and_uniform_mutation_stays_uniform() -
 
 def test_designed_build_is_honest_end_to_end(designed_child) -> None:
     """ion cruise + NTP bus: builds, carries the stage plan, prices 40 km/s
-    class capacity, keys the maturity of BOTH families, and round-trips."""
+    class capacity, keys the maturity of BOTH families, and round-trips.
+
+    Night 25 note: the bus-first launch pricing (the surface stage ignites
+    first and the fuel walk runs REVERSED, bus->cruise) is what lets this
+    CLASS fly at all -- the redraw chain accepts the reference draw at
+    attempt 2 (the pre-fix chain accepted it via the bus-priced non-staged
+    ascent; the numbers below are the honest chain's own product)."""
     sim = _sim()
     child = designed_child(sim, "X-1")
     assert child.stage_families == (ION, NTP)
@@ -348,7 +354,9 @@ def test_designed_mother_raises_designed_children_through_plain_designs(designed
     assert child.stage_families == child.genome.stage_families()
     # The environment priced the child by the BUS family of her inherited
     # stack (stages=1), not by the blueprint's primary -- the designed-child
-    # basis of economy.build_child's birth guarantee.
+    # basis of economy.build_child's birth guarantee. Night 25: the bus-first
+    # launch keeps the redraw chain on the reference draws (the grandchild
+    # is (ION, NTP), engines 2, stages 2, a fresh bus).
     bus = child.genome.stage_engines[-1]
     assert child.surface_ue_ms == pytest.approx(
         engine(bus).ue_kms * 1000.0, rel=1e-9
