@@ -85,6 +85,49 @@ func _run() -> void:
                         main.all_planets.size()])
         else:
                 bad("universe_info built the system")
+        # 1b) N25 star scale (owner 2026-12-18: other stars merged with the
+        # planets): flipping into the system view must HIDE every galaxy
+        # star node (they are light-years away, not scene members), and
+        # flipping back must restore them. The central star's system copy
+        # (system_root) stays visible as the blazing center.
+        main.call("_switch_level", "system")
+        await _frames(5)
+        var all_hidden := true
+        for sid_v in main.stars:
+                if main.stars[sid_v]["node"].visible:
+                        all_hidden = false
+        var sys_vis: bool = main.system_root.visible
+        main.call("_switch_level", "galaxy")
+        await _frames(5)
+        var all_back := true
+        for sid_b in main.stars:
+                if not main.stars[sid_b]["node"].visible:
+                        all_back = false
+        if all_hidden and sys_vis and all_back:
+                ok("system view hides the galaxy stars, galaxy restores")
+        else:
+                bad("system view hides the galaxy stars, galaxy restores",
+                        "hidden=%s sys=%s back=%s" % [str(all_hidden),
+                        str(sys_vis), str(all_back)])
+        # 1b2) The system-view central ball is sized against THIS system's
+        # own innermost orbit (owner 2026-12-18): r = min(0.35,
+        # 0.16 * innermost_orbit_r), orbit = 1.1 + 1.35*a_au. The fixture
+        # sol's nearest planet sits at a=0.199 AU -> orbit 1.369 -> the
+        # pin wants r=0.219, NOT the 0.35 cap -- the ball must read
+        # small-but-blazing with the innermost ring clearly clear of it.
+        var want_ball := INF
+        for p_v in main.all_planets.values():
+                if str(p_v["star_id"]) == "sol":
+                        want_ball = minf(want_ball,
+                                1.1 + 1.35 * float(p_v["a_au"]))
+        want_ball = minf(0.35, 0.16 * want_ball)
+        var got_ball: float = main.stars["sol"]["sys_ball_r"]
+        if abs(got_ball - want_ball) < 0.001:
+                ok("system star ball sized by the innermost orbit",
+                        "r=%.3f (cap 0.35)" % got_ball)
+        else:
+                bad("system star ball sized by the innermost orbit",
+                        "r=%.3f want %.3f" % [got_ball, want_ball])
         # 2) space_snapshot: the tick state + the agents + the chat blocks.
         _feed("space_snapshot")
         await _frames(10)
@@ -305,6 +348,74 @@ func _run() -> void:
                                         main._ai_chat_history.size(),
                                         main.ai_chat_log_v.get_child_count()])
                 main.call("_on_ai_chat_close")
+        # 9c) N25 (owner 2026-12-18): the blueprint button in the MISSION
+        # SUMMARY + the 3D model of the stack. Feed the blueprint-baked
+        # snapshot FIXTURE (a real gateway-shaped message, not a runtime
+        # injection), open the summary, refresh the rows, find the row
+        # button of the fixture ship and PRESS it (a real Button press,
+        # not a direct call), then assert: the card is visible ABOVE the
+        # summary, the 3D stack built exactly (per-stage nodes: hull +
+        # bells + tank fill, the bus with panels/rovers), the callout
+        # column carries the stage labels. Close both.
+        var sum_snap: Dictionary = fixtures["space_snapshot_blueprint"]
+        var sum_ship: Dictionary = sum_snap.get("ships", [])[0]
+        var sum_sid := str(sum_ship.get("id", ""))
+        main.call("_on_message", sum_snap)
+        await _frames(5)
+        main.call("_set_summary_open", true)
+        await _frames(5)
+        main.call("_refresh_summary")
+        await _frames(3)
+        var row_btn: Button = null
+        var row_btn_n := 0
+        for row_c in main.summary_rows_v.get_children():
+                if row_c is HBoxContainer:
+                        for rc in row_c.get_children():
+                                if rc is Button and not rc.disabled:
+                                        row_btn_n += 1
+                                        if str(rc.get_meta("ship_id", "")) == sum_sid:
+                                                row_btn = rc
+        if row_btn_n >= 1 and row_btn != null:
+                ok("summary rows carry blueprint buttons",
+                        "%d live row buttons" % row_btn_n)
+        else:
+                bad("summary rows carry blueprint buttons",
+                        "buttons=%d found=%s" % [row_btn_n, str(row_btn != null)])
+        if row_btn != null:
+                row_btn.emit_signal("pressed")
+                await _frames(3)
+                var stack_n: int = main.blueprint_3d_root.get_child_count()
+                var notes_n: int = main.blueprint_3d_notes_v.get_child_count()
+                # Exact shape pin (the owner's "no simplified models"):
+                # stage 0 node = hull + 2 bells + tank fill = 4;
+                # the bus node = hull + 1 bell + fill + 2 panels + 2
+                # rovers = 7.
+                var st0_n: int = main.blueprint_3d_root.get_child(0).get_child_count()
+                var bus_n: int = main.blueprint_3d_root.get_child(1).get_child_count()
+                if main.blueprint_panel.visible and stack_n == 2 \
+                                and st0_n == 4 and bus_n == 7 and notes_n >= 5:
+                        ok("summary button opened the 3D blueprint",
+                                "stages=%d stage0=%d bus=%d callouts=%d" % [
+                                        stack_n, st0_n, bus_n, notes_n])
+                else:
+                        bad("summary button opened the 3D blueprint",
+                                "vis=%s stages=%d stage0=%d bus=%d notes=%d" % [
+                                        main.blueprint_panel.visible, stack_n,
+                                        st0_n, bus_n, notes_n])
+                main.call("_on_blueprint_close")
+                await _frames(2)
+                if not main.blueprint_panel.visible:
+                        ok("3D blueprint card closes from the summary")
+                else:
+                        bad("3D blueprint card closes from the summary")
+        main.call("_set_summary_open", false)
+        await _frames(5)
+        if not main.summary_panel.visible and main.mode == "space":
+                ok("summary closes")
+        else:
+                bad("summary closes",
+                        "vis=%s mode=%s" % [main.summary_panel.visible,
+                        main.mode])
         # 10) the soak: FRAMES_OF_SOAK idle frames with periodic re-feeds
         # (interpolation, honest-rate EMA, the _process machinery).
         var f := 0

@@ -165,6 +165,9 @@ def test_client_check_fixtures_are_complete() -> None:
     required = {
         "universe_info", "space_snapshot", "world_info", "region_info",
         "snapshot", "lineage_info", "sim_event", "ai_prompt",
+        # N25: the blueprint-baked snapshot the summary-button step feeds
+        # (a real gateway-shaped message, not a runtime injection).
+        "space_snapshot_blueprint",
     }
     missing = required - set(data)
     assert not missing, f"fixture blocks missing: {sorted(missing)}"
@@ -206,8 +209,11 @@ def test_client_check_runtime_green() -> None:
         + (proc.stdout + proc.stderr)[-2000:]
     )
     # N24: the gate grew two blueprint-card steps (11 -> 13 in-scene pins).
-    # N25-C: +3 chat full-response steps (13 -> 16 in-scene pins).
-    assert "RESULTS: 16 passed, 0 failed" in proc.stdout, proc.stdout[-2000:]
+    # N25-C: +3 chat full-response steps. N25-B: +6 more (the system-view
+    # star hiding/restoration pin, the summary row buttons, the 3D stack
+    # shape, the star-ball sizing pin r = min(0.35, 0.16*innermost orbit),
+    # the close paths) -- the merged gate pins 22 in-scene checks.
+    assert "RESULTS: 22 passed, 0 failed" in proc.stdout, proc.stdout[-2000:]
 
 
 def test_client_check_catches_a_planted_error() -> None:
