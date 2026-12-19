@@ -715,10 +715,13 @@ func _fmt_mult(m: float) -> String:
 ## GDScript's % operator has NO %g specifier -- the N26 pressure line
 ## («%.3g бар») crashed the planet HUD on every snapshot with
 ## "String formatting error: unsupported format character". The
-## magnitude band picks a supported fixed-point form instead; pure
+## magnitude band picks a supported fixed-point form instead; an exact
+## zero renders as the honest "0" ("0 бар", not "0.000000 бар"); pure
 ## display, no data changes.
 func _fmt_sig3(v: float) -> String:
         var a := absf(v)
+        if a == 0.0:
+                return "0"
         if a >= 100.0:
                 return "%.0f" % v
         if a >= 10.0:
@@ -1520,6 +1523,14 @@ func _apply_env() -> void:
         var palette := _landscape_palette(landscape)
         var top: Color = palette[0]
         var horizon: Color = palette[1]
+        # N27-B (TZ-UNIVERSE-REALISM §7 registry row 7): a body that
+        # publishes its own survey palette paints its OWN sky gradient;
+        # the per-landscape mirror below stays the legacy fallback (the
+        # no-palette branch keeps its byte-identical behaviour).
+        var own_sky := _body_sky_pair(region)
+        if own_sky.size() == 2:
+                top = own_sky[0]
+                horizon = own_sky[1]
         if atmosphere == "":
                 # Airless body: honest black sky with stars, sharp terrain
                 # silhouette, no haze. The horizon itself comes from the far
@@ -1601,6 +1612,13 @@ func _update_sky_flux(flux: float, _ang: float) -> void:
                 return
         var top: Color = palette[0]
         var horizon: Color = palette[1]
+        # N27-B: the same body-palette override as _apply_env -- the live
+        # day/night repaint must follow the VIEWED body's published stops,
+        # not the per-landscape mirror.
+        var own_sky := _body_sky_pair(region)
+        if own_sky.size() == 2:
+                top = own_sky[0]
+                horizon = own_sky[1]
         if atmosphere == "thin":
                 top = top.lerp(Color(0.02, 0.03, 0.06), 0.55)
                 horizon = horizon.lerp(Color(0.16, 0.18, 0.22), 0.40)
@@ -1970,6 +1988,21 @@ func _select_star(star_id: String, animate := true) -> void:
                 stars[sid_vis]["node"].visible = view_level == "galaxy"
         if animate:
                 _switch_level("system")
+
+
+## N27-B (night 27): pin-readable getter for the ball tint pathway above
+## -- the albedo colour the system-view ball carries (the published body
+## tint, or the legacy temperature-bin fallback). The CLIENT-1 check reads
+## it back after a fixture feed; no display logic lives here.
+func planet_ball_color(pid: String) -> Color:
+        if not planets.has(pid):
+                return Color()
+        var mesh: MeshInstance3D = planets[pid]["mesh"]
+        if mesh == null or mesh.material_override == null:
+                return Color()
+        if mesh.material_override is StandardMaterial3D:
+                return (mesh.material_override as StandardMaterial3D).albedo_color
+        return Color()
 
 
 func _refresh_orbit(pid: String) -> void:
@@ -4673,6 +4706,68 @@ func _payload_palette(payload: Dictionary, landscape: String) -> Array:
                         out.append(Color(str(hx)))
                 return out
         return _landscape_palette(landscape)
+
+
+## N27-B (night 27, TZ-UNIVERSE-REALISM §7 registry row 7): the 3D
+## section's sky from the VIEWED BODY's own published palette. The region
+## payload carries the body's 5 survey stops (plains/hills/rocks/cliff/
+## ice) when the sim has measured its geochemistry; the sky gradient
+## derives from them with ONE documented deterministic formula (class-C
+## display only, I-8 -- no sim, no snapshot changes):
+##   warmth(c) = c.r - c.b   (oxidized/irradiated fines read warm, ices
+##                            read cool -- the same red-minus-blue axis
+##                            the mineral endmembers live on)
+##   horizon  = mean of the TWO WARMEST stops  -- the aerosol-lit haze
+##               near the ground carries the crust's warm dust tones
+##               (a venusian deck reads cream, a martian one rust);
+##   zenith   = mean of the TWO COOLEST stops  -- the deep end of the
+##               deck; on the survey ladder those two are always the
+##               dark escarpment band and the ice stop (the "darkest /
+##               coolest" pair).
+## The mean is Color.lerp(a, b, 0.5) applied in ranking order; ties break
+## toward the LOWER payload index. No palette key / null / <5 stops /
+## malformed hex -> [] and the caller keeps the byte-identical legacy
+## per-landscape sky (additive-key convention of TZ-AI-AGENT §8).
+func _body_sky_pair(payload: Dictionary) -> Array:
+        var stops = payload.get("palette", [])
+        if typeof(stops) != TYPE_ARRAY or stops.size() < 5:
+                return []
+        var cols: Array = []
+        for hx in stops:
+                var s := str(hx)
+                if not s.begins_with("#") or s.length() < 7:
+                        return []
+                cols.append(Color(s))
+        # Top-2 / bottom-2 scan by warmth; strict comparisons keep the
+        # earlier index in the slot on ties (deterministic on every replay).
+        var warm0 := 0
+        var warm1 := 1
+        if _warmth(cols[warm1]) > _warmth(cols[warm0]):
+                warm0 = 1
+                warm1 = 0
+        var cool0 := 0
+        var cool1 := 1
+        if _warmth(cols[cool1]) < _warmth(cols[cool0]):
+                cool0 = 1
+                cool1 = 0
+        for i in range(2, cols.size()):
+                var w := _warmth(cols[i])
+                if w > _warmth(cols[warm0]):
+                        warm1 = warm0
+                        warm0 = i
+                elif w > _warmth(cols[warm1]):
+                        warm1 = i
+                if w < _warmth(cols[cool0]):
+                        cool1 = cool0
+                        cool0 = i
+                elif w < _warmth(cols[cool1]):
+                        cool1 = i
+        return [cols[cool0].lerp(cols[cool1], 0.5), cols[warm0].lerp(cols[warm1], 0.5)]
+
+
+## The warmth axis of _body_sky_pair (see the formula comment there).
+func _warmth(c: Color) -> float:
+        return c.r - c.b
 
 
 ## One faceted boulder (flat-shaded displaced sphere, radius ~1): the ore

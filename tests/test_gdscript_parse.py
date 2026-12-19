@@ -224,7 +224,12 @@ def test_client_check_runtime_green() -> None:
     # command builder, the peer hot-swap + client-state reset, the re-fed
     # universe_info rebuild, the Esc chain). The merged tree re-derives
     # the count in ONE gate run -> 39 in-scene checks.
-    assert "RESULTS: 39 passed, 0 failed" in proc.stdout, proc.stdout[-2000:]
+    # N27-B (night 27): +9 per-body planetology pins -- the tint ball +
+    # its legacy temperature-bin fallback, the HUD planetology lines
+    # (venusian/martian) + the fmt_sig3 bands + the no-key silence, the
+    # region palette section stops + the derived sky and both legacy
+    # fallbacks -> 48 in-scene checks.
+    assert "RESULTS: 48 passed, 0 failed" in proc.stdout, proc.stdout[-2000:]
 
 
 def test_client_check_catches_a_planted_error() -> None:

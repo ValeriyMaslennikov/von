@@ -905,6 +905,144 @@ func _run() -> void:
         main.ws_url = main.WS_URL
         menu._switch_pending_port = 0
         await _frames(2)
+        # 9e) N27-B (night 27, TZ-UNIVERSE-REALISM §7 row 7 + the dead N26
+        # planets pins): the per-body planetology paths. Fixtures (appended
+        # at the END of the JSON):
+        #   universe_info_planetology -- the universe deep copy with the N26
+        #       additive keys baked in (sol-p1 venusian: thick 92-bar CO2,
+        #       episodic, cream tint; sol-p2 martian: thin 0.0064-bar CO2,
+        #       ancient, rust tint; alpha-cen-p1 airless mercury-like);
+        #   region_info_palette -- sol-p1's section WITH the body's own 5
+        #       survey stops + a thick atmosphere (the per-body sky branch);
+        #   region_info_legacy_sky -- the same section WITHOUT the palette
+        #       key (the byte-identical legacy sky branch).
+        # (a) The system-view ball paints by the PUBLISHED body tint.
+        _feed("universe_info_planetology")
+        await _frames(10)
+        var ball_tint: Color = main.call("planet_ball_color", "sol-p1")
+        var want_tint := Color("#d5c59f")  # geochem.body_tint(VENUS_CHEMISTRY)
+        if ball_tint == want_tint:
+                ok("system ball paints by the published body tint",
+                        "albedo %s" % want_tint.to_html(false))
+        else:
+                bad("system ball paints by the published body tint",
+                        "got %s want %s" % [ball_tint.to_html(false),
+                        want_tint.to_html(false)])
+        # (c) The planet HUD planetology lines: composition + pressure
+        # (the _fmt_sig3 band) + geology, additive-key driven. The click's
+        # selection state is set directly (the click path needs a screen
+        # position; the HUD reads all_planets either way).
+        main.selected_planet = "sol-p1"
+        _feed("space_snapshot")
+        await _frames(5)
+        var hud_venus: String = main.hud_info.text
+        var hud_v_ok := hud_venus.find(
+                "атмосфера: плотная — 96.5% CO2, 3.5% N2 (облака серной к-ты) · 92.0 бар") >= 0 \
+                        and hud_venus.find("геология: эпизодический вулканизм") >= 0
+        main.selected_planet = "sol-p2"
+        _feed("space_snapshot")
+        await _frames(5)
+        var hud_mars: String = main.hud_info.text
+        var hud_m_ok := hud_mars.find(
+                "атмосфера: тонкая — 95.1% CO2, 2.6% N2, 1.9% Ar · 0.0064 бар") >= 0 \
+                        and hud_mars.find("геология: древняя кора") >= 0
+        if hud_v_ok and hud_m_ok:
+                ok("planet HUD renders composition, pressure and geology",
+                        "venusian 92.0 бар + martian 0.0064 бар lines")
+        else:
+                bad("planet HUD renders composition, pressure and geology",
+                        "venus=%s mars=%s" % [str(hud_v_ok), str(hud_m_ok)])
+        # The pressure formatter's banded output (the N27 %.3g crash fix):
+        # three significant digits, the honest "0" for an exact zero.
+        if main.call("_fmt_sig3", 92.0) == "92.0" \
+                        and main.call("_fmt_sig3", 0.00612) == "0.0061" \
+                        and main.call("_fmt_sig3", 1.75) == "1.75" \
+                        and main.call("_fmt_sig3", 0.0) == "0":
+                ok("fmt_sig3 banded output",
+                        "92.0 / 0.0061 / 1.75 / 0")
+        else:
+                bad("fmt_sig3 banded output",
+                        "%s / %s / %s / %s" % [main.call("_fmt_sig3", 92.0),
+                        main.call("_fmt_sig3", 0.00612),
+                        main.call("_fmt_sig3", 1.75),
+                        main.call("_fmt_sig3", 0.0)])
+        # (b) A payload WITHOUT the additive keys keeps the legacy
+        # temperature-bin ball AND prints no planetology lines.
+        _feed("universe_info")
+        await _frames(10)
+        var ball_legacy: Color = main.call("planet_ball_color", "sol-p1")
+        if ball_legacy == Color(0.92, 0.45, 0.22):
+                ok("legacy payload keeps the temperature-bin ball",
+                        "sol-p1 308°C -> the hot bin")
+        else:
+                bad("legacy payload keeps the temperature-bin ball",
+                        "got %s" % ball_legacy.to_html(false))
+        main.selected_planet = "sol-p1"
+        _feed("space_snapshot")
+        await _frames(5)
+        var hud_legacy: String = main.hud_info.text
+        if hud_legacy.find("атмосфера:") < 0 and hud_legacy.find("геология:") < 0:
+                ok("legacy payload prints no planetology lines")
+        else:
+                bad("legacy payload prints no planetology lines",
+                        "the additive-key HUD lines leaked into the legacy path")
+        # (d) + the §7-row-7 sky: the region payload's own palette drives
+        # the section colours AND the sky gradient. Noon is pinned
+        # (last_sun_flux = 1.0) so the derived pair shows unblended by the
+        # day/night machinery.
+        main.last_sun_flux = 1.0
+        _feed("region_info_palette")
+        await _frames(15)
+        var pal: Array = main.region_pal
+        if pal.size() == 7 and pal[2] == Color("#ac9883") \
+                        and pal[4] == Color("#5b4e44") \
+                        and pal[6] == Color("#e0e8f3"):
+                ok("region palette stops drive the section colours",
+                        "the body's own stops at [2..6]")
+        else:
+                bad("region palette stops drive the section colours",
+                        "size=%d" % pal.size())
+        # Sky: horizon = mean of the two WARMEST stops (plains+hills),
+        # zenith = mean of the two COOLEST (ice+cliff) -- the documented
+        # formula of main.gd _body_sky_pair, recomputed the SAME way here
+        # so a drift in either the selection or the mix fails the pin.
+        var want_hor: Color = Color("#ac9883").lerp(Color("#7b6d5f"), 0.5)
+        var want_zen: Color = Color("#e0e8f3").lerp(Color("#2a2726"), 0.5)
+        if main.sky_mat != null \
+                        and main.sky_mat.sky_horizon_color.is_equal_approx(want_hor) \
+                        and main.sky_mat.sky_top_color.is_equal_approx(want_zen):
+                ok("the 3D-section sky derives from the body's own palette",
+                        "zenith %s horizon %s" % [want_zen.to_html(false),
+                        want_hor.to_html(false)])
+        else:
+                bad("the 3D-section sky derives from the body's own palette",
+                        "top=%s hor=%s" % [
+                        main.sky_mat.sky_top_color.to_html(false) if main.sky_mat != null else "none",
+                        main.sky_mat.sky_horizon_color.to_html(false) if main.sky_mat != null else "none"])
+        # The ABSENT-palette branch: the byte-identical legacy sky (the
+        # fixed hot-landscape pair) + the landscape-mirror section fallback.
+        _feed("region_info_legacy_sky")
+        await _frames(15)
+        var lpal: Array = main.region_pal
+        var lsec_ok: bool = lpal.size() == 7 \
+                        and lpal[2] == Color(0.76, 0.60, 0.42) \
+                        and lpal[6] == Color(0.85, 0.88, 0.92)
+        if lsec_ok:
+                ok("no-palette payload falls back to the landscape mirror")
+        else:
+                bad("no-palette payload falls back to the landscape mirror",
+                        "size=%d" % lpal.size())
+        var lsky_ok: bool = main.sky_mat != null \
+                        and main.sky_mat.sky_top_color.is_equal_approx(Color(0.42, 0.24, 0.12)) \
+                        and main.sky_mat.sky_horizon_color.is_equal_approx(Color(0.88, 0.55, 0.28))
+        if lsky_ok:
+                ok("no-palette payload keeps the byte-identical legacy sky",
+                        "hot pair (0.42, 0.24, 0.12)/(0.88, 0.55, 0.28)")
+        else:
+                bad("no-palette payload keeps the byte-identical legacy sky",
+                        "top=%s hor=%s" % [
+                        main.sky_mat.sky_top_color.to_html(false) if main.sky_mat != null else "none",
+                        main.sky_mat.sky_horizon_color.to_html(false) if main.sky_mat != null else "none"])
         # 10) the soak: FRAMES_OF_SOAK idle frames with periodic re-feeds
         # (interpolation, honest-rate EMA, the _process machinery).
         var f := 0
