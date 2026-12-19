@@ -517,26 +517,32 @@ def chain_budget_kg(ship: Any, tick: int, j_per_kg: float, flux_w_m2: float) -> 
     """Kg the chain can process THIS decision for a stage of j_per_kg J/kg.
 
     Budget = elapsed sim time since the last chain work x the power-paced
-    rate x the rig count. The FIRST call of a fresh ship sees one decision
-    period of accumulation (the rig was idle while the ship flew). Consumes
-    nothing: the action stamps ship.chain_tick = tick itself.
+    rate. The FIRST call of a fresh ship sees one decision period of
+    accumulation (the rig was idle while the ship flew). Consumes nothing:
+    the action stamps ship.chain_tick = tick itself.
 
     V-8b (TZ-SIM-DEEPENING §18): the window's BURN DRAW is honored -- the
     chain cannot spend joules the bus already promised to a burn inside the
-    same accrual window: budget = max(0, P*E - burn_draw_w_s)/J*rigs (the
+    same accrual window: budget = max(0, P*E - burn_draw_w_s)/J (the
     registry wording "the chain is paced by the supply minus the period's
     burn draw"; the burn's own theta gate is UNCHANGED -- the one-sided
     resolution in favor of thrust). A clean window (no electric burn since
     the last stamp -- every chem/sail craft the witness ever flew books
-    exactly 0.0) keeps the EXACT legacy expression below, byte-identical.
-    The rigs factor stays the throughput multiplier ON TOP of the energy
-    budget (the legacy semantics; the draw is subtracted ONCE -- the bus is
-    one). The 3-R reactor banking is UNCHANGED: the reactor produced power
-    all E seconds; the burn drew FROM its output, the chain got the rest.
+    exactly 0.0) keeps the legacy expression below; rigs=1 is byte-identical.
+
+    V-10 CLOSED (TZ-PHYSICAL-ENGINEERING-REALISM §7.0, 2026-12-28, the
+    owner pre-authorization directive 2026-12-20): the rigs factor no
+    longer multiplies the ENERGY budget -- (rigs-1)*P was free energy
+    (the registered direction: in favor of the probes). `chain_rigs`
+    remains the installed-equipment counter and the FUTURE machine
+    throughput ceiling (a slice of its own); the bus is one, and one
+    joule buys one joule of chain work no matter how many lines wait.
+    rigs=1 ships are bit-identical to the legacy expression. The 3-R
+    reactor banking is UNCHANGED: the reactor produced power all E
+    seconds; the burn drew FROM its output, the chain got the rest.
     """
     prev = int(getattr(ship, "chain_tick", -1))
     elapsed_ticks = DECIDE_EVERY_TICKS if prev < 0 else max(0, int(tick) - prev)
-    rigs = max(1, int(getattr(ship, "chain_rigs", 1)))
     power = chain_power_w(ship, flux_w_m2)
     if power <= 0.0 or j_per_kg <= 0.0:
         return 0.0
@@ -548,9 +554,9 @@ def chain_budget_kg(ship: Any, tick: int, j_per_kg: float, flux_w_m2: float) -> 
             # tickets do not move the clock -- an overloaded window): the
             # honest answer is plant_busy, the line waits.
             return 0.0
-        return energy_j / float(j_per_kg) * rigs
+        return energy_j / float(j_per_kg)
     rate_kg_s = power / float(j_per_kg)
-    return rate_kg_s * elapsed_ticks * TICK_SECONDS * rigs
+    return rate_kg_s * elapsed_ticks * TICK_SECONDS
 
 
 # --- stage models (pure functions) --------------------------------------------

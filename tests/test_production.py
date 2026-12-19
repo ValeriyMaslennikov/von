@@ -116,14 +116,24 @@ def test_farther_from_the_star_is_slower_industry(chain_sim) -> None:
     assert budget_2au == pytest.approx(budget_1au / 4.0)
 
 
-def test_rigs_multiply_the_throughput(chain_sim) -> None:
-    """A second industrial line doubles the budget (capacity reproduction)."""
+def test_rigs_do_not_multiply_the_energy_budget(chain_sim) -> None:
+    """V-10 closed (TZ-PHYSICAL-ENGINEERING-REALISM §7.0, 2026-12-28).
+
+    The legacy pin here once asserted `rigs` TRIPLED the window budget --
+    i.e. (rigs-1)*P of free bus energy, the registered in-favor-of-probes
+    error. The honest physics: one bus joule buys one joule of chain work
+    however many lines wait. The budget must be INDEPENDENT of chain_rigs;
+    the counter stays installed equipment (the future machine-rate ceiling
+    is a registered slice of its own, master doc §9).
+    """
     sim, ship = chain_sim
     sim.tick = 2_000
     base = prod.chain_budget_kg(ship, sim.tick, prod.REFINE_J_PER_KG, 1361.0)
     ship.chain_rigs = 3
-    tripled = prod.chain_budget_kg(ship, sim.tick, prod.REFINE_J_PER_KG, 1361.0)
-    assert tripled == pytest.approx(base * 3.0)
+    same_window = prod.chain_budget_kg(
+        ship, sim.tick, prod.REFINE_J_PER_KG, 1361.0
+    )
+    assert same_window == pytest.approx(base)
 
 
 # ---------------- smelting ----------------
