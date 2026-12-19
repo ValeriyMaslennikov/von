@@ -77,9 +77,14 @@ def test_refining_wears_the_plant_ungated() -> None:
     conv = 10_000.0 - ship.hold_kg
     assert conv > 0.0
     assert ship.plant_wear == pytest.approx(conv * qc.SMELTER_WEAR_PER_KG)
-    # Linearity: another identical smelt doubles the wear.
-    ship.hold_kg = conv
+    # Linearity: another identical smelt doubles the wear. V-13: the
+    # second batch needs a FRESH bus window (the first call stamped).
+    from vnp_sim.core.si import DECIDE_EVERY_TICKS
+
+    ship.hold_kg = conv  # exactly the first window's share again
+    sim.tick += DECIDE_EVERY_TICKS
     assert sim.refine(ship.id) is True
+    assert ship.hold_kg == pytest.approx(0.0)  # the same-sized window took it all
     assert ship.plant_wear == pytest.approx(2.0 * conv * qc.SMELTER_WEAR_PER_KG)
 
 

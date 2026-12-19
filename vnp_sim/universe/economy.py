@@ -1154,18 +1154,26 @@ class EconomyMixin:
             return self._fail(ship, "tank_full")
         if ship.hold_kg <= 1e-9:
             return self._fail(ship, "nothing_to_refine")
-        if ship.refine_tick < 0:
-            ship.refine_tick = self.tick
-        elapsed = max(0, self.tick - ship.refine_tick)
-        # PHYS stage 8 (§14): the p-smelter runs on the AGED panels -- an old
-        # probe refines slower (the honest consequence of photovoltaic EOL).
+        # V-13 closed (2026-12-28): the pace is the ship's REAL power at
+        # the local flux over the open bus window (chain_budget_kg with the
+        # sourced PROP_SYNTH_J_PER_KG = 216 MJ/kg). The old 0.25 kg/tick
+        # implied ~20 kWh/kg with NO ledger -- and diverged 1000x from the
+        # rover plant. panel_health is inside chain_power_w (the farm
+        # term), so an old probe still refines slower (PHYS stage 8 §14).
+        from vnp_sim.engineering.production import (
+            PROP_SYNTH_J_PER_KG,
+            chain_budget_kg,
+        )
+
         conv = min(
             space,
             ship.hold_kg,
-            _sim.SHIP_ISRU_KG_PER_TICK * ship.panel_health * elapsed,
+            chain_budget_kg(
+                ship, self.tick, PROP_SYNTH_J_PER_KG, self._chain_flux(ship)
+            ),
         )
         if conv <= 1e-9:
-            return self._fail(ship, "nothing_to_refine")  # nothing accumulated yet
+            return self._fail(ship, "plant_busy")  # window drained/busy
         ship.hold_kg -= conv
         ship.fuel_kg += conv
         # M3 (night 23): the p-smelter draws the partitions ore-first too --
@@ -1174,6 +1182,11 @@ class EconomyMixin:
         from vnp_sim.engineering.production import rebalance_after_take
 
         rebalance_after_take(ship, conv)
+        # The synth IS chain-class bus work: bank the reactor window and
+        # stamp (3-R pattern). refine_tick stays as telemetry only.
+        self._bank_reactor_chain_work(ship)
+        ship.chain_tick = self.tick
+        ship.burn_draw_w_s = 0.0
         ship.refine_tick = self.tick
         # PHASE 7 slice (engineering/quality.py): the smelter WEARS with the
         # tonnes it refines (ungated ledger accrual; consumers are gated).
@@ -1645,7 +1658,32 @@ class EconomyMixin:
             return self._fail(ship, "not_in_orbit")
         space = ship.fuel_cap_kg - ship.fuel_kg
         want = ship.hold_kg if kg is None else min(float(kg), ship.hold_kg)
-        conv = max(0.0, min(want, space))
+        # V-13 closed (TZ-PHYSICAL-ENGINEERING-REALISM §7.4, 2026-12-28):
+        # the conversion is no longer an INSTANT unbounded hand-wave -- the
+        # p-smelter pays the SOURCED synthesis energy (PROP_SYNTH_J_PER_KG
+        # = 216 MJ/kg) out of the SAME bus window the chain paces with
+        # (chain_budget_kg: one energy bookkeeping, first-come per window;
+        # the reactor banks the window like every chain action, 3-R). The
+        # 2026-12-05 freeze-diag AVAILABILITY is kept: a bus with a full
+        # hold still refines in orbit -- now at the honest rate. A pilot
+        # calls refine per decision period; a kyr warp stride harvests the
+        # whole accumulated window (warp-honest as before).
+        from vnp_sim.engineering.production import (
+            PROP_SYNTH_J_PER_KG,
+            chain_budget_kg,
+        )
+
+        # An empty hold/bay is the more fundamental refusal -- it stays
+        # "nothing_to_refine" whatever the window state is (the honest
+        # disambiguation the bot contract pins).
+        if want <= 1e-9 or space <= 1e-9:
+            return self._fail(ship, "nothing_to_refine")
+        budget = chain_budget_kg(
+            ship, self.tick, PROP_SYNTH_J_PER_KG, self._chain_flux(ship)
+        )
+        if budget <= 1e-9:
+            return self._fail(ship, "plant_busy")
+        conv = max(0.0, min(want, space, budget))
         if conv <= 1e-9:
             return self._fail(ship, "nothing_to_refine")
         ship.hold_kg -= conv
@@ -1660,6 +1698,12 @@ class EconomyMixin:
         from vnp_sim.engineering.quality import SMELTER_WEAR_PER_KG
 
         ship.plant_wear = min(1.0, ship.plant_wear + conv * SMELTER_WEAR_PER_KG)
+        # The synth IS chain-class bus work: bank the reactor window and
+        # stamp (the 3-R single-bookkeeping pattern; refusals never stamp).
+        self._bank_reactor_chain_work(ship)
+        ship.chain_tick = self.tick
+        ship.burn_draw_w_s = 0.0
+        ship.refine_tick = self.tick  # telemetry: the last synth harvest
         self._emit(
             "ISRU_REFINED",
             ship_id=ship_id,

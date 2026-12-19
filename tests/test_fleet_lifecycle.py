@@ -94,8 +94,27 @@ def test_landing_and_ascent_burn_fuel() -> None:
     # Recall loads the HOLD first (to the blueprint's own cap), then the
     # tanks; the ascent burn is computed on dry+cargo (you launch with the
     # cargo aboard).
+    # V-13 (2026-12-28): the launch fuel line tops off ONE bus window; the
+    # BULK of the propellant is synthesized DURING the stay -- the pilot's
+    # load_depot + refine cycle over decision windows (exactly the RULE
+    # bot's own _when_landed loop; 216 MJ/kg is real ISRU physics). The
+    # test runs that honest stay: 120 t of ore -> propellant window by
+    # window, then recalls with the tank at the honest level.
+    from vnp_sim.core.si import DECIDE_EVERY_TICKS
+
+    target = 400_000.0 + 120_000.0
+    for _ in range(40_000):
+        need = target - ship.fuel_kg
+        if need <= 0.0:
+            break
+        sim.tick += DECIDE_EVERY_TICKS  # one window of idle bus time
+        sim.load_depot(
+            ship.id, min(need, max(0.0, ship.hold_cap_kg - ship.hold_kg))
+        )
+        assert sim.refine(ship.id, need) is True
+    assert ship.fuel_kg == pytest.approx(target, rel=1e-6)
     hold_load = ship.hold_cap_kg
-    fuel_pumped = 120_000.0  # the whole depot remainder -> propellant
+    sim.tick += DECIDE_EVERY_TICKS  # the launch line's window
     # PHYS stage 10: the honest ascent ticket of the actual ignition stack
     # (the boarding rover's 6 t body nets out against the spare that rolled
     # off at deploy -- dry_spawn is the honest bookkeeping base).
@@ -106,7 +125,10 @@ def test_landing_and_ascent_burn_fuel() -> None:
     )[1]
     assert sim.recall(ship.id)
     assert ship.hold_kg == pytest.approx(hold_load, rel=1e-6)
-    assert ship.fuel_kg == pytest.approx(400_000.0 + fuel_pumped - ascend_fuel, rel=1e-6)
+    # The hold load drains the depot BEFORE the fuel line runs: the line
+    # finds an empty depot and tops off 0 kg (honest books -- the window
+    # cap is exercised in the refusal test above where ore remains).
+    assert ship.fuel_kg == pytest.approx(target - ascend_fuel, rel=1e-6)
     events = sim.drain_events()
     assert any(e["event"] == "ASCENT_BURN" for e in events)
 
@@ -127,13 +149,29 @@ def test_recall_without_ascent_fuel_stays_landed() -> None:
     # by the deploy fuel line) must be dry too, or recall would legitimately
     # pump it back into the bus.
     sim.get_surface(ship.planet_id).units[rover_unit_id(ship.id)].fuel_kg = 0.0
+    from vnp_sim.engineering.production import (
+        PROP_SYNTH_J_PER_KG,
+        chain_budget_kg,
+    )
+    from vnp_sim.units.unit import BODY_MASS_KG
+
+    # recall BOARDS the rover before the fuel line: its body lands on the
+    # bus dry books, so the dry-scaled reference farm is computed WITH it.
+    ship.dry_kg += BODY_MASS_KG
+    topoff = chain_budget_kg(
+        ship, sim.tick, PROP_SYNTH_J_PER_KG, sim._chain_flux(ship)
+    )
+    ship.dry_kg -= BODY_MASS_KG  # recall adds it for real (deterministic)
     assert not sim.recall(ship.id)
     assert ship.state == "LANDED"  # still on the surface: no teleport to orbit
     assert ship.last_result == "not_enough_fuel"
-    # Pump-before-ignition: hold full (200 t) and the 30 t remainder IS in
-    # the tanks — but the ascent needs more, so the ship stays planetside.
+    # Pump-before-ignition (V-13, 2026-12-28): hold full (200 t) and ONE
+    # WINDOW's worth of synthesis is in the tanks — the rest of the 30 t
+    # stays honest ore in the depot, and the ascent still needs more, so
+    # the ship stays planetside. The pilot's honest answer is the refine
+    # loop over the stay (the RULE bot's own _when_landed policy).
     assert ship.hold_kg == pytest.approx(ship.hold_cap_kg, rel=1e-6)
-    assert ship.fuel_kg == pytest.approx(30_000.0, rel=1e-6)
+    assert ship.fuel_kg == pytest.approx(topoff, rel=1e-6)
 
 
 def test_probe_can_strand_in_orbit_without_landing_fuel() -> None:
@@ -163,6 +201,23 @@ def test_recall_loads_ore_and_refuels_isru() -> None:
     sim.get_surface(ship.planet_id).units[rover_unit_id(ship.id)].fuel_kg = 0.0
     ue = ENGINES[DEFAULT_ENGINE].exhaust_velocity_ms
     planet = sim.planet(ship.planet_id)
+    # V-13 (2026-12-28): the honest stay -- the pilot's load_depot + refine
+    # cycle synthesizes the 120 t depot remainder window by window (216
+    # MJ/kg; exactly the RULE bot's own _when_landed policy), THEN the
+    # recall loads the hold to cap and the ascent is paid on dry+cargo.
+    from vnp_sim.core.si import DECIDE_EVERY_TICKS
+
+    target = 400_000.0 + 120_000.0
+    for _ in range(40_000):
+        need = target - ship.fuel_kg
+        if need <= 0.0:
+            break
+        sim.tick += DECIDE_EVERY_TICKS  # one window of idle bus time
+        sim.load_depot(
+            ship.id, min(need, max(0.0, ship.hold_cap_kg - ship.hold_kg))
+        )
+        assert sim.refine(ship.id, need) is True
+    assert ship.fuel_kg == pytest.approx(target, rel=1e-6)
     # PHYS stage 10: the ascent is the honest fixed-point ticket of the
     # dry+cargo stack (gravity losses from the real cluster thrust); the
     # boarding rover's 6 t nets out against the spare that rolled off.
@@ -173,10 +228,11 @@ def test_recall_loads_ore_and_refuels_isru() -> None:
     assert sim.recall(ship.id)
     assert ship.state == "ORBITING"
     assert ship.hold_kg == pytest.approx(ship.hold_cap_kg)  # hold loads first, to cap
-    # ISRU: the whole 120 t depot remainder -> propellant (the honest NTP
-    # ascent of a loaded stack needs it), then the ascent burn is paid
-    # on dry+cargo mass (you launch with the cargo aboard).
-    assert ship.fuel_kg == pytest.approx(400_000.0 + 120_000.0 - ascend_fuel)
+    # ISRU books: the whole 120 t depot remainder became propellant DURING
+    # the stay (window-paced refine -- the honest NTP ascent of a loaded
+    # stack needs it); the hold load drains the rest and the fuel line
+    # finds an empty depot, so the ascent is paid on the synthesized tank.
+    assert ship.fuel_kg == pytest.approx(target - ascend_fuel, rel=1e-6)
     # Exports are booked exactly: the depot drained and the balance is
     # unchanged relative to the pre-recall baseline (spec 17.1).
     assert surface.mass_balance_error == pytest.approx(err_before)

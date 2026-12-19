@@ -41,6 +41,7 @@ from vnp_sim.core.scheduler import (
     adaptive_step,
 )
 from vnp_sim.core.si import DECIDE_EVERY_TICKS
+from vnp_sim.engineering.production import PROP_SYNTH_J_PER_KG as _PROP_SYNTH_J
 from vnp_sim.units.unit import (
     BODY_MASS_KG,
     DRONE_BURN_SOAK_J_PER_KG,
@@ -268,13 +269,19 @@ def _json_kms(value_kms: float, digits: int) -> float | None:
     keeps the exact legacy rounding -- bit-identical for all existing ships.
     """
     return round(value_kms, digits) if math.isfinite(value_kms) else None
-# Ship ISRU pacing (2026-12-06): the probe carries its own refinery (the
-# p-smelter component of engineering/probe.py). Solar farm ~305 kW at 1 AU,
-# ~20 kWh/kg for oxide reduction + electrolysis + liquefaction -> ~15 kg/h
-# = 0.25 kg per sim minute. The conversion runs CONTINUOUSLY between pilot
-# decisions; a refine action harvests what accumulated since the last one
-# (warp-honest: a kyr stride refines the whole batch, real-time refines kg).
-SHIP_ISRU_KG_PER_TICK = 0.25
+# Ship ISRU pacing (2026-12-06; V-13 closed 2026-12-28): the probe carries
+# its own refinery (the p-smelter component of engineering/probe.py).
+# The HONEST specific energy is the single-sourced PROP_SYNTH_J_PER_KG
+# (216 MJ/kg = 60 kWh/kg: electrolysis 39.4 min / ~72% stack + liquefaction
+# 10-13 -- see engineering/production.py); the old "~20 kWh/kg -> 0.25
+# kg/tick" pace existed only as this comment and never drew any ledger.
+# This constant is now the DERIVED REFERENCE RATE at the reference farm
+# (700 m2 x 0.32 x 1361 W/m2 = 304,942 W at 1 AU): P*60s/216 MJ/kg. The
+# LIVE per-ship rate is power-derived (chain_power_w at the local flux,
+# health and bus caps included) -- actions and observables read that.
+
+REF_CHAIN_POWER_W = 700.0 * 0.32 * 1361.0  # the reference farm at 1 AU
+SHIP_ISRU_KG_PER_TICK = REF_CHAIN_POWER_W * 60.0 / _PROP_SYNTH_J  # ~0.0847
 
 # PHYS stage 8 (spec §14) panel ageing moved to universe/panels.py with
 # P3-T4 (move-don't-rewrite): the accrual policy arrives with the

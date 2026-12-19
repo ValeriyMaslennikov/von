@@ -291,10 +291,12 @@ def test_refine_moves_hold_mass_into_the_tank() -> None:
     ship.fuel_kg = 10_000.0
     tank_space = ship.fuel_cap_kg - ship.fuel_kg
     assert sim.refine(ship.id, None)
-    assert ship.hold_kg == pytest.approx(40_000.0 - min(40_000.0, tank_space))
-    assert ship.fuel_kg == pytest.approx(
-        10_000.0 + min(40_000.0, tank_space)
-    )
+    # V-13 (2026-12-28): the conversion is WINDOW-PACED (216 MJ/kg from
+    # the bus): one call moves the OPEN WINDOW's share, and the ledger
+    # stays exact to the kilogram on both books -- per window.
+    conv = 40_000.0 - ship.hold_kg
+    assert 0.0 < conv < min(40_000.0, tank_space)
+    assert ship.fuel_kg == pytest.approx(10_000.0 + conv)
     assert sim.drain_events()  # ISRU_REFINED emitted
     # An empty hold refines nothing.
     ship.hold_kg = 0.0

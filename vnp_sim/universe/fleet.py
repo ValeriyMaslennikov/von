@@ -432,9 +432,36 @@ class FleetMixin:
         fill_cap = safe_fill_cap_kg(
             ship.dry_kg + ship.hold_kg, fill_thrust, g_ms2
         )
-        fuel_load = self._take_from_depot(
-            surface, min(ship.fuel_cap_kg - ship.fuel_kg, max(0.0, fill_cap - ship.fuel_kg))
+        # V-13 closed (TZ-PHYSICAL-ENGINEERING-REALISM §7.4/D-8, 2026-12-28):
+        # the fuel line no longer converts the WHOLE depot instantaneously --
+        # ore -> propellant pays the sourced synthesis energy (216 MJ/kg)
+        # out of the SAME bus window every chain action paces with. The
+        # launch line tops off ONE open window's worth (the ship's plant
+        # has been synthesizing the bulk DURING the stay: the pilot's
+        # load_depot + refine cycle; see D-8 in the master program doc).
+        # What the window cannot synthesize stays honest ore in the depot.
+        from vnp_sim.engineering.production import (
+            PROP_SYNTH_J_PER_KG,
+            chain_budget_kg,
         )
+
+        synth_cap = chain_budget_kg(
+            ship, self.tick, PROP_SYNTH_J_PER_KG, self._chain_flux(ship)
+        )
+        fuel_load = self._take_from_depot(
+            surface,
+            min(
+                ship.fuel_cap_kg - ship.fuel_kg,
+                max(0.0, fill_cap - ship.fuel_kg),
+                synth_cap,
+            ),
+        )
+        if fuel_load > 0.0:
+            # The synth IS chain-class bus work: bank + stamp the window
+            # (3-R pattern; the reactor aged while producing this energy).
+            self._bank_reactor_chain_work(ship)
+            ship.chain_tick = self.tick
+            ship.burn_draw_w_s = 0.0
         ship.fuel_kg += fuel_load
         if hold_load > 0 or fuel_load > 0:
             surface.export_mass(hold_load + fuel_load)

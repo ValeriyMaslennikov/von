@@ -196,30 +196,45 @@ def build_observation(sim: Any, ship: Any) -> dict[str, Any]:
     # min(tank space, hold, rate x elapsed) -- because the observation and
     # the action fire in the same tick (no sim time passes between them).
     if str(getattr(ship, "state", "")) in ("ORBITING", "LANDED"):
-        rate = sim_mod.SHIP_ISRU_KG_PER_TICK * float(
-            getattr(ship, "panel_health", 0.0)
+        # V-13 (2026-12-28): the honest p-smelter model -- the pace is the
+        # ship's REAL bus power at the local flux (health inside), and the
+        # ready batch is the open bus WINDOW's energy (since the last chain
+        # work) priced at the sourced PROP_SYNTH_J_PER_KG. The observable
+        # mirrors the kernel's refine_propellant EXACTLY (same chain_budget
+        # expression; the action fires in the same tick, no sim time passes).
+        from vnp_sim.engineering.production import (
+            PROP_SYNTH_J_PER_KG,
+            chain_budget_kg,
         )
-        started = getattr(ship, "refine_tick", -1)
-        started = int(started) if isinstance(started, int) and started >= 0 else None
-        elapsed = 0 if started is None else max(0, tick - started)
+
+        flux = sim._chain_flux(ship)  # the kernel's own flux incl. weather
         ready = max(
             0.0,
             min(
                 float(getattr(ship, "fuel_cap_kg", 0.0))
                 - float(getattr(ship, "fuel_kg", 0.0)),
                 float(getattr(ship, "hold_kg", 0.0)),
-                rate * elapsed,
+                chain_budget_kg(
+                    ship, tick, PROP_SYNTH_J_PER_KG, flux
+                ),
             ),
         )
+        rate = chain_budget_kg(
+            ship, tick, PROP_SYNTH_J_PER_KG, flux
+        ) / max(1, 60)  # per-tick share of the window (60 s/tick at 60-tick windows)
+        started = getattr(ship, "chain_tick", -1)
+        started = int(started) if isinstance(started, int) and started >= 0 else None
         obs["isru"] = {
             "refine_ready_kg": round(ready, 3),
             "rate_kg_per_tick": round(rate, 6),
             "batch_started_tick": started,
             "note": (
-                "refine_propellant конвертирует ровно refine_ready_kg; "
-                "0 при руде в трюме = пачка ещё не накопилась, жди "
-                "(batch_started_tick null = первый вызов запускает часы); "
-                "скорость падает с износом панелей"
+                "refine_propellant конвертирует ровно refine_ready_kg за "
+                "открытое окно энергосборы (окно начинается на "
+                "batch_started_tick); 0 при руде в трюме = окно занято "
+                "цепью/выжигом, жди следующего; скорость = реальная "
+                "мощность шины на локальном потоке (износ панелей и "
+                "реакторы внутри), 216 МДж/кг синтеза"
             ),
         }
     obs["role"] = ship_role(ship)

@@ -35,7 +35,12 @@ sys.path.insert(0, "scripts")
 import multi_agent_lab as lab
 
 from vnp_sim.ai.protocol import build_observation
-from vnp_sim.universe.sim import SHIP_ISRU_KG_PER_TICK, SimState
+from vnp_sim.core.si import DECIDE_EVERY_TICKS
+from vnp_sim.engineering.production import (
+    PROP_SYNTH_J_PER_KG,
+    chain_budget_kg,
+)
+from vnp_sim.universe.sim import SimState
 
 
 @pytest.fixture()
@@ -48,16 +53,37 @@ def sim() -> SimState:
 # ---------------- gap 3: the p-smelter time batch (isru block) -------------
 
 
+def _window_budget(sim: SimState, ship) -> float:
+    """The kernel's own open-window propellant batch (V-13, 2026-12-28):
+    chain_budget_kg at the sourced PROP_SYNTH_J_PER_KG over the LOCAL
+    flux -- the exact expression refine/refine_propellant and the isru
+    observation both use."""
+    return chain_budget_kg(
+        ship, sim.tick, PROP_SYNTH_J_PER_KG, sim._chain_flux(ship)
+    )
+
+
 def test_isru_block_is_conditional_and_honest_at_birth(sim: SimState) -> None:
     obs = build_observation(sim, sim.ships["P-1"])
     isru = obs["isru"]
-    # a fresh smelter has cooked nothing: the first call only starts the
-    # clock (the kernel sets refine_tick on that call -- see the pin below)
-    assert isru["refine_ready_kg"] == 0.0
-    assert isru["batch_started_tick"] is None
-    # the rate is the kernel's own formula over the ship's real health
+    # V-13 window semantics (2026-12-28): the ready batch is the OPEN BUS
+    # WINDOW at the sourced 216 MJ/kg. A fresh ship never worked the chain,
+    # so the window carries the same idle-accumulation head start every
+    # chain action gets (one decision period of the idle flight).
+    ship = sim.ships["P-1"]
+    ready_expect = max(
+        0.0,
+        min(
+            ship.fuel_cap_kg - ship.fuel_kg, ship.hold_kg, _window_budget(sim, ship)
+        ),
+    )
+    assert isru["refine_ready_kg"] == pytest.approx(ready_expect, abs=1e-3)
+    assert isru["batch_started_tick"] is None  # the chain never stamped
+    # the rate is the window budget's per-tick share at THIS station's
+    # flux (flux-dependent now -- the old flat 0.25 kg/tick implied an
+    # unledgered ~20 kWh/kg everywhere)
     assert isru["rate_kg_per_tick"] == pytest.approx(
-        SHIP_ISRU_KG_PER_TICK * sim.ships["P-1"].panel_health
+        _window_budget(sim, ship) / DECIDE_EVERY_TICKS, abs=1e-6
     )
     # Э3: the block exists ONLY where the smelter can legally run
     sim.ships["P-1"].state = "TRANSIT"
@@ -68,33 +94,37 @@ def test_isru_ready_is_exactly_what_the_smelter_converts(sim: SimState) -> None:
     ship = sim.ships["P-1"]
     ship.hold_kg = 500.0
     ship.fuel_kg = 0.0
-    # the first call starts the clock and is honestly refused...
-    assert not sim.refine_propellant(ship.id)
-    assert ship.last_result == "nothing_to_refine"
-    assert ship.refine_tick == sim.tick  # the clock the observation reports
-    sim.step(1440)  # one sol of cooking
+    # V-13: the first call HARVESTS the open window (the idle-flight head
+    # start) -- the observation published exactly this batch.
     obs = build_observation(sim, ship)
     ready = obs["isru"]["refine_ready_kg"]
     assert ready > 0.0
-    assert obs["isru"]["batch_started_tick"] == 0
     fuel_before = ship.fuel_kg
     assert sim.refine_propellant(ship.id)
     # THE honesty pin: the published number is the kernel's own conversion
     assert ship.fuel_kg - fuel_before == pytest.approx(ready, abs=1e-3)
-    # the batch clock restarted: the same-tick observation says wait
+    # the window is spent now: the same-tick observation says wait
     obs2 = build_observation(sim, ship)
     assert obs2["isru"]["refine_ready_kg"] == 0.0
     assert obs2["isru"]["batch_started_tick"] == sim.tick
+    assert ship.chain_tick == sim.tick  # the kernel stamped the window
+    sim.step(1440)  # a sol of idle accumulation re-opens the window
+    obs3 = build_observation(sim, ship)
+    assert obs3["isru"]["refine_ready_kg"] > 0.0
+    assert sim.refine_propellant(ship.id)  # and the re-opened batch converts
+    assert ship.fuel_kg > fuel_before + ready
 
 
 def test_nothing_to_refine_is_disambiguable_now(sim: SimState) -> None:
     ship = sim.ships["P-1"]
-    # the "wait" case: ore aboard, batch not started -- NOT "no ore"
+    # the "wait" case (V-13): ore aboard, the WINDOW just spent by the
+    # chain/synth work -- NOT "no ore"
     ship.hold_kg = 300.0
+    ship.chain_tick = sim.tick
     obs = build_observation(sim, ship)
     assert obs["ship"]["hold_kg"] > 0.0
     assert obs["isru"]["refine_ready_kg"] == 0.0
-    assert obs["isru"]["batch_started_tick"] is None
+    assert obs["isru"]["batch_started_tick"] == sim.tick
     # the "mine/load" case: the hold is the honest empty one
     ship.hold_kg = 0.0
     obs2 = build_observation(sim, ship)
@@ -105,19 +135,20 @@ def test_nothing_to_refine_is_disambiguable_now(sim: SimState) -> None:
 
 def test_isru_rate_follows_panel_health_to_zero(sim: SimState) -> None:
     ship = sim.ships["P-1"]
+    full = build_observation(sim, ship)["isru"]["rate_kg_per_tick"]
     ship.panel_health = 0.5
-    obs = build_observation(sim, ship)
-    assert obs["isru"]["rate_kg_per_tick"] == pytest.approx(
-        0.5 * SHIP_ISRU_KG_PER_TICK
-    )
+    half = build_observation(sim, ship)["isru"]["rate_kg_per_tick"]
+    # the farm term halves with health (the kernel's own chain_power --
+    # the reference ship carries no reactor, so the relation is exact)
+    assert half == pytest.approx(0.5 * full, abs=1e-6)  # the published rate rounds to 6dp
     # dead panels: the smelter is dead and the observation says so
     # (health is the test's scenario input; no step afterwards -- the
     # degradation model would recompute it)
     sim.step(10)
     ship.panel_health = 0.0
-    ship.refine_tick = 0
+    ship.chain_tick = 0
     obs2 = build_observation(sim, ship)
-    assert obs2["isru"]["batch_started_tick"] == 0  # a long-cooked batch...
+    assert obs2["isru"]["batch_started_tick"] == 0  # a long-open window...
     assert obs2["isru"]["rate_kg_per_tick"] == 0.0
     assert obs2["isru"]["refine_ready_kg"] == 0.0
 

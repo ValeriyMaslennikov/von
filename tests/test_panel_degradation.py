@@ -8,6 +8,8 @@ the number of stride steps.
 
 import math
 
+import pytest
+
 from vnp_sim.units.my_bot import Bot
 from vnp_sim.units.unit import PANEL_DOSE_SCALE_YEARS, PANEL_EOL_LOSS
 from vnp_sim.universe.sim import (
@@ -56,17 +58,30 @@ def test_warp_stride_ages_exactly_like_many_small_steps() -> None:
 
 
 def test_aged_panels_slow_the_onboard_isru() -> None:
+    """V-13 window pacing (2026-12-28): the p-smelter's batch is the open
+    bus window priced at the sourced 216 MJ/kg -- the kernel's own
+    chain_budget_kg expression, never the old flat 0.25 kg/tick."""
+    from vnp_sim.engineering.production import (
+        PROP_SYNTH_J_PER_KG,
+        chain_budget_kg,
+    )
+
     sim = SimState.create(42)
     ship = sim.spawn_bot_ship(Bot)
-    ship.hold_kg = 500.0
+    ship.hold_kg = 1_000_000.0  # above the window: the PACE itself is the pin
     ship.state = "ORBITING"
     ship.fuel_kg = 0.0
-    ship.refine_tick = sim.tick
+    ship.chain_tick = sim.tick  # the window opens NOW
     sim.tick += 1000
+    fresh_conv = chain_budget_kg(
+        ship, sim.tick, PROP_SYNTH_J_PER_KG, sim._chain_flux(ship)
+    )
+    assert fresh_conv > 0.0
     assert sim.refine_propellant(ship.id) is True
-    fresh_conv = 0.25 * 1000.0  # full-health pacing: SHIP_ISRU_KG_PER_TICK
     assert abs(ship.fuel_kg - fresh_conv) < 1e-6
-    # An aged fleet refines slower (PHYS stage 8 consequence).
+    # An aged fleet refines slower (PHYS stage 8 consequence): the farm
+    # term inside chain_power scales with health, so the SAME open window
+    # converts proportionally less on aged panels.
     ship2 = sim.spawn_ship(
         "probe-01-c1",
         ship.star_id,
@@ -78,13 +93,21 @@ def test_aged_panels_slow_the_onboard_isru() -> None:
     ship2.panel_dose = 120.0
     ship2.panel_health = panel_health_of_dose(120.0)
     assert ship2.panel_health < ship.panel_health
-    ship2.hold_kg = 500.0
+    ship2.hold_kg = 1_000_000.0
     ship2.state = "ORBITING"
     ship2.fuel_kg = 0.0
-    ship2.refine_tick = sim.tick
-    sim.tick += 1000
+    ship2.chain_tick = sim.tick - 1000  # the same-length open window
+    aged_conv = chain_budget_kg(
+        ship2, sim.tick, PROP_SYNTH_J_PER_KG, sim._chain_flux(ship2)
+    )
+    assert aged_conv > 0.0
     assert sim.refine_propellant(ship2.id) is True
-    assert abs(ship2.fuel_kg - 0.25 * ship2.panel_health * 1000.0) < 1e-6
+    assert abs(ship2.fuel_kg - aged_conv) < 1e-6
+    # the honest degradation relation: the farm-only supply scales with health
+    assert aged_conv == pytest.approx(
+        fresh_conv * ship2.panel_health / ship.panel_health, rel=1e-9
+    )
+    assert ship2.fuel_kg < ship.fuel_kg
 
 
 def test_surface_units_age_under_flux_and_charge_slower() -> None:

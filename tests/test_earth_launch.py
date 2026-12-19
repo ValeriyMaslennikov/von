@@ -280,7 +280,23 @@ def test_the_bot_refines_the_unliftable_excess_on_earth(real_env):
     assert kg == pytest.approx(min(ship.hold_kg - lift_cap,
                                    ship.fuel_cap_kg - ship.fuel_kg), rel=0.01)
     hold_before, fuel_before = ship.hold_kg, ship.fuel_kg
-    assert sim.refine(ship.id, kg) is True
+    # V-13 (2026-12-28): the committed excess executes over REAL kernel
+    # windows (216 MJ/kg from the bus; at the real Earth's flux this is
+    # ~decade-of-days of honest ISRU time compressed into the test loop).
+    # Both books land on the exact same numbers as the old instant call.
+    from vnp_sim.core.si import DECIDE_EVERY_TICKS
+
+    converted = 0.0
+    first = None
+    for _ in range(500_000):
+        if converted >= kg - 1e-9:
+            break
+        sim.tick += DECIDE_EVERY_TICKS
+        assert sim.refine(ship.id, kg - converted) is True
+        if first is None:
+            first = ship.fuel_kg - fuel_before - converted
+            assert 0.0 < first < 100.0  # the honest window scale, not the firehose
+        converted = ship.fuel_kg - fuel_before
     assert ship.hold_kg == pytest.approx(hold_before - kg, rel=1e-6)
     assert ship.fuel_kg == pytest.approx(fuel_before + kg, rel=1e-6)
     # The lightened bay now lifts: the honest recall flies.

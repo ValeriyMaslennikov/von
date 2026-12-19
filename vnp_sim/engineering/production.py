@@ -143,6 +143,25 @@ CRUST_FRACTION = {
 # honest gap -- parts specs below avoid PEEK on purpose).
 NON_PRODUCIBLE = ("PEEK-polymer",)
 
+# --- propellant synthesis: ore -> working fluid (V-13, 2026-12-28) ------------
+# The single source of the SPECIFIC ENERGY of turning mined rock into the
+# fleets' propellant (LH2-class chemistry: water electrolysis + cryogenic
+# liquefaction). Every conversion path (the rover's depot refuel, the
+# onboard p-smelter, the recall fuel line) pays THIS number -- the old
+# fleet had a 1000x internal divergence (0.02 kWh/kg rover vs an implied
+# ~20 kWh/kg ship rate with no ledger at all).
+# Sourced band 50-65 kWh/kg: electrolysis thermodynamic minimum 39.4
+#   kWh/kg H2 HHV (Tashie-Lewis & Niu 2021, doi:10.1016/j...S2666821121000880)
+#   / real stack efficiency ~72% ~= 54.7 + liquefaction 10-13 (contemporary
+#   plants 13-15 kWh/kg, Ismail 2025 doi:10.1038/s41598-025-14258-8;
+#   design targets 6-7, Cardella 2017). The engineering point 60 sits in
+#   the middle of the registered V-13 band, NOT tuned to any fleet outcome.
+# Class-B: the mass yield (water 9:1 -> H2) is the SEPARATE open V-11
+# chemistry slice (TZ-PHYSICAL-ENGINEERING-REALISM §9.1) -- this constant
+# is the ENERGY side only.
+PROP_SYNTH_KWH_PER_KG = 60.0
+PROP_SYNTH_J_PER_KG = PROP_SYNTH_KWH_PER_KG * 3.6e6  # 216.0 MJ/kg
+
 # --- fabrication: materials -> spare parts -----------------------------------
 FAB_E_J_PER_KG = 1.5e6  # machining/printing
 # V-14: electronic-grade polysilicon is 92-137 kWh/kg (Fraunhofer ISE 2025

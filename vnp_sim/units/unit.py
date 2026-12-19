@@ -14,6 +14,7 @@ from vnp_sim.core.si import SIGMA
 from vnp_sim.engineering.components import tank_component
 from vnp_sim.engineering.drone import DRONE_ENGINE_FAMILY, build_research_drone
 from vnp_sim.engineering.materials import material
+from vnp_sim.engineering.production import PROP_SYNTH_KWH_PER_KG
 from vnp_sim.units.actions import AnyAction, action_from_dict
 from vnp_sim.units.parts import PART_NAMES, PartState
 from vnp_sim.universe.propulsion import ENGINES
@@ -45,10 +46,15 @@ DRONE_FUEL_CAP_KG = 24_000.0
 # literal lives ONCE in the craft's build (engineering/drone.py, which this
 # module already imports); the flight model reads the same name.
 DRONE_ENGINE_NAME = DRONE_ENGINE_FAMILY  # == engineering.drone's build family
-# ISRU propellant plant: rate and specific energy (class-C engineering
-# approximation of electrolysis + liquefaction; documented in the roadmap).
+# ISRU propellant plant: the mechanical rate cap is a class-C
+# approximation; the SPECIFIC ENERGY is the single-sourced honest number
+# (V-13 closed 2026-12-28: electrolysis 39.4 kWh/kg HHV min / ~72% stack
+# + liquefaction 10-13 kWh/kg -> 60; the old 0.02 kWh/kg was a 1000x
+# understatement -- a 120 kWh battery synthesized 6000 kg of propellant
+# per charge, and the rover refilled its 24 t tank for the energy of two
+# laptop charges). The battery honestly limits each batch now.
 DRONE_REFUEL_KG_PER_TICK = 40.0
-DRONE_REFUEL_KWH_PER_KG = 0.02
+DRONE_REFUEL_KWH_PER_KG = PROP_SYNTH_KWH_PER_KG  # == 60.0, single source
 # Launch/landing burns stress the structure (chassis wear per burn event).
 DRONE_BURN_WEAR = 0.002
 

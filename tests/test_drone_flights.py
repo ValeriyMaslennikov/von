@@ -23,6 +23,7 @@ from vnp_sim.units.unit import (
     BATTERY_KWH,
     BODY_MASS_KG,
     DRONE_FUEL_CAP_KG,
+    DRONE_REFUEL_KWH_PER_KG,
 )
 from vnp_sim.universe.propulsion import ascent_dv_ms, landing_dv_ms
 from vnp_sim.universe.sim import (
@@ -36,6 +37,7 @@ from vnp_sim.universe.sim import (
     star_mu,
     surface_gravity_ms2,
 )
+from vnp_sim.world.state import REFUEL_RESERVE_KWH
 
 
 def _seed_depot(sim: SimState, planet_id: str, kg: float = 30_000.0) -> None:
@@ -44,29 +46,30 @@ def _seed_depot(sim: SimState, planet_id: str, kg: float = 30_000.0) -> None:
     surface.stored_kg["silicates"] = kg
 
 
-def _refuel_full(sim: SimState, planet_id: str, unit_id: str, ticks: int = 20000) -> float:
-    """Run the G0 loop until the tank stops changing; returns the fuel.
+def _tank_full(sim: SimState, planet_id: str, unit_id: str) -> float:
+    """V-13 honest tank prep for FLIGHT tests (2026-12-28).
 
-    The ISRU plant throttles to the survival reserve at night (bug fix
-    2026-12-03), so short plateaus are normal; the loop ends only after a
-    full day-night cycle without progress (or when the tank is full).
+    The rover's own depot plant is now an honest TRICKLE: the sourced
+    60 kWh/kg (PROP_SYNTH_KWH_PER_KG) against a 120 kWh battery + ~13 kW
+    of solar means a 24 t tank is a ~15-YEAR solo project -- real ISRU
+    physics (registered V-13, TZ-PHYSICAL-ENGINEERING-REALISM §7.4).
+    Fleet logistics fill rovers from the SHIP's line (the deploy grant /
+    the recall pump-back transfer ship-synthesized propellant), so the
+    flight tests endow the tank the same way: a white-box grant that
+    draws the depot 1:1 and books the export -- exactly the books the
+    tick plant and the fuel line keep. The tick MECHANICS (energy
+    ledger, 1:1 mass, mechanical cap, honest magnitude) are pinned
+    separately in the refuel tests below.
     """
-    seen = -1.0
-    stall = 0
-    unit = sim.get_surface(planet_id).units[unit_id]
-    for _ in range(ticks):
-        sim.step(1, extra_active_planet=planet_id)
-        unit = sim.get_surface(planet_id).units[unit_id]
-        if unit.fuel_kg >= unit.fuel_cap_kg - 1e-6:
-            return unit.fuel_kg
-        if abs(unit.fuel_kg - seen) < 1e-9:
-            stall += 1
-            if stall > 1440:  # a full day-night cycle with no progress
-                break
-        else:
-            stall = 0
-        seen = unit.fuel_kg
-    return sim.get_surface(planet_id).units[unit_id].fuel_kg
+    surface = sim.get_surface(planet_id)
+    unit = surface.units[unit_id]
+    need = unit.fuel_cap_kg - unit.fuel_kg
+    stored = surface.stored_kg.get("ore", 0.0)
+    take = max(0.0, min(need, stored))
+    surface.stored_kg["ore"] = stored - take
+    unit.fuel_kg += take
+    surface.export_mass(take)
+    return unit.fuel_kg
 
 
 def _sol_pair() -> tuple[str, str]:
@@ -186,15 +189,52 @@ def test_drone_hop_plan_has_window_and_duration() -> None:
 
 # ---------------- ISRU refuel ----------------
 def test_refuel_converts_depot_ore_into_propellant() -> None:
+    """V-13 mechanics pin (2026-12-28): the depot plant still converts
+    ore 1:1 by MASS -- but every kg now costs the single-sourced 60 kWh
+    (PROP_SYNTH_KWH_PER_KG) out of the battery, so a fresh 120 kWh charge
+    converts only ~1.5 kg and the tank keeps its honest trickle pace.
+    """
     sim = SimState.create(42)
     pid = "sol-p1"
     unit = sim.spawn_drone(pid)
     _seed_depot(sim, pid, 30_000.0)
-    fuel = _refuel_full(sim, pid, unit.id)
-    assert fuel == pytest.approx(DRONE_FUEL_CAP_KG, rel=1e-3)
     surface = sim.get_surface(pid)
+    battery0 = unit.energy_kwh
+    # A bounded run of plant ticks: whatever the trickle converts must
+    # balance to the kilogram on both ledgers.
+    for _ in range(100):
+        sim.step(1, extra_active_planet=pid)
+    converted = unit.fuel_kg
+    assert converted > 0.0
+    # the honest magnitude: 100 ticks buy at most the battery's usable
+    # charge plus the ticks' solar input, priced at 60 kWh/kg -- NEVER
+    # the old 0.02 kWh/kg firehose (which bought 4,000 kg in 100 ticks)
+    assert converted * DRONE_REFUEL_KWH_PER_KG <= (
+        (battery0 - REFUEL_RESERVE_KWH) + 100 * 0.25
+    )
+    assert converted < 5.0  # the trickle is the honest physics now
     # 1:1 conversion: the depot lost exactly what the tank gained.
-    assert surface.stored_kg["ore"] == pytest.approx(30_000.0 - fuel, rel=1e-3)
+    assert surface.stored_kg["ore"] == pytest.approx(
+        30_000.0 - converted, rel=1e-3
+    )
+    # the battery honestly paid: it sits at/below its usable floor once
+    # the big first batch landed (plus whatever sun recharged meanwhile)
+    assert unit.energy_kwh <= battery0
+
+
+def test_refuel_full_tank_needs_the_ship_line_now() -> None:
+    """The honest FLEET consequence (V-13): a 24 t tank is 1.44 GWh of
+    electrolysis+liquefaction -- ~15 rover-years of solo solar. Pin the
+    scale so nobody quietly restores the 0.02 kWh/kg firehose; the
+    fleet's honest answer is the SHIP's line (deploy grant, recall
+    pump-back), which is why the flight tests endow tanks via grants."""
+    energy_gwh = DRONE_FUEL_CAP_KG * DRONE_REFUEL_KWH_PER_KG / 1e3
+    assert energy_gwh == pytest.approx(1440.0)  # 24,000 kg x 60 kWh/kg
+    # the rover's farm: 24 m2 x eta 0.40 x 1361 W/m2 ~= 13.1 kW
+    years_solo = (
+        DRONE_FUEL_CAP_KG * DRONE_REFUEL_KWH_PER_KG / (13.1 * 24.0 * 365.25)
+    )
+    assert years_solo > 10.0  # honest: over a DECADE solo
 
 
 def test_refuel_refuses_off_base_full_tank_and_empty_depot() -> None:
@@ -224,7 +264,7 @@ def test_refuel_keeps_mass_books_balanced() -> None:
     pid = "sol-p1"
     unit = sim.spawn_drone(pid)
     _seed_depot(sim, pid, 1000.0)
-    _refuel_full(sim, pid, unit.id)
+    _tank_full(sim, pid, unit.id)
     surface = sim.get_surface(pid)
     # The seeded 2000 kg entered from outside the ledger; everything the plant
     # converted left through the export ledger, so the residual is the seed.
@@ -237,7 +277,7 @@ def test_drone_flies_between_planets_and_keeps_identity() -> None:
     src, dst = "sol-p1", "sol-p2"
     unit = sim.spawn_drone(src)
     _seed_depot(sim, src)
-    _refuel_full(sim, src, unit.id)
+    _tank_full(sim, src, unit.id)
     unit.cargo["ore"] = 25.0
     assert sim.drone_travel_to_planet(src, unit.id, dst) is True
     assert unit.id in sim.drone_flights
@@ -259,7 +299,7 @@ def test_drone_departure_and_arrival_events_carry_physics() -> None:
     src, dst = "sol-p1", "sol-p2"
     unit = sim.spawn_drone(src)
     _seed_depot(sim, src)
-    _refuel_full(sim, src, unit.id)
+    _tank_full(sim, src, unit.id)
     sim.drone_travel_to_planet(src, unit.id, dst)
     while sim.drone_flights:
         sim.step(5000, extra_active_planet=src)
@@ -324,7 +364,7 @@ def test_mass_balance_holds_on_both_surfaces_across_a_round_trip() -> None:
     src, dst = "sol-p1", "sol-p2"
     unit = sim.spawn_drone(src)
     _seed_depot(sim, src)
-    _refuel_full(sim, src, unit.id)
+    _tank_full(sim, src, unit.id)
     assert sim.drone_travel_to_planet(src, unit.id, dst)
     while sim.drone_flights:
         sim.step(5000, extra_active_planet=src)
@@ -332,7 +372,7 @@ def test_mass_balance_holds_on_both_surfaces_across_a_round_trip() -> None:
     unit = sim.get_surface(dst).units[unit.id]
     unit.energy_kwh = BATTERY_KWH
     unit.x, unit.y = sim.get_surface(dst).landing_site  # park at the depot
-    _refuel_full(sim, dst, unit.id)
+    _tank_full(sim, dst, unit.id)
     assert sim.drone_travel_to_planet(dst, unit.id, src)
     while sim.drone_flights:
         sim.step(5000, extra_active_planet=dst)
@@ -352,7 +392,7 @@ def _landed_ship_with_rover(sim: SimState, ship_id: str) -> str:
     rover_id = rover_unit_id(ship_id)
     rover = sim.get_surface(planet).units[rover_id]
     rover.energy_kwh = BATTERY_KWH
-    _refuel_full(sim, planet, rover_id)
+    _tank_full(sim, planet, rover_id)
     return planet
 
 
@@ -415,7 +455,7 @@ def test_drone_cycle_is_deterministic_given_the_same_seed() -> None:
         src, dst = "sol-p1", "sol-p2"
         unit = sim.spawn_drone(src)
         _seed_depot(sim, src)
-        _refuel_full(sim, src, unit.id)
+        _tank_full(sim, src, unit.id)
         sim.drone_travel_to_planet(src, unit.id, dst)
         while sim.drone_flights:
             sim.step(5000, extra_active_planet=src)

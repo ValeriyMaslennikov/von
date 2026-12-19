@@ -61,28 +61,22 @@ def _seed_depot(sim: SimState, planet_id: str, kg: float = 30_000.0) -> None:
     surface.stored_kg["silicates"] = kg
 
 
-def _refuel_full(sim: SimState, planet_id: str, unit_id: str, ticks: int = 20000) -> float:
-    """Same contract as test_drone_flights._refuel_full: tolerate ISRU night
-    stalls (the plant throttles to the survival reserve) and stop after a full
-    day-night cycle without progress."""
-    seen = -1.0
-    stall = 0
-    for _ in range(ticks):
-        sim.step(1, extra_active_planet=planet_id)
-        fuel = sim.get_surface(planet_id).units[unit_id].fuel_kg
-        if fuel >= sim.get_surface(planet_id).units[unit_id].fuel_cap_kg - 1e-6:
-            return fuel
-        if abs(fuel - seen) < 1e-9:
-            stall += 1
-            # The whole-sphere map (2026-12-04) has longer haul cycles than the
-            # old 64x64 patch: allow three day-night cycles without progress.
-            if stall > 3 * 1440:
-                break
-        else:
-            stall = 0
-        seen = fuel
-    return sim.get_surface(planet_id).units[unit_id].fuel_kg
-
+def _refuel_full(sim: SimState, planet_id: str, unit_id: str) -> float:
+    """V-13 honest tank prep (2026-12-28), same as test_drone_flights:
+    the rover's own depot plant is a 60 kWh/kg TRICKLE (a 24 t tank is a
+    ~15-year solo project), so flight-prep tests endow the tank the way
+    fleet logistics do -- the SHIP's line: a white-box grant that draws
+    the depot 1:1 and books the export (the transfer semantics).
+    """
+    surface = sim.get_surface(planet_id)
+    unit = surface.units[unit_id]
+    need = unit.fuel_cap_kg - unit.fuel_kg
+    stored = surface.stored_kg.get("ore", 0.0)
+    take = max(0.0, min(need, stored))
+    surface.stored_kg["ore"] = stored - take
+    unit.fuel_kg += take
+    surface.export_mass(take)
+    return unit.fuel_kg
 
 # ---------------- the resource model itself (§6) ----------------
 def test_degradation_factor_is_exact_at_the_knots() -> None:
