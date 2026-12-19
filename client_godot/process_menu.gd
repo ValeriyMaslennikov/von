@@ -7,8 +7,9 @@ extends Node
 ##
 ## PHYSICS POSITION (I-8, zero client physics): every number here is either
 ## (a) published verbatim by the gateway (snapshot keys: tps, real_tps,
-## overloaded, multiplier, seed, tech_progress; lineage_info rows; sim_event
-## packets), or (b) display arithmetic over already-published values — the
+## overloaded, multiplier, seed, tech_progress, events_history — the last
+## one since N27-D, see below; lineage_info rows; sim_event packets), or
+## (b) display arithmetic over already-published values — the
 ## same class as _refresh_summary's alive/dead counters (sums and maxima of
 ## the published fleet fields, no sim semantics). No new message type, no
 ## polling beyond this menu's own 2 Hz label repaint of cached state.
@@ -205,6 +206,14 @@ func _build() -> void:
 ## capture the pace/health/tech fields the client itself does not keep.
 ## Additive-tolerant: a key a given snapshot kind omits keeps the last
 ## captured value (the ai_chat ride-policy precedent).
+##
+## N27-D (leftover 6): the additive `events_history` key (the gateway's
+## bounded 128-row ring of the run's WORLD events — tick + kind + data,
+## the exact sim_event payload) rides only on change/force; on receipt the
+## tape SEEDS with the run's past (see _seed_events_history). The tape
+## used to start only at console connection — a mid-run join saw an empty
+## feed. Absent key (old gateways, snapshots between rides) -> today's
+## behavior: no seeding, the live sim_event stream keeps the tape.
 func note_snapshot(d: Dictionary) -> void:
         if d.has("seed"):
                 run_seed = int(d["seed"])
@@ -220,6 +229,67 @@ func note_snapshot(d: Dictionary) -> void:
                 snap_paused = bool(d["paused"])
         if d.has("tech_progress"):
                 tech = d["tech_progress"]
+        if d.has("events_history"):
+                _seed_events_history(d["events_history"])
+
+
+## N27-D (leftover 6): seed the tape with the run's PAST from the additive
+## `events_history` snapshot key. Rows already on the live tape (streamed
+## sim_events — the ring overlaps the stream by construction) are deduped
+## by tick+kind+data identity; the rest PREPEND to main._event_log in the
+## exact shape _on_sim_event appends ({"tick","kind","data"}), so the
+## formatter and every reader of the log (this menu's tail, the summary
+## feed) see one uniform tape. Caps do not grow: the display stays at
+## EVENTS_TAIL and the log at main._EVENT_LOG_CAP — the seed never makes
+## either bound bigger than what the menu already shows.
+func _seed_events_history(rows_raw) -> void:
+        if main == null or not (rows_raw is Array):
+                return
+        var rows: Array = rows_raw
+        if rows.is_empty():
+                return
+        var seen := {}
+        for ev in main._event_log:
+                seen[_event_identity(ev)] = true
+        var fresh: Array = []
+        var fresh_seen := {}
+        for row in rows:
+                if not (row is Dictionary):
+                        continue
+                var candidate := {
+                        "tick": int(row.get("tick", 0)),
+                        "kind": str(row.get("kind", "")),
+                        "data": row.get("data", {}),
+                }
+                var ident := _event_identity(candidate)
+                if seen.has(ident) or fresh_seen.has(ident):
+                        continue
+                fresh_seen[ident] = true
+                fresh.append(candidate)
+        if fresh.is_empty():
+                return
+        # Prepend: every seeded row predates what the stream delivered to
+        # THIS console (the ring holds events up to the snapshot's assembly;
+        # anything newer arrived live and was deduped above), so the tape's
+        # oldest-first order — which _events_refresh inverts for display —
+        # stays honest.
+        var merged: Array = fresh.duplicate()
+        merged.append_array(main._event_log)
+        var cap := int(main._EVENT_LOG_CAP)
+        if merged.size() > cap:
+                merged = merged.slice(merged.size() - cap)
+        main._event_log = merged
+
+
+## One event's identity for dedupe: tick + kind + the canonical (key-sorted)
+## JSON of the payload — the same event serialized twice (a sim_event packet
+## and its history row) yields identical strings.
+func _event_identity(ev: Dictionary) -> String:
+        return "%d|%s|%s" % [
+                        int(ev.get("tick", 0)),
+                        str(ev.get("kind", "")),
+                        JSON.stringify(ev.get("data", {})),
+        ]
 
 
 func set_open(v: bool) -> void:
@@ -361,9 +431,10 @@ func _milestones_text() -> String:
 func _events_refresh() -> void:
         var log: Array = main._event_log
         if log.is_empty():
-                events_label.text = "[color=#9fb0d0]События появятся по мере " \
-                                + "хода симуляции (лента живая: только события " \
-                                + "после подключения пульта).[/color]"
+                events_label.text = "[color=#9fb0d0]Событий ещё не было в этом " \
+                                + "прогоне (лента живая; при подключении к идущему " \
+                                + "прогону шлюз присылает и его недавнее прошлое — " \
+                                + "ключ events_history).[/color]"
                 return
         var lines := []
         var start := maxi(0, log.size() - EVENTS_TAIL)
