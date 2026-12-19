@@ -91,6 +91,21 @@ func _bp_find_toggle(under: Node, idx: int) -> Button:
                         return deeper
         return null
 
+## N27-A: count the descendants of `under` whose name is `nm` -- the
+## rebuilt 3D model NESTS its hardware (stage node -> Engines node ->
+## EngineModule nodes -> meshes), so the family pins walk the tree.
+## Godot auto-renames same-parent duplicates ("PanelSegment2"), so a
+## name match means the exact name OR the name + an integer suffix.
+func _count_named(under: Node, nm: String) -> int:
+        var n := 0
+        for c in under.get_children():
+                var cn := str(c.name)
+                if cn == nm or (cn.begins_with(nm) \
+                                and cn.substr(nm.length()).is_valid_int()):
+                        n += 1
+                n += _count_named(c, nm)
+        return n
+
 ## N26-A: every descendant node of `under` (the HUD fleet rows nest
 ## HBox rows inside VBox group boxes inside the rows container).
 func _collect_descendants(under: Node) -> Array:
@@ -438,18 +453,20 @@ func _run() -> void:
                 await _frames(3)
                 var stack_n: int = main.blueprint_3d_root.get_child_count()
                 var notes_n: int = main.blueprint_3d_notes_v.get_child_count()
-                # Exact shape pin (the owner's "no simplified models"):
-                # stage 0 node = hull + 2 bells + tank fill = 4 (no collar
-                # -- the bottom stage has no joint below);
-                # the bus node = hull + 1 bell + fill + interstage collar
-                # + 2 panel wings + 1 parabolic HGA dish + 2 rovers
-                # + 1 reactor block = 10.
+                # Exact shape pin (the owner's "no simplified models"),
+                # N27-A rebuilt model + the N27 visual pass: stage 0 node
+                # = hull + 2 ring-frame bands + tank fill + thrust skirt
+                # + the Engines cluster node = 6 (no adapter -- the bottom
+                # stage has no joint below); the bus node = hull + 2 bands
+                # + fill + skirt + engines + interstage adapter + ogive
+                # fairing + Wings node + DishMast node + Rovers node
+                # + Reactors node = 12.
                 var st0_n: int = main.blueprint_3d_root.get_child(0).get_child_count()
                 var bus_n: int = main.blueprint_3d_root.get_child(1).get_child_count()
                 var eye_pin: Button = _bp_find_toggle(
                         main.blueprint_3d_notes_v, 0)
                 if main.blueprint_panel.visible and stack_n == 2 \
-                                and st0_n == 4 and bus_n == 10 and notes_n == 2 \
+                                and st0_n == 6 and bus_n == 12 and notes_n == 2 \
                                 and eye_pin != null:
                         ok("summary button opened the 3D blueprint",
                                 "stages=%d stage0=%d bus=%d menu rows=%d" % [
@@ -557,6 +574,99 @@ func _run() -> void:
                         ok("3D blueprint card closes from the summary")
                 else:
                         bad("3D blueprint card closes from the summary")
+        # 9c-6) N27-A (night 27; the owner's verdict «модели ступеней
+        # просто ужасные. просто выглядят как какие-то куски фигур» ->
+        # the REBUILT model, blueprint_viewer.gd): (c) the stage-menu
+        # toggle carries a DRAWN eye icon (Button.icon, empty text --
+        # headless-safe pixels, no font glyph); (a)+(b) the rebuilt
+        # geometry pinned on the appended bp_stage_designed3 fixture
+        # (3 stage nodes, the bus ogive fairing, 2+2 hinged wing
+        # segments, the 3-leg dish tripod, the family hardware: exactly
+        # engines_n RS-25 bells under the chemical stage, NERVA pods,
+        # the ion thruster wall); (d) the appended bp_uniform_legacy
+        # fixture (tank_shell null -- the undecomposed genome path)
+        # builds one stage without errors. Direct build_stack calls:
+        # the viewer IS the system under test, and the 9d flow below
+        # must not see ships it was not fed.
+        main.call("_on_blueprint_btn", sum_sid)
+        await _frames(3)
+        var eye_a: Button = _bp_find_toggle(main.blueprint_3d_notes_v, 0)
+        var eye_b: Button = _bp_find_toggle(main.blueprint_3d_notes_v, 1)
+        if eye_a != null and eye_b != null \
+                        and eye_a.icon != null and eye_b.icon != null \
+                        and str(eye_a.text) == "" and str(eye_b.text) == "":
+                ok("stage toggles carry the drawn eye icon",
+                        "Button.icon set, text empty")
+        else:
+                bad("stage toggles carry the drawn eye icon",
+                        "row0=%s row1=%s" % [
+                        str(eye_a != null and eye_a.icon != null),
+                        str(eye_b != null and eye_b.icon != null)])
+        main.call("_on_blueprint_close")
+        await _frames(2)
+        var fx3: Dictionary = fixtures["bp_stage_designed3"]
+        main.blueprint_viewer.build_stack(fx3["stages"], fx3["bus"],
+                fx3["mass_list"], fx3["sum"])
+        await _frames(2)
+        var st_n3: int = main.blueprint_3d_root.get_child_count()
+        var fair_n := _count_named(main.blueprint_3d_root.get_child(2),
+                "Fairing")
+        var seg_n := _count_named(main.blueprint_3d_root, "PanelSegment")
+        var leg_n := _count_named(main.blueprint_3d_root, "FeedLeg")
+        var bell_n := _count_named(main.blueprint_3d_root.get_child(0),
+                "BellBody")
+        var pod_n := _count_named(main.blueprint_3d_root.get_child(1),
+                "ShieldDisc")
+        var ion_n := _count_named(main.blueprint_3d_root.get_child(2),
+                "IonPlate")
+        if st_n3 == 3 and fair_n == 1 and seg_n == 4 and leg_n == 3:
+                ok("the designed 3-stage stack builds its full shape",
+                        "stages=%d fairing=%d wing segments=%d feed legs=%d" % [
+                        st_n3, fair_n, seg_n, leg_n])
+        else:
+                bad("the designed 3-stage stack builds its full shape",
+                        "stages=%d fairing=%d wing segments=%d feed legs=%d" % [
+                        st_n3, fair_n, seg_n, leg_n])
+        if bell_n == 5 and pod_n == 2 and ion_n == 3:
+                ok("engine modules follow the family hardware",
+                        "RS-25 bells=%d NERVA pods=%d ion walls=%d" % [
+                        bell_n, pod_n, ion_n])
+        else:
+                bad("engine modules follow the family hardware",
+                        "bells=%d pods=%d ion walls=%d (want 5/2/3)" % [
+                        bell_n, pod_n, ion_n])
+        var fxu: Dictionary = fixtures["bp_uniform_legacy"]
+        main.blueprint_viewer.build_stack(fxu["stages"], fxu["bus"],
+                fxu["mass_list"], fxu["sum"])
+        await _frames(2)
+        var st_nu: int = main.blueprint_3d_root.get_child_count()
+        var a_u: float = main.blueprint_viewer.stage_hull_alpha(0)
+        if st_nu == 1 and absf(a_u - 1.0) < 0.01:
+                ok("the uniform legacy stack builds (tank_shell null)",
+                        "1 stage, hull alpha %.2f" % a_u)
+        else:
+                bad("the uniform legacy stack builds (tank_shell null)",
+                        "stages=%d hull alpha %.2f" % [st_nu, a_u])
+        # Restore the 9c fixture's stack: the direct builds above bypass
+        # _maybe_build_blueprint_3d's change signature, so rebuild its
+        # meshes by hand (the same cluster+tank+structure mass convention
+        # main.gd feeds it) -- nothing below re-opens the card, but the
+        # viewer must not hold a foreign stack.
+        var bp9: Dictionary = sum_ship.get("blueprint", {})
+        var ml9: Array = []
+        var sm9 := 0.0
+        for st9 in bp9.get("stages", []):
+                var m9: float = main.call("_bp_f",
+                                st9.get("cluster_mass_kg")) \
+                                + main.call("_bp_f",
+                                st9.get("tank_shell_kg")) \
+                                + main.call("_bp_f",
+                                st9.get("structure_kg"))
+                ml9.append(m9)
+                sm9 += m9
+        main.blueprint_viewer.build_stack(bp9.get("stages", []),
+                bp9.get("bus", {}), ml9, sm9)
+        await _frames(2)
         # 9d) N26-D (owner 2026-12-19: «удобство слежения за всем процессом,
         # также должно быть меню»): the МЕНЮ ПРОЦЕССА flow. The button lives
         # in the summary's chat footer next to API-КЛЮЧИ, so the honest

@@ -1,0 +1,6 @@
+[gd_scene load_steps=2 format=3 uid="uid://cshotbp27a"]
+
+[ext_resource type="Script" path="res://shot_blueprint.gd" id="1"]
+
+[node name="ShotBlueprint" type="Node"]
+script = ExtResource("1")

@@ -1269,7 +1269,11 @@ func _build_hud() -> void:
         var bp_menu_col := VBoxContainer.new()
         bp_menu_col.add_theme_constant_override("separation", 3)
         bp_3d_h.add_child(bp_menu_col)
-        _mk_label(bp_menu_col, "МЕНЮ СТУПЕНЕЙ · «□» = скрыть ступень", 11, COL_SEC)
+        # N27-A: the toggle glyph is a DRAWN eye icon now (see _eye_icon),
+        # so the header names it in words, not in glyphs a fallback font
+        # may not carry.
+        _mk_label(bp_menu_col, "МЕНЮ СТУПЕНЕЙ · глазик = скрыть ступень",
+                11, COL_SEC)
         var bp_menu_scroll := ScrollContainer.new()
         bp_menu_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
         bp_menu_scroll.custom_minimum_size = Vector2(268, 0)
@@ -3414,11 +3418,11 @@ func _maybe_build_blueprint_3d(stages: Array, bus: Dictionary,
 ## полупрозрачной, и смотреть ступени по отдельности, как они
 ## располагаются»). One block per stage, bus on top (ordered like the
 ## stack and the 3D view); every line is published telemetry. The
-## «■/□» toggle makes the whole stage translucent in the 3D view
-## (TRANSPARENCY_ALPHA ~0.2 on its meshes); a hidden row dims. The
-## glyph is deliberately NOT the «👁» eye — a fallback font may not
-## carry it; the square pair is in the same geometric series as the
-## rest of the UI glyphs.
+## eye-icon toggle (_eye_icon, N27-A) makes the whole stage translucent
+## in the 3D view (TRANSPARENCY_ALPHA ~0.2 on its meshes); a hidden row
+## dims. The old «■/□» text glyph was replaced by a DRAWN icon: a
+## fallback font may not carry «👁», but 32x32 Image pixels always
+## render (headless-safe, no font dependency at all).
 func _render_bp_stage_menu(stages: Array, bus: Dictionary,
                 mass_list: Array, sum_mass: float) -> void:
         if blueprint_3d_notes_v == null:
@@ -3452,8 +3456,13 @@ func _render_bp_stage_menu(stages: Array, bus: Dictionary,
                 hdr.add_theme_constant_override("separation", 6)
                 sv.add_child(hdr)
                 var tog := Button.new()
-                tog.text = "□" if hidden else "■"
-                tog.add_theme_font_size_override("font_size", 11)
+                # N27-A: the drawn eye replaces the «■/□» text glyph —
+                # Button.icon carries the ImageTexture, the text is empty
+                # (the icon IS the button), the tooltip stays.
+                tog.text = ""
+                tog.icon = _eye_icon(hidden)
+                tog.add_theme_constant_override("icon_max_width", 16)
+                tog.custom_minimum_size = Vector2(24, 20)
                 if hidden:
                         tog.tooltip_text = "Показать ступень — вернуть " \
                                 + "непрозрачность в 3D"
@@ -3543,6 +3552,38 @@ func _render_bp_stage_menu(stages: Array, bus: Dictionary,
                                 rb_txt, rv_txt], 10, COL_SEC)
                 if str(st.get("attribution", "")) != "":
                         _mk_label(sv, str(st.get("attribution", "")), 10, COL_SEC)
+
+## N27-A: the stage-menu hide-toggle ICON — a drawn 32x32 RGBA8 eye
+## (pure Image pixel arithmetic, headless-safe: no font, no glyph, no
+## shader). Outline + pupil in light grey #cfd6e4; the hidden variant
+## adds the diagonal amber slash #f0a03c over the eye. Attach via
+## Button.icon with empty text.
+func _eye_icon(hidden: bool) -> ImageTexture:
+        var img := Image.create(32, 32, false, Image.FORMAT_RGBA8)
+        var col := Color(0.812, 0.839, 0.898)   # #cfd6e4 outline/pupil
+        var slash := Color(0.941, 0.627, 0.235) # #f0a03c hidden slash
+        for py in 32:
+                for px in 32:
+                        var x := float(px) - 15.5
+                        var y := float(py) - 15.5
+                        # Eye outline: an ellipse ring (rx 12, ry 7.5) as
+                        # the two arcs of the eyelid.
+                        var ex := x / 12.0
+                        var ey := y / 7.5
+                        var rho := sqrt(ex * ex + ey * ey)
+                        var draw_col := Color(0.0, 0.0, 0.0, 0.0)
+                        if absf(rho - 1.0) < 0.13:
+                                draw_col = col
+                        elif sqrt(x * x + y * y) < 2.6:
+                                draw_col = col
+                        # The hidden state: the diagonal amber slash
+                        # (top-left -> bottom-right across the icon).
+                        if hidden and absf(x - y) < 1.4:
+                                draw_col = slash
+                        if draw_col.a > 0.0:
+                                img.set_pixel(px, py, draw_col)
+        return ImageTexture.create_from_image(img)
+
 
 func _on_bp_stage_toggle(i: int) -> void:
         _bp_stage_hidden[i] = not bool(_bp_stage_hidden.get(i, false))

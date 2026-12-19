@@ -32614,8 +32614,10 @@
   "space_snapshot_has_agents": true,
   "space_snapshot_has_ai_chat": true,
   "space_snapshot_ai_chat_full": "N25-C: the probe-01 tail entries (chat mode on, prompt, pasted reply) were captured from a seed-42 replay at the fixture story's tick 217860 with the N25-C gateway; the sim entry's `full` field is the whole protocol response (verdict header + the fresh observation JSON + the copy hint) and rides as the LAST full-carrying entry (snapshot discipline: older fulls stay server-side)",
-    "space_snapshot_blueprint": "N25: space_snapshot deep copy with the blueprint block baked into ships[0] (probe-01, designed 2-stage)",
-  "space_snapshot_seed": "N26-D: the additive `seed` key mirrors the N26-D gateway (the process menu's pace section pins the run identity); every other key byte-identical to the live capture"
+  "space_snapshot_blueprint": "N25: space_snapshot deep copy with the blueprint block baked into ships[0] (probe-01, designed 2-stage)",
+  "space_snapshot_seed": "N26-D: the additive `seed` key mirrors the N26-D gateway (the process menu's pace section pins the run identity); every other key byte-identical to the live capture",
+  "bp_stage_designed3": "N27-A: build_stack payload (stages/bus/mass_list/sum) of a heavy designed 3-stage stack -- chemical booster x5, nuclear-thermal mid x2, electric-ion bus x3; the same shape shot_blueprint.gd renders",
+  "bp_uniform_legacy": "N27-A: build_stack payload of the uniform legacy probe (tank_shell null, single bus stage, electric-ion x2) -- the undecomposed-genome path must build without errors"
  },
  "space_snapshot_blueprint": {
   "type": "space_snapshot",
@@ -34139,5 +34141,102 @@
     "rover_builds": 0
    }
   }
+ },
+ "bp_stage_designed3": {
+  "stages": [
+   {
+    "index": 0,
+    "role": "booster",
+    "family": "chemical",
+    "engines_n": 5,
+    "cluster_mass_kg": 17625.0,
+    "tank_shell_kg": 42000.0,
+    "propellant_cap_kg": 600000.0,
+    "structure_kg": 120000.0,
+    "mechanism_kg": 2100.0,
+    "engine_hours_avg": 0.0,
+    "state": "attached"
+   },
+   {
+    "index": 1,
+    "role": "booster",
+    "family": "nuclear-thermal",
+    "engines_n": 2,
+    "cluster_mass_kg": 64000.0,
+    "tank_shell_kg": 18000.0,
+    "propellant_cap_kg": 200000.0,
+    "structure_kg": 90000.0,
+    "mechanism_kg": 1900.0,
+    "engine_hours_avg": 12.5,
+    "state": "attached"
+   },
+   {
+    "index": 2,
+    "role": "bus",
+    "family": "electric-ion",
+    "engines_n": 3,
+    "cluster_mass_kg": 15000.0,
+    "tank_shell_kg": 12000.0,
+    "propellant_cap_kg": 80000.0,
+    "structure_kg": 100000.0,
+    "mechanism_kg": 1500.0,
+    "engine_hours_avg": 4200.0,
+    "state": "attached"
+   }
+  ],
+  "bus": {
+   "panels_m2": 240.0,
+   "bus_kw": 120.0,
+   "tank_material": "Ti-6Al-4V",
+   "rover_count": 4,
+   "reactor_blocks": 3,
+   "comms": {
+    "dish_m": 3.66,
+    "tx_w": 23.0,
+    "band": "X",
+    "note": "Voyager-class"
+   }
+  },
+  "mass_list": [
+   179625.0,
+   172000.0,
+   127000.0
+  ],
+  "sum": 478625.0
+ },
+ "bp_uniform_legacy": {
+  "stages": [
+   {
+    "index": 0,
+    "role": "bus",
+    "family": "electric-ion",
+    "engines_n": 2,
+    "cluster_mass_kg": 10000.0,
+    "tank_shell_kg": null,
+    "propellant_cap_kg": 60000.0,
+    "structure_kg": 90000.0,
+    "mechanism_kg": 0.0,
+    "engine_hours_avg": 33100.0,
+    "state": "attached",
+    "attribution": "uniform: масса не разложена (легаси-геном)"
+   }
+  ],
+  "bus": {
+   "panels_m2": 60.0,
+   "bus_kw": 40.0,
+   "tank_material": "Ti-6Al-4V",
+   "rover_count": 2,
+   "reactor_blocks": 2,
+   "comms": {
+    "dish_m": 3.66,
+    "tx_w": 23.0,
+    "band": "X",
+    "note": "Voyager-class"
+   }
+  },
+  "mass_list": [
+   100000.0
+  ],
+  "sum": 100000.0
  }
 }
