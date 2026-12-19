@@ -456,20 +456,22 @@ func _run() -> void:
                 # Exact shape pin (the owner's "no simplified models"),
                 # N27-A rebuilt model + the N27 visual pass + the N28-A
                 # externals: stage 0 node = hull + 2 ring-frame bands +
-                # tank fill + thrust skirt + the Engines cluster node +
-                # the Plumbing node (feed tubes -- the stage is
-                # decomposed) = 7 (no adapter -- the bottom stage has
-                # no joint below); the bus node = hull + 2 bands + fill
-                # + skirt + engines + interstage adapter + ogive fairing
-                # + Wings node + DishMast node + Rovers node + Reactors
-                # node + the Plumbing node (feed tubes + the bus
-                # harness ring) = 13.
+                # AFT BULKHEAD + tank fill + thrust skirt + the Engines
+                # cluster node + the Plumbing node (feed tubes -- the
+                # stage is decomposed) + 3 LONGITUDINAL SEAMS = 11 (no
+                # adapter -- the bottom stage has no joint below); the
+                # bus node = hull + 2 bands + AFT BULKHEAD + 3 seams
+                # + fill + skirt + engines + interstage adapter + ogive
+                # fairing + Wings node + DishMast node + Rovers node +
+                # Reactors node + the Plumbing node (feed tubes + the
+                # bus harness ring) = 17 (N28 visual rounds 3-4:
+                # +1 AftBulkhead, +3 Seams each).
                 var st0_n: int = main.blueprint_3d_root.get_child(0).get_child_count()
                 var bus_n: int = main.blueprint_3d_root.get_child(1).get_child_count()
                 var eye_pin: Button = _bp_find_toggle(
                         main.blueprint_3d_notes_v, 0)
                 if main.blueprint_panel.visible and stack_n == 2 \
-                                and st0_n == 7 and bus_n == 13 and notes_n == 2 \
+                                and st0_n == 11 and bus_n == 17 and notes_n == 2 \
                                 and eye_pin != null:
                         ok("summary button opened the 3D blueprint",
                                 "stages=%d stage0=%d bus=%d menu rows=%d" % [

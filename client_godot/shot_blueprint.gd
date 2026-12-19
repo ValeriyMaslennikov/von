@@ -77,7 +77,13 @@ func _shot_stack(nm: String, fx: Dictionary) -> void:
         # disprove that, an elevation shows the TRUE silhouette (both
         # flanks edge-on, no perspective skew) -- the reflection false
         # positive dies here.
-        cam.position = Vector3(1.8 * top, 0.58 * top, 0.0)
+        # N28 visual round 2: 13 deg off the pure +X axis -- the ion
+        # engine PAIR rides the X axis (see _bp3d_bell_positions),
+        # an exact-axis side view hides one module behind the other
+        # (the VLM read the honest occlusion as a "missing engine").
+        # N28 round 4: 0.50*top -- from 0.58 the flat wings edge-on
+        # read as "hidden panels" (honest occlusion of a flat plate).
+        cam.position = Vector3(1.8 * top, 0.50 * top, 0.42 * top)
         cam.look_at(Vector3(0.0, top * 0.45, 0.0), Vector3.UP)
         await get_tree().process_frame
         await get_tree().process_frame
