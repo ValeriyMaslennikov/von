@@ -40,6 +40,7 @@ from vnp_sim.universe.propulsion import (
     BUILD_LOSS_FACTOR,
     ENGINE_FAIL_FRACTION,
     ENGINE_SERVICE_FRACTION,
+    ENGINES,
 )
 from vnp_sim.universe.sim import SimState
 
@@ -119,20 +120,23 @@ def test_bank_burn_banks_every_attached_stage_own_book(designed_child) -> None:
 def test_module_is_judged_by_its_own_family_rating(designed_child) -> None:
     """The wrong-threshold class the move closed: on the flat book a mixed
     stack judged EVERY module by the stage-0 family's rating. The catalog
-    ratings differ by 1400x -- NEXT-C (ion) is rated 1.5e8 s (~41,700 h,
-    Dawn's NSTAR endurance) while the NERVA quad (NTP) is rated 1.08e5 s
-    (30 h of burn time). A flat scan keyed on the ion family called an NTP
+    ratings differ by 4 orders -- NEXT-C (ion) is rated 1.5e8 s (~41,700 h,
+    Dawn's NSTAR endurance) while the NERVA quad (NTP) is rated 1.26e4 s
+    (the XE-demonstrated 3.5 h life, V-16 2026-12-28). A flat scan
+    keyed on the ion family called an NTP
     module alive at ANY realistic age; the object book judges it by ITS
     family -- the module dies honestly at its own hardware's limit."""
     sim = _sim()
     ship = designed_child(sim)
     ion_rated = 150_000_000.0
-    ntp_rated = 108_000.0
+    ntp_rated = ENGINES["nuclear-thermal"].rated_burn_s  # V-16: 12,600 s (NERVA XE, NETS-2015)
     assert ion_rated / ntp_rated > 1000.0
-    # An NTP module at 170,000 s: DEAD by its own NERVA rating (fail point
-    # 1.5 x 108,000 = 162,000 s) yet far below the ion fail point
-    # (2.25e8 s) -- exactly the age the flat scan wrongly kept alive.
-    ntp_dead_hours = 170_000.0
+    # An NTP module at 19,500 s: DEAD by its own NERVA rating (fail point
+    # 1.5 x 12,600 = 18,900 s, the XE-demonstrated life, V-16 2026-12-28)
+    # yet far below the ion fail point (2.25e8 s) -- exactly the age the
+    # flat scan wrongly kept alive. (The old example used 170,000 s, which
+    # sat above the old UNSOURCED 30 h rating.)
+    ntp_dead_hours = 19_500.0
     assert ntp_dead_hours > ENGINE_FAIL_FRACTION * ntp_rated
     assert ntp_dead_hours < ENGINE_FAIL_FRACTION * ion_rated
     ship.stage_structs[1].module_s[0] = ntp_dead_hours
@@ -212,7 +216,7 @@ def test_refit_replaces_only_the_family_that_is_due(designed_child) -> None:
     ship = designed_child(sim)
     ship.state = "ORBITING"
     ion_rated = 150_000_000.0
-    ntp_rated = 108_000.0
+    ntp_rated = ENGINES["nuclear-thermal"].rated_burn_s  # V-16: 12,600 s (NERVA XE, NETS-2015)
     # The ION stage is at ITS service limit; the NTP bus is fresh -- only
     # the ion batch is due (per-family thresholds; the flat scan judged
     # everything by the stage-0 family and could never see this split).
@@ -251,7 +255,7 @@ def test_refit_sees_the_ntp_due_the_flat_scan_missed(designed_child) -> None:
     sim = _sim()
     ship = designed_child(sim)
     ship.state = "ORBITING"
-    ntp_rated = 108_000.0
+    ntp_rated = ENGINES["nuclear-thermal"].rated_burn_s  # V-16: 12,600 s (NERVA XE, NETS-2015)
     ship.stage_structs[1].module_s[0] = (
         ENGINE_SERVICE_FRACTION * ntp_rated
     )
@@ -274,7 +278,7 @@ def test_refit_prices_per_family_and_benches_per_family(designed_child) -> None:
     ship = designed_child(sim)
     ship.state = "ORBITING"
     ion_rated = 150_000_000.0
-    ntp_rated = 108_000.0
+    ntp_rated = ENGINES["nuclear-thermal"].rated_burn_s  # V-16: 12,600 s (NERVA XE, NETS-2015)
     ship.stage_structs[0].module_s[0] = ENGINE_SERVICE_FRACTION * ion_rated
     ship.stage_structs[1].module_s[0] = (
         ENGINE_SERVICE_FRACTION * ntp_rated
@@ -320,7 +324,7 @@ def test_refit_event_names_the_refitted_families(designed_child) -> None:
     ship = designed_child(sim)
     ship.state = "ORBITING"
     ion_rated = 150_000_000.0
-    ntp_rated = 108_000.0
+    ntp_rated = ENGINES["nuclear-thermal"].rated_burn_s  # V-16: 12,600 s (NERVA XE, NETS-2015)
     ship.stage_structs[0].module_s[0] = ENGINE_SERVICE_FRACTION * ion_rated
     ship.stage_structs[1].module_s[0] = ENGINE_SERVICE_FRACTION * ntp_rated
     ship.stage_structs[1].module_s[1] = ENGINE_SERVICE_FRACTION * ntp_rated

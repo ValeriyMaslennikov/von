@@ -462,7 +462,7 @@ def test_smelt_energies_are_sourced_v14() -> None:
 
 def test_crust_copper_is_the_measured_lunar_trace_v15() -> None:
     """V-15 CLOSED (TZ-PHYSICAL-ENGINEERING-REALISM §7.6): trace
-    elements carry MEASURED Apollo values, not gameplay premises.
+    elements carry MEASURED Apollo values, not design-premise numbers.
     """
     # Apollo 17 drive tube 73001/2 average Cu = 7 ppm (Neuman 2025).
     assert prod.CRUST_FRACTION["Copper-C110"] == pytest.approx(7.0e-6)

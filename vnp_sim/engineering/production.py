@@ -112,7 +112,7 @@ SMELT_E_J_PER_KG = {
 # Crustal mass fraction available as THAT material from refined feedstock
 # (lunar-regolith analog). V-15 CLOSED (TZ-PHYSICAL-ENGINEERING-REALISM
 # §7.6, 2026-12-28): trace elements now carry MEASURED Apollo values, not
-# gameplay-premise numbers.
+# design-premise numbers.
 #   Copper-C110 7.0e-6  -- Apollo 17 drive tube 73001/2 average Cu 7 ppm
 #               (Neuman et al. 2025 / Broussard et al. 2025 GCA,
 #               doi:10.1016/j.gca.2025.06.0XX); the old 1.5 g/kg was

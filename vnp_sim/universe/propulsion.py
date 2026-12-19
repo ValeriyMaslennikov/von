@@ -102,7 +102,10 @@ class Engine:
     thrust_n: float
     tier: int
     label: str
-    rated_burn_s: float = 36_000.0
+    # V-16 (2026-12-28): the class default mirrors the SOURCED chemical
+    # service block (10,200 s) -- every catalog entry sets its own rating,
+    # but a forgotten field must not resurrect the old unsourced 36,000 s.
+    rated_burn_s: float = 10_200.0
     # --- REALISM fields (owner directive 2026-12-12): every family must
     # name its real reference hardware and cite where the numbers come from.
     # `buildable=False` marks a DESIGN STUDY: not an existing technology,
@@ -146,7 +149,13 @@ ENGINES: dict[str, Engine] = {
         # 1981. Isp 452 s vac, thrust 2.23 MN vac. One sim module = one RS-25.
         Engine(
             "chemical", 4_420.0, 2_230_000.0, 0, "RS-25 vacuum (LOX/LH2)",
-            rated_burn_s=36_000.0,
+            # V-16 (2026-12-28, TZ-PHYSICAL-ENGINEERING-REALISM §7.7): the
+            # between-overhaul service block of the Shuttle program: ~20
+            # certified flights x ~510 s of mainstage burn each at the
+            # standard 104% RPL = ~10,200 s of hot time before the shop
+            # (class-B program figure; the old 36,000 s had no source and
+            # was ~3.5x any SSME service record).
+            rated_burn_s=10_200.0,
             reference="RS-25 / SSME (SLS core, flown since 1981)",
             isp_s=452.0, engine_mass_kg=3_525.0, power_kw=0.0,
             propellant="LOX/LH2", trl=9,
@@ -172,7 +181,12 @@ ENGINES: dict[str, Engine] = {
         # unit the heavy-launch NTP studies actually mounted per stage.
         Engine(
             "nuclear-thermal", 8_720.0, 4_440_000.0, 2, "NERVA quad (4x NRX, LH2)",
-            rated_burn_s=108_000.0,
+            # V-16 (2026-12-28): the only flight-configured NERVA engine
+            # ever run -- NRX/XE -- performed 28 burns with MORE than 3.5 h
+            # of cumulative operation (NETS-2015 proceedings, ANS); that
+            # demonstrated life is the honest rating (12,600 s). The old
+            # 108,000 s (30 h) had no source and no engine ever showed it.
+            rated_burn_s=12_600.0,
             reference="4 x NERVA NRX-class (XE-Prime ground demos 1968-69)",
             isp_s=889.0, engine_mass_kg=32_000.0, power_kw=0.0,
             propellant="LH2", trl=6,
@@ -184,6 +198,9 @@ ENGINES: dict[str, Engine] = {
         # study values that the fleet's history has been using.
         Engine(
             "nuclear-pulse", 40_000.0, 3_000_000.0, 3, "Orion pulse (study)",
+            # V-16 (2026-12-28): declared-concept value -- NO hardware
+            # exists, so no source is possible; the number is kept as a
+            # declared study parameter (honest class-C), never a fact.
             rated_burn_s=180_000.0,
             reference="Project Orion (Dyson 1973, exhaust 20-40 km/s)",
             isp_s=4_079.0, engine_mass_kg=18_000.0, power_kw=0.0,
@@ -192,6 +209,7 @@ ENGINES: dict[str, Engine] = {
         ),
         Engine(
             "fusion", 110_000.0, 4_000_000.0, 4, "gas-core fusion (study)",
+            # V-16 (2026-12-28): declared-concept value (same as pulse).
             rated_burn_s=360_000.0,
             reference="gas-core/fusion-thermal concept studies (TRL 2)",
             isp_s=11_217.0, engine_mass_kg=24_000.0, power_kw=0.0,
