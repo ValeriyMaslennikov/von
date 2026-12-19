@@ -60,6 +60,32 @@ extends Node3D
 ##                    the whole stage (no bells; bells_drawn stays 0)
 ##   unknown         the simple bell fallback
 ##
+## N28-A (night 28; owner directive: continue the visual polish):
+##   externals      honest plumbing runs as DISPLAY CONVENTIONS (the
+##                  accepted stringer-rib precedent), each tied to a
+##                  published field: feed lines ONLY on decomposed
+##                  stages (tank_shell_kg published; a uniform legacy
+##                  mass has no tank->engine topology to trace), the
+##                  bus harness ring on role "bus" (the published bus
+##                  block it serves), umbilical connectors only where
+##                  mechanism_kg > 0 publishes the separation hardware.
+##                  See _build_plumbing / _build_interstage.
+##   pulse store    for the nuclear-pulse family propellant_cap_kg IS
+##                  the pulse charge store: a magazine DRUM between the
+##                  pusher assembly and the tank, sized by the SAME
+##                  sqrt-mass-share rule that sizes the stage radii;
+##                  discrete pulse units are NOT drawn (the catalog
+##                  publishes no unit mass -- inventing one is
+##                  forbidden). See _mk_orion_pusher.
+##   engine tracts  deeper STATIC exhaust hardware: an interior surface
+##                  + throat ring inside the chemical bells (plus the
+##                  gimbal block), channel rings in the NERVA pod
+##                  bells, a merged emissive grid stack under the ion
+##                  wall heads, separated fusion coil rings. NO plume,
+##                  NO exhaust jet, NO animation: the burn FACT is not
+##                  in the blueprint payload, so a live exhaust would
+##                  be decor without data (the night-27 convention).
+##
 ## StandardMaterial3D only (no shaders -- the headless dummy driver must
 ## construct the scene cleanly). set_stage_hidden walks the stage subtree
 ## RECURSIVELY (modules nest Node3D clusters -> meshes). The slow spin and
@@ -99,6 +125,8 @@ const COL_STEEL := Color(0.62, 0.64, 0.68)          # gimbals/pusher/booms
 const COL_SAIL := Color(0.85, 0.65, 0.28)           # aluminized polyimide
 const COL_COIL := Color(0.30, 0.92, 0.95)           # fusion coil emission
 const COL_WHEEL := Color(0.20, 0.21, 0.23)          # rover wheels
+const COL_PIPE := Color(0.50, 0.52, 0.56)           # N28-A plumbing runs
+const COL_DRUM := Color(0.44, 0.43, 0.41)          # N28-A pulse-store drum
 
 var cam: Camera3D
 var stack_root: Node3D
@@ -485,7 +513,18 @@ func build_stack(stages: Array, bus: Dictionary,
                 var prop := _bp_f(st.get("propellant_cap_kg"))
                 var frac := clampf(
                         prop / maxf(prop + m_i, 0.001), 0.0, 1.0)
-                if frac > 0.02:
+                # N28-A: the decomposition read -- uniform legacy ships
+                # publish tank_shell_kg == null (the gateway's honest
+                # legacy block); the externals that trace the tank->
+                # engine topology may draw only where the tank exists.
+                var tank_ok := st.get("tank_shell_kg") is float \
+                                or st.get("tank_shell_kg") is int
+                # N28-A: on the nuclear-pulse family propellant_cap_kg
+                # IS the pulse-charge store, and it rides the magazine
+                # DRUM under the tank (see _mk_orion_pusher); the
+                # in-barrel fill would draw the SAME store twice, so
+                # the pulse stage skips it.
+                if frac > 0.02 and not is_pulse:
                         var fill := MeshInstance3D.new()
                         fill.name = "Fill"
                         # N27 visual pass: the fill lives ONLY in the
@@ -496,13 +535,6 @@ func build_stack(stages: Array, bus: Dictionary,
                         # keeps the whole fill; the fraction mapping and
                         # the 0.72*r scale are unchanged.
                         var fy0 := skirt_top + 0.004
-                        if is_pulse:
-                                # The pulse stage has NO skirt: its collar
-                                # cavity is the open pusher showcase -- the
-                                # fill must stay fully inside the CLOSED
-                                # barrel or it reads as a glass cylinder
-                                # hanging behind the shock stack.
-                                fy0 = skirt_top + 0.030
                         var fy1 := fy0 + (h - fy0) * frac
                         fill.mesh = _lathe_mesh(
                                 _tank_profile(r * 0.72, fy0, fy1), 20)
@@ -537,7 +569,12 @@ func build_stack(stages: Array, bus: Dictionary,
                 else:
                         bells_drawn.append(n_drawn)
                         _build_engines(node, family, n_drawn, r, skirt_top,
-                                i > 0, prev_r, prev_dome, dome)
+                                i > 0, prev_r, prev_dome, dome, frac)
+                # --- N28-A externals: honest plumbing/communication runs
+                # (display conventions tied to published fields; see
+                # _build_plumbing) ---
+                _build_plumbing(node, family, is_bus, tank_ok, n_drawn,
+                        r, h, skirt_top, dome)
                 # --- the interstage adapter at every joint except the
                 # bottom: a lathe frustum from the lower stage's radius to
                 # this stage's, BELONGING TO THIS (upper) node so hiding
@@ -589,7 +626,8 @@ func _drop_ok(at: Vector3, has_below: bool, prev_r: float,
 ## allowed drop -- the engine cluster is THE launch-vehicle cue.
 func _build_engines(node: Node3D, family: String, n_drawn: int,
                 r: float, skirt_top: float, has_below: bool,
-                prev_r: float, prev_dome: float, dome: float) -> void:
+                prev_r: float, prev_dome: float, dome: float,
+                store_frac: float) -> void:
         var eng := Node3D.new()
         eng.name = "Engines"
         node.add_child(eng)
@@ -606,7 +644,8 @@ func _build_engines(node: Node3D, family: String, n_drawn: int,
                 _mk_ion_walls(eng, positions, r, has_below, prev_r, prev_dome)
         elif family == "nuclear-pulse":
                 _mk_orion_pusher(eng, r, skirt_top, dome,
-                        _drop_ok(Vector3.ZERO, has_below, prev_r, prev_dome))
+                        _drop_ok(Vector3.ZERO, has_below, prev_r,
+                                prev_dome), store_frac)
         elif family == "fusion":
                 for p_v in positions:
                         _mk_fusion_nozzle(eng, p_v, r,
@@ -689,6 +728,38 @@ func _mk_chemical_bell(eng: Node3D, p: Vector3, r: float,
                         bh - 0.03), 0.05, 0.20)
         _mk_bell(mod, Vector3(0.0, y_bottom, 0.0), r, 1.0,
                 "BellBody", 1.24)
+        # N28-A deeper tract (static hardware; NO plume -- the burn fact
+        # is not in the blueprint payload): the bell's INTERIOR surface,
+        # the same profile at 0.82 scale traversed REVERSED so its front
+        # faces point into the cavity (properly lit through the open
+        # mouth), raised 0.007 so the exit rim shows the wall thickness.
+        # Geometry derives ONLY from the same stage radius that sizes
+        # the bell itself (display convention).
+        var outer_prof := _bell_profile(r, 0.82, 1.24)
+        var inner_prof: Array[Vector2] = []
+        for k in range(outer_prof.size() - 1, -1, -1):
+                inner_prof.append(outer_prof[k])
+        var inner := MeshInstance3D.new()
+        inner.name = "InnerSurface"
+        inner.mesh = _lathe_mesh(inner_prof, 14)
+        inner.material_override = _bp_mat(
+                Color(0.16, 0.16, 0.17), 0.85, 0.35)
+        inner.set_meta("a0", 1.0)
+        inner.position = Vector3(0.0, y_bottom + 0.007, 0.0)
+        mod.add_child(inner)
+        # The inner THROAT RING (the reinforced throat band a real
+        # chamber carries), riding the interior surface's own throat.
+        var bh_in := clampf(0.55 * r * 0.82 * 1.24, 0.035, 0.240)
+        var throat := MeshInstance3D.new()
+        throat.name = "ThroatRing"
+        throat.mesh = _lathe_mesh(_torus_profile(
+                r * 0.062, clampf(r * 0.015, 0.0035, 0.005)), 12)
+        throat.material_override = _bp_mat(COL_STEEL, 0.7, 0.35)
+        throat.set_meta("a0", 1.0)
+        throat.position = Vector3(0.0,
+                y_bottom + 0.007 + 0.62 * bh_in, 0.0)
+        mod.add_child(throat)
+        var y_ring := minf(y_bottom + bh + 0.010, skirt_top - 0.012)
         var ring := MeshInstance3D.new()
         ring.name = "GimbalRing"
         var rm := CylinderMesh.new()
@@ -699,9 +770,40 @@ func _mk_chemical_bell(eng: Node3D, p: Vector3, r: float,
         ring.mesh = rm
         ring.material_override = _bp_mat(COL_STEEL, 0.6, 0.35)
         ring.set_meta("a0", 1.0)
-        ring.position = Vector3(0.0, minf(y_bottom + bh + 0.010,
-                skirt_top - 0.012), 0.0)
+        ring.position = Vector3(0.0, y_ring, 0.0)
         mod.add_child(ring)
+        # N28-A: the GIMBAL BLOCK between the ring and the turbopump
+        # (the universal joint the bare ring did not read as) + two
+        # small actuator cylinders to the sides -- display dressing
+        # sized from the stage radius; no motion is simulated.
+        var y_pump := minf(y_bottom + bh + 0.037, skirt_top - 0.005)
+        var blk := MeshInstance3D.new()
+        blk.name = "GimbalBlock"
+        var bm4 := BoxMesh.new()
+        bm4.size = Vector3(maxf(r * 0.10, 0.024), 0.016,
+                maxf(r * 0.08, 0.020))
+        blk.mesh = bm4
+        blk.material_override = _bp_mat(COL_INTERSTAGE, 0.4, 0.45)
+        blk.set_meta("a0", 1.0)
+        blk.position = Vector3(0.0,
+                minf(y_ring + 0.018, y_pump - 0.009), 0.0)
+        mod.add_child(blk)
+        for a2 in 2:
+                var act := MeshInstance3D.new()
+                act.name = "GimbalAct%d" % a2
+                var am := CylinderMesh.new()
+                am.top_radius = clampf(r * 0.008, 0.0025, 0.004)
+                am.bottom_radius = clampf(r * 0.008, 0.0025, 0.004)
+                am.height = maxf(r * 0.09, 0.020)
+                am.radial_segments = 8
+                act.mesh = am
+                act.material_override = _bp_mat(COL_STEEL, 0.6, 0.35)
+                act.set_meta("a0", 1.0)
+                act.rotation.z = PI * 0.5
+                var sgn := 1.0 if a2 == 0 else -1.0
+                act.position = Vector3(sgn * (r * 0.055 + 0.014),
+                        blk.position.y, 0.0)
+                mod.add_child(act)
         var pump := MeshInstance3D.new()
         pump.name = "PumpBox"
         var pmesh := BoxMesh.new()
@@ -710,8 +812,7 @@ func _mk_chemical_bell(eng: Node3D, p: Vector3, r: float,
         pump.mesh = pmesh
         pump.material_override = _bp_mat(COL_INTERSTAGE, 0.4, 0.45)
         pump.set_meta("a0", 1.0)
-        pump.position = Vector3(0.0, minf(y_bottom + bh + 0.037,
-                skirt_top - 0.005), 0.0)
+        pump.position = Vector3(0.0, y_pump, 0.0)
         mod.add_child(pump)
 
 
@@ -749,6 +850,26 @@ func _mk_ntp_pod(eng: Node3D, p: Vector3, r: float,
                 var qz := 0.11 * r if (q4 < 2) else -0.11 * r
                 _mk_bell(mod, Vector3(qx, y_disc - bh, qz), small_r, 1.0,
                         "PodBell%d" % q4)
+                # N28-A deeper tract (static; no plume): internal nozzle
+                # CHANNEL RINGS at the pod bell's exit cut -- a NERVA
+                # nozzle carries regenerative channel ribs that read as
+                # ring detail inside the mouth. Display convention; the
+                # radii derive from the same small_r that sizes the pod
+                # bells (the profile's own flare curve), the count is
+                # fixed hardware dressing.
+                for c2 in 2:
+                        var t_ch := 0.097 + 0.129 * float(c2)
+                        var ch_ring := MeshInstance3D.new()
+                        ch_ring.name = "ChannelRing%d_%d" % [q4, c2]
+                        ch_ring.mesh = _lathe_mesh(_torus_profile(
+                                small_r * (0.28 - 0.212 * pow(t_ch, 1.6))
+                                * 0.72, 0.0028), 10)
+                        ch_ring.material_override = _bp_mat(
+                                Color(0.30, 0.31, 0.33), 0.6, 0.45)
+                        ch_ring.set_meta("a0", 1.0)
+                        ch_ring.position = Vector3(qx,
+                                y_disc - bh + 0.62 * bh * t_ch, qz)
+                        mod.add_child(ch_ring)
 
 
 ## NEXT-C thruster walls: one rectangular plate per module (the full
@@ -794,6 +915,7 @@ func _mk_ion_walls(eng: Node3D, positions: Array, r: float,
                 var sz := depth / float(rows)
                 var hr := minf(0.36 * sx, 0.032)
                 var idx := 0
+                var head_pts: Array[Vector2] = []
                 for row in rows:
                         for col in cols:
                                 if idx >= heads:
@@ -822,7 +944,7 @@ func _mk_ion_walls(eng: Node3D, positions: Array, r: float,
                                 dm2.radial_segments = 12
                                 disc.mesh = dm2
                                 disc.set_meta("a0", 1.0)
-                                disc.position = Vector3(hx, -0.058, hz)
+                                disc.position = Vector3(hx, -0.070, hz)
                                 # N27 visual pass: a faint xenon-blue glow in
                                 # the exit -- an ion craft must read as
                                 # POWERED hardware (pure display dressing).
@@ -832,7 +954,28 @@ func _mk_ion_walls(eng: Node3D, positions: Array, r: float,
                                 dmat.emission_energy_multiplier = 1.35
                                 disc.material_override = dmat
                                 mod.add_child(disc)
+                                head_pts.append(Vector2(hx, hz))
                                 idx += 1
+                # N28-A deeper tract (static; no plume): the GRID STACK
+                # -- two emissive ring planes recessed under every head
+                # mouth (display convention: the NEXT-C accelerator
+                # optics read as nested glowing rings; the plane count
+                # follows the same drawn-head count, depths and radii
+                # are pure dressing). All planes of the wall merge
+                # into ONE mesh so the stack costs 1 draw call per
+                # module, not 2 per head.
+                if not head_pts.is_empty():
+                        var gstack := MeshInstance3D.new()
+                        gstack.name = "IonGridStack"
+                        gstack.mesh = _grid_stack_mesh(head_pts, hr)
+                        var gm := _bp_mat(COL_BELL, 0.1, 0.3)
+                        gm.emission_enabled = true
+                        gm.emission = Color(0.24, 0.62, 0.92)
+                        gm.emission_energy_multiplier = 0.6
+                        gm.cull_mode = BaseMaterial3D.CULL_DISABLED
+                        gstack.material_override = gm
+                        gstack.set_meta("a0", 1.0)
+                        mod.add_child(gstack)
 
 
 ## Orion pusher plate: ONE wide flat disc (1.5*r -- a real Orion
@@ -843,7 +986,7 @@ func _mk_ion_walls(eng: Node3D, positions: Array, r: float,
 ## The pulse stage draws no boattail flare: the pusher stack IS the
 ## tail (the engine MODULE count stays engines_n in the menu).
 func _mk_orion_pusher(eng: Node3D, r: float, skirt_top: float,
-                dome: float, d_ok: float) -> void:
+                dome: float, d_ok: float, store_frac: float) -> void:
         var disc := MeshInstance3D.new()
         disc.name = "PusherDisc"
         var dr := r * 1.9
@@ -953,6 +1096,52 @@ func _mk_orion_pusher(eng: Node3D, r: float, skirt_top: float,
                 ring2.set_meta("a0", 1.0)
                 ring2.position = Vector3(0.0, r2c, 0.0)
                 eng.add_child(ring2)
+        # N28-A: the pulse-charge STORE. For the nuclear-pulse family
+        # the stage's propellant_cap_kg IS the pulse charge store (the
+        # gateway publishes it as the stage propellant), so the store
+        # is drawn as a magazine DRUM in the slot between the pusher
+        # assembly and the tank's bottom dome: outer radius = sqrt of
+        # the store's share of the stage's wet mass -- the SAME
+        # linear-size-at-fixed-density convention that sizes the stage
+        # tank radii -- envelope-clamped 0.62r..0.92r so it clears the
+        # thrust column (0.50r) and stays under the dome. Discrete
+        # pulse-unit geometry is NOT drawn (the catalog publishes no
+        # unit mass -- inventing numbers is forbidden); the ring
+        # stiffeners are display convention like the stringer ribs.
+        if store_frac > 0.02:
+                var y_d := (r2c if two_rings else r1c) + tube + 0.004
+                var r_d := r * clampf(0.95 * sqrt(maxf(store_frac, 0.0)),
+                        0.62, 0.92)
+                var y_up := skirt_h + dome * (1.0 - sqrt(maxf(
+                        1.0 - pow(r_d / r, 2.0), 0.0))) - 0.004
+                if y_up - y_d >= 0.02:
+                        var drum := MeshInstance3D.new()
+                        drum.name = "StoreDrum"
+                        var dm := CylinderMesh.new()
+                        dm.top_radius = r_d * 0.985
+                        dm.bottom_radius = r_d
+                        dm.height = y_up - y_d
+                        dm.radial_segments = 20
+                        drum.mesh = dm
+                        drum.material_override = _bp_mat(
+                                COL_DRUM, 0.45, 0.5)
+                        drum.set_meta("a0", 1.0)
+                        drum.position = Vector3(0.0,
+                                (y_d + y_up) * 0.5, 0.0)
+                        eng.add_child(drum)
+                        var stiff := _bp_mat(COL_INTERSTAGE, 0.4, 0.5)
+                        for s3 in 3:
+                                var stf := MeshInstance3D.new()
+                                stf.name = "DrumRing%d" % s3
+                                stf.mesh = _lathe_mesh(_torus_profile(
+                                        r_d * 1.008, clampf(r * 0.014,
+                                        0.004, 0.0065)), 20)
+                                stf.material_override = stiff
+                                stf.set_meta("a0", 1.0)
+                                stf.position = Vector3(0.0, y_d
+                                        + (y_up - y_d)
+                                        * (0.22 + 0.30 * float(s3)), 0.0)
+                                eng.add_child(stf)
 
 
 ## Fusion magnetic nozzle: an open truncated cone flaring UPWARD
@@ -973,8 +1162,13 @@ func _mk_fusion_nozzle(eng: Node3D, p: Vector3, r: float, d_ok: float) -> void:
         cone.material_override = cm
         cone.set_meta("a0", 1.0)
         mod.add_child(cone)
+        # N28-A: slight coil SEPARATION so the count READS -- three
+        # distinct rings instead of one bright smear; the count stays 3
+        # per drawn module, so the drawn total remains derivable from
+        # engines_n (3 x engines_n, capped at BP3D_BELL_CAP modules).
+        var coil_gap := clampf((drop + 0.02) * 0.30, 0.014, 0.026)
         for k3 in 3:
-                var yy := -drop + 0.016 + 0.017 * float(k3)
+                var yy := -drop + 0.012 + coil_gap * float(k3)
                 var rc := r * (0.05 + 0.25 * (yy + drop) / (drop + 0.02)) \
                                 + 0.013
                 var coil := MeshInstance3D.new()
@@ -1057,11 +1251,12 @@ func _build_interstage(node: Node3D, r: float, r_prev: float,
         adapter.set_meta("a0", 1.0)
         inter.add_child(adapter)
         if mech > 0.0:
+                var band_r := maxf(r, r_prev) * 1.05 + 0.004
                 var band := MeshInstance3D.new()
                 band.name = "SepBand"
                 var bm3 := CylinderMesh.new()
-                bm3.top_radius = maxf(r, r_prev) * 1.05 + 0.004
-                bm3.bottom_radius = maxf(r, r_prev) * 1.05 + 0.004
+                bm3.top_radius = band_r
+                bm3.bottom_radius = band_r
                 bm3.height = 0.016
                 bm3.radial_segments = 24
                 band.mesh = bm3
@@ -1069,6 +1264,30 @@ func _build_interstage(node: Node3D, r: float, r_prev: float,
                 band.set_meta("a0", 1.0)
                 band.position = Vector3(0.0, 0.014, 0.0)
                 inter.add_child(band)
+                # N28-A display convention: UMBILICAL CONNECTORS at the
+                # separation plane -- small cylinders riding just
+                # outside the amber band. mechanism_kg > 0 is the SAME
+                # published field that fixes the band (the separation
+                # hardware exists), so the connectors draw exactly
+                # where it draws and nowhere else; count and size are
+                # pure display dressing.
+                for u in 3:
+                        var ua := TAU * (float(u) + 0.5) / 3.0
+                        var umb := MeshInstance3D.new()
+                        umb.name = "Umbilical%d" % u
+                        var um := CylinderMesh.new()
+                        um.top_radius = 0.0062
+                        um.bottom_radius = 0.0062
+                        um.height = 0.034
+                        um.radial_segments = 10
+                        umb.mesh = um
+                        umb.material_override = _bp_mat(
+                                Color(0.30, 0.31, 0.34), 0.5, 0.45)
+                        umb.set_meta("a0", 1.0)
+                        umb.position = Vector3(
+                                cos(ua) * (band_r + 0.0075), 0.014,
+                                sin(ua) * (band_r + 0.0075))
+                        inter.add_child(umb)
 
 
 ## The bus mission hardware. Returns the height drawn ABOVE the bus
@@ -1533,6 +1752,133 @@ func _build_reactors(node: Node3D, bus: Dictionary, r: float, h: float,
                                 sin(fang) * 0.057)
                         fin.rotation.y = -fang
                         re.add_child(fin)
+
+
+## N28-A: ONE merged flat ring-plane mesh -- an emissive annulus fan
+## at each of two depths under every head centre in `pts` (see
+## _mk_ion_walls). Pure display geometry: flat 12-segment annuli with
+## normals pointing down (the viewer below the wall face), CULL_DISABLED
+## on the caller's material so the planes read from both sides.
+func _grid_stack_mesh(pts: Array[Vector2], hr: float) -> ArrayMesh:
+        var st := SurfaceTool.new()
+        st.begin(Mesh.PRIMITIVE_TRIANGLES)
+        var depths := [0.058, 0.064]
+        var radii := [0.66, 0.48]
+        for p_v in pts:
+                var p: Vector2 = p_v
+                for d in 2:
+                        var r_out: float = hr * float(radii[d])
+                        var y := -float(depths[d])
+                        var r_in := r_out * 0.45
+                        for s in 12:
+                                var a0 := TAU * float(s) / 12.0
+                                var a1 := TAU * float(s + 1) / 12.0
+                                var o0 := Vector2(
+                                        p.x + cos(a0) * r_out,
+                                        p.y + sin(a0) * r_out)
+                                var o1 := Vector2(
+                                        p.x + cos(a1) * r_out,
+                                        p.y + sin(a1) * r_out)
+                                var i0 := Vector2(
+                                        p.x + cos(a0) * r_in,
+                                        p.y + sin(a0) * r_in)
+                                var i1 := Vector2(
+                                        p.x + cos(a1) * r_in,
+                                        p.y + sin(a1) * r_in)
+                                st.set_normal(Vector3.DOWN)
+                                st.add_vertex(Vector3(o0.x, y, o0.y))
+                                st.add_vertex(Vector3(o1.x, y, o1.y))
+                                st.add_vertex(Vector3(i1.x, y, i1.y))
+                                st.set_normal(Vector3.DOWN)
+                                st.add_vertex(Vector3(o0.x, y, o0.y))
+                                st.add_vertex(Vector3(i1.x, y, i1.y))
+                                st.add_vertex(Vector3(i0.x, y, i0.y))
+        return st.commit()
+
+
+## N28-A externals (display conventions -- the accepted stringer-rib
+## precedent: geometry that is NOT published, but whose POSITION follows
+## published fields; nothing here reads or simulates flow). Two runs:
+##   feed lines -- slim tubes down the barrel flank, tank bottom to the
+##     engine cluster top; drawn ONLY on decomposed stages
+##     (tank_shell_kg published -- a uniform legacy mass has no
+##     tank->engine topology to trace) and only where engine modules
+##     draw (a sail stage has none; the pulse stage's store rides the
+##     magazine drum, so it carries no tank lines). The tube count and
+##     radius derive from the stage's own barrel radius (the mass
+##     convention); the run hugs the thrust skirt's flare into the
+##     engine bay.
+##   bus harness -- a ring conduit + junction blocks along the bus
+##     section (role "bus"), the power/comms trunk the published bus
+##     block (bus_kw, comms) describes; drawn on EVERY bus including
+##     uniform legacy (the bus block is published on both gateway
+##     paths). Rides the barrel between the ring-frame bands.
+func _build_plumbing(node: Node3D, family: String, is_bus: bool,
+                tank_ok: bool, n_drawn: int, r: float, h: float,
+                skirt_top: float, dome: float) -> void:
+        var feed := tank_ok and n_drawn > 0 \
+                        and family != "nuclear-pulse"
+        if not feed and not is_bus:
+                return
+        var plumb := Node3D.new()
+        plumb.name = "Plumbing"
+        node.add_child(plumb)
+        if feed:
+                var tube_r := clampf(r * 0.028, 0.005, 0.009)
+                var r_top := r * 1.045
+                var r_bot := r * 1.19
+                for k in 3:
+                        var ang := TAU * float(k) / 3.0 + 0.5
+                        var ca := cos(ang)
+                        var sa := sin(ang)
+                        _strut_between(plumb,
+                                Vector3(ca * r_top, skirt_top - 0.010,
+                                        sa * r_top),
+                                Vector3(ca * r_bot, -0.012, sa * r_bot),
+                                tube_r, "FeedTube%d" % k,
+                                _bp_mat(COL_PIPE, 0.5, 0.42))
+                        # The penetration collar at the tank sump: the
+                        # line must end BOLTED to the barrel, not float
+                        # beside it (the night-27 VLM pass was strict
+                        # about orphaned hardware).
+                        var flange := MeshInstance3D.new()
+                        flange.name = "FeedFlange%d" % k
+                        var fm := CylinderMesh.new()
+                        fm.top_radius = tube_r * 2.4
+                        fm.bottom_radius = tube_r * 2.4
+                        fm.height = 0.014
+                        fm.radial_segments = 10
+                        flange.mesh = fm
+                        flange.material_override = _bp_mat(
+                                COL_PIPE, 0.5, 0.42)
+                        flange.set_meta("a0", 1.0)
+                        flange.position = Vector3(ca * r_top,
+                                skirt_top - 0.004, sa * r_top)
+                        plumb.add_child(flange)
+        if is_bus:
+                var tray_y := skirt_top + (h - dome - skirt_top) * 0.505
+                var tray := MeshInstance3D.new()
+                tray.name = "HarnessRing"
+                tray.mesh = _lathe_mesh(_torus_profile(r * 1.018,
+                        clampf(r * 0.018, 0.004, 0.006)), 24)
+                tray.material_override = _bp_mat(COL_INTERSTAGE, 0.4, 0.5)
+                tray.set_meta("a0", 1.0)
+                tray.position = Vector3(0.0, tray_y, 0.0)
+                plumb.add_child(tray)
+                for j in 3:
+                        var ja := TAU * float(j) / 3.0 + 1.05
+                        var jbox := MeshInstance3D.new()
+                        jbox.name = "JunctionBox%d" % j
+                        var jm := BoxMesh.new()
+                        jm.size = Vector3(0.026, 0.020, 0.038)
+                        jbox.mesh = jm
+                        jbox.material_override = _bp_mat(
+                                COL_PIPE, 0.45, 0.5)
+                        jbox.set_meta("a0", 1.0)
+                        jbox.position = Vector3(cos(ja) * r * 1.012,
+                                tray_y, sin(ja) * r * 1.012)
+                        jbox.rotation.y = -ja
+                        plumb.add_child(jbox)
 
 
 ## A null-safe float read (a uniform ship publishes null tank_shell).

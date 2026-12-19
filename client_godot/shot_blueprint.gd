@@ -12,11 +12,14 @@ extends Node
 ##                    bus stage, electric-ion x2, panels 60 m2);
 ##   c) "orion_pulse" an Orion-style nuclear-pulse craft (engines_n 1:
 ##                    the pusher plate + the stacked shock rings).
-## Each build is rendered, awaited past frame_post_draw and saved to
-## /home/z/my-project/download/bp_shot_<name>.png (rebuild between shots,
-## one viewport). A per-image statistic is printed (frame coverage, the
-## stack's pixel bounding box, the dominant quantized colors) so a
-## headless agent can verify the render without opening the PNG.
+## Each build is rendered three times (rebuild between fixtures, one
+## viewport), awaited past frame_post_draw and saved to
+## /home/z/my-project/download/: the card shot bp_shot_<name>.png, the
+## quarter detail bp_detail_<name>.png and the side elevation
+## bp_side_<name>.png (N28-A). A per-image statistic is printed (frame
+## coverage, the stack's pixel bounding box, the dominant quantized
+## colors) so a headless agent can verify the render without opening
+## the PNG.
 ## Run:
 ##   xvfb-run -a <godot> --path client_godot --rendering-driver opengl3 \
 ##     shot_blueprint.tscn
@@ -67,6 +70,21 @@ func _shot_stack(nm: String, fx: Dictionary) -> void:
         var dimg := get_viewport().get_texture().get_image()
         dimg.save_png("%s/bp_detail_%s.png" % [OUT_DIR, nm])
         _img_stats("detail_" + nm, dimg, str(fx["sum"]))
+        # N28-A: SIDE ELEVATION of the same stack -- the camera on the
+        # +X axis, slightly above mid-height, at the quarter-detail
+        # range. The night-27 VLM pass read the key light's specular
+        # stripe on one flank as "asymmetry"; a perspective view cannot
+        # disprove that, an elevation shows the TRUE silhouette (both
+        # flanks edge-on, no perspective skew) -- the reflection false
+        # positive dies here.
+        cam.position = Vector3(1.8 * top, 0.58 * top, 0.0)
+        cam.look_at(Vector3(0.0, top * 0.45, 0.0), Vector3.UP)
+        await get_tree().process_frame
+        await get_tree().process_frame
+        await RenderingServer.frame_post_draw
+        var simg := get_viewport().get_texture().get_image()
+        simg.save_png("%s/bp_side_%s.png" % [OUT_DIR, nm])
+        _img_stats("side_" + nm, simg, str(fx["sum"]))
         cam.position = keep_pos
         cam.look_at(keep_look, Vector3.UP)
 
