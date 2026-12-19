@@ -11,17 +11,22 @@ Pinned here (all additive-view contracts):
 - the uniform craft publishes NONE of it (the slice-8 information
   boundary: no stage_books -> no stage state, byte-identical decisions);
 - the RULE bot's cycle: a SPENT bottom stage becomes production stock
-  (``recycle_stage``), then -- once the fleet PROVED the chain -- the
-  booked alloy is remelted per-alloy (``recycle_scrap`` with the
-  deterministic sorted-first material); hold-full / carried / uniform
-  paths honestly refuse to propose;
+  (``recycle_stage`` -- N28-B: in EITHER mount state, attached or a
+  detached-but-kept carried stage, the owner's night-27 honest-leftovers
+  item 5), then -- once the fleet PROVED the chain -- the booked alloy is
+  remelted per-alloy (``recycle_scrap`` with the deterministic
+  sorted-first material); hold-full / not-spent / uniform paths honestly
+  refuse to propose;
 - the maintenance card (``chain.maintenance``): honest availability,
   refusal reason and TODAY's price for overhaul_plant / repair_panels /
   reseal_tank, riding the PROD_CHAIN-gated chain block only.
 
 Digest anchors (witness/golden, real + legacy) are byte-identical: the
 anchored scenarios never reach the new branch -- proven by the night-27
-run, see reports/night-2026-12-26.md.
+run, see reports/night-2026-12-26.md. The N28-B carried leg is the same
+class: carried stages only ever appear through a detach_stage dispatch
+(the RULE bot never proposes one), so the anchored scenarios cannot
+reach the new branch either.
 """
 
 from __future__ import annotations
@@ -224,20 +229,103 @@ def test_the_full_cycle_books_alloy_then_bot_remelts_it(chain_sim) -> None:
     assert second == {"type": "recycle_scrap", "material": sorted(alloy)[0]}
 
 
-def test_carried_stage_is_not_recycled(chain_sim) -> None:
-    """A DETACHED (carried) bottom stage is somebody's reuse choice --
-    the bot never proposes recycle_stage on it."""
-    sim = chain_sim
+# ---------------- N28-B: the carried leg of the honest cycle ----------------
+
+
+def _carried_spent(sim: SimState):
+    """The scene: a designed 2-stage stack whose SPENT bottom stage the
+    owner DETACHED (carried) -- a reuse choice whose dead mass the honest
+    cycle now also reclaims (night-27 honest-leftovers item 5)."""
     ship = _designed(sim)
     ship.fuel_kg = 0.0
     sim_mod.SimState.dispatch_bot_action(sim, ship.id, {"type": "detach_stage"})
     assert ship.last_result is None
+    return ship
+
+
+def test_carried_spent_stage_enters_the_honest_cycle(chain_sim) -> None:
+    """(a) The card ALREADY exposes carried-stage legality: the kernel's
+    _shed_stage never reads the mount state, so the bot proposes the
+    same honest recycle_stage for the spent carried bottom book."""
+    sim = chain_sim
+    ship = _carried_spent(sim)
     obs = sim._bot_observation(ship)
     books = obs["ship"]["stage_books"]
-    assert books[0]["state"] == "carried"
+    assert books[0]["state"] == "carried" and books[0]["spent"] is True
+    # the card mirror of the kernel predicate: ok for the carried bottom
+    assert obs["ship"]["stage_verbs"]["recycle_stage"] == {"ok": True, "reason": None}
+    bot = _bot(sim, ship.id)
+    assert bot.decide(obs) == {"type": "recycle_stage"}
+
+
+def test_the_carried_cycle_executes_and_books_the_scrap_partition(
+    chain_sim,
+) -> None:
+    """(b) End-to-end: the environment ACCEPTS the proposal (the night-27
+    live probe) and the stage mass books into the scrap partition."""
+    sim = chain_sim
+    ship = _carried_spent(sim)
+    stage_kg = ship.stage_structs[0].dry_kg
+    bot = _bot(sim, ship.id)
+    action = bot.decide(sim._bot_observation(ship))
+    assert action == {"type": "recycle_stage"}
+    sim_mod.SimState.dispatch_bot_action(sim, ship.id, dict(action))
+    assert ship.last_result is None  # the kernel accepted the carried stage
+    assert ship.hold_kg == pytest.approx(stage_kg)
+    stocks = ship.chain_stocks
+    alloy = stocks.get("alloy_scrap", {})
+    assert alloy and all(kg > 0.0 for kg in alloy.values())
+    booked = sum(alloy.values()) + float(stocks.get("scrap", 0.0))
+    assert booked == pytest.approx(stage_kg)  # the scrap partition took it all
+    # the carried set is empty now; the intact upper stage is the bottom
+    obs = sim._bot_observation(ship)
+    assert obs["ship"]["stages_carried"] == 0
+    assert obs["ship"]["stage_books"][0]["state"] == "attached"
+
+
+def test_carried_stage_not_spent_stays_untouched(chain_sim) -> None:
+    """(c) A carried stage whose designed share the pool still covers is
+    NOT proposed -- the cycle is spent-only (the bot's own policy)."""
+    sim = chain_sim
+    ship = _designed(sim)  # full tank -> nothing spent
+    sim_mod.SimState.dispatch_bot_action(sim, ship.id, {"type": "detach_stage"})
+    assert ship.last_result is None
+    obs = sim._bot_observation(ship)
+    assert obs["ship"]["stage_books"][0]["state"] == "carried"
+    assert obs["ship"]["stage_books"][0]["spent"] is False
     bot = _bot(sim, ship.id)
     action = bot.decide(obs)
     assert action is None or action.get("type") != "recycle_stage"
+
+
+def test_carried_cycle_is_silent_when_the_hold_cannot_take_the_mass(
+    chain_sim,
+) -> None:
+    """(d) No bay room for the carried stage's explicit dry mass -> the
+    card refuses (no_hold_space) and the bot does not spam the verb."""
+    sim = chain_sim
+    ship = _carried_spent(sim)
+    ship.hold_kg = ship.hold_cap_kg
+    obs = sim._bot_observation(ship)
+    assert obs["ship"]["stage_verbs"]["recycle_stage"]["reason"] == "no_hold_space"
+    bot = _bot(sim, ship.id)
+    action = bot.decide(obs)
+    assert action is None or action.get("type") not in _STACK_VERBS
+
+
+def test_validate_mirror_agrees_on_the_carried_cycle(chain_sim) -> None:
+    """(e) The night-17 mirror discipline: _validate carries the SAME
+    predicate as the _spent_stage_action branch for the carried leg."""
+    sim = chain_sim
+    ship = _carried_spent(sim)
+    bot = _bot(sim, ship.id)
+    o = bot._norm(sim._bot_observation(ship))
+    # spent + carried + room -> the honest proposal validates
+    assert bot._validate({"type": "recycle_stage"}, o) == {"type": "recycle_stage"}
+    # the share covered again (not spent) -> the mirror drops the verb
+    ship.fuel_kg = ship.fuel_cap_kg
+    o = bot._norm(sim._bot_observation(ship))
+    assert bot._validate({"type": "recycle_stage"}, o) is None
 
 
 def test_validate_mirror_rejects_stale_stage_verbs() -> None:

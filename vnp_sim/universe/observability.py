@@ -125,7 +125,12 @@ def stage_verb_legality(sim, ship) -> dict[str, dict]:
 
     - jettison_stage / recycle_stage: not_in_orbit | last_stage (the bus
       is the craft), recycle additionally no_hold_space (the stage's
-      explicit dry_kg must fit the bay -- the hold cap referees);
+      explicit dry_kg must fit the bay -- the hold cap referees).
+      N28-B: the verdict prices the BOTTOM book structs[0] in EITHER
+      mount state -- the kernel's _shed_stage never reads the struct's
+      state, so a CARRIED (detached-but-kept) bottom stage recycles by
+      the same card entry (the night-27 live probe's finding); the
+      uniform path still computes and publishes nothing here;
     - detach_stage: not_in_orbit | last_stage (no attached stage under the
       bus to demount); reattach_stage: not_in_orbit | nothing_carried;
     - recycle_scrap: prod_chain_off | not_in_orbit | process_not_proven

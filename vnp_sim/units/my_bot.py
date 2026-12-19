@@ -1741,10 +1741,11 @@ class Bot:
         cycle 1 -- recycle_stage: нижняя ступень со spent=true (бак уже не
         покрывает её проектной доли: топливо израсходовано выжигами, которые
         сама среда тарифицирует последовательной книгой «ступень жжёт свою
-        долю, затем сбрасывается») и state="attached" демонтируется в трюм
-        как производственный лом -- легальность и запас трюма уже посчитаны
-        средой в stage_verbs.recycle_stage (трюм не принимает массу -- бот
-        честно не предлагает; автобус не сбрасывается никогда);
+        долю, затем сбрасывается») и state="attached" или "carried"
+        демонтируется в трюм как производственный лом -- легальность и
+        запас трюма уже посчитаны средой в stage_verbs.recycle_stage (трюм
+        не принимает массу -- бот честно не предлагает; автобус не
+        сбрасывается никогда);
         cycle 2 -- recycle_scrap: когда флот ДОКАЗАЛ цепочку рециклинга
         (chain.processes_proven.recycling) и лом на борту есть, переплавка
         идёт пачкой САМОГО завода (kg опущен = бюджет мощности окна; никак
@@ -1754,15 +1755,32 @@ class Bot:
 
         Юниформ-аппарат не получает НИ ОДНОГО из этих полей (срез 8: без
         stage_books нет и per-ступенчатого состояния) -- его решения
-        побайтово прежние. Отстыкованную (carried) нижнюю ступень бот НЕ
-        трогает: отстыковка -- чужой осознанный выбор сохранить ступень для
-        повторной привязки (reattach_stage), не пустой балласт.
+        побайтово прежние.
+
+        N28-B (night-27 honest-leftovers registry item 5): the cycle's
+        recycle_stage leg now covers a CARRIED bottom stage too. The
+        kernel's own predicate (fleet._shed_stage) sheds structs[0]
+        WHATEVER its mount state -- the night-27 live probe proved the
+        environment accepts a carried-stage recycle_stage -- and the
+        stage_verbs.recycle_stage card mirrors exactly that predicate,
+        so the bot's honest source of legality already covers it. A
+        spent carried stage is dead mass exactly like a spent attached
+        one: it goes into the hold as scrap through the proven process.
+        The bot still never PROPOSES detach_stage/reattach_stage
+        themselves: keeping a stage for a later reuse stays the pilot's
+        own deliberate choice, not the bot's.
         """
         ship = o["ship"]
         books = ship.get("stage_books") or []
         if books:
             bottom = books[0]
-            if bottom.get("spent") and bottom.get("state") == "attached":
+            # N28-B: the bottom book in EITHER mount state (the night-27
+            # attached case, or a detached-but-kept carried stage) enters
+            # the SAME honest cycle -- the kernel's _shed_stage takes
+            # structs[0] whatever its state, and the card mirrors that.
+            # Mirror rule (night 17): _validate carries the SAME
+            # predicate below -- keep the two copies textually in step.
+            if bottom.get("spent") and bottom.get("state") in ("attached", "carried"):
                 verbs = ship.get("stage_verbs") or {}
                 rec = verbs.get("recycle_stage")
                 if isinstance(rec, dict) and rec.get("ok"):
@@ -2658,7 +2676,8 @@ class Bot:
             # решение, а без него долбил бы отказами). Среда принимает
             # демонтаж при attached > 1 и свободном месте под ЯВНУЮ массу
             # ступени (books[0].dry_kg); решение бота -- только отработавшую
-            # (spent) ПРИЦЕПЛЕННУЮ нижнюю ступень designed-стека. Юниформ
+            # (spent) нижнюю ступень designed-стека В ЛЮБОМ состоянии
+            # крепления (N28-B: attached или carried). Юниформ
             # без stage_books не предлагает и не валидирует -- побайтово
             # прежние решения.
             books = ship.get("stage_books") or []
@@ -2669,7 +2688,12 @@ class Bot:
             if ship.get("stages_attached", 0) <= 1:
                 return None  # автобус не сбрасывается (last_stage)
             bottom = books[0]
-            if not (bottom.get("spent") and bottom.get("state") == "attached"):
+            # N28-B: carried enters the cycle too -- the mirror of the
+            # _spent_stage_action predicate above (night-17 discipline).
+            if not (
+                bottom.get("spent")
+                and bottom.get("state") in ("attached", "carried")
+            ):
                 return None  # не отработавшая -- не трогаем
             if ship["hold"] + _num(bottom.get("dry_kg")) > ship["hold_cap"] + 1e-9:
                 return None  # нет места (no_hold_space): не долбим отказом
