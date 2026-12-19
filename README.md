@@ -89,7 +89,8 @@ Class-A/B/C model classification and the honest violations ledger is
   at the LOCAL flux, wearing the ONE plant ledger; fabricated spares
   carry lot quality 0.95 and the refit prefers them over the raw-ore
   emergency machine shop; electronics is the scarce resource (crustal
-  copper 1.5 g/kg).
+  copper is trace: 7 ppm measured, Apollo 17 -- the honest supply is
+  recycling dead hardware).
 - **PHASE 8 (AI Architecture) — slice (2026-12-11)**: the ТЗ is
   instructions.md §58 (v1.3); `vnp_sim/ai` implements the sim<->AI
   protocol `VON_AI_PROTOCOL=1` (observation packet / action envelope /

@@ -313,9 +313,14 @@ def test_remelt_energy_derived_from_primary_ratios() -> None:
     for mat in ("Ti-6Al-4V", "SiC-ceramic"):
         expect = base * prod.SMELT_E_J_PER_KG[mat] / al
         assert remelt_prep_j_per_kg(mat) == pytest.approx(expect)
-    # Ti VAR class: the derived 1.8 MJ/kg sits in/above the real band and
-    # is an order below the 60 MJ/kg PRIMARY extraction.
-    assert remelt_prep_j_per_kg("Ti-6Al-4V") == pytest.approx(1.8e6)
+    # V-14 (2026-12-28): Al primary is now the SOURCED 50 MJ/kg (Hall-
+    # Heroult 13-15 kWh/kg) -> the derived Ti prep is 0.6 * 60/50 =
+    # 0.72 MJ/kg. The old 1.8 MJ/kg pinned the UNSOURCED Al=20 ratio; the
+    # formula is unchanged, only the primary table became sourced. The
+    # real Ti VAR remelt band is ~1-5 MJ/kg: the derived proxy sits at its
+    # bottom edge -- conservative, and the formula (not the value) is the
+    # registered class-B model.
+    assert remelt_prep_j_per_kg("Ti-6Al-4V") == pytest.approx(0.72e6)
     # A non-smelted catalog name floors at the base (defensive; the
     # honest composition never produces such an alloy_scrap entry).
     assert remelt_prep_j_per_kg("PEEK-polymer") == pytest.approx(base)

@@ -435,3 +435,56 @@ def test_demo_bot_chain_step_orders_repairs_first(monkeypatch) -> None:
     chain = obs["chain"]
     step = bot._chain_step(obs, chain)
     assert step is None or step["type"] == "refine_ore"
+
+
+# ---------------- V-14/V-15: the sourced primary tables (2026-12-28) ----------
+
+def test_smelt_energies_are_sourced_v14() -> None:
+    """V-14 CLOSED (TZ-PHYSICAL-ENGINEERING-REALISM §7.5): the
+    primary-extraction table is SOURCED. The old Al = 20 MJ/kg sat BELOW
+    the Hall-Heroult thermodynamic minimum (~45 MJ/kg) -- the registered
+    'industry 2-6x cheaper than honest' violation.
+    """
+    al = prod.SMELT_E_J_PER_KG["Al-6061-T6"]
+    # Hall-Heroult electrolysis: 13-15 kWh/kg = 47-54 MJ/kg (AIChE J 2024).
+    assert al == pytest.approx(50.0e6)
+    assert al >= 45.0e6  # the thermodynamic minimum floor
+    # The REAL order is Fe < Cu < Al (the old comment claimed Fe < Al < Cu).
+    assert (
+        prod.SMELT_E_J_PER_KG["Steel-304"]
+        < prod.SMELT_E_J_PER_KG["Copper-C110"]
+        < al
+    )
+    # Acheson band 23-42 MJ/kg + a class-B sinter allowance: the old
+    # unsourced 120 sat 2-4x above every sourced band.
+    assert 42.0e6 <= prod.SMELT_E_J_PER_KG["SiC-ceramic"] <= 80.0e6
+
+
+def test_crust_copper_is_the_measured_lunar_trace_v15() -> None:
+    """V-15 CLOSED (TZ-PHYSICAL-ENGINEERING-REALISM §7.6): trace
+    elements carry MEASURED Apollo values, not gameplay premises.
+    """
+    # Apollo 17 drive tube 73001/2 average Cu = 7 ppm (Neuman 2025).
+    assert prod.CRUST_FRACTION["Copper-C110"] == pytest.approx(7.0e-6)
+    # Carbon-limited: soils average C 124+-45 ppm; SiC is 30% carbon by
+    # mass, so even a 100% conversion ceiling is ~4.1e-4; the realized
+    # share is conservatively 30 ppm.
+    assert prod.CRUST_FRACTION["SiC-ceramic"] == pytest.approx(3.0e-5)
+    assert prod.CRUST_FRACTION["SiC-ceramic"] <= 4.1e-4
+    # The bulk-chemistry materials stay in the measured lunar bands.
+    for mat, lo, hi in (
+        ("Steel-304", 0.05, 0.20),
+        ("Al-6061-T6", 0.05, 0.15),
+        ("Si-monocrystal", 0.10, 0.25),
+        ("Ti-6Al-4V", 0.005, 0.03),
+    ):
+        assert lo <= prod.CRUST_FRACTION[mat] <= hi, mat
+
+
+def test_wafer_energy_is_the_electronic_polysilicon_band_v14() -> None:
+    """V-14: electronic-grade polysilicon is 92-137 kWh/kg (Fraunhofer ISE
+    2025; Tongwei 2023: 92-124) -- the old 100 MJ/kg (27.8 kWh/kg) sat ~4x
+    below the bottom of the band.
+    """
+    assert prod.WAFER_E_J_PER_KG == pytest.approx(360.0e6)
+    assert prod.WAFER_E_J_PER_KG > prod.SMELT_E_J_PER_KG["Si-monocrystal"]
