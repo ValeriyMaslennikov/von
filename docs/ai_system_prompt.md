@@ -174,6 +174,11 @@
   масса на каждом будущем билете: выбор пилота — `recycle_stage`
   (демонтаж в трюм как лом), `jettison_stage` (сброс за борт) или
   `detach_stage` (сохранить в перевозку для повторной привязки).
+  N28-B: `recycle_stage` применяется к нижней книге стека В ЛЮБОМ
+  состоянии крепления — карточка разрешает и демонтаж отработавшей
+  `carried`-ступени (отстыкованной, но оставленной на борту) в трюм как
+  лом; если ты больше не планируешь её повторную привязку, это честный
+  способ вернуть её массу в производство.
 - `stages_attached` / `stages_carried` / `stages_firing` — сколько ступеней
   в стеке / отстыковано / реально жжёт.
 - `stage_verbs` — карточка легальности ПЯТИ ступенчатых глаголов
@@ -472,7 +477,9 @@ sol-p3 с билетом 210 т и affordable=true, last_result = null.
 `overhaul_plant`/`repair_panels`/`reseal_tank` `{ok, reason, cost_kg}`).
 Designed-стек: `ship.stage_books[]` несут `state`/`dry_kg`/`spent`
 (отработала ступень = мёртвая масса: `recycle_stage` в трюм, либо
-`jettison_stage`/`detach_stage`), `stages_attached/carried/firing` и
+`jettison_stage`/`detach_stage`; ломом может стать и отработавшая
+`carried`-ступень — `recycle_stage` по ней, когда карточка ok),
+`stages_attached/carried/firing` и
 `stage_verbs` — зеркало легальности пяти ступенчатых глаголов `{ok,
 reason}` (ok=false — не долби отказ). `isru` — пачка p-smelter:
 `refine_ready_kg` конвертируется сейчас (руда есть, ready 0 = пачка не

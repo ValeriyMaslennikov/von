@@ -94,7 +94,11 @@ def test_full_variant_self_contained_and_carries_the_radio() -> None:
                    # N27-C (program stage 5): the engineering card -- the
                    # stage-verb legality mirror, the per-book spent read
                    # and the maintenance price card.
-                   "stage_verbs", "spent", "maintenance", "no_hold_space"):
+                   "stage_verbs", "spent", "maintenance", "no_hold_space",
+                   # N28-B (night-27 honest-leftovers item 5): the carried
+                   # leg of the spent-stage cycle -- the card allows
+                   # recycling a detached-but-kept spent stage too.
+                   "`carried`-ступени", "к нижней книге стека"):
         assert needle in full, f"full prompt lost {needle!r}"
     # the vocabulary: every ACTION_TYPES entry is named
     from vnp_sim.ai.protocol import ACTION_TYPES
@@ -115,7 +119,9 @@ def test_compact_variant_is_a_tight_self_sufficient_contract() -> None:
                    "isru", "ascent_fuel_partial_kg", "lab_cycle",
                    "hold_kg",
                    # N27-C: the engineering card, compact form
-                   "stage_verbs", "spent", "maintenance"):
+                   "stage_verbs", "spent", "maintenance",
+                   # N28-B: the carried leg, compact form
+                   "`carried`-ступень"):
         assert needle in compact, f"compact prompt lost {needle!r}"
 
 
