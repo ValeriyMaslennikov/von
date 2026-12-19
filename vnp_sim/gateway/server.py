@@ -106,9 +106,17 @@ API_DECIDE_STRIDE_TICKS = 3600
 # full independent sims that answer their own /ws + /api/health.
 CHILD_PORT_BASE = 8766  # the first child port (the primary lives on 8765)
 CHILD_PORT_SCAN = 64  # how many ports to probe for a free one
-CHILD_HEALTH_TIMEOUT_S = 15.0  # the honest start-up window (uvicorn + build)
+# N27 acceptance finding (the live spawn check): a fresh galaxy child
+# spends its first beats in the honest warp CATCH-UP (real_tps in the
+# hundreds), and a /api/health probe must wait out one long beat --
+# measured 4.5 s answers while uvicorn already logs 200 OK. The night-26
+# window (15 s / 1.0 s per probe) killed HEALTHY children as "silent":
+# every probe timed out client-side seconds before the response landed.
+# Widened, no semantics change: the child is still owned, still killed
+# on the honest deadline, the deadline is just above the real catch-up.
+CHILD_HEALTH_TIMEOUT_S = 45.0  # the honest start-up window (uvicorn + build + catch-up)
 CHILD_HEALTH_POLL_S = 0.25  # poll cadence inside the window
-CHILD_HTTP_TIMEOUT_S = 1.0  # per-request HTTP timeout (health/liveness)
+CHILD_HTTP_TIMEOUT_S = 5.0  # per-request HTTP timeout (one long beat, not more)
 # The repo root: the child runs `sys.executable -m vnp_sim` with this cwd so
 # it works BOTH from the editable install and from a plain checkout.
 _REPO_ROOT = Path(__file__).resolve().parents[2]
