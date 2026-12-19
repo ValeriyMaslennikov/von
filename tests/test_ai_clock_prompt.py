@@ -90,7 +90,11 @@ def test_full_variant_self_contained_and_carries_the_radio() -> None:
                    # the lab bridge cycle; hold_kg is the recall argument
                    # the dispatcher really reads (the old table said kg).
                    "isru", "refine_ready_kg", "ascent_fuel_partial_kg",
-                   "can_ascend_partial", "lab_cycle", "hold_kg"):
+                   "can_ascend_partial", "lab_cycle", "hold_kg",
+                   # N27-C (program stage 5): the engineering card -- the
+                   # stage-verb legality mirror, the per-book spent read
+                   # and the maintenance price card.
+                   "stage_verbs", "spent", "maintenance", "no_hold_space"):
         assert needle in full, f"full prompt lost {needle!r}"
     # the vocabulary: every ACTION_TYPES entry is named
     from vnp_sim.ai.protocol import ACTION_TYPES
@@ -109,7 +113,9 @@ def test_compact_variant_is_a_tight_self_sufficient_contract() -> None:
                    "build", "refit", "perceive|plan|act|reflect",
                    # N25: the same honest-leftover vocabulary, compact form
                    "isru", "ascent_fuel_partial_kg", "lab_cycle",
-                   "hold_kg"):
+                   "hold_kg",
+                   # N27-C: the engineering card, compact form
+                   "stage_verbs", "spent", "maintenance"):
         assert needle in compact, f"compact prompt lost {needle!r}"
 
 
