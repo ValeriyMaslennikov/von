@@ -123,6 +123,10 @@ UE_BY_ENGINE = {
     "nuclear-thermal": 8.72,
     "nuclear-pulse": 40.0,
     "fusion": 110.0,
+    # V-12 (2026-12-29): the rover's own Pewee row (the hygiene gate
+    # syncs every roster mirror; the bot's SHIP design ladders stay the
+    # five mission families -- the row exists for _ue_of completeness).
+    "ntp-pewee": 8.28662,
 }
 
 
@@ -152,6 +156,7 @@ ENGINE_THRUST_KN = {
     "nuclear-thermal": 4440.0,
     "nuclear-pulse": 3000.0,
     "fusion": 4000.0,
+    "ntp-pewee": 111.0,
 }
 ENGINE_MODULE_MASS_KG = {
     "chemical": 3_525.0,
@@ -159,6 +164,7 @@ ENGINE_MODULE_MASS_KG = {
     "nuclear-thermal": 32_000.0,
     "nuclear-pulse": 18_000.0,
     "fusion": 24_000.0,
+    "ntp-pewee": 760.0,
 }
 # Гравпотери прожигов (те же class-B калибровки, что в propulsion): средний
 # синус тангажа программы подъёма K ~ 0.2, посадочной программы ~ 0.25
@@ -1108,6 +1114,10 @@ class Bot:
         фикспойнта, что у среды; fallback — пульс-калибровка по системе).
         parent_keep — посадочный билет самой матери (0, если её стек физически
         не садится: честный NTP на тяжёлом мире, реализм 2026-12-12).
+        §9.5 (2026-12-29): на design-ветке билет ценится на ПОСЛЕ-СТРОЙНОЙ
+        массе матери (руда уходит в потомка, а не в её посадку); легаси-ветка
+        D0 и uniform-путь — байт-в-байт как раньше (пин
+        test_uniform_mother_pulse_path_is_byte_identical, свидетель d8e097c9).
 
         TZ-DESIGN-CHANNEL (ночь 22): design=None — легаси-путь D0
         (пульс → прямые билеты → _k_sys), байт-в-байт как до среза;
@@ -1120,7 +1130,32 @@ class Bot:
         if design is not None:
             landing = o["ship"].get("landing_fuel")
             need = self._design_need_exact(o, design)
-            parent_keep = landing if landing and landing > 0 else 0.0
+            # §9.5 (TZ-PHYSICAL-ENGINEERING-REALISM, 2026-12-29): the keep
+            # side prices the mass the mother will ACTUALLY land with --
+            # AFTER the judged build consumes its ore. The old reading
+            # priced 1.5x the CURRENT-mass ticket, build stock included:
+            # ore that becomes the CHILD was charged as landing mass, the
+            # mobilization target moved with every window, and the V-13
+            # window-paced chase diverged (the registered §9.5 finding --
+            # the night-22/25 algebra was calibrated for instant
+            # conversion). Derived from PUBLISHED fields only, no kernel
+            # reads: k = landing / (dry + hold) at the observed point;
+            # the kernel's surface ticket grows FASTER than linear in
+            # mass (gravity losses), so scaling k DOWN to the smaller
+            # post-build mass OVER-estimates the honest ticket --
+            # conservative, the 1.5 safety margin still stands on top.
+            # Empty bay / equal mass / not derivable: the observed ticket
+            # verbatim (no invented discount).
+            parent_keep = 0.0
+            if landing and landing > 0:
+                mass_now = self.dry + o["ship"]["hold"]
+                mass_post = self.dry + max(
+                    0.0, o["ship"]["hold"] - self._child_build_cost(o, design)
+                )
+                if mass_now > 0.0 and mass_post < mass_now:
+                    parent_keep = landing * (mass_post / mass_now)
+                else:
+                    parent_keep = float(landing)
             return need, parent_keep
         design = self._child_design(o)
         ue_child = _ue_of(design["engine"])

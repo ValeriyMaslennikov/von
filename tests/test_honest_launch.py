@@ -34,11 +34,25 @@ from vnp_sim.universe.sim import (
     hohmann,
     low_orbit_speed_ms,
     star_mu,
+    surface_gravity_ms2,
 )
 
 # PHASE 3-D: the hop-carrying seed -- a CLOSE Sol pair an honest NTP rover
 # can fly (Hohmann 3.83 km/s; the dearest pairs refuse, see test_drone_flights).
 _HOP_SEED = 100
+
+
+def _light_worlds(sim, pids, g_ms2=1.62):
+    """V-12 fixture (2026-12-29): the Pewee rover lifts only from
+    small-g worlds and no generated seed world is that light -- the
+    hop scenes white-box the density to Luna-like moons (the full
+    note lives in tests/test_drone_flights.py)."""
+    for pid in pids:
+        p = sim.planet(pid)
+        object.__setattr__(
+            p, "density_kg_m3", p.density_kg_m3 * (g_ms2 / surface_gravity_ms2(p))
+        )
+        object.__setattr__(p, "gravity_ms2", g_ms2)
 
 
 # ---------------- honest ascent (Meshchersky gravity losses) ----------------
@@ -149,8 +163,14 @@ def test_drop_tanks_enable_the_loaded_sol_hop() -> None:
     shed their (hoop-stress sized) shells when empty. PHASE 3-D: the flight
     runs on a CLOSE pair (seed 100, Hohmann 3.83 km/s) -- the NTP rover's
     honest range; the DEAREST pairs refuse outright regardless of tanks.
+    V-12 (2026-12-29): on the Luna-like fixture the tanked craft honestly
+    CARRIES the full 12 t bay (the old heavy-world note -- a full bay out
+    of even the tanked range -- was the borrowed quad's pricing; the
+    real-seed heavy worlds still refuse the lift outright, pinned in
+    test_drone_flights and below).
     """
     sim = SimState.create(_HOP_SEED)
+    _light_worlds(sim, ("sol-p1", "sol-p2"))
     dep, tgt = sim.planet("sol-p1"), sim.planet("sol-p2")
     out: dict[str, str] = {}
     bare = sim.spawn_drone("sol-p1")
@@ -160,18 +180,17 @@ def test_drop_tanks_enable_the_loaded_sol_hop() -> None:
     assert bare_plan.fuel_kg > DRONE_FUEL_CAP_KG, (
         "a loaded hop must be honestly out of the core tank's range"
     )
-    # A FULL bay does not fit even WITH the two modules (the shells ride in
-    # the stack and the heavier ignition pays more gravity losses): the
-    # honest answer is still "fly light" -- unload at the base first.
+    # The modules carry the full bay: the range extension is real (the
+    # ticket fits the 48 t tanked capacity; the shells still ride and shed).
     tanked = sim.spawn_drone("sol-p1", drop_tanks=DROP_TANK_MAX)
     tanked.cargo["ore"] = 12_000.0
     tanked_plan = sim.drone_hop_plan(dep, tgt, tanked, out)
     assert tanked_plan is not None
-    assert tanked_plan.fuel_kg > tanked.fuel_cap_kg, (
-        "a full bay must stay honestly beyond even the tanked range"
+    assert tanked_plan.fuel_kg <= tanked.fuel_cap_kg, (
+        "two modules must honestly carry the full-bay hop here"
     )
-    # A HALF bay fits with the modules: that is the range extension --
-    # not a discount (the shells are lifted and shed at exhaustion).
+    # A HALF bay fits with headroom: the extension is not a discount --
+    # the shells are lifted and shed at exhaustion.
     tanked.cargo["ore"] = 6_000.0
     half_plan = sim.drone_hop_plan(dep, tgt, tanked, out)
     assert half_plan is not None
@@ -189,11 +208,12 @@ def test_tanked_drone_flight_ledger_stays_consistent() -> None:
     lighter craft; the difference is exactly the shed shells (debris).
 
     A LIGHT flight only empties the modules it needs: the seed-100 p1->p2
-    ticket (~11 t unloaded) fills and burns ONLY drop tank 1 -- exactly ONE
+    ticket fills and burns ONLY drop tank 1 -- exactly ONE
     shell sheds and tank 2 arrives attached but unfilled (honest books, not
     a blanket shed).
     """
     sim = SimState.create(_HOP_SEED)
+    _light_worlds(sim, ("sol-p1", "sol-p2"))
     src, dst = "sol-p1", "sol-p2"
     unit = sim.spawn_drone(src, drop_tanks=2)
     unit.fuel_kg = unit.fuel_cap_kg
@@ -255,9 +275,14 @@ def test_too_heavy_drone_refused_with_honest_reason() -> None:
 
 
 def test_honest_ascent_is_cheaper_than_the_legacy_constant() -> None:
-    """The 1.3x constant was a blind guess; a 6 t rover on a 4.44 MN NTP pod
-    has TWR ~ 100+ and honestly pays ~1% gravity losses, not 30%."""
+    """The 1.3x constant was a blind guess; the honest Meshchersky ascent
+    pays only the real gravity losses of the drive it flies. V-12
+    (2026-12-29): the rover's own Pewee (111 kN, TWR ~2.3 wet on the
+    Luna-like fixture) pays a REAL but modest loss -- still far under
+    the old 30% blanket (the legacy pod's TWR ~100+ note was the
+    borrowed quad's, retired with V-12)."""
     sim = SimState.create(_HOP_SEED)
+    _light_worlds(sim, ("sol-p1", "sol-p2"))
     dep = sim.planet("sol-p1")
     unit = sim.spawn_drone("sol-p1")
     plan = sim.drone_hop_plan(dep, sim.planet("sol-p2"), unit)
@@ -265,7 +290,9 @@ def test_honest_ascent_is_cheaper_than_the_legacy_constant() -> None:
     legacy = 1.3 * low_orbit_speed_ms(dep)
     assert plan.dv_ascent_kms * 1000.0 < legacy
     # ...and the ticket is correspondingly lighter than the legacy one.
-    ue = ENGINES["nuclear-thermal"].exhaust_velocity_ms
+    from vnp_sim.units.unit import DRONE_ENGINE_NAME
+
+    ue = ENGINES[DRONE_ENGINE_NAME].exhaust_velocity_ms
     dv_land = LOSS_LANDING * low_orbit_speed_ms(sim.planet("sol-p2"))
     dv_hoh, _ = hohmann(dep.a_au, sim.planet("sol-p2").a_au, star_mu(sim.stars["sol"]))
     legacy_ticket = fuel_for_dv(

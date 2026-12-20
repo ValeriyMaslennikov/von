@@ -27,22 +27,23 @@ def _sim(seed: int = 42, bots: int = 0) -> SimState:
 
 
 # ---------------- bot API ----------------
-@pytest.mark.xfail(
-    strict=True,
-    reason="V-13 window pacing (2026-12-28): the final refine-to-landing "
-    "leg needs ~decade-scale sim time (~22,000 windows for a ~155 t "
-    "ticket at ~7 kg/window); the earlier legs stay green and their pins "
-    "run -- the §9.5 bot-pace adaptation slice "
-    "(TZ-PHYSICAL-ENGINEERING-REALISM) restores the full cycle; remove "
-    "this marker with that slice",
-)
 def test_demo_bot_full_cycle_lands_mines_flies() -> None:
     """The demo pilot completes the honest NTP cycle: land -> mine -> climb
     (a LIFTABLE hold -- the sim's fill rule bounds the bay on heavy worlds)
     -> and refuses the fantasy hop. The ROVER's hauling time is a fixture
     budget, not the behaviour under test -- the depot is white-boxed to the
     pilot's own need level, and every STATE TRANSITION below is the bot's
-    own decision (decide() -> sim action), not a direct sim call."""
+    own decision (decide() -> sim action), not a direct sim call.
+
+    §9.5 (2026-12-29): the final refine-to-landing leg is honestly
+    DECADE-scale sim time (the p-smelter pays the sourced 216 MJ/kg from
+    the bus -- the ~152 t the pilot needs at this station is ~3.8 sim
+    years of windows), so the grind now steps the world in WARP STRIDES --
+    the client's own fast-time mode. The stride runs the bounded-work path
+    and the refine batch harvests the ACCUMULATED window (the V-13
+    warp-honest contract, economy.refine docstring); the pilot's decisions
+    are unchanged -- refine every poll until its landing estimate is
+    funded, then deploy. The cycle completes in ~23 strides here."""
     sim = _sim(seed=42, bots=1)
     bot_ship = next(iter(sim.ships.values()))
     other_id = next(p.id for p in sim.planets_by_star["sol"] if p.id != bot_ship.planet_id)
@@ -85,25 +86,24 @@ def test_demo_bot_full_cycle_lands_mines_flies() -> None:
     # V-13 (2026-12-28): the synthesis is WINDOW-PACED (216 MJ/kg from the
     # bus, ~7 kg per window at this station): the ~155 t landing ticket is
     # ~22,000 windows (~decade-scale sim time) -- the honest ISRU reality.
-    # The GREEN pin here: the pilot keeps refining productively (honest
-    # window work every poll, the books move, no deadlock, no bot errors);
-    # the full land-again cycle lives in the strict-xfail tail below,
-    # registered against the §9.5 bot-pace adaptation slice.
+    # §9.5 (2026-12-29): that honest horizon needs the warp the client
+    # itself runs -- the grind below takes WARP STRIDES, and the pins are
+    # re-pinned honestly: the smelter's books moved (the FUEL pin reads
+    # the PEAK the grind reached -- the landing burn at the cycle's end
+    # legitimately spends it back down), the HOLD pin is unchanged (the
+    # grind only shrinks it), no deadlock, no bot errors.
     fuel_gap_loop = ship_o.fuel_kg
     hold_loop = ship_o.hold_kg
-    for _ in range(60_000):
-        sim.step()
+    fuel_peak = ship_o.fuel_kg
+    for _ in range(200):  # ~23 strides honestly land it; budget for drift
+        sim.step(86_400)  # 60 sim days: > WARP_FAST_THRESHOLD, warp-honest
+        fuel_peak = max(fuel_peak, ship_o.fuel_kg)
         if ship_o.state == "LANDED":
             break
-    # the GREEN V-13 pins (they run under the xfail marker): the p-smelter
-    # works honest windows every poll and the books move 1:1, with no bot
-    # errors and no deadlock -- only the TIMESCALE changed.
-    assert ship_o.fuel_kg > fuel_gap_loop
+    assert fuel_peak > fuel_gap_loop
     assert ship_o.hold_kg < hold_loop
     events_now = sim.drain_events()
     assert all(e["event"] != "BOT_ERROR" for e in events_now)
-    # the original cycle pin: the landing within this step budget is the
-    # part that needs the §9.5 slice (the strict marker above).
     assert ship_o.state == "LANDED"
 
 

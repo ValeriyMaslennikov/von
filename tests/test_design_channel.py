@@ -506,7 +506,13 @@ def test_legacy_default_calls_are_byte_identical() -> None:
     # ascent is the child's own ISRU refill) -- the land+ascend figure
     # 252,136 became 127,132 (the landing share of the same tickets).
     assert need_exact == pytest.approx(127_132.4, rel=1e-3)
-    assert keep == pytest.approx(314_073.0, rel=1e-3)
+    # §9.5 (2026-12-29): the design-branch keep prices the POST-BUILD
+    # mass (the build stock becomes the child, not her landing mass;
+    # my_bot._endowment_need docstring carries the derivation) -- the
+    # old 314,073 was the CURRENT-mass ticket with the full 350 t hold
+    # aboard. Here: landing * (dry + hold - cost(d0)) / (dry + hold)
+    # = 314,073 * (260,000 + 32,500) / 610,000 ≈ 150,588.
+    assert keep == pytest.approx(150_587.9, rel=1e-3)
 
 
 # --- determinism / replay / no-new-state ------------------------------------
@@ -557,13 +563,24 @@ def test_build_and_mobilization_judge_the_same_design() -> None:
     fuel (above her own landing ticket, below the guarantee) the bot
     refines toward f_need(D0-exact) -- NOT toward the dead pulse figure
     (815 t > the tank: the old bot had no reachable target); after the
-    tank-up the build goes through the honest acceptance."""
+    tank-up the build goes through the honest acceptance.
+
+    §9.5 (2026-12-29): the keep side now prices the POST-BUILD mass, and
+    the old keep-dominant freeze in this scene DISSOLVED -- at 350 t the
+    honest gate already passes (0.4*350 t = 140 t covers the 127 t
+    endowment; 350 t covers 1.5x the post-build ticket ~150.6 t), so the
+    pilot builds DIRECTLY and the environment accepts. The 471 t target
+    the old algebra demanded was the double-counted build stock charged
+    as landing mass. The mobilization branch (refine toward the SAME
+    design's f_need) stays pinned where an honest window still exists:
+    the 0.6x/0.9x freeze scenes of tests/test_birth_mobilization.py."""
     sim = _sim()
     mom = _mother(sim, hold_kg=350_000.0)
     # 350 t sits ABOVE her own landing reserve (314 t -- the self-survival
-    # refine branch must stay quiet) and BELOW the night-25 build target
-    # f_need(d0) = max(1.25*land/0.4, 1.5*keep) = 471 t (the endowment is
-    # the LANDING share now; the keep side dominates this scene).
+    # refine branch must stay quiet) and, since §9.5, ABOVE the honest
+    # build target f_need(d0) = max(1.25*land/0.4, 1.5*keep_post) = 317.8 t
+    # (the endowment side dominates; the keep side re-priced to the
+    # post-build mass).
     mom.fuel_kg = 350_000.0
     bot = _bot(sim, mom)
     o = bot._norm(sim._bot_observation(mom))
@@ -571,18 +588,12 @@ def test_build_and_mobilization_judge_the_same_design() -> None:
     star = bot._viable_design(o, d0)
     assert star is not None  # night 25: d0 itself passes the new V set
     f_need = bot._build_fuel_need(o, star)
-    assert f_need is not None and 350_000.0 < f_need <= mom.fuel_cap_kg
+    assert f_need is not None and f_need < 350_000.0 <= mom.fuel_cap_kg
+    # The gate passes at 350 t: the build goes directly (the old 121 t
+    # mobilization leg was the double-counted ore, not honest physics).
     action = bot.decide(sim._bot_observation(mom))
-    assert isinstance(action, dict) and action["type"] == "refine"
-    assert action["kg"] == pytest.approx(
-        min(mom.hold_kg, f_need - 350_000.0), rel=1e-6
-    )
-    # Tank up (the honest ISRU the refine would do) and re-feed the hold:
-    mom.fuel_kg = max(mom.fuel_kg, f_need)
-    mom.hold_kg = 350_000.0
-    action2 = bot.decide(sim._bot_observation(mom))
-    assert isinstance(action2, dict) and action2["type"] == "build"
-    assert _env_accepts(sim, mom, action2["design"])
+    assert isinstance(action, dict) and action["type"] == "build"
+    assert _env_accepts(sim, mom, action["design"])
 
 
 def test_no_discount_on_the_rescued_design() -> None:

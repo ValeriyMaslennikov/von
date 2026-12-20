@@ -22,6 +22,7 @@ import pytest
 from vnp_sim.units.unit import (
     BATTERY_KWH,
     BODY_MASS_KG,
+    DRONE_ENGINE_NAME,
     DRONE_FUEL_CAP_KG,
     DRONE_REFUEL_KWH_PER_KG,
 )
@@ -78,6 +79,25 @@ def _sol_pair() -> tuple[str, str]:
     return pids[0], pids[-1]
 
 
+def _light_worlds(sim: SimState, pids: tuple[str, ...], g_ms2: float = 1.62) -> None:
+    """V-12 fixture (2026-12-29, TZ-PHYSICAL-ENGINEERING-REALISM §9.3):
+    the honest Pewee rover drive (111 kN -- the small NTR that ran) lifts
+    only from small-g worlds: TWR < 1 at g > ~2.3 m/s2 for the ~30 t wet
+    craft, and the map generator's landable band is 4.4-19 -- NO generated
+    world is liftable. The FLIGHT-mechanics scenes therefore white-box the
+    scene worlds' DENSITY down to Luna-like moons (g ~ 1.6; v_orb follows
+    sqrt(rho) -- the physics a real small moon has). The rover's own books
+    (hop tickets, wear, mass balance, pairing) are what the tests pin;
+    the world density is the fixture. The heavy-world CONSEQUENCE stays
+    pinned on the untouched seed-42 scenes (too_heavy_to_lift)."""
+    for pid in pids:
+        p = sim.planet(pid)
+        # frozen dataclass: the white-box goes through object.__setattr__
+        rho_new = p.density_kg_m3 * (g_ms2 / surface_gravity_ms2(p))
+        object.__setattr__(p, "density_kg_m3", rho_new)
+        object.__setattr__(p, "gravity_ms2", g_ms2)
+
+
 # PHASE 3-D: the hop-carrying seed -- a CLOSE Sol pair (p1<->p2 Hohmann
 # 3.83 km/s) an honest NTP rover can fly with its 24 t tank.
 _HOP_SEED = 100
@@ -92,14 +112,15 @@ def test_drone_hop_plan_matches_tsiolkovsky_on_total_dv() -> None:
     e^(dv_i/ue)-1 terms would undercharge the flight.
     """
     sim = SimState.create(_HOP_SEED)
+    _light_worlds(sim, ("sol-p1", "sol-p2"))
     dep = sim.planet("sol-p1")
     tgt = sim.planet("sol-p2")
     unit = sim.spawn_drone("sol-p1")
     unit.cargo["ore"] = 40.0
     plan = sim.drone_hop_plan(dep, tgt, unit)
     assert isinstance(plan, DroneHopPlan)
-    ue = ENGINES["nuclear-thermal"].exhaust_velocity_ms
-    thrust = ENGINES["nuclear-thermal"].thrust_n
+    ue = ENGINES[DRONE_ENGINE_NAME].exhaust_velocity_ms
+    thrust = ENGINES[DRONE_ENGINE_NAME].thrust_n
     m1 = BODY_MASS_KG + 40.0
     dv_hoh, _t_s = hohmann(dep.a_au, tgt.a_au, star_mu(sim.stars["sol"]))
     # PHYS stage 10: the LANDING is honest too. The descent happens LAST: the
@@ -124,7 +145,7 @@ def test_drone_hop_plan_matches_tsiolkovsky_on_total_dv() -> None:
     dv_asc = ascent_dv_ms(
         low_orbit_speed_ms(dep),
         m1 + plan.fuel_kg,
-        ENGINES["nuclear-thermal"].thrust_n,
+        ENGINES[DRONE_ENGINE_NAME].thrust_n,
         surface_gravity_ms2(dep),
     )
     total = dv_asc + dv_hoh + dv_land
@@ -151,6 +172,7 @@ def test_drone_hop_budget_fits_the_tank_in_sol() -> None:
     seed-42 pair (33.65 km/s Hohmann) refuses the flight outright.
     """
     sim = SimState.create(_HOP_SEED)
+    _light_worlds(sim, ("sol-p1", "sol-p2"))
     dep = sim.planet("sol-p1")
     tgt = sim.planet("sol-p2")
     unit = sim.spawn_drone("sol-p1")
@@ -178,6 +200,7 @@ def test_drone_hop_budget_fits_the_tank_in_sol() -> None:
 
 def test_drone_hop_plan_has_window_and_duration() -> None:
     sim = SimState.create(_HOP_SEED)
+    _light_worlds(sim, ("sol-p1", "sol-p2"))
     plan = sim.drone_hop_plan(
         sim.planet("sol-p1"), sim.planet("sol-p2"), sim.spawn_drone("sol-p1")
     )
@@ -274,6 +297,7 @@ def test_refuel_keeps_mass_books_balanced() -> None:
 # ---------------- the hop itself ----------------
 def test_drone_flies_between_planets_and_keeps_identity() -> None:
     sim = SimState.create(_HOP_SEED)
+    _light_worlds(sim, ("sol-p1", "sol-p2"))
     src, dst = "sol-p1", "sol-p2"
     unit = sim.spawn_drone(src)
     _seed_depot(sim, src)
@@ -296,6 +320,7 @@ def test_drone_flies_between_planets_and_keeps_identity() -> None:
 
 def test_drone_departure_and_arrival_events_carry_physics() -> None:
     sim = SimState.create(_HOP_SEED)
+    _light_worlds(sim, ("sol-p1", "sol-p2"))
     src, dst = "sol-p1", "sol-p2"
     unit = sim.spawn_drone(src)
     _seed_depot(sim, src)
@@ -317,6 +342,7 @@ def test_drone_departure_and_arrival_events_carry_physics() -> None:
 
 def test_drone_hop_is_refused_without_fuel_and_reports_numbers() -> None:
     sim = SimState.create(_HOP_SEED)
+    _light_worlds(sim, ("sol-p1", "sol-p2"))  # liftable pair: the fuel refusal is reachable
     src, dst = "sol-p1", "sol-p2"
     unit = sim.spawn_drone(src)  # dry tank
     assert sim.drone_travel_to_planet(src, unit.id, dst) is False
@@ -361,6 +387,7 @@ def test_drone_hop_refuses_same_planet_and_unknown_target() -> None:
 
 def test_mass_balance_holds_on_both_surfaces_across_a_round_trip() -> None:
     sim = SimState.create(_HOP_SEED)
+    _light_worlds(sim, ("sol-p1", "sol-p2"))
     src, dst = "sol-p1", "sol-p2"
     unit = sim.spawn_drone(src)
     _seed_depot(sim, src)
@@ -398,6 +425,7 @@ def _landed_ship_with_rover(sim: SimState, ship_id: str) -> str:
 
 def test_rover_dispatch_updates_pairing_and_reunion() -> None:
     sim = SimState.create(_HOP_SEED)
+    _light_worlds(sim, ("sol-p1", "sol-p2"))
     sim.spawn_ship("probe-77", "sol", "sol-p1", is_bot=False)
     src = _landed_ship_with_rover(sim, "probe-77")
     rover_id = rover_unit_id("probe-77")
@@ -432,6 +460,7 @@ def test_rover_dispatch_updates_pairing_and_reunion() -> None:
 
 def test_ship_lands_without_rover_when_it_is_away() -> None:
     sim = SimState.create(_HOP_SEED)
+    _light_worlds(sim, ("sol-p1", "sol-p2"))
     sim.spawn_ship("probe-88", "sol", "sol-p2", is_bot=False)
     src = _landed_ship_with_rover(sim, "probe-88")
     rover_id = rover_unit_id("probe-88")
@@ -452,6 +481,7 @@ def test_drone_cycle_is_deterministic_given_the_same_seed() -> None:
 
     def run(seed: int) -> tuple[str, float]:
         sim = SimState.create(seed)
+        _light_worlds(sim, ("sol-p1", "sol-p2"))
         src, dst = "sol-p1", "sol-p2"
         unit = sim.spawn_drone(src)
         _seed_depot(sim, src)

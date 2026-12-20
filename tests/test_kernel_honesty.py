@@ -36,11 +36,26 @@ _HOP_SEED = 100  # the close Sol pair an honest NTP rover can fly (see
 # tests/test_drone_flights.py -- p1<->p2 Hohmann 3.83 km/s)
 
 
+def _light_worlds(sim, pids, g_ms2=1.62):
+    """V-12 fixture (2026-12-29): the Pewee rover lifts only from small-g
+    worlds; the hop scene white-boxes Luna-like moons (the full note
+    lives in tests/test_drone_flights.py)."""
+    from vnp_sim.universe.sim import surface_gravity_ms2
+
+    for pid in pids:
+        p = sim.planet(pid)
+        object.__setattr__(
+            p, "density_kg_m3", p.density_kg_m3 * (g_ms2 / surface_gravity_ms2(p))
+        )
+        object.__setattr__(p, "gravity_ms2", g_ms2)
+
+
 # ---------------- H1: dispatch containment ----------------
 def test_hot_departure_death_never_kills_the_dispatch() -> None:
     """Power part at 0.999 + a hot departure soak: the drone dies (I-2,
     honest), the kernel lives, the events reach the corpus."""
     sim = SimState.create(_HOP_SEED)
+    _light_worlds(sim, ("sol-p1", "sol-p2"))
     unit = sim.spawn_drone("sol-p1")
     plan = sim.drone_hop_plan(sim.planet("sol-p1"), sim.planet("sol-p2"), unit)
     unit.fuel_kg = plan.fuel_kg  # the exact ticket: the hop is affordable

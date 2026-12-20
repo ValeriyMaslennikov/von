@@ -35,6 +35,57 @@ TANK_FILL_DENSITY_KG_M3 = 1000.0  # storable propellant, water-like (class-C)
 TANK_FEED_FACTOR = 1.75  # wall + insulation + feeds over the bare shell
 
 
+# --- V-17 (TZ-PHYSICAL-ENGINEERING-REALISM §9.2, cycle 2 2026-12-29) --------
+# The per-reagent storage table: ONE density and ONE storage pressure per
+# propellant substance, all sourced (the bibliography is the master doc
+# §8). The historical global TANK_FILL_DENSITY_KG_M3 stays as the
+# "storable" degenerate case -- every tank_component call without an
+# explicit reagent is byte-identical to the pre-slice formula (the
+# uniform stacks, every existing design, every pickle).
+@dataclass(frozen=True)
+class Reagent:
+    """One propellant substance as stored aboard (density + ullage/SCD)."""
+
+    name: str
+    density_kg_m3: float
+    storage_pressure_mpa: float
+    cryo: bool
+    note: str
+
+
+REAGENTS: dict[str, Reagent] = {
+    # The historical class-C model: water-like storables near room
+    # temperature at 2.0 MPa (PROBE_TANK_PRESSURE_MPA). The DEFAULT for
+    # every tank that does not name a substance.
+    "storable": Reagent(
+        "storable", 1000.0, 2.0, False,
+        "the historical water-like class-C default (bit-identical path)",
+    ),
+    # Liquid hydrogen: 71 kg/m3 [Class-A band]; the S-IVB/ET/Centaur
+    # cryo ullage band ~0.25 MPa. The flown shell band bounds the model
+    # (shell <= 15% of propellant mass -- pinned in tests/test_reagent_tanks).
+    "LH2": Reagent(
+        "LH2", 71.0, 0.25, True,
+        "LH2 71 kg/m3, S-IVB/ET/Centaur ullage ~0.25 MPa (master doc §8)",
+    ),
+    # Liquid oxygen: 1141 kg/m3 [Class-A]; the same cryo ullage band.
+    "LOX": Reagent(
+        "LOX", 1141.0, 0.25, True,
+        "LOX 1141 kg/m3, the same cryo ullage band (master doc §8)",
+    ),
+    # Xenon: the DENSITY from the BUILT Psyche xenon tank-1 (1773 kg/m3,
+    # AIAA 2021-3427 [10]); the PRESSURE from the Titan Explorer
+    # supercritical design point (2000 psia = 13.79 MPa @ 295 K, NTRS
+    # 20050212185 [11]). Both sit inside the registered flight band
+    # (1600-2000 kg/m3 at SCD 8-20 MPa) -- two sourced anchors, one
+    # honest design point each.
+    "xenon": Reagent(
+        "xenon", 1773.0, 13.79, False,
+        "Psyche tank-1 density [10] x Titan Explorer SCD pressure [11]",
+    ),
+}
+
+
 @dataclass(frozen=True)
 class ComponentSpec:
     """One buildable component with the characteristics that affect behaviour."""
@@ -98,6 +149,7 @@ def tank_component(
     rated_pressure_mpa: float,
     mat: Material,
     feed_factor: float = TANK_FEED_FACTOR,
+    reagent: str | None = None,
 ) -> ComponentSpec:
     """A spherical pressure vessel sized from physics (owner instruction §12).
 
@@ -106,8 +158,27 @@ def tank_component(
     then the shell volume * density gives the bare wall mass; the feed factor
     covers insulation, baffles and plumbing. Applicability: thin wall (t << r),
     storable propellant near room temperature — true for this design space.
+
+    V-17 (TZ-PHYSICAL-ENGINEERING-REALISM §9.2, cycle 2 2026-12-29): a named
+    `reagent` sizes the tank on the SUBSTANCE's real storage density and
+    pressure (REAGENTS above, all sourced) — LH2 at 71 kg/m3 needs ~14x the
+    volume the old water-like 1000 kg/m3 assumed, and the cryo shell honestly
+    grows toward the flown S-IVB/ET/Centaur band (<= 15% of the propellant
+    mass, pinned). `reagent=None` (default) keeps the EXACT historical
+    formula — the 1000 kg/m3 water-like model, the given pressure, the same
+    label — byte-identical for every existing caller, design and pickle. A
+    `rated_pressure_mpa <= 0.0` together with a reagent reads the reagent's
+    own storage pressure from the table.
     """
-    volume_m3 = propellant_kg / TANK_FILL_DENSITY_KG_M3
+    density = TANK_FILL_DENSITY_KG_M3
+    label_reagent = ""
+    if reagent is not None:
+        spec = REAGENTS[reagent]
+        density = spec.density_kg_m3
+        label_reagent = f", {spec.name} @ {spec.density_kg_m3:.0f} kg/m3"
+        if rated_pressure_mpa <= 0.0:
+            rated_pressure_mpa = spec.storage_pressure_mpa
+    volume_m3 = propellant_kg / density
     radius_m = (3.0 * volume_m3 / (4.0 * math.pi)) ** (1.0 / 3.0)
     sigma_allow_mpa = mat.yield_mpa / FOS_STRUCTURAL
     t_m = rated_pressure_mpa * 1e6 * radius_m / (2.0 * sigma_allow_mpa * 1e6)
@@ -116,14 +187,22 @@ def tank_component(
     return ComponentSpec(
         cid=cid,
         kind="tank",
-        label=f"tank {propellant_kg:.0f} kg @ {rated_pressure_mpa:.1f} MPa ({mat.name})",
+        label=(
+            f"tank {propellant_kg:.0f} kg @ {rated_pressure_mpa:.1f} MPa"
+            f" ({mat.name}){label_reagent}"
+        ),
         material=mat,
         mass_kg=mass_kg,
         temp_min_c=-80.0,
         temp_max_c=80.0,
         propellant_capacity_kg=propellant_kg,
         rated_pressure_mpa=rated_pressure_mpa,
-        extra={"radius_m": radius_m, "wall_mm": t_m * 1000.0},
+        extra={
+            "radius_m": radius_m,
+            "wall_mm": t_m * 1000.0,
+            "reagent": reagent or "storable",
+            "volume_m3": volume_m3,
+        },
     )
 
 

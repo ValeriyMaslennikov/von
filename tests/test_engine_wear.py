@@ -55,6 +55,19 @@ from vnp_sim.universe.sim import (
 _HOP_SEED = 100
 
 
+def _light_worlds(sim: SimState, pids: tuple[str, ...], g_ms2: float = 1.62) -> None:
+    """V-12 fixture (2026-12-29): the honest Pewee rover drive (111 kN)
+    lifts only from small-g worlds, and NO generated seed world is that
+    light -- the hop scenes white-box the density down to Luna-like moons
+    (the full note lives in tests/test_drone_flights.py)."""
+    for pid in pids:
+        p = sim.planet(pid)
+        object.__setattr__(
+            p, "density_kg_m3", p.density_kg_m3 * (g_ms2 / surface_gravity_ms2(p))
+        )
+        object.__setattr__(p, "gravity_ms2", g_ms2)
+
+
 def _seed_depot(sim: SimState, planet_id: str, kg: float = 30_000.0) -> None:
     surface = sim.get_surface(planet_id)
     surface.stored_kg["ore"] = kg
@@ -179,7 +192,11 @@ def test_drone_hop_refused_when_engine_is_worn_out() -> None:
 def test_drone_effective_ue_degrades_with_engine_wear() -> None:
     sim = SimState.create(42)
     unit = sim.spawn_drone("sol-p1")
-    ue_nom = ENGINES["nuclear-thermal"].exhaust_velocity_ms
+    # V-12 (2026-12-29): the rover's own roster row is Pewee (the ue the
+    # degraded drive multiplies) -- no longer the ship-scale NERVA quad.
+    from vnp_sim.units.unit import DRONE_ENGINE_NAME
+
+    ue_nom = ENGINES[DRONE_ENGINE_NAME].exhaust_velocity_ms
     assert unit.effective_ue_ms == pytest.approx(ue_nom)
     part = unit.parts["engine"]
     unit.parts["engine"] = part.model_copy(update={"wear": 0.5})
@@ -192,6 +209,7 @@ def test_drone_effective_ue_degrades_with_engine_wear() -> None:
 
 def test_drone_hop_prices_with_the_degraded_ue() -> None:
     sim = SimState.create(_HOP_SEED)
+    _light_worlds(sim, ("sol-p1", "sol-p2"))
     dep = sim.planet("sol-p1")
     tgt = sim.planet("sol-p2")
     unit = sim.spawn_drone("sol-p1")
@@ -205,6 +223,7 @@ def test_drone_hop_prices_with_the_degraded_ue() -> None:
 
 def test_drone_hop_banks_engine_wear_and_soaks_heat() -> None:
     sim = SimState.create(_HOP_SEED)
+    _light_worlds(sim, ("sol-p1", "sol-p2"))
     src, dst = "sol-p1", "sol-p2"
     unit = sim.spawn_drone(src)
     _seed_depot(sim, src)
@@ -254,6 +273,7 @@ def _unload_to_depot(sim: SimState, planet_id: str, unit) -> None:
 
 def test_hot_soak_wear_is_priced_by_the_hours_above_the_clamp() -> None:
     sim = SimState.create(_HOP_SEED)
+    _light_worlds(sim, ("sol-p1", "sol-p2"))
     src, dst = "sol-p1", "sol-p2"
     unit = sim.spawn_drone(src)
     _seed_depot(sim, src)
@@ -299,11 +319,14 @@ def test_hop_fuel_split_matches_the_forward_burn_sequence() -> None:
     from vnp_sim.universe.sim import hohmann, star_mu
 
     sim = SimState.create(_HOP_SEED)
+    _light_worlds(sim, ("sol-p1", "sol-p2"))
     dep, tgt = sim.planet("sol-p1"), sim.planet("sol-p2")
     unit = sim.spawn_drone("sol-p1")
     plan = sim.drone_hop_plan(dep, tgt, unit)
-    ue = ENGINES["nuclear-thermal"].exhaust_velocity_ms
-    thrust = ENGINES["nuclear-thermal"].thrust_n
+    from vnp_sim.units.unit import DRONE_ENGINE_NAME
+
+    ue = ENGINES[DRONE_ENGINE_NAME].exhaust_velocity_ms
+    thrust = ENGINES[DRONE_ENGINE_NAME].thrust_n
     m1 = BODY_MASS_KG
     dv_hoh, _ = hohmann(dep.a_au, tgt.a_au, star_mu(sim.stars["sol"]))
     # PHYS stage 10: the honest LANDING of the arrival stack (m1 + land_fuel,
@@ -326,7 +349,7 @@ def test_hop_fuel_split_matches_the_forward_burn_sequence() -> None:
     dv_asc = ascent_dv_ms(
         low_orbit_speed_ms(dep),
         m1 + plan.fuel_kg,
-        ENGINES["nuclear-thermal"].thrust_n,
+        ENGINES[DRONE_ENGINE_NAME].thrust_n,
         surface_gravity_ms2(dep),
     )
     big_m = m1 + plan.fuel_kg  # the stack at the pad

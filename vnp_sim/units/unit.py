@@ -12,7 +12,12 @@ import math
 
 from vnp_sim.core.si import SIGMA
 from vnp_sim.engineering.components import tank_component
-from vnp_sim.engineering.drone import DRONE_ENGINE_FAMILY, build_research_drone
+from vnp_sim.engineering.drone import (
+    DRONE_ENGINE_NAME as DRONE_ENGINE_NAME_BUILD,
+)
+from vnp_sim.engineering.drone import (
+    build_research_drone,
+)
 from vnp_sim.engineering.materials import material
 from vnp_sim.engineering.production import PROP_SYNTH_KWH_PER_KG
 from vnp_sim.units.actions import AnyAction, action_from_dict
@@ -45,7 +50,10 @@ DRONE_FUEL_CAP_KG = 24_000.0
 # family the seed probes fly. nuclear-pulse is a paper study (TRL 3). The
 # literal lives ONCE in the craft's build (engineering/drone.py, which this
 # module already imports); the flight model reads the same name.
-DRONE_ENGINE_NAME = DRONE_ENGINE_FAMILY  # == engineering.drone's build family
+# V-12 (cycle 2 2026-12-29): the craft's own roster row is PEWEE -- the
+# small NTR that ran (111 kN / Isp 845 s) -- no longer the family's
+# ship-scale quad pod (4.44 MN); the drone_hop_plan reads this name.
+DRONE_ENGINE_NAME = DRONE_ENGINE_NAME_BUILD  # == engineering.drone's build row
 # ISRU propellant plant: the mechanical rate cap is a class-C
 # approximation; the SPECIFIC ENERGY is the single-sourced honest number
 # (V-13 closed 2026-12-28: electrolysis 39.4 kWh/kg HHV min / ~72% stack

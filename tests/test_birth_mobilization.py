@@ -146,33 +146,21 @@ def test_endowment_fuel_gap_mobilizes_the_hold() -> None:
         + fuel_gap_before), rel=1e-6)
     # the committed target reached: the same terminal the instant world had
     # (both books via the real kernel), so the night-25 flow below holds.
-    # THE REGISTERED DIVERGENCE (V-13, 2026-12-28): from this exact old
-    # terminal the pulse chase now demands ~87 t MORE (the search design's
-    # tank grows with the mother's fuel, need ~1.26x fuel -- the gate can
-    # never be reached by refining alone under window pacing). The
-    # night-22/25 instant-jump algebra was calibrated for a world where
-    # ONE refine call moved the whole kg. The bot re-algebra slice
-    # (TZ-PHYSICAL-ENGINEERING-REALISM §9.5) restores the escape; the
-    # fleet-level behavior stays covered by the e2e gates
-    # (scripts/ai_rule_e2e.py). The escape tail lives in the xfail test
-    # below, pinned to this finding.
+    # §9.5 CLOSED (2026-12-29): the design-branch keep side now prices the
+    # mother's landing ticket on the POST-BUILD mass (the build stock
+    # becomes the child, not her landing mass; my_bot._endowment_need,
+    # the dated docstring carries the derivation). The registered
+    # divergence -- the chase demanding ~87 t more from this terminal --
+    # is gone; the escape tail below is GREEN again (the marker removed
+    # with the slice, as its own reason said).
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="V-13 window pacing: the night-25 pulse chase diverges from the "
-    "old terminal (the design's tank grows ~1.26x with the mother's fuel); "
-    "the bot re-algebra slice TZ-PHYSICAL-ENGINEERING-REALISM §9.5 restores "
-    "it -- remove this marker with that slice",
-)
 def test_endowment_escape_tail_after_the_committed_target() -> None:
-    """The night-25 escape tail, isolated for the §9.5 re-algebra slice.
+    """The night-25 escape tail, restored by the §9.5 re-algebra slice.
 
     Everything up to the old terminal is green in
     test_endowment_fuel_gap_mobilizes_the_hold (the targeted refine chosen,
     the committed kg executed over real kernel windows, both books exact).
-    This tail -- the bounded escape to a build -- waits for the bot's
-    pulse-gate re-algebra under window pacing.
     """
     sim = _sim(seed=42, bots=0)
     sim.spawn_bot_ship(load_bot_class())
@@ -240,18 +228,14 @@ def test_deep_fuel_freeze_keeps_the_targeted_refine() -> None:
     assert ship.fuel_kg == pytest.approx(min(ship.fuel_cap_kg, fuel0 + kg),
         rel=1e-6)
 
-    # THE REGISTERED DIVERGENCE (V-13): the same pulse-chase finding as
-    # test_endowment_fuel_gap_mobilizes_the_hold -- the no-loop branch
-    # pin and the bounded escape wait for the §9.5 bot re-algebra slice.
+    # §9.5 CLOSED (2026-12-29): the same keep-side re-price as the
+    # endowment tail -- the design-branch ticket prices the POST-BUILD
+    # mass, so the committed target is now reachable and the no-loop /
+    # escape pins below are GREEN (the marker removed with the slice).
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="V-13 window pacing: the night-25 no-loop/escape pins wait for "
-    "the bot pulse-gate re-algebra (master doc §9.5)",
-)
 def test_deep_freeze_no_loop_branch_after_the_committed_target() -> None:
-    """The night-25 deep-freeze tail, isolated for the §9.5 re-algebra slice.
+    """The night-25 deep-freeze tail, restored by the §9.5 re-algebra slice.
 
     The decide-side pin (the targeted refine to the SEARCH design's f_need,
     not the pulse f_min) and the window-paced execution are green in

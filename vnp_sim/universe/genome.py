@@ -346,8 +346,12 @@ class Genome:
         # as it was (the witness replays byte-identically).
         roll = rng.random()
         if roll < 0.30:
+            # V-12 (2026-12-29): mission-drive families ONLY -- a CRAFT row
+            # (the rover's Pewee, mission_drive=False) must never surface as
+            # a probe's blind draw; the order stays the historical five.
             order = sorted(
-                (e for e in ENGINES.values() if e.name != SAIL_FAMILY),
+                (e for e in ENGINES.values()
+                 if e.name != SAIL_FAMILY and e.mission_drive),
                 key=lambda e: e.tier,
             )
             idx = next((i for i, e in enumerate(order) if e.name == name), 2)
@@ -403,8 +407,11 @@ class Genome:
             families.append(families[-1])
         families = families[: child.stages]
         families[0] = child.engine_name  # the primary swap drove stage 0
+        # V-12: the stage ladder is the mission families only (see the
+        # primary-swap note above) -- the historical five, bit-identical.
         order = sorted(
-            (e for e in ENGINES.values() if e.name != SAIL_FAMILY),
+            (e for e in ENGINES.values()
+             if e.name != SAIL_FAMILY and e.mission_drive),
             key=lambda e: e.tier,
         )
         for j in range(1, len(families)):
@@ -460,7 +467,8 @@ class Genome:
         """
         if engine(self.engine_name).tier > tech:
             best = max(
-                (e for e in ENGINES.values() if e.tier <= tech),
+                (e for e in ENGINES.values()
+                 if e.tier <= tech and e.mission_drive),
                 key=lambda e: e.tier,
                 default=ENGINES[DEFAULT_ENGINE],
             )
@@ -470,7 +478,8 @@ class Genome:
         if not clamped.is_stage_designed:
             return clamped
         best = max(
-            (e for e in ENGINES.values() if e.tier <= tech),
+            (e for e in ENGINES.values()
+                 if e.tier <= tech and e.mission_drive),
             key=lambda e: e.tier,
             default=ENGINES[DEFAULT_ENGINE],
         )

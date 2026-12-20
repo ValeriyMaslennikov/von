@@ -481,12 +481,14 @@ def test_pickle_round_trip_carries_the_typed_books(alloy_sim) -> None:
     assert partitions_total(restored.chain_stocks) == pytest.approx(
         restored.hold_kg, rel=1e-9
     )
-    # The struct object gained NO stored field: the dataclass signature is
-    # the slice-3 one plus the slice-5 state (nothing from this slice).
+    # The struct object's stored fields, pinned: the slice-3 set plus the
+    # slice-5 state, plus the B-1 / V-17 trio (2026-12-29, the design-side
+    # reagent keys -- no LIVE stock fields, the composition stays pure).
     fields = {f.name for f in StageStructure.__dataclass_fields__.values()}
     assert fields == {
         "family", "dry_kg", "tank_shell_kg", "propellant_cap_kg",
         "engines_n", "module_s", "modules_announced", "state",
+        "propellant_kind", "propellant_kind_2", "propellant_cap_2_kg",
     }
 
 

@@ -36,18 +36,25 @@ from vnp_sim.engineering.materials import material
 
 # The design targets (single source of truth for the drone craft).
 # PHASE 3-D (TZ-MULTISTAGE-TECH Э7, owner directive «существующие
-# технологии»): the rover flies nuclear-thermal. The mission dv is the
-# craft's HONEST single-stage range, ue*ln((dry+prop)/dry) =
-# 8.72*ln(30000/6000) = 14.04 km/s (class req): close planet pairs fly;
-# the dearest intra-system Hohmann pairs (30-50 km/s) honestly refuse --
-# that consequence is the point of the realism slice, not a regression.
+# технологии»): the rover flies nuclear-thermal (TRL 6), never a study drive.
+# V-12 (TZ-PHYSICAL-ENGINEERING-REALISM §9.3, D-9, cycle 2 2026-12-29):
+# the rover's drive is PEWEE -- the small-class NTR that actually ran
+# (111 kN / Isp 845 s / 40 min forced mode) -- NOT the ship-scale NERVA
+# quad pod (4.44 MN) the 1.6 t component previously commanded. The
+# honest single-stage range: ue*ln((dry+prop)/dry) =
+# 8.28662*ln(30000/6000) = 13.34 km/s (class req): close planet pairs at
+# small g still fly; Mars-class g (3.71) refuses the LIFT (TWR < 1) and
+# the dearest Hohmann pairs (30-50 km/s) refuse on range -- those
+# consequences are the point of the realism slice, not a regression.
 # The old 46.2 km/s requirement existed only because the drone flew the
 # Orion pulse STUDY (TRL 3) -- hardware the starting fleet never owned.
-DRONE_MISSION_DV_KMS = 14.0
-DRONE_TANK_PRESSURE_MPA = 2.0
+DRONE_MISSION_DV_KMS = 13.3
 DRONE_PROPPELLANT_KG = 24_000.0
 DRONE_TOTAL_DRY_KG = 6_000.0  # == units.unit.BODY_MASS_KG
-DRONE_ENGINE_FAMILY = "nuclear-thermal"  # the top EXISTING family (TRL 6)
+DRONE_ENGINE_FAMILY = "nuclear-thermal"  # the family the tech ladders rank
+# V-12: the rover's OWN roster row -- Pewee (see propulsion.py for the
+# sourced numbers and the class-B component mass).
+DRONE_ENGINE_NAME = "ntp-pewee"
 
 
 def build_research_drone() -> Assembly:
@@ -57,12 +64,23 @@ def build_research_drone() -> Assembly:
     validator enforces its component pairings -- landing demands a heat
     shield, fleet comms demand an antenna. The hull frame still closes the
     mass budget, so the pinned 6000 kg dry mass holds.
+
+    V-17 + V-12 (cycle 2 2026-12-29): the tank is sized on the reagent
+    table -- the rover's propellant is LH2 (the NTR working fluid), so
+    the honest storage density is 71 kg/m3 at the 0.25 MPa cryo ullage
+    band, NOT the water-like 1000 kg/m3: the 24 t pool honestly needs a
+    ~338 m3 sphere (~4.3 m radius). The old DRONE_TANK_PRESSURE_MPA
+    constant is gone -- the storage pressure now comes from the single
+    REAGENTS source (components.py), like the density. The drive
+    component is the Pewee row's class-B mass (760 kg, the jet-power
+    kg/MW of the catalog's own NERVA block -- propulsion.py docstring).
     """
     tank = tank_component(
-        "d-tank", DRONE_PROPPELLANT_KG, DRONE_TANK_PRESSURE_MPA, material("Ti-6Al-4V")
+        "d-tank", DRONE_PROPPELLANT_KG, 0.0,
+        material("Ti-6Al-4V"), reagent="LH2",
     )
     fixed: list[ComponentSpec] = [
-        engine_component("d-engine", DRONE_ENGINE_FAMILY, 1_600.0),
+        engine_component("d-engine", DRONE_ENGINE_NAME, 760.0),
         tank,
         solar_component("d-solar", 24.0, 0.40, 100.0),
         battery_component("d-battery", 120.0, 300.0),

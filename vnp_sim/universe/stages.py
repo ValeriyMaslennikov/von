@@ -107,6 +107,19 @@ class StageStructure:
     # book -- dead objects are not kept). 3-R: a pre-slice pickle reads
     # the dataclass default "attached" -- legacy stacks stay all-attached.
     state: str = "attached"
+    # B-1 / V-17 (TZ-CORE-1-VARIANT-B §5.1, TZ-PHYSICAL-ENGINEERING-REALISM
+    # §9.2, cycle 2 2026-12-29): the stage's propellant SUBSTANCES --
+    # design-side keys into components.REAGENTS. The primary default
+    # "storable" IS the historical water-like model (the degenerate case:
+    # every existing design, every pickle, every uniform stack stays
+    # byte-identical). A chemical stage carries TWO tanks -- the second
+    # slot ("propellant_kind_2" + "propellant_cap_2_kg", the oxidizer at
+    # the catalog O/F 6:1) stays EMPTY until the B-3 chemistry slice
+    # populates it; the LIVE per-stage stocks arrive with B-2. 3-R: an old
+    # pickle reads the class defaults below, no migration, no invented age.
+    propellant_kind: str = "storable"
+    propellant_kind_2: str = ""
+    propellant_cap_2_kg: float = 0.0
 
     @property
     def mechanism_kg(self) -> float:
@@ -175,21 +188,63 @@ def stage_structures(genome: Genome) -> tuple[StageStructure, ...]:
 
     engines_n = max(1, int(genome.engines))
     dry_kg = float(genome.dry_kg)
-    shells = tuple(f * tank_total_kg for f in fracs)
+    # B-1 / V-17 seam (cycle 2 2026-12-29): the per-stage propellant
+    # SUBSTANCES. Read via getattr: no Genome carries the field yet (the
+    # design-channel wiring is the B-2/B-5 slices), so every live design
+    # takes the DEGENERATE path below -- the f_j * T attribution verbatim,
+    # byte-identical (the sphere identity makes it exact; the uniform-Ti/
+    # 900 t pin 47572.1590909091 holds). The moment a genome declares a
+    # non-storable kind the shells are priced PER TANK on the reagent's
+    # real density and storage pressure (components.REAGENTS) -- the
+    # honest V-17 cryo/xenon shells. (The sphere identity breaks across
+    # substances: shell % is scale-invariant per reagent but NOT equal
+    # across reagents -- LH2 ~9.3% vs storable ~5.3% of the propellant
+    # at Ti -- so the per-tank path is the only honest pricing.)
+    kinds = tuple(
+        (getattr(genome, "stage_tank_kinds", ()) or ()) or ()
+    )[:n]
+    per_tank = any(k and k != "storable" for k in kinds)
+    if not per_tank:
+        shells = tuple(f * tank_total_kg for f in fracs)
+    else:
+        from vnp_sim.engineering.components import REAGENTS
+
+        _kind_of = [
+            kinds[j] if j < len(kinds) and kinds[j] else "storable"
+            for j in range(n)
+        ]
+        shells = tuple(
+            tank_component(
+                f"stage-tank-{j}",
+                f * float(genome.fuel_cap_kg),
+                REAGENTS[_kind_of[j]].storage_pressure_mpa,
+                material(mat_name),
+                reagent=_kind_of[j],
+            ).mass_kg
+            for j, f in enumerate(fracs)
+        )
     clusters = tuple(
         engines_n * float(ENGINE_MODULE_KG.get(fam, 18_000.0)) for fam in families
     )
     weights = tuple(s + c for s, c in zip(shells, clusters, strict=True))
     total_w = sum(weights)
 
-    def _struct(fam: str, mass: float, shell: float, frac: float) -> StageStructure:
+    def _struct(
+        fam: str, mass: float, shell: float, frac: float, kind: str = "storable"
+    ) -> StageStructure:
         return StageStructure(
             family=fam,
             dry_kg=mass,
             tank_shell_kg=shell,
             propellant_cap_kg=frac * float(genome.fuel_cap_kg),
             engines_n=engines_n,
+            propellant_kind=kind,
         )
+
+    _kinds = tuple(
+        kinds[j] if j < len(kinds) and kinds[j] else "storable"
+        for j in range(n)
+    )
 
     if total_w > 0.0 and dry_kg - total_w >= 0.0:
         # The honest decomposition: stages pay their tank shells and their
@@ -197,8 +252,10 @@ def stage_structures(genome: Genome) -> tuple[StageStructure, ...]:
         # remainder (R >= 0), the sum equals dry_kg exactly by construction.
         remainder = dry_kg - total_w
         structs = [
-            _struct(fam, w, s, f)
-            for fam, w, s, f in zip(families, weights, shells, fracs, strict=True)
+            _struct(fam, w, s, f, k)
+            for fam, w, s, f, k in zip(
+                families, weights, shells, fracs, _kinds, strict=True
+            )
         ]
         structs[-1] = replace(structs[-1], dry_kg=structs[-1].dry_kg + remainder)
         return tuple(structs)
@@ -208,12 +265,14 @@ def stage_structures(genome: Genome) -> tuple[StageStructure, ...]:
     if total_w <= 0.0:
         equal = dry_kg / n
         return tuple(
-            _struct(fam, equal, s, f)
-            for fam, s, f in zip(families, shells, fracs, strict=True)
+            _struct(fam, equal, s, f, k)
+            for fam, s, f, k in zip(families, shells, fracs, _kinds, strict=True)
         )
     return tuple(
-        _struct(fam, dry_kg * w / total_w, s, f)
-        for fam, w, s, f in zip(families, weights, shells, fracs, strict=True)
+        _struct(fam, dry_kg * w / total_w, s, f, k)
+        for fam, w, s, f, k in zip(
+            families, weights, shells, fracs, _kinds, strict=True
+        )
     )
 
 

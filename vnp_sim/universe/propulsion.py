@@ -117,6 +117,13 @@ class Engine:
     propellant: str = ""
     trl: int = 0  # technology readiness level of the WEAKEST link
     buildable: bool = True
+    # V-12 (cycle 2 2026-12-29): `mission_drive=False` marks a CRAFT drive
+    # -- catalog hardware that is NOT a mission-family engine for the
+    # ship design/mutation ladders (the rover's Pewee row: a real NTR,
+    # but a 111 kN rover drive must never appear as a probe's primary).
+    # The ladders (Genome.mutate / the tech clamps) filter on this flag,
+    # keeping the historical five-family order bit-identical.
+    mission_drive: bool = True
     source: str = ""
 
     @property
@@ -191,6 +198,30 @@ ENGINES: dict[str, Engine] = {
             isp_s=889.0, engine_mass_kg=32_000.0, power_kw=0.0,
             propellant="LH2", trl=6,
             source="NERVA XE test reports (1969): Isp ~889 s, ~1.11 MN/engine",
+        ),
+        # V-12 (TZ-PHYSICAL-ENGINEERING-REALISM §9.3, decision D-9, cycle 2
+        # 2026-12-29): Pewee -- the small-class nuclear rocket that actually
+        # RAN (December 1968, the last of the KIWI/Phoebus/Pewee line):
+        # 25,000 lbf = 111 kN, Isp 845 s, 503 MW reactor, 40 minutes of
+        # forced-mode operation (AIAA 2005-3762). THE ROVER'S OWN DRIVE:
+        # until this row the 6 t industrial rover flew the NERVA QUAD
+        # pod's 4.44 MN -- the V-12 registry finding (a 1.6 t component
+        # commanding a four-engine ship pod). Component mass: class-B by
+        # the catalog's own NERVA block on JET power (F*ue/2 -- the only
+        # self-consistent pair both rows carry): 32,000 kg / 19.36 GW =
+        # 1.653 kg/MW -> 111 kN x 8285.6 m/s / 2 = 460 MW -> 760 kg.
+        # The honest consequences (the point of the slice): TWR ~2.28 wet
+        # on Luna (g 1.62) -- small-g hops stay possible; Mars-class g
+        # (3.71) honestly REFUSES the lift (too_heavy_to_lift); the
+        # drive's demonstrated life is Pewee's own 40 min forced-mode
+        # total (2,400 s), not the family block's 12,600 s.
+        Engine(
+            "ntp-pewee", 8_286.62, 111_000.0, 2, "Pewee small NTR (LH2)",
+            rated_burn_s=2_400.0,
+            reference="Pewee (Dec 1968, the small NTR that ran, TRL 6)",
+            isp_s=845.0, engine_mass_kg=760.0, power_kw=0.0,
+            propellant="LH2", trl=6, mission_drive=False,
+            source="AIAA 2005-3762: 25,000 lbf, Isp 845 s, 503 MW, 40 min forced",
         ),
         # DESIGN STUDIES below -- NOT existing technologies (owner directive:
         # the starting fleet «обходится существующими технологиями»). Kept in
