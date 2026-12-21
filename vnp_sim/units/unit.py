@@ -39,11 +39,13 @@ SENSOR_RADIUS = 12  # Chebyshev tiles; spec 2.3: "AI must not see the whole map"
 # The hop math lives at the universe level (sim.drone_travel_to_planet); these
 # are the craft's own parameters, derived from the reference assembly in
 # vnp_sim/engineering/drone.py (components, materials, wall thickness).
-# Tank: 24 t on a 6 t dry body -- the single-stage NTP range is
-# ue*ln((dry+prop)/dry) = 8.72*ln(5) ~= 14 km/s: close pairs fly, the
-# dearest intra-system Hohmann pairs honestly refuse (PHASE 3-D,
-# TZ-MULTISTAGE-TECH Э7; the old pulse 40 km/s exhaust was a TRL-3 study
-# the starting fleet never owned).
+# Tank: 24 t on a 6 t dry body -- V-12 (2026-12-29) gave the rover the
+# honest Pewee drive (ntp-pewee: 111 kN, Isp 845 s -> ue 8,286.62 m/s):
+# the single-stage range is ue*ln((dry+prop)/dry) = 8.287*ln(5) ~= 13.3
+# km/s (tests/test_pewee_rover.py pins 13.34): light Luna-like pairs fly,
+# heavy worlds honestly refuse (too_heavy_to_lift -- the generator's g
+# band 4.4+ lifts nothing); the old pulse 40 km/s exhaust was a TRL-3
+# study the starting fleet never owned.
 DRONE_FUEL_CAP_KG = 24_000.0
 # PHASE 3-D (owner directive «существующие технологии»): the rover flies
 # nuclear-thermal -- the top EXISTING family (NERVA-class, TRL 6), the same

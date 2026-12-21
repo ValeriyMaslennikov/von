@@ -235,3 +235,40 @@ def test_no_game_wording_in_living_code_and_docs() -> None:
         "simulation, not a game -- reword; history in reports/ and the "
         f"changelog archives stays untouched): {offenders}"
     )
+
+
+def test_ai_prompt_carries_no_retired_physics_literals() -> None:
+    """N31-C (night 31, C4-2/3/6/7): the runtime ships
+    docs/ai_system_prompt.md VERBATIM to the external model
+    (manual.load_system_prompt) -- a physics number retired by a
+    program slice must never keep teaching the LLM the old model. The
+    banned literals are the pre-sourcing values each closed item
+    replaced (V-10 rigs, V-13 ISRU windows, V-14 remelt energies,
+    V-15 the measured copper crust, V-12 the Pewee range). A violation
+    is a SYNC BUG in the slice that closed the item, caught here the
+    same night instead of living as an LLM planning lie (the audit
+    measured the copper claim 214x off the kernel's sourced 7 ppm)."""
+    prompt = (REPO / "docs" / "ai_system_prompt.md").read_text(
+        encoding="utf-8"
+    )
+    banned = {
+        "медь 0.15%": "V-15: the measured Apollo-17 copper is 7 ppm",
+        "Ti 1.8": "V-14: remelt prep is 0.72 MJ/kg at the sourced table",
+        "SiC 3.6": "V-14: remelt prep is 0.72 MJ/kg at the sourced table",
+        "параллельных линий": (
+            "V-10: rigs do not multiply the energy budget -- the counter is "
+            "the future machine-rate ceiling"
+        ),
+        "параллельные линии": (
+            "V-10: rigs do not multiply the energy budget"
+        ),
+        "запускает часы": (
+            "V-13: a fresh window's FIRST call harvests the idle batch"
+        ),
+        "8.72": "V-12: the rover flies the Pewee (ue 8,286.62 m/s)",
+    }
+    for literal, why in banned.items():
+        assert literal not in prompt, (
+            f"the prompt still teaches the retired value «{literal}» "
+            f"({why})"
+        )

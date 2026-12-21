@@ -1566,7 +1566,10 @@ class WorldState:
         return out
 
     def draw_depot(self, want_kg: float) -> float:
-        """Move up to want_kg out of the depot, proportionally across kinds.
+        """Move up to want_kg out of the depot (deterministic drain order:
+        a sequential first-fit over sorted kinds -- NOT a proportional
+        split; the drain order IS the intended semantics, this note exists
+        so the next slice does not calibrate against the wrong model).
 
         Shared by the drone's ISRU plant and the ship's recall loading — the
         depot is one physical pile, so one draw routine owns it. The per-kind

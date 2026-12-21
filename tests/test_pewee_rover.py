@@ -139,3 +139,42 @@ def test_the_rover_drive_life_is_pewee_s_own() -> None:
     rated_family = ENGINES["nuclear-thermal"].rated_burn_s
     assert rated_rover < rated_family
     assert rated_family / rated_rover == pytest.approx(5.25)
+
+
+def test_pewee_never_surfaces_on_the_probe_design_channel() -> None:
+    """N31-C (C3-2, night 31): the V-12 registration's own wording -- a
+    CRAFT drive (mission_drive=False) must never appear as a probe's
+    primary or a stage family. The mutation ladders (Genome.mutate /
+    clamp_to_tech) always filtered it; the DESIGN channel
+    (reproduction.apply_design) did not: the audit probe built a probe
+    with ntp-pewee as primary AND as a stage, passing both the assembly
+    validator and the birth guarantee. The AI design guide must not
+    offer it either.
+    """
+    from vnp_sim.ai.protocol import build_observation
+
+    sim = SimState.create(42)
+    ship = sim.spawn_ship("C-1", "sol", "sol-p1", is_bot=False)
+    ship.state = "ORBITING"
+    assert ENGINES["ntp-pewee"].mission_drive is False  # the row is CRAFT
+
+    # The primary: a proposed ntp-pewee engine falls back to the parent's.
+    genome = sim.apply_design(ship, {"engine": "ntp-pewee", "stages": 2})
+    assert genome.engine_name != "ntp-pewee"
+
+    # The stage families: every pewee slot falls back to the parent's.
+    genome = sim.apply_design(
+        ship,
+        {
+            "engine": genome.engine_name,
+            "stages": 3,
+            "stage_engines": ["ntp-pewee", "ntp-pewee", "ntp-pewee"],
+        },
+    )
+    assert "ntp-pewee" not in genome.stage_families()
+
+    # The AI design guide offers MISSION drives only.
+    obs = build_observation(sim, ship)
+    offered = obs["design_guide"]["fields"]["engine"]
+    assert "ntp-pewee" not in offered
+    assert "nuclear-thermal" in offered  # the honest tier-2 drive stays

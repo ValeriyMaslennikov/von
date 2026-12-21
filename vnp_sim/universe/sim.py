@@ -1765,7 +1765,12 @@ class Ship:
         # its own low circular orbit around the planet.
         planet = sim.planet(self.planet_id)
         v_star_ms = 2.0 * math.pi * planet.a_au * AU_M / (planet.period_years * YEAR_S)
-        r_m = (planet.radius_km + 500.0) * 1000.0
+        # N31-C (C3-6f): the SAME parking altitude constant the speed card
+        # and the tickets share (orbits.ORBIT_ALT_M) -- a second 500 km
+        # literal here silently disagreed if the constant ever moved.
+        from vnp_sim.universe.orbits import ORBIT_ALT_M
+
+        r_m = (planet.radius_km + ORBIT_ALT_M / 1000.0) * 1000.0
         m_planet = planet_mass_kg(planet)
         v_local_ms = math.sqrt(G_MS2 * m_planet / r_m)
         v_total = math.hypot(v_star_ms, v_local_ms)

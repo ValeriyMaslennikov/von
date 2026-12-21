@@ -488,3 +488,55 @@ def test_wafer_energy_is_the_electronic_polysilicon_band_v14() -> None:
     """
     assert prod.WAFER_E_J_PER_KG == pytest.approx(360.0e6)
     assert prod.WAFER_E_J_PER_KG > prod.SMELT_E_J_PER_KG["Si-monocrystal"]
+
+
+def test_fab_refusals_never_leak_mass_anymore(chain_sim) -> None:
+    """N31-C (C3-1, night 31): the atomic-take pin. The old order
+    consumed the metals mix BEFORE the short_electronics and plant_busy
+    verdicts and never refunded: the partitions invariant
+    (partitions_total == hold_kg) broke PERMANENTLY (the audit probe
+    measured a 455 kg leak on the short_electronics branch and 650 kg
+    on plant_busy -- and every panel_set/rig attempt before the wafer
+    line is proven used to leak its whole metals share). A refusal now
+    leaves every ledger byte-identical.
+    """
+    sim, ship = chain_sim
+    # A full materials mix and electronics; the FIRST fabricate drains the
+    # energy window (a fresh ship has ONE decision period of budget), the
+    # SECOND hits the plant_busy gate on a fresh snapshot.
+    mass = prod.part_mass("panel_set", ship.dry_kg)
+    ship.chain_stocks = {
+        "ore": 0.0, "feedstock": 0.0,
+        "materials": {"Si-monocrystal": mass * 10, "Al-6061-T6": mass * 10,
+                      "Glass-borosilicate": mass * 10, "Copper-C110": mass * 10},
+        "spares": {"electronics": 5_000.0},
+    }
+    ship.hold_kg = 100_000.0
+    # Accrue the window like the passing consume pin does (a fresh ship's
+    # 60-tick head start cannot price a big print).
+    ship.chain_tick = sim.tick
+    sim.tick += 100_000
+    assert sim.fabricate_part(ship.id, "panel_set") is True  # drains the window
+    snapshot_total = _stocks_total(ship)
+    snapshot_hold = ship.hold_kg
+    snapshot_stocks = {
+        k: (dict(v) if isinstance(v, dict) else v)
+        for k, v in ship.chain_stocks.items()
+    }
+    # Same-window fabricate: plant_busy (the window's budget is spent).
+    assert sim.fabricate_part(ship.id, "panel_set") is False
+    assert ship.last_result == "plant_busy"
+    # ZERO leak: every ledger unchanged by the refusal.
+    assert _stocks_total(ship) == pytest.approx(snapshot_total, rel=1e-9)
+    assert ship.hold_kg == pytest.approx(snapshot_hold, rel=1e-9)
+    assert ship.chain_stocks == snapshot_stocks
+
+    # The short_electronics branch used to leak the whole metals mix.
+    ship.chain_stocks["spares"] = {"electronics": 0.0}
+    snapshot_stocks2 = {
+        k: (dict(v) if isinstance(v, dict) else v)
+        for k, v in ship.chain_stocks.items()
+    }
+    assert sim.fabricate_part(ship.id, "panel_set") is False
+    assert ship.last_result == "short_electronics"
+    assert ship.chain_stocks == snapshot_stocks2

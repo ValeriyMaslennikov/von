@@ -85,6 +85,21 @@ def test_isru_block_is_conditional_and_honest_at_birth(sim: SimState) -> None:
     assert isru["rate_kg_per_tick"] == pytest.approx(
         _window_budget(sim, ship) / DECIDE_EVERY_TICKS, abs=1e-6
     )
+    # N31-C (C4-1): the pace divides by the window's OWN length, not a
+    # hardcoded 60 -- at the auto-pilot's 3600-tick cadence the old
+    # expression overstated the pace 60x (the audit probe: elapsed=3600
+    # published 270.31 kg/tick against the honest 4.505).
+    sim.tick += 3600  # open a REAL window: chain_tick >= 0, elapsed 3600
+    ship.chain_tick = sim.tick - 3600
+    obs2 = build_observation(sim, ship)
+    budget2 = chain_budget_kg(
+        ship, sim.tick, PROP_SYNTH_J_PER_KG, sim._chain_flux(ship)
+    )
+    assert obs2["isru"]["rate_kg_per_tick"] == pytest.approx(
+        budget2 / 3600.0, abs=1e-6
+    )
+    ship.chain_tick = -1  # restore the fixture for the suites below
+    sim.tick -= 3600
     # Э3: the block exists ONLY where the smelter can legally run
     sim.ships["P-1"].state = "TRANSIT"
     assert "isru" not in build_observation(sim, sim.ships["P-1"])

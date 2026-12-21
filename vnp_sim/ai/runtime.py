@@ -103,11 +103,18 @@ def step(sim: Any, ship: Any, backend: Any) -> dict[str, Any] | None:
     try:
         envelope = backend.decide(obs)
     except Exception as exc:  # the backend is OUTSIDE the kernel firewall
+        # N31-C (C4-8): the thought carries the backend's OWN honest
+        # message (a timeout's seconds, the HTTP status, the parse breach)
+        # -- the class name alone left the owner blind to the cause.
+        msg = str(exc) or type(exc).__name__
+        if len(msg) > 160:  # keep the ring bounded on foreign exceptions
+            msg = msg[:157] + "..."
         push_thought(
             ship,
             make_thought(
                 int(sim.tick), ship.id, "reflect",
-                f"Бэкенд недоступен: {type(exc).__name__}. Держу текущий курс.",
+                f"Бэкенд недоступен: {type(exc).__name__}: {msg}. "
+                "Держу текущий курс.",
             ),
         )
         _bump_counters(ship, "errors", type(exc).__name__)

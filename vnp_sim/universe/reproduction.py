@@ -335,7 +335,16 @@ class ReproductionMixin:
         g = ship.genome
         tech = tech_level(self)
         name = str(design.get("engine", g.engine_name))
-        if name not in _sim.ENGINES or engine(name).tier > tech:
+        # N31-C (C3-2): a CRAFT drive (mission_drive=False, the rover's
+        # Pewee) must never surface as a probe's primary -- the V-12
+        # registration's own wording, previously enforced on the mutation
+        # ladders (genome.py) but NOT on this design channel (the audit
+        # probe built a probe with ntp-pewee as primary AND as a stage).
+        if (
+            name not in _sim.ENGINES
+            or engine(name).tier > tech
+            or not engine(name).mission_drive
+        ):
             name = g.engine_name  # unbuildable drive: keep the parent's
         try:
             stages = int(design.get("stages", g.stages))
@@ -410,7 +419,11 @@ class ReproductionMixin:
                 raw_fam = proposed[j] if j < len(proposed) else None
                 if isinstance(raw_fam, str):
                     fam = raw_fam
-                    if fam not in _sim.ENGINES or engine(fam).tier > tech:
+                    if (
+                        fam not in _sim.ENGINES
+                        or engine(fam).tier > tech
+                        or not engine(fam).mission_drive  # N31-C (C3-2)
+                    ):
                         fam = None  # unbuildable stage drive: keep the parent's
                 fams.append(fam or parent_fams[min(j, len(parent_fams) - 1)])
             fams[0] = name  # the primary invariant: stage 0 == engine_name

@@ -577,7 +577,8 @@ class FleetMixin:
 
     @staticmethod
     def _take_from_depot(surface, want_kg: float) -> float:
-        """Move up to want_kg out of the depot (proportional across kinds)."""
+        """Move up to want_kg out of the depot (the surface's deterministic
+        sequential drain order, see Surface.draw_depot -- not proportional)."""
         return surface.draw_depot(want_kg)
 
     def jettison(self, ship_id: str, kg: float | None = None) -> bool:

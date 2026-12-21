@@ -183,10 +183,13 @@ def build_observation(sim: Any, ship: Any) -> dict[str, Any]:
     from vnp_sim.universe import sim as sim_mod
 
     # N25 (TZ-AI-MULTIAGENT section 6, gap 3): the p-smelter's TIME BATCH --
-    # the honest state behind the ambiguous nothing_to_refine. The smelter
-    # converts rate x elapsed per call (SHIP_ISRU_KG_PER_TICK x panel health
-    # x ticks since the last refine_propellant); the FIRST call only starts
-    # the clock and is honestly refused. The lab run of night 24 hit this
+    # the honest state behind the ambiguous nothing_to_refine. V-13
+    # (2026-12-28) re-priced the conversion: the smelter converts the OPEN
+    # WINDOW energy budget (chain_budget_kg since the last chain work, at
+    # the sourced 216 MJ/kg synthesis energy, panel health and the local
+    # flux inside); a FRESH window first call HARVESTS the idle
+    # accumulation (one decision period), a window already spent by a
+    # chain sibling refuses plant_busy. The lab run of night 24 hit the
     # twice: with ore in the hold a pilot cannot tell "come back later"
     # from "there is genuinely nothing". Published ONLY where the smelter
     # can legally run (ORBITING/LANDED -- the Э3 conditional-field lesson:
@@ -219,9 +222,22 @@ def build_observation(sim: Any, ship: Any) -> dict[str, Any]:
                 ),
             ),
         )
-        rate = chain_budget_kg(
+        # N31-C (C4-1): the honest PER-TICK pace = the whole open window's
+        # budget divided by the window's own LENGTH (tick - chain_tick), not
+        # a hardcoded 60 -- the old expression conflated TICK_SECONDS with
+        # the window size and was 60x off at the auto-pilot's 3600-tick
+        # cadence and 1666x over on long idle windows (a fresh ship keeps
+        # the same value: prev<0 prices one DECIDE_EVERY_TICKS window).
+        budget = chain_budget_kg(
             ship, tick, PROP_SYNTH_J_PER_KG, flux
-        ) / max(1, 60)  # per-tick share of the window (60 s/tick at 60-tick windows)
+        )
+        prev = getattr(ship, "chain_tick", -1)
+        elapsed = (
+            DECIDE_EVERY_TICKS
+            if not isinstance(prev, int) or prev < 0
+            else max(1, tick - prev)
+        )
+        rate = budget / max(1, elapsed)
         started = getattr(ship, "chain_tick", -1)
         started = int(started) if isinstance(started, int) and started >= 0 else None
         obs["isru"] = {
@@ -254,7 +270,10 @@ def build_observation(sim: Any, ship: Any) -> dict[str, Any]:
         "fields": {
             "engine": sorted(
                 e.name for e in sim_mod.ENGINES.values()
-                if e.tier <= _tech_level_of(sim)
+                # N31-C (C3-2): mission drives only -- a CRAFT drive (the
+                # rover's Pewee, mission_drive=False) is a legal catalog row
+                # but must never surface as a probe design candidate.
+                if e.tier <= _tech_level_of(sim) and e.mission_drive
             ),
             "stages": "1..5",
             # Cleanup 2026-12-17: the key was a typo ("dry_kg_kg") and the

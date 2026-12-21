@@ -821,6 +821,7 @@ class EconomyMixin:
             ensure_stocks,
             fab_energy_j,
             fab_needs,
+            materials_available,
             part_mass,
         )
         from vnp_sim.engineering.quality import SMELTER_WEAR_PER_KG
@@ -861,8 +862,17 @@ class EconomyMixin:
             return self._fail(ship, "unknown_part")
         # Materials FIRST: a shortage is a definitive verdict (the bot can
         # go mine); the energy budget refusal (plant_busy) only means WAIT.
+        # N31-C (C3-1, night 31): the whole take is now ATOMIC -- the old
+        # code consumed the metals mix, THEN refused on short_electronics
+        # or plant_busy and never refunded: the partitions invariant
+        # (partitions_total == hold_kg) broke PERMANENTLY and the
+        # materials vanished from every ledger (a silent mass leak on the
+        # flagship PROD_CHAIN path -- every panel_set/rig attempt before
+        # the wafer line is proven used to leak its whole metals share).
+        # Same discipline as refine_ore/recycle_scrap: gate EVERYTHING
+        # before accounting, then take.
         mix, electronics, waste, wear_delta = fab_needs(kind, mass, ship.plant_wear)
-        if not consume_materials(stocks, mix):
+        if not materials_available(stocks, mix):
             return self._fail(ship, "short_materials")
         spares_tbl = stocks.setdefault("spares", {})
         if electronics > 1e-9:
@@ -870,12 +880,15 @@ class EconomyMixin:
             # the spares stock (the wafer line already paid its losses).
             if float(spares_tbl.get("electronics", 0.0)) + 1e-9 < electronics:
                 return self._fail(ship, "short_electronics")
-            spares_tbl["electronics"] = float(spares_tbl.get("electronics", 0.0)) - electronics
         budget = chain_budget_kg(
             ship, self.tick, fab_energy_j(kind, mass) / max(mass, 1e-9), self._chain_flux(ship)
         )
         if budget + 1e-9 < mass:
             return self._fail(ship, "plant_busy")
+        # All gates passed: NOW take, exactly once, nothing can refuse below.
+        assert consume_materials(stocks, mix)
+        if electronics > 1e-9:
+            spares_tbl["electronics"] = float(spares_tbl.get("electronics", 0.0)) - electronics
         ship.hold_kg = max(0.0, ship.hold_kg - waste)
         ship.plant_wear = min(1.0, ship.plant_wear + wear_delta + mass * SMELTER_WEAR_PER_KG)
         # V-9 fix (see refine_ore): bank BEFORE the stamp.
@@ -1140,11 +1153,16 @@ class EconomyMixin:
         (depot plant), so an orbiting bus could not convert its own cargo
         and could not afford the landing that starts the mining loop. The
         probe's own furnace (engineering/probe.py p-smelter) closes that
-        loop honestly: the same 1:1 conversion the depot plant performs,
-        paced by the solar power budget (SHIP_ISRU_KG_PER_TICK, continuous
-        between decisions). Mass is conserved: hold -= X, fuel += X -- both
-        fleet-level books, no planet ledger involved.
-        Refusals: tank_full, nothing_to_refine.
+        loop honestly: the same 1:1 mass conversion the depot plant performs
+        -- but V-13 (2026-12-28) prices every kilogram at the sourced
+        PROP_SYNTH_KWH_PER_KG out of the bus energy, so the conversion
+        runs in OPEN-WINDOW batches (chain_budget_kg over the ticks since
+        the last chain work; a fresh ship's window carries one decision
+        period of idle accumulation -- the first call HARVESTS). Mass is
+        conserved: hold -= X, fuel += X -- both fleet-level books, no
+        planet ledger involved.
+        Refusals: tank_full, nothing_to_refine, plant_busy (a chain
+        sibling already spent the window).
         """
         ship = self.ships[ship_id]
         if ship.state not in ("ORBITING", "LANDED"):

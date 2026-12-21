@@ -431,9 +431,13 @@ def remelt_prep_j_per_kg(material: str) -> float:
     proxy for remelt difficulty -- the Al scrap-prep number the fleet
     already pays (RECYCLE_PREP_J_PER_KG, the IAI/EAA class) scales UP by
     the alloy's primary-energy ratio, floored at unity so NO alloy gets
-    cheaper than today's conservative flat number (Steel 0.6, Cu 0.6,
-    Si 1.65, Ti 1.8, SiC 3.6 MJ/kg -- each in/above the real band: Ti
-    VAR ~1-5, SiC re-sinter ~2-5, EAF steel scrap ~0.4-0.8 MJ/kg).
+    cheaper than the Al base (V-14 sourcing, 2026-12-28: Steel 0.6,
+    Cu 0.6, Si 0.66, Ti 0.72, SiC 0.72 MJ/kg at Al 50 MJ/kg -- N31-C:
+    the pre-V-14 example list was internally inconsistent). Honest
+    registration: the proxy UNDERSTATES the measured remelt bands (Ti
+    VAR ~1-5, SiC re-sinter ~2-5, EAF steel scrap ~0.4-0.8 MJ/kg) --
+    the conservative-in-favor-of-the-probes direction, registered
+    class-C in TZ-PHYSICAL-ENGINEERING-REALISM.
     """
     al = SMELT_E_J_PER_KG["Al-6061-T6"]
     ratio = SMELT_E_J_PER_KG[material] / al if material in SMELT_E_J_PER_KG else 1.0
@@ -474,7 +478,9 @@ def electronics_proven(record: Any) -> bool:
 
     The second discoverable production process (variant A, program stage 4,
     after the recycling gate of section 14): the wafer line -- crystal
-    pulling + lithography, 100 MJ/kg, the most demanding industrial pass
+    pulling + lithography, 360 MJ/kg (V-14: electronic-grade polysilicon
+    92-137 kWh/kg, Fraunhofer ISE 2025/Tongwei 2023; the old 100 MJ/kg
+    figure sat ~4x below the band), the most demanding industrial pass
     aboard -- opens only when the fleet PROVED precision-fabrication
     practice: ``chain_service_record["fabricate"] >= PROC_CHAIN_MIN``
     successful fabricate operations (the same proven-practice threshold
@@ -705,6 +711,21 @@ def fab_energy_j(kind: str, part_mass_kg: float) -> float:
 
 def smelt_energy_j(material: str, produced_kg: float) -> float:
     return SMELT_E_J_PER_KG[material] * max(0.0, float(produced_kg))
+
+
+def materials_available(stocks: dict[str, Any], mix: dict[str, float]) -> bool:
+    """N31-C (C3-1, night 31): pure READ -- is the materials mix covered?
+
+    The gate-before-accounting half of consume_materials, exported so a
+    caller can validate EVERY article (materials, spares, energy budget)
+    BEFORE taking any of them: a refusal after a partial take is a mass
+    leak (the partitions invariant breaks permanently -- nothing ever
+    re-adds the phantom mass).
+    """
+    for mat, need in mix.items():
+        if need > 1e-9 and float(stocks.get("materials", {}).get(mat, 0.0)) < need:
+            return False
+    return True
 
 
 def consume_materials(stocks: dict[str, Any], mix: dict[str, float]) -> bool:
