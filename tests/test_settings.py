@@ -13,7 +13,10 @@ def test_defaults_match_plan() -> None:
     assert s.WORLD_SIZE == 256  # whole-sphere equirect grid (2026-12-04)
     assert s.DECIDE_EVERY_TICKS == 20
     assert s.REFLECTION_EVERY_TICKS == 200
-    assert s.SNAPSHOT_HZ == 2.0
+    # N31-C (C2-11): SNAPSHOT_HZ deleted -- a dead knob consumed nowhere
+    # (the gateway's cadence is the tps beat clock); nothing may re-add it
+    # without a consumer.
+    assert not hasattr(s, "SNAPSHOT_HZ")
     assert s.LLM_BASE_URL == "https://api.z.ai/api/paas/v4/"
     assert s.LLM_STRONG_MODEL == "glm-5.3"
     assert s.LLM_CHEAP_MODEL == "glm-5.3-flash"

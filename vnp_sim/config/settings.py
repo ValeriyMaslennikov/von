@@ -56,8 +56,10 @@ class Settings(BaseSettings):
     DECIDE_EVERY_TICKS: int = 20
     REFLECTION_EVERY_TICKS: int = 200
 
-    # --- Client transport (PLAN.md 4.9: snapshots ~2 Hz in realtime mode) ---
-    SNAPSHOT_HZ: float = 2.0
+    # --- Client transport ---
+    # N31-C (C2-11): SNAPSHOT_HZ (2.0) was a DEAD knob -- consumed nowhere
+    # (the gateway's snapshot cadence is the beat clock, tps); deleted
+    # per the repo's dead-knob rule rather than left to mislead.
 
     # --- Cloud LLM tier (PLAN.md 3.2, 4.5) ---
     # Pins verified 2026-11-29 (docs/survey_2026-11.md section 2); re-verify

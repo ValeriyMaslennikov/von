@@ -5553,8 +5553,14 @@ func _on_snapshot(d: Dictionary) -> void:
         # The owner's dimension question (2026-12-05): show the real speed.
         var cell_km := float(region.get("cell_km", 0.0))
         if cell_km > 0.0:
-                txt += "Ровер: 5 км/ч по равнине · клетка %.0f км ≈ %.0f ч пути\n" % [
-                        cell_km, cell_km / 5.0,
+                # N31-C (C1-8): «≈ X ч пути» counted on a client-side flat
+                # 5 km/h while the sim's pace is terrain-dependent (plains
+                # 5, hills 3, rocks 1.5 km/h) -- a client-invented number
+                # (I-8 drift). The honest label names the PLAINS reference
+                # and the cell scale; the crossing time rides the unit's
+                # own move telemetry (move_delay_total), not a guess.
+                txt += "Ровер: 5 км/ч — темп по равнине (реальный зависит от рельефа) · клетка %.0f км\n" % [
+                        cell_km,
                 ]
         hud_info.text = txt
         # N26-D (меню процесса): поверхностный снапшот — тот же кэш

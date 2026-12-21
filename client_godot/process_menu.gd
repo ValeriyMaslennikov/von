@@ -406,7 +406,10 @@ func _fleet_text() -> String:
                         fuel_kg / 1000.0, hold_kg / 1000.0,
                 ]
         t += "дронов в перелёте (внутрисистемные): %d\n" % int(main.drones.size())
-        t += "макс. поколение (живых): %d" % max_gen
+        # N31-C (C1-9): an empty LIVING fleet has NO generation -- the old
+        # «1» was a fabricated number on an empty list.
+        t += "макс. поколение (живых): %s" % (
+                str(max_gen) if alive > 0 else "—")
         return t
 
 
