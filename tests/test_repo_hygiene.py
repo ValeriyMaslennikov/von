@@ -23,6 +23,14 @@ nightly sweep. The rules guarded here (each test names its rule):
    the root documents («геймплей/игрок/player», «ядро игры/core of the
    game"): LESSONS §10, night 23 (negations like «не игра» stay legal;
    dated reports and changelog archives are immutable history).
+9. No tracked blob exceeds the delivery size policy (10 MB, 1/10 of
+   the GitHub 100 MB hard limit): the night-32 incident committed the
+   Godot editor binary (146,414,384 B) and a copy of von54.bundle
+   (78,088,261 B) -- the push became impossible and the von55 delivery
+   bundle bloated to 156 MB; the gate fails the build BEFORE a bundle
+   ever ships.
+10. .gitignore pins the junk classes of rule 9 (tools/godot/ for the
+    local editor binary, *.bundle for delivery bundle copies).
 
 These guards are deliberately conservative: they only pin things that are
 REGISTRY/STRUCTURE facts, not style.
@@ -349,4 +357,65 @@ def test_ship_fuel_kg_writes_live_only_in_the_tank_primitives() -> None:
         "the SUM of the live stocks -- route the write through "
         "draw_*/fill_stage_tanks/set_tanks or extend the whitelist with a "
         f"dated reason): {offenders}"
+    )
+
+
+# ------- 9. no tracked blob over the delivery size policy (night 34) -------
+MAX_TRACKED_BLOB_BYTES = 10 * 1024 * 1024  # policy: 1/10 of GitHub's 100 MB
+
+
+def test_no_tracked_blob_exceeds_the_size_policy() -> None:
+    """Night-32 incident (2026-12-21, the von54/von55 delivery failure):
+    the shift committed the Godot editor binary itself
+    (tools/godot/godot, 146,414,384 B -- over the GitHub 100 MB/file hard
+    limit, so the push could never succeed) plus a copy of the von54.bundle
+    delivery artifact (78,088,261 B); the range bundle von55 bloats to 156 MB
+    and would not even download. Policy: no tracked blob over 10 MB (the
+    honest ceiling is the ~0.9 MB report PNG fixtures). The gate walks the
+    INDEX so it fails BEFORE history, not after a broken push."""
+    import subprocess
+
+    ls = subprocess.run(
+        ["git", "-C", str(REPO), "ls-files", "-s"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    paths: dict[str, str] = {}
+    for line in ls.splitlines():
+        meta, path = line.split("\t", 1)
+        paths.setdefault(meta.split()[1], path)
+    out = subprocess.run(
+        ["git", "-C", str(REPO), "cat-file", "--batch-check"],
+        input="\n".join(paths) + "\n", capture_output=True, text=True,
+        check=True,
+    ).stdout
+    offenders: list[str] = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[1] == "blob":
+            size = int(parts[2])
+            if size > MAX_TRACKED_BLOB_BYTES:
+                offenders.append(f"{paths[parts[0]]}: {size} B")
+    assert not offenders, (
+        "tracked blobs over the 10 MB delivery policy (the GitHub hard "
+        "limit is 100 MB/file -- the von54/von55 incident class): move "
+        "the file out of the repo, untrack it and pin it in .gitignore: "
+        f"{offenders}"
+    )
+
+
+# ------- 10. .gitignore pins the delivery junk (night 34) -------------------
+def test_gitignore_pins_the_delivery_junk() -> None:
+    """The structural twin of rule 9: the junk classes of the night-32
+    incident stay IGNORED so they can never enter the index again --
+    tools/godot/ (the local Godot editor binary; the parse gates discover
+    it in tools/ and skip honestly where it is absent) and *.bundle
+    (delivery bundles are built OUTSIDE the repo, never committed)."""
+    gi = (REPO / ".gitignore").read_text(encoding="utf-8")
+    assert "tools/godot/" in gi, (
+        ".gitignore lost the tools/godot/ pin (night-32 incident class: "
+        "the Godot editor binary must stay untracked)"
+    )
+    assert "*.bundle" in gi, (
+        ".gitignore lost the *.bundle pin (night-32 incident class: "
+        "delivery bundles are built outside the repo)"
     )

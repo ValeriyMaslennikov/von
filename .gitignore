@@ -24,6 +24,15 @@ build/
 # --- godot client ---
 client_godot/.godot/
 
+# --- huge local binaries: NEVER commit (night 34, the von54/von55 incident) ---
+# GitHub hard limit is 100 MB/file; the repo policy is 10 MB per tracked
+# blob (tests/test_repo_hygiene.py rule 9). The Godot editor binary lives
+# in the working tree UNTRACKED (the parse gates discover it in tools/
+# and skip honestly on machines without it); delivery bundles are built
+# OUTSIDE the repo and never enter the index.
+tools/godot/
+*.bundle
+
 # --- OS junk ---
 Thumbs.db
 .DS_Store
