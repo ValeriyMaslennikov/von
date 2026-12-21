@@ -62,7 +62,16 @@ def _find_godot() -> str | None:
             return exe
     sandbox_tools = REPO.parent / "tools"
     if sandbox_tools.is_dir():
+        # N33 (coverage gap found by the suite audit): the sandbox ships the
+        # binary as tools/godot/godot (lowercase, one directory deeper) --
+        # the historical Godot_v4* pattern never matched it and all 14
+        # client gates silently skipped HERE while running on the owner's
+        # layout. Both patterns now stand; VON_GODOT still wins outright.
         found = sorted(sandbox_tools.glob("Godot_v4*"))
+        if not found:
+            found = sorted(sandbox_tools.glob("godot/godot*")) or sorted(
+                p for p in sandbox_tools.glob("godot/*") if p.is_file()
+            )
         if found:
             return str(found[0])
     return None

@@ -54,7 +54,16 @@ def _escape_the_freeze(sim: SimState, ship, bot, *, rounds: int = 64) -> dict:
     the fuel gap needs; the design grows with the tank, so the target
     legitimately moves) and feeding the hold when the bot chooses to mine;
     the freeze must ESCAPE to a build within `rounds` -- never an eternal
-    decide=None / refine loop (the night-17 deadlock class)."""
+    decide=None / refine loop (the night-17 deadlock class).
+
+    N33 re-pin (2026-12-21, the well-gate slice): the honest escape may
+    now include the WELL CYCLE -- the bot refuses to enter a gravity well
+    without the return ticket (landing + ascent + one leg), so the flow
+    legally gains (a) the well-closure refine (mobilizing the hold to
+    CLOSE the gate before entry) and (b) a recall (the gated liftoff
+    that the kernel referees). The harness executes both honestly;
+    the boundedness pin (a build within `rounds`, no eternal loop) is
+    the invariant that matters and it is UNCHANGED."""
     from vnp_sim.core.si import DECIDE_EVERY_TICKS
 
     for _ in range(rounds):
@@ -74,6 +83,10 @@ def _escape_the_freeze(sim: SimState, ship, bot, *, rounds: int = 64) -> dict:
             ship.hold_kg = (
                 bot._child_build_cost(o, bot._child_design(o)) + 10_000.0
             )
+        elif t == "recall":
+            # N33: the gated liftoff -- the kernel referees the honest
+            # ascent ticket (hold_kg <= the bot's planned cargo).
+            assert sim.recall(ship.id, hold_kg=action.get("hold_kg", 0.0) or 0.0) is True
         elif t == "load_depot":
             assert sim.load_depot(ship.id, action.get("kg", 1.0)) is True
         elif t == "travel_to_planet":
@@ -262,7 +275,26 @@ def test_deep_freeze_no_loop_branch_after_the_committed_target() -> None:
     assert ship.fuel_kg == pytest.approx(min(ship.fuel_cap_kg, fuel0 + kg))
     # the no-loop branch pin (deploy, not a repeat refine) + the bounded
     # escape + the build -- restored together with the §9.5 slice.
+    # N33 re-pin (2026-12-21): the deploy is now GATED by the well round
+    # trip (landing + ascent + one leg, the owner's directive: probes
+    # must leave the wells they enter). A second TARGETED refine that
+    # CLOSES THE GATE is the honest new step -- bounded by definition
+    # (kg = the gate deficit, not a loop) and followed by a non-refine
+    # action; the eternal ~0-kg refine of night 25 stays forbidden.
     a2 = bot.decide(sim._bot_observation(ship))
+    refineries = 0
+    while isinstance(a2, dict) and a2.get("type") == "refine":
+        refineries += 1
+        assert refineries <= 8, "the well-closure refine looped"
+        kg2 = a2.get("kg", 0.0)
+        assert kg2 > 1.0, a2          # a REAL mass, never the 5.8e-11 residue
+        f0 = ship.fuel_kg
+        for _ in range(100_000):
+            if ship.fuel_kg - f0 >= kg2 - 1e-9:
+                break
+            sim.tick += DECIDE_EVERY_TICKS
+            assert sim.refine(ship.id, kg2 - (ship.fuel_kg - f0)) is True
+        a2 = bot.decide(sim._bot_observation(ship))
     assert isinstance(a2, dict) and a2.get("type") != "refine"
     design = _escape_the_freeze(sim, ship, bot)["design"]
     for _ in range(80):

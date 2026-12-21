@@ -34,7 +34,7 @@ import math
 # repository copy of the bot imports it instead of keeping a private literal
 # copy that could drift from the sim's calendar convention. This is the ONLY
 # vnp_sim import in the bot file — the bot itself stays stdlib-only logic.
-from vnp_sim.core.si import TICKS_PER_YEAR
+from vnp_sim.core.si import DECIDE_EVERY_TICKS, TICKS_PER_YEAR
 
 # --- Константы мира (ТЗ §5–§6; директива 2026-12-04: тонnage-масштаб) ---
 DRY_KG = 120_000.0             # сухая масса корабля, кг (>=100 t)
@@ -62,6 +62,12 @@ POOR_RICH = 0.7                # планета с resource_rich ниже — «
 RICH_GAIN = 1.5                # перелетать ради добычи только на настолько же более богатую
 MAX_STAY_POLLS = 3 * POLLS_PER_YEAR   # предельный срок одного сидения на планете (3 года)
 STALL_POLLS = 24 * 30                  # 30 суток без роста склада — ровер, похоже, застрял
+# N33 (каденц-баг): оба бэкстопа выше — В ОПРОСАХ (часовых при
+# реальном времени), но warp даёт лишь ~4 опроса за 3.8 года: замерший
+# склад ждал 684 года, предельный срок — 25 000. Те же ФИЗИЧЕСКИЕ
+# длительности в тиках среды (каденц-независимо):
+MAX_STAY_TICKS = MAX_STAY_POLLS * DECIDE_EVERY_TICKS      # 3 года
+STALL_TICKS = STALL_POLLS * DECIDE_EVERY_TICKS           # 30 суток
 # Честный сигнал от собственного ровера (телеметрия, не истина мира): Broker
 # «месторождения в памяти кончились» — pilот уводит корабль, не дожидаясь,
 # пока склад замрёт (фикс 2026-12-04: warp-огрубление оставляло флот на
@@ -279,7 +285,7 @@ class Bot:
         self.prev = None             # нормализованный прошлый опрос
         self.last_action = None
         self.polls = 0
-        self.land_poll = None
+        self.land_tick = None
         self.stall_ref = None
         self.drops = 0               # сколько раз чужой recall «обгонял» нас на складе этой планеты
         self.drop_level = None       # уровень склада перед последним просадом
@@ -460,6 +466,13 @@ class Bot:
             "ascent_fuel": _num(s.get("ascent_fuel_kg"), -1.0),
             "can_land": s.get("can_land"),
             "can_ascend": s.get("can_ascend"),
+            # N33 (директива владельца «зонды должны покидать Землю»):
+            # СОВРЕМЕННЫЙ (пер-груз) билет взлёта. Полный трюм часто не
+            # поднимается ВООБЩЕ (ascent_fuel -1/None), и старые ветки
+            # мобилизации молча пропускали частично-подъёмный борт: зонд с
+            # трюмом и растущим баком не рефайнил и замерзал на поверхности.
+            "ascent_fuel_now": _num(s.get("ascent_fuel_partial_kg"), -1.0),
+            "can_ascend_now": s.get("can_ascend_partial"),
             # PHYS stage 7: состояние привода и цена его переборки.
             "engine_worn": bool(s.get("engine_worn", False)),
             "bus_wear": max(0.0, _num(s.get("bus_wear"))),
@@ -853,6 +866,8 @@ class Bot:
             self.fuel_blocked = False                 # склад забрали: топливо для новой попытки есть
             self.race_cut = 0.0                       # до следующей высадки цель полная
             self.drops, self.drop_level = 0, None     # счётчик «голодовки» начинается заново
+            # N33: взлёт принят — сброс too-heavy пошаговой настройки
+            self.too_heavy_polls = 0
             depot = ps["depot"]                      # прошёл recall: смотрим, кому достался склад
             tol = 0.5 + 0.02 * depot
             hold_cap = max(ps["hold"], ps["hold_cap"])
@@ -948,8 +963,11 @@ class Bot:
 
     def _when_landed(self, o, prev):
         ship = o["ship"]
-        if self.land_poll is None:
-            self.land_poll = self.polls
+        if self.land_tick is None:
+            # N33: тик среды, не счётчик опросов — warp даёт ~4 опроса за
+            # 3.8 года, и «предельный срок сидения» в опросах растягивался
+            # до 25 000 лет (замершие флоты владельца).
+            self.land_tick = o["tick"]
             # склад общий: у равных целей побеждает тот, кого опрашивают первым. Несколько маток с
             # одинаковыми целями разыгрывают случайный множитель 2–8% заново при каждой высадке — очередь
             # становится справедливой без перелётов. Первопроходцам (их цель — точное топливо для старта),
@@ -963,10 +981,27 @@ class Bot:
         # трюме руда — перерабатываем трюм (p-smelter на борту, ISRU 1:1).
         # Без этого стоянка вечна: депо пусто, recall отклоняется
         # (not_enough_fuel), а руда лежит мёртвым грузом (заморозка флота).
+        # N33: если ПОЛНЫЙ трюм вообще не поднимается (ascent-цитата None),
+        # мобилизуем по СОВРЕМЕННОМУ (пер-груз) билету — живая проба:
+        # зонд с трюмом 80 т и баком 30.6 т молчал 230 лет, потому что
+        # ветка читала только полный-трюмный ascent_fuel. Дефицит — ЦЕЛИком
+        # врат взлёта (подъём + ходка): голого билета взлёта мало,
+        # орбита с 2 т и пустой ходкой — та же заморозка.
         hold, fuel = ship["hold"], ship["fuel"]
-        ascent = ship.get("ascent_fuel")
-        if hold > 0.0 and ascent is not None and ascent > 0.0 and fuel < ascent:
-            return {"type": "refine"}
+        deficit = self._recall_deficit_kg(o)
+        if deficit is None:
+            ascent = ship.get("ascent_fuel")
+            if ascent is None or ascent <= 0.0:
+                ascent = ship.get("ascent_fuel_now")
+            deficit = (
+                max(0.0, ascent - fuel) if ascent is not None and ascent > 0.0
+                else None
+            )
+        if hold > 0.0 and deficit is not None and deficit > 0.0:
+            # N33: точный kg — столько, сколько не хватает до врат
+            # (среда клампит по окну/трюму/баку; прежний голый refine
+            # конвертировал вслепую, а тестовые прессы не видели цель).
+            return {"type": "refine", "kg": min(hold, deficit)}
         # Ночь 25 (директива «Земля — не плохая колыбель», evo-свидетель:
         # 859 too_heavy_to_lift за 403 года на реальной Земле): полный
         # трюм НЕ поднимается (билет too_heavy), пустой — да. Честный
@@ -974,6 +1009,17 @@ class Bot:
         # (масса уходит из трюма в бак — то, что было балластом, станет
         # рабочим телом подъёма), оставшийся трюм = полезный груз.
         if hold > 0.0:
+            # N33: ВИДИМЫЙ отказ ядра по массе (too_heavy_to_lift живёт в
+            # last_result ровно до следующего успешного действия) — сброс
+            # лишнего РАСТУЩИМ шагом: перегонка массу не убирает (TWR не
+            # изменится), только честный вывод массы за борт. Шаг растёт
+            # 1 т, 2 т, 3 т... — граница зеркала/ядра расходится на ~1-3 т
+            # (night-25 «bay-cap boundary churn»), сбрасываем до приёмки;
+            # успешный взлёт обнуляет счётчик (_infer_rules).
+            if self._failure(o) == "too_heavy_to_lift":
+                self.too_heavy_polls = getattr(self, "too_heavy_polls", 0) + 1
+                step = 1000.0 * self.too_heavy_polls
+                return {"type": "jettison", "kg": min(hold, step)}
             lift_cap = self._liftable_hold_kg(o)
             if lift_cap is not None and lift_cap < hold - 1.0:
                 space = min(
@@ -982,6 +1028,13 @@ class Bot:
                 )
                 if space > 0.0:
                     return {"type": "refine", "kg": space}
+                # N33 (живая проба probe-03): полный бак + невзлетаемый
+                # трюм — refinery не перегоняет (баку некуда), refine
+                # молчит, recall бессилен (too_heavy_to_lift ×51), зонд
+                # стоит вечно с полным баком. Единственный честный ход
+                # физики — вывод массы за борт: лишняя руда disperses в
+                # реголит (ledger jettison честный, kernel:660).
+                return {"type": "jettison"}
         # Ровер telegrafирует «в памяти не осталось месторождений» —
         # честный сигнал выработанной планеты: ждать склада бессмысленно.
         info = ship.get("rover_info") or {}
@@ -994,16 +1047,22 @@ class Bot:
             self.rover_idle_polls = getattr(self, "rover_idle_polls", 0) + 1
             if self.rover_idle_polls >= ROVER_IDLE_POLLS:
                 self.rover_idle_polls = 0
-                self.slow_planet = ship["planet"]
-                return {"type": "recall"}
+                ready = self._recall_ready(o)
+                if ready is not None:
+                    self.slow_planet = ship["planet"]
+                    return ready
         else:
             self.rover_idle_polls = 0
         if self.stall_ref is None or self.stall_ref[0] != depot:
-            self.stall_ref = (depot, self.polls)
+            # N33: тик среды — 30 суток стагнации склада и при warp, и при
+            # реальном времени (прежние 720 опросов = 684 года на warp).
+            self.stall_ref = (depot, o["tick"])
         # DRONE-F: ровер улетел работать на другую планету — здесь копать нечем,
         # сидеть LANDED бессмысленно: взлетаем и летим к нему.
         if ship["rover_away"]:
-            return {"type": "recall"}
+            ready = self._recall_ready(o)
+            if ready is not None:
+                return ready
         # DRONE-F: ровер здесь с полным баком, а рядом (та же звезда) есть
         # заметно более богатая планета, до которой среда даёт «по карману» —
         # отправляем ровер туда первым: он накопит склад, корабль догонит.
@@ -1021,21 +1080,47 @@ class Bot:
             if depot > 1e-9 and hspace > 1e-9:
                 return {"type": "load_depot"}
             ascent = ship.get("ascent_fuel")
+            if ascent is None or ascent <= 0.0:
+                ascent = ship.get("ascent_fuel_now")
             if ship["hold"] > 0.0 and ascent is not None and ascent > 0.0 \
                     and ship["fuel"] < ascent:
                 return {"type": "refine"}
-            return {"type": "recall"}                # добывать больше нечем: забираем что есть
+            ready = self._recall_ready(o)
+            if ready is not None:
+                return ready                # добывать больше нечем: забираем что есть
         if ship["planet"] == self.bored:
-            return {"type": "recall"}                # здесь чередование deploy/recall ничего не даёт
+            ready = self._recall_ready(o)
+            if ready is not None:
+                return ready                # здесь чередование deploy/recall ничего не даёт
         target = self._depot_target(o)
         if depot >= target * (1.0 - self.race_cut):
-            return {"type": "recall", "hold_kg": self._planned_hold_kg(o)}
+            ready = self._recall_ready(o)
+            if ready is not None:
+                return ready
         if self._contested(prev, o, depot, target):
-            return {"type": "recall", "hold_kg": self._planned_hold_kg(o)}
-        stalled = self.polls - self.stall_ref[1] >= STALL_POLLS
-        if stalled or self.polls - self.land_poll >= MAX_STAY_POLLS:
-            self.slow_planet = ship["planet"]        # здесь копают медленно — после взлёта уйдём
-            return {"type": "recall", "hold_kg": self._planned_hold_kg(o)}
+            ready = self._recall_ready(o)
+            if ready is not None:
+                return ready
+        stalled = o["tick"] - self.stall_ref[1] >= STALL_TICKS
+        if stalled or o["tick"] - self.land_tick >= MAX_STAY_TICKS:
+            # N33 (живая проба №6/§6.7): мёртвый резервуар и ЖИВЫЙ ровер —
+            # ровер намыл склад и остановился, но ветка load_depot
+            # существовала только для мёртвого ровера, а recall-вратам
+            # нужно топливо. Замыкание ISRU-цепочки склад->трюм->бак —
+            # только по СПАСАТЕЛЬНОМУ сигналу (стагнация/предельный срок):
+            # жадная загрузка раскалывала §6.7-тождество режимов (часовой
+            # и warp-каденс дают разное число окон конвертации) и осушала
+            # склад в честных сценах бенчей.
+            if hold <= 1e-9 and depot > 1e-9 and ship["hold_cap"] - hold > 1e-9:
+                deficit_now = self._recall_deficit_kg(o)
+                if deficit_now is not None and deficit_now > 0.0:
+                    return {"type": "load_depot", "kg": min(
+                        ship["hold_cap"] - hold, depot
+                    )}
+            ready = self._recall_ready(o)
+            if ready is not None:
+                self.slow_planet = ship["planet"]        # здесь копают медленно — после взлёта уйдём
+                return ready
         return None
 
     def _drone_dispatch(self, o):
@@ -1571,7 +1656,7 @@ class Bot:
         return None
 
     def _when_orbiting(self, o):
-        self.land_poll, self.stall_ref = None, None
+        self.land_tick, self.stall_ref = None, None
         ship = o["ship"]
         hold, fuel = ship["hold"], ship["fuel"]
         rover = ship["rover"] and not self.no_rover
@@ -1689,7 +1774,11 @@ class Bot:
         #    Высадка стоит топлива: если его нет даже на посадку, копать нечего —
         #    не долбим невыполнимое (иначе зонд вечно спамит отказами).
         if self.fuel_blocked:
-            if rover and ship.get("can_land") is not False:
+            # N33: врата КОЛОДЦА + can_land-зеркало и здесь — иначе после
+            # отказа not_enough_fuel бот тут же предлагал невыполнимую
+            # высадку, а _validate молча съедал её без обратной связи.
+            if rover and ship.get("can_land") is not False \
+                    and self._well_round_trip_ok(o):
                 return {"type": "deploy"}
             self.fuel_blocked = False                 # копать нечем: остаёмся с тем, что есть
         # DRONE-F: ровер улетел работать на другую планету — догоняем его:
@@ -1729,15 +1818,24 @@ class Bot:
                 return {"type": "refine"}
             if rover:
                 hop = self._hop_candidate(o, mine_only=True)
-                if hop is not None and fuel >= self._hop_budget(hold, rover):
+                # N33: бюджет — меню среды (легаси-формула лишь для целей
+                # без котировки).
+                if hop is not None and fuel >= self._hop_affordable_kg(o, hop["id"], rover):
                     return {"type": "travel_to_planet", "planet_id": hop["id"]}
                 if self._depot_target(o) > 0.0:
-                    return {"type": "deploy"}        # копим топливо здесь
+                    # N33: врата КОЛОДЦА — даже пионеру нельзя входить
+                    # в колодец, который он не покинет с миссией.
+                    if self._well_round_trip_ok(o):
+                        return {"type": "deploy"}    # копим топливо здесь
+                    return None                      # колодец не по карману: ждём/ищем другое
                 return None                          # копить нечего: ждём (например, места во флоте)
             self.role = "local"
         # 4) своя система: разведка непосещённых планет, затем добыча под стройку/заправку
+        #    N33: бюджет перелёта — МЕНЮ СРЕДЫ (staged + посадочный резерв);
+        #    пульс-эра _hop_budget (≈2739 т при баке 900 т) держал первое
+        #    поколение в колыбели навсегда — теперь вердикт меню решает.
         hop = self._hop_candidate(o)
-        if hop is not None and fuel >= self._hop_budget(hold, rover):
+        if hop is not None and fuel >= self._hop_affordable_kg(o, hop["id"], rover):
             return {"type": "travel_to_planet", "planet_id": hop["id"]}
         # Гарантия рождения блокирует стройку ТОПЛИВОМ, а не рудой (ночь 17):
         # матка с достаточным трюмом мобилизует его в бак (ISRU 1:1) — та же
@@ -1762,7 +1860,26 @@ class Bot:
                 # bot kept "refining" 5.8e-11 kg forever).
                 return {"type": "refine", "kg": min(hold, f_need - fuel)}
         if rover and ship["planet"] != self.bored and self._depot_target(o) > 0.0:
-            return {"type": "deploy"}
+            # N33: врата КОЛОДЦА (посадка+подъём+ходка) и зеркало can_land —
+            # до этой ночи зонд предлагал deploy по одному только посадочному
+            # билету (can_land=True при 277 т!) и молча ветировался в
+            # _validate без обратной связи, если билет не покрывал остаток.
+            if ship.get("can_land") is not False and self._well_round_trip_ok(o):
+                return {"type": "deploy"}
+            # N33: врата закрыты, но трюм МОЖЕТ их закрыть — мобилизуем
+            # руду в топливо (та же ISRU-доктрина, что у посадочного
+            # rescuer): колодец входят с оплаченным обратным билетом.
+            need = self._well_closure_need_kg(o)
+            if (need is not None and need > EPS_KG and hold > 0.0
+                    and fuel + hold + EPS_KG >= need):
+                return {"type": "refine", "kg": min(hold, need)}
+            # N33: колодец больше НЕ КОРМИТ этот план (дефицит больше
+            # того, что бак+трюм могут закрыть) — честный вердикт
+            # «здесь копать бессмысленно»: медленная планета, следующий
+            # опрос уйдёт по leave-ходу (не входим — и не стоим вечно).
+            if need is None or fuel + hold + EPS_KG < need:
+                self.slow_planet = ship["planet"]
+            return None
         # PHYS stage 7b: трюм с рудой и голодный бак — мобилизуем трюм в
         # топливо (p-smelter на борту, ISRU 1:1). Стройка выше уже проверена;
         # если она не светит, топливо ценнее мёртвого груза.
@@ -2354,14 +2471,32 @@ class Bot:
                     # помещаются в сухую массу чертежа, не существуют — child
                     # с T ниже проектной честно летает на меньшем заправе
                     # (топливопровод среды зажмёт бак до T = 1.15).
+                    # N33 (производительность): линейный спуск −1 при ионных
+                    # тягах доходил до ~7.7М модулей и ~13М вызовов
+                    # _cluster_floor_dry (каждый ranked-ion decide — ~12.5 с;
+                    # три теста evo — 112 с). Предикат аффинен по n_eng
+                    # (n*mod + C)/denom и монотонен — бинарный поиск находит
+                    # ТОТ ЖЕ наибольший n с floor(n)*1.12 <= dry_hi,
+                    # бит-идентично линейному спуску (дифф-пин в
+                    # tests/test_first_departure.py).
                     if g_birth > 0.0 and thrust_fam > 0.0:
                         m_ign = dry + fuel * FUEL_CAP_KG + hold * HOLD_CAP_KG
                         need = TWR_DESIGN * m_ign * g_birth
                         want_eng = math.ceil(need / thrust_fam)
-                        while want_eng > cl_lo and self._cluster_floor_dry(
-                            fam, want_eng, fuel * FUEL_CAP_KG, rover_child
-                        ) * 1.12 > dry_hi:
-                            want_eng -= 1
+                        cl_floor = int(cl_lo)
+                        hi = int(want_eng)
+                        best = cl_floor
+                        lo_i = cl_floor + 1
+                        while lo_i <= hi:
+                            mid = (lo_i + hi) // 2
+                            if self._cluster_floor_dry(
+                                fam, mid, fuel * FUEL_CAP_KG, rover_child
+                            ) * 1.12 > dry_hi:
+                                hi = mid - 1
+                            else:
+                                best = mid
+                                lo_i = mid + 1
+                        want_eng = best
                         n_eng = int(max(cl_lo, min(cl_hi, want_eng)))
                     else:
                         n_eng = int(max(cl_lo, min(cl_hi, _num(g.get("engines"), 2) or 2)))
@@ -2510,8 +2645,26 @@ class Bot:
             will_build = (not fleet_full) and (ore_want > 0.0 or hold >= build_cost)
             h_after = max(0.0, hold + ore_want - build_cost) if will_build else hold + ore_want
             hop = self._hop_candidate(o)
-            reserve = self._hop_cost(0.0) + EPS_KG if (ship["rover"] and not self.no_rover) else 0.0
-            need_hop = self._hop_cost(h_after) * self.margin + EPS_KG + reserve if hop is not None else 0.0
+            rover_live = ship["rover"] and not self.no_rover
+            # N33: цена ходки — МЕНЮ СРЕДЫ, не пульс-эра. Легаси-формула
+            # (exp(16/ue)−1 ≈ 5.26 → ~2739 т) делала цель склада
+            # недостижимой на истощаемой планете (руда кончалась раньше
+            # цели) — матка замерзала на поверхности навсегда. Меню-цена
+            # включает торможение и посадочный резерв; страховка ровера —
+            # доктринный мобильный запас MIN_FUEL_KG, а не второй билет
+            # из пульс-эры.
+            if hop is not None:
+                t = self.targets.get(hop["id"])
+                if t is not None and t["fuel"] != float("inf"):
+                    need_hop = (
+                        t["fuel"] * self.margin + EPS_KG
+                        + (MIN_FUEL_KG if rover_live else 0.0)
+                    )
+                else:
+                    reserve = self._hop_cost(0.0) + EPS_KG if rover_live else 0.0
+                    need_hop = self._hop_cost(h_after) * self.margin + EPS_KG + reserve
+            else:
+                need_hop = 0.0
             f_target = max(MIN_FUEL_KG, need_hop)
             if will_build and self.build_costs_fuel is not False:
                 f_target /= (1.0 - CHILD_FUEL_SHARE)      # 40% бака уйдёт потомку
@@ -2544,7 +2697,18 @@ class Bot:
             if p["id"] == ship["planet"] or self.bad_targets.get(p["id"], 0) >= 2:
                 continue
             if leave:
-                ok = True
+                # N33: выход должен быть ПОСИЛЬНЫМ. Прежний безусловный ok
+                # выбирал богатейшую планету — живая проба: probe-01 с
+                # 297.7 т вечно целился в Юпитер (rich 1.436, но билет inf:
+                # гигант без поверхности), затем в Венеру (308.5 т при
+                # баке 297.7), игнорируя доступный Марс 191.5 т. Кандидат
+                # на выход — только тот, на который бак реально хватает.
+                t = self.targets.get(p["id"])
+                ok = (
+                    t is not None
+                    and t["fuel"] != float("inf")
+                    and ship["fuel"] + EPS_KG >= t["fuel"] * self.margin
+                )
             elif tour:
                 ok = p["id"] not in self.visited
             else:
@@ -2559,6 +2723,233 @@ class Bot:
     def _hop_budget(self, hold, rover):
         """Сколько топлива должно быть в баке, чтобы предлагать перелёт (с запасом на ещё один)."""
         return self._hop_cost(hold) * self.margin + EPS_KG + (self._hop_cost(0.0) + EPS_KG if rover else 0.0)
+
+    # --- N33: честные (меню-цитированные) бюджеты миссий ----------------------
+
+    def _hop_leg_fuel_kg(self, o):
+        """Самый дешёвый ЧЕСТНЫЙ перелёт из текущей системы по меню среды.
+
+        Меню reachable_targets — ЦИТАТА СРЕДЫ: ступенчатый Циолковский по
+        фактической сухой массе + посадочный резерв + течь (сим 3710).
+        Пока бот в орбите меню свежее; на поверхности self.targets
+        сохраняет последнюю орбитальную котировку — для ВРАТ этого
+        достаточно (ядро на бронирующем вылете всё перепроверит само).
+        None — котировок нет (юная система/нет меню).
+        """
+        best = None
+        for pid, t in self.targets.items():
+            if t.get("inter") or t["fuel"] == float("inf"):
+                continue
+            # N33: «ходка, которую мы реально полетим» — планеты, отравленные
+            # отказами (bad_targets >= 2), в резерве не считаются: сцена
+            # заморозки держала врата закрытыми ценой отравленной sol-p1
+            # в 5647 т, хотя честная страховка — MIN_FUEL_KG.
+            if self.bad_targets.get(pid, 0) >= 2:
+                continue
+            p = self.by_id.get(pid)
+            if p is None or p.get("star") != o["ship"]["star"]:
+                # вне системы легаси-оценка не применима к этому гейту —
+                # только внутри-системные котировки
+                continue
+            if best is None or t["fuel"] < best:
+                best = t["fuel"]
+        return best
+
+    def _hop_affordable_kg(self, o, pid, rover):
+        """N33: бюджет предложения перелёта — МЕНЮ ПРЕЖДЕ ЛЕГАСИ.
+
+        Пульс-эра _hop_cost (16 км/с на внутри-системный хоп: _k_sys =
+        exp(16/ue) − 1 ≈ 5.26 при NTP 8.72 км/с) оценивала перелёт в
+        ~2739 т против бака 900 т — первое поколение НИКОГДА не
+        предлагало вылет с Земли (диагностика N33: hop-ветка молчала при
+        честной котировке меню в 150-400 т). Меню-цена включает
+        торможение и посадочный резерв — это тот же вердикт, которому
+        доверяет _validate (фикс 2026-12-03); легаси-формула остаётся
+        запасной веткой только для целей без котировки.
+        """
+        t = self.targets.get(pid)
+        if t is not None and t["fuel"] != float("inf"):
+            return t["fuel"] * self.margin + EPS_KG
+        return self._hop_budget(o["ship"]["hold"], rover)
+
+    def _surface_basis(self, o, extra_hold_kg=0.0):
+        """Базис зеркала поверхностного билета: сухая масса с борт-ровером
+        + плановый груз. None — планета без известных g/v_orb (не бывает
+        у породившей среды, но бот не выдумывает радиусы)."""
+        ship = o["ship"]
+        birth = self.by_id.get(ship["planet"]) or {}
+        g = _num(birth.get("g"), 0.0)
+        v_orb = _num(birth.get("v_orb"), 0.0)
+        if g <= 0.0 or v_orb <= 0.0:
+            return None
+        rinfo = ship.get("rover_info") or {}
+        rovers_aboard = (
+            1
+            if isinstance(rinfo, dict)
+            and str(rinfo.get("planet_id", "")) == str(ship.get("planet", ""))
+            else 0
+        )
+        d = max(1.0, (_num(self.dry, 0.0) or 0.0)
+                + rovers_aboard * ROVER_BODY_KG + max(0.0, extra_hold_kg))
+        ue, thrust, stages = self._design_basis(
+            {"engine": ship.get("engine", DEFAULT_ENGINE),
+             "engines": int(_num(ship.get("modules_mounted"), 1) or 1),
+             "stages": int(_num(self.genome0.get("stages"), 1) or 1)}
+        )
+        if thrust <= 0.0 or ue <= 0.0:
+            return None
+        return d, v_orb, thrust, g, ue, stages
+
+    def _ascent_with_cargo_kg(self, o, extra_hold_kg):
+        """ЧЕСТНЫЙ билет взлёта с данным грузом (зеркало среды). None —
+        взлётный программы для этой массы не существует."""
+        basis = self._surface_basis(o, extra_hold_kg)
+        if basis is None:
+            return None
+        d, v_orb, thrust, g, ue, stages = basis
+        ticket = self._surface_ticket(d, v_orb, thrust, g, ue, stages, "ascent")
+        return ticket[1] if ticket is not None else None
+
+    def _liftable_cargo_kg(self, o, cargo_kg):
+        """N33: груз к взлёту, ограниченный ПОДЪЁМНЫМ ПРЕДЕЛОМ зеркала
+        (многотрипная добыча): чертёж потомка может требовать больше руды,
+        чем стек поднимает за один рейс (живая проба: probe-02/03 с ценой
+        284.7 т — план 204-284 т не лезет в предел ~246 т, врата
+        закрывались НАВСЕГДА, хотя два рейса закрывают его честно)."""
+        if cargo_kg <= 0.0:
+            return cargo_kg
+        try:
+            lift_cap = self._liftable_hold_kg(o)
+        except Exception:
+            return cargo_kg
+        if lift_cap is None:
+            return cargo_kg
+        return min(cargo_kg, max(0.0, lift_cap))
+
+    def _well_closure_need_kg(self, o):
+        """N33: сколько кг топлива не хватает до честного закрытия врат
+        колодца (посадка + подъём с фактическим+плановым грузом + ходка).
+        None — врата не закрываются топливом В ПРИНЦИПЕ (взлётной
+        программы для этой массы нет) или посадки не существует."""
+        ship = o["ship"]
+        landing = ship.get("landing_fuel")
+        if landing is None or landing <= 0.0:
+            return None
+        try:
+            planned = max(0.0, float(self._planned_hold_kg(o)))
+        except Exception:
+            planned = 0.0
+        # N33: многотрипный кламп — план больше подъёмного предела
+        # разбивается на рейсы, врата честно считают ОДИН подъёмный рейс.
+        cargo = self._liftable_cargo_kg(o, ship["hold"] + planned)
+        asc = self._ascent_with_cargo_kg(o, cargo)
+        if asc is None:
+            return None
+        leg = self._hop_leg_fuel_kg(o)
+        if leg is None:
+            leg = MIN_FUEL_KG
+        return max(0.0, landing + asc + leg - ship["fuel"])
+
+    def _well_round_trip_ok(self, o):
+        """N33 (директива владельца): врата КОЛОДЦА перед deploy.
+
+        Не входить в гравитационный колодец, который не по силам покинуть
+        С МИССИЕЙ: цена посадки (котировка среды по фактическому трюму) +
+        честный билет обратного взлёта (зеркало среды) с грузом,
+        который вернётся наверх (фактический трюм + плановая догрузка из
+        склада) + один перелёт по меню — всё уже в баке. Живая проба
+        N33 y=15-19: зонд с 277 т сел по посадочному билету 246 т
+        (can_land=True говорил только про посадку!) и остался с 30.6 т
+        против взлёта 227 т — вечная заморозка в колодце. Физика не
+        жертвуется: все числа — котировки среды/её зеркала, ядро всё
+        равно рефери на брони.
+        """
+        need = self._well_closure_need_kg(o)
+        if need is None:
+            return False
+        if need <= EPS_KG:
+            return True
+        # N33: ХОДКУ МОЖНО НАМЫТЬ ЗДЕСЬ ЖЕ. Посадка и подъём — структурные,
+        # их бак обязан покрыть на входе; перелёточный резерв входит в
+        # собственную цель добычи матки (_depot_target уже несёт menu-leg
+        # в f_target), поэтому дефицит в пределах ОДНОЙ ходки честно
+        # закрывается ISRU на месте. Живая проба: свежий зонд у Земли —
+        # дефицит 2.6 т (посадка 176 + подъём 346 + Марс 155.5 против
+        # бака 675) не должен запирать колыбель на ровном крае.
+        leg = self._hop_leg_fuel_kg(o)
+        if leg is None:
+            leg = MIN_FUEL_KG
+        return need <= leg * self.margin + EPS_KG
+
+    def _recall_deficit_kg(self, o):
+        """N33: сколько топлива не хватает вратам МИССИОННОГО взлёта
+        (подъём с фактическим+плановым грузом + ходка). None — взлётной
+        программы нет (масса не поднимается — путь лежит через ветку
+        too-heavy: refine-излишка/jettison), иначе >= 0."""
+        ship = o["ship"]
+        try:
+            planned = max(0.0, float(self._planned_hold_kg(o)))
+        except Exception:
+            planned = 0.0
+        # N33: догрузка из склада не может превышать подъёмный предел
+        # (многотрипная добыча); фактический трюм едет наверх в любом
+        # случае — если он сам за пределом, путь через ветку too-heavy
+        # (refine-излишек/jettison), не через врата.
+        hold = ship["hold"]
+        try:
+            lift_cap = self._liftable_hold_kg(o)
+        except Exception:
+            lift_cap = None
+        if lift_cap is not None:
+            planned = min(planned, max(0.0, lift_cap - hold))
+        asc = self._ascent_with_cargo_kg(o, hold + planned)
+        if asc is None:
+            return None
+        leg = self._hop_leg_fuel_kg(o)
+        if leg is None:
+            leg = MIN_FUEL_KG
+        return max(0.0, asc + leg - ship["fuel"])
+
+    def _recall_ready(self, o):
+        """N33: врата МИССИОННОГО взлёта — план recall или None.
+
+        Взлетать «на первые попавшиеся» нельзя: живая проба владельца —
+        зонд поднялся с билетом только на подъём и завис на орбите с
+        2 т топлива («Наблюдаю (ORBITING)» навсегда). Врата требуют: бак
+        покрывает взлёт (зеркало среды, груз = фактический трюм +
+        догрузка из склада) + один перелёт по меню. Если полная догрузка
+        не лезет — честный выход: подняться с МЕНЬШЕЙ догрузкой (руда
+        остаётся общему складу планеты, её подберёт другой корабль).
+        Существующий трюм едет наверх всегда (сброс — отдельное
+        осознанное решение ветки too-heavy, не тихий хвост).
+        """
+        ship = o["ship"]
+        leg = self._hop_leg_fuel_kg(o)
+        if leg is None:
+            leg = MIN_FUEL_KG
+        try:
+            planned = max(0.0, float(self._planned_hold_kg(o)))
+        except Exception:
+            planned = 0.0
+        # N33: догрузка ≤ подъёмного остатка (многотрипная добыча).
+        try:
+            lift_cap = self._liftable_hold_kg(o)
+        except Exception:
+            lift_cap = None
+        if lift_cap is not None:
+            planned = min(planned, max(0.0, lift_cap - ship["hold"]))
+        fuel = ship["fuel"]
+        asc_full = self._ascent_with_cargo_kg(o, ship["hold"] + planned)
+        if asc_full is not None and fuel + EPS_KG >= asc_full + leg:
+            return {"type": "recall", "hold_kg": planned}
+        # (б) та же масса подъёма, но БЕЗ догрузки из склада: то, что уже
+        # в трюме, едет наверх в любом случае; если и это не лезет —
+        # врата закрыты: сидим и мобилизуем (refine/load) дальше.
+        asc_bare = self._ascent_with_cargo_kg(o, ship["hold"])
+        if planned > 0.0 and asc_bare is not None \
+                and fuel + EPS_KG >= asc_bare + leg:
+            return {"type": "recall", "hold_kg": 0.0}
+        return None
 
     # --- Страховка ---
 
@@ -2705,8 +3096,15 @@ class Bot:
         if kind == "jettison":
             # Сброс балласта симулятор ограничивает сам (kg -> фактический
             # трюм, масса уходит из учёта честно). Предлагаем только с грузом.
+            # N33: ветка too-heavy с полным баком передаёт ТОЧНЫЙ kg — ровно
+            # лишнее против взлётного предела (зеркало _liftable_hold_kg);
+            # без kg среда сбрасывает весь трюм.
             if state in ("ORBITING", "LANDED") and ship["hold"] > 0.0:
-                return {"type": "jettison"}
+                out = {"type": "jettison"}
+                kg = action.get("kg")
+                if isinstance(kg, (int, float)) and float(kg) > 0.0:
+                    out["kg"] = float(kg)
+                return out
             return None
         if kind == "recycle_stage":
             # N27-C (зеркало ночи-18/срез 8: тот же предикат, что и ветка

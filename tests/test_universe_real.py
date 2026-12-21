@@ -354,6 +354,8 @@ def test_galaxy_mode_wires_through_build_universe(real_env, monkeypatch) -> None
     assert "alpha-cen" not in stars
 
 
+# N33: heavy end-to-end/soak scene -- in the slow band for the dev loop.
+@pytest.mark.slow
 def test_galaxy_mode_end_to_end_sim(real_env, monkeypatch) -> None:
     """A full SimState in the generated field: spawn, decide, no crash."""
     _galaxy_env(monkeypatch, "31337", "24")

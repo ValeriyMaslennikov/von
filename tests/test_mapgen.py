@@ -13,6 +13,7 @@ import struct
 import zlib
 
 import numpy as np
+import pytest
 
 from vnp_sim.core.rng import RngRegistry, stream_seed
 from vnp_sim.universe.sim import SimState
@@ -24,7 +25,23 @@ def _surface(seed: int = 42, planet_id: str = "sol-p2"):
     return sim, sim.get_surface(planet_id)
 
 
+# N33 (suite runtime, the measured top-2 hotspot after the cluster walk):
+# the 2048x2048 survey chart takes ~8.5 s to render and FIVE read-only
+# property tests (fingerprint / png / seam / scale / tint) each rebuilt
+# the SAME map -- a module-scoped fixture shares one render. The
+# determinism test keeps its OWN double-render (its point IS the second
+# render); the fingerprint test keeps its own surface because it must
+# observe the truth BEFORE vs AFTER the render on a fresh world.
+@pytest.fixture(scope="module")
+def survey():
+    sim, surface = _surface()
+    png, meta = mapgen.generate_map(surface, sim.seed, "sol-p2")
+    return sim, surface, png, meta
+
+
 # ---------------- survey map ----------------
+# N33: heavy end-to-end/soak scene -- in the slow band for the dev loop.
+@pytest.mark.slow
 def test_map_is_deterministic_per_seed_and_planet() -> None:
     sim, surface = _surface()
     a, meta_a = mapgen.generate_map(surface, sim.seed, "sol-p2")
@@ -45,9 +62,8 @@ def test_map_truth_fingerprint_untouched() -> None:
     assert surface.truth_fingerprint() == fp0
 
 
-def test_map_png_is_valid_and_reasonably_sized() -> None:
-    sim, surface = _surface()
-    png, meta = mapgen.generate_map(surface, sim.seed, "sol-p2")
+def test_map_png_is_valid_and_reasonably_sized(survey) -> None:
+    png, meta = survey[2], survey[3]
     assert png.startswith(b"\x89PNG\r\n\x1a\n")
     w, h = struct.unpack(">II", png[16:24])
     assert (w, h) == (meta["map_w"], meta["map_h"]) == (mapgen.MAP_WIDTH, mapgen.MAP_WIDTH)
@@ -62,10 +78,9 @@ def test_map_png_is_valid_and_reasonably_sized() -> None:
     assert row[0] == 2  # Up filter
 
 
-def test_map_is_seamless_across_the_antimeridian() -> None:
+def test_map_is_seamless_across_the_antimeridian(survey) -> None:
     """The wrap is a road, not a wall: columns 0 and W-1 must be near-equal."""
-    sim, surface = _surface()
-    png, _meta = mapgen.generate_map(surface, sim.seed, "sol-p2")
+    png = survey[2]
     w, h = struct.unpack(">II", png[16:24])
     idat_start = png.find(b"IDAT") + 4
     idat_len = struct.unpack(">I", png[idat_start - 4 : idat_start])[0]
@@ -88,10 +103,9 @@ def test_map_is_seamless_across_the_antimeridian() -> None:
     assert float(seam.mean()) < 2.0 * float(interior.mean()) + 4.0
 
 
-def test_map_has_real_geographic_scale() -> None:
+def test_map_has_real_geographic_scale(survey) -> None:
     """The chart covers the WHOLE surface: km/px is planetary, not cell-sized."""
-    sim, surface = _surface()
-    _png, meta = mapgen.generate_map(surface, sim.seed, "sol-p2")
+    _sim, surface, _png, meta = survey
     circumference = 2.0 * np.pi * surface.params.radius_km
     assert abs(meta["km_per_px"] - circumference / mapgen.MAP_WIDTH) < 0.01
     assert 2.0 <= meta["km_per_px"] <= 25.0
@@ -115,9 +129,8 @@ def test_map_shows_the_planets_own_craters() -> None:
     assert np.array_equal(splat, splat2)
 
 
-def test_deposit_tint_colors_the_provinces() -> None:
-    sim, surface = _surface()
-    png, _meta = mapgen.generate_map(surface, sim.seed, "sol-p2")
+def test_deposit_tint_colors_the_provinces(survey) -> None:
+    png = survey[2]
     w, h = struct.unpack(">II", png[16:24])
     assert w > 0 and h > 0
 

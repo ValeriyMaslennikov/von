@@ -37,3 +37,11 @@ packages = ["vnp_sim"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+# N33 (suite runtime audit): the battery is fine on COUNT (1089 tests /
+# 784 source functions, ~78% under 50 ms) -- the wall clock lives in a
+# handful of heavy end-to-end scenes. Registered marker (the default run
+# and CI stay UNCHANGED); the dev loop may use `-m "not slow"` for ~2 min
+# instead of ~6.5 after the cluster-walk and mapgen fixes.
+markers = [
+    "slow: heavy end-to-end/soak scenes (galaxy e2e, gateway soaks, batch replays); CI runs them always",
+]

@@ -189,6 +189,8 @@ async def _test_autonomous_fleet_and_views(app) -> None:
     assert app.state.session.sim.tick > tick_before
 
 
+# N33: heavy end-to-end/soak scene -- in the slow band for the dev loop.
+@pytest.mark.slow
 def test_gateway_autonomous_fleet_and_views() -> None:
     app = create_app(seed=123, tps=50.0, bots=3)
     _run(app, _test_autonomous_fleet_and_views)
@@ -368,6 +370,8 @@ async def _test_slow_consumer_soak(app, monkeypatch) -> None:
     assert paused is not None
 
 
+# N33: heavy end-to-end/soak scene -- in the slow band for the dev loop.
+@pytest.mark.slow
 def test_gateway_slow_consumer_soak_no_freeze(monkeypatch) -> None:
     app = create_app(seed=25, tps=60.0, bots=1)
     _run(app, lambda a: _test_slow_consumer_soak(a, monkeypatch))
