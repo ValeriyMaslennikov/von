@@ -1,9 +1,30 @@
 """E2E check of the DRONE-F wire path against the ASGI gateway (no HTTP libs).
 
 A researcher's scenario over the real websocket protocol: deploy a ship, open
-the surface view, spawn a drone, wait for ISRU refuel + hop menu, dispatch it
-with the `drone_travel` wire command, verify the command result and the
-arrival on the OTHER planet's snapshot.
+the surface view, spawn a drone, grant its tank the honest fleet-line way,
+wait for an affordable hop in the scored menu, dispatch it with the
+`drone_travel` wire command, verify the command result and the arrival on the
+OTHER planet's snapshot, then the refusal path (a same-planet dispatch).
+
+N31-B (night 31) revival -- the registered cycle-2 leftover: the scenario had
+gone stale against the REAL universe in two independent ways (it failed
+identically on the cycle-2 BASE 57e6747, so the defect is not a regression):
+
+ 1. It pinned the planet id "sol-p1", which the N24 real-universe
+    regeneration retired (Sol's planets are the real sol-mercury ..
+    sol-neptune now): the gateway honestly answered "unknown planet_id" and
+    the scenario died at the view_planet handshake. The battery never
+    noticed because conftest runs the LEGACY solar system there. The pin is
+    now the CLOSEST real seed-100 pair, sirius-p1/sirius-p2 (a 0.466/0.528
+    AU -- the same "close pair the tank can fly" role sol-p1/p2 had).
+ 2. V-12 gave the rover the honest Pewee drive: at the generator's g band
+    (>= 4.4 everywhere) NOTHING is liftable, so the hop scenes moved to
+    white-box Luna-like worlds (tests/test_drone_flights._light_worlds --
+    imported here as the SINGLE SOURCE of the fixture). V-13 made depot
+    ISRU an honest 60 kWh/kg trickle (a 24 t tank is a ~15-year solo
+    project), so the flight tests endow the tank via the honest fleet-line
+    grant (_tank_full: draws the depot 1:1 and books the export -- exactly
+    what the deploy grant / recall pump-back do).
 """
 
 from __future__ import annotations
@@ -11,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import json
 
+from tests.test_drone_flights import _light_worlds, _seed_depot, _tank_full
 from tests.test_gateway import FakeSocket
 
 from vnp_sim.gateway.server import create_app
@@ -48,12 +70,19 @@ async def _scenario(app) -> None:
     if ship.state == "ORBITING":
         assert sim.deploy(ship.id)  # the bot may have landed already
     assert ship.state == "LANDED"
-    # The drone scenario runs on sol-p1 (the pinned close pair p1<->p2):
-    # the gateway's bot ship lands wherever the seed puts it, and from a
-    # far planet EVERY hop is past the 24 t tank (the QA night 2026-12-16
-    # observed 38-39 km/s tickets from the bot's landing site). The wire
-    # spawn follows the VIEWED planet, so the scenario pins the view.
-    planet = "sol-p1"
+    # N31-B: the FLYABLE real seed-100 pair (the old "sol-p1" pin died
+    # with the N24 regeneration -- Sol's planets have real names now, and
+    # the generated worlds are bigger than the legacy sol-p1, so the
+    # ascent/landing tickets scale with the world radius). After the
+    # Luna-like fixture the honest Pewee rover prices wolf-359-p1 ->
+    # wolf-359-p2 at ~11.8 t of propellant against the 24 t tank: the
+    # wire spawn follows the VIEWED planet, so the scenario pins it.
+    planet = "wolf-359-p1"
+
+    # V-12 white-box worlds: the honest Pewee rover lifts only from
+    # Luna-like moons and the generator has none (g >= 4.4); the battery's
+    # own _light_worlds fixture is the single source of that scene.
+    _light_worlds(sim, ("wolf-359-p1", "wolf-359-p2"))
 
     # Open the surface view through the wire.
     ws.send_frame({"type": "view_planet", "planet_id": planet})
@@ -65,36 +94,39 @@ async def _scenario(app) -> None:
     ws.send_frame({"type": "spawn"})
     await asyncio.sleep(0.2)
     surface = sim.get_surface(planet)
-    # 40 t piles: the modern p1->p2 Hohmann (~12 km/s, 18.5 t of fuel on
-    # seed 100) needs far more propellant than the 2026-12-04 pair priced
-    # (the 4 t seed predates the galaxy regeneration -- the QA night found
-    # the drone starving at 8 t of fuel with the old pile).
-    surface.stored_kg["ore"] = 40_000.0
-    surface.stored_kg["silicates"] = 40_000.0
+    # The fleet-line grant needs a depot pile (draws 1:1, books the export).
+    _seed_depot(sim, planet, 40_000.0)
     drone_id = f"drone-{sim._drone_counter:03d}"
     unit = surface.units.get(drone_id)
     assert unit is not None, f"spawn did not create {drone_id}: {list(surface.units)}"
     unit.energy_kwh = 12.0
+    # V-13 honest grant: depot ISRU is a 60 kWh/kg trickle (a 24 t tank is
+    # a ~15-year solo project); flight tests endow the tank the way the
+    # fleet does (the deploy grant / recall pump-back line).
+    granted = _tank_full(sim, planet, drone_id)
+    assert granted > 0.0, "the fleet-line grant drew nothing (empty depot?)"
 
-    # Run ticks until the hop menu prices an affordable hop (ISRU refuels it).
+    # Run ticks until the hop menu prices an affordable hop: the fleet-line
+    # grant already fills the tank, so the first menu call prices the
+    # lightened pair; the loop is a bounded safety margin (the old 30k-tick
+    # ISRU loop is gone -- V-13 made depot refuel an honest 60 kWh/kg
+    # trickle, pinned in tests/test_drone_flights.py).
     session = app.state.session
     menu = []
-    # 30 k ticks: the modern pair prices ~17.8 t of propellant and the G0
-    # ISRU loop converts honestly (~2-10 kg/tick from the depot pile) --
-    # the 2026-12-04 budget of 6 k ticks filled the OLD 2.6 t ticket and
-    # cannot fill this one (the QA night watch: 10.7 t after 6 k ticks).
-    for _ in range(30_000):
+    for _ in range(2_000):
         sim.step(1, extra_active_planet=planet)
         menu = sim.drone_hop_menu(planet, drone_id)
         if any(m["affordable"] for m in menu):
             break
     # The scored menu lists EVERY same-star candidate with its own
-    # `affordable` verdict: take the first AFFORDABLE hop, not blindly the
-    # first item (the QA night 2026-12-16: on seed 100 the first candidate
-    # is a far hop the tank can never price -- the affordable one sits
-    # further down the menu).
+    # `affordable` verdict: take the first AFFORDABLE hop (heavy untouched
+    # candidates honestly refuse -- too_heavy_to_lift). The granted tank
+    # prices the lightened pair immediately; the loop is a safety margin.
     target = next((m["planet_id"] for m in menu if m["affordable"]), None)
     assert target is not None, f"drone never got affordable: {menu}"
+    assert target == "wolf-359-p2", (
+        f"the affordable hop must be the lightened pair, got {target}"
+    )
 
     # Dispatch through the WIRE command.
     ws.send_frame({"type": "drone_travel", "unit_id": drone_id, "planet_id": target})
@@ -118,16 +150,15 @@ async def _scenario(app) -> None:
 
     await ws.close()
     print("E2E OK:", {"drone": drone_id, "target": target,
-                      "fuel_after": round(arrived.fuel_kg, 1)})
+                      "fuel_after": round(arrived.fuel_kg, 1),
+                      "granted_kg": round(granted, 1)})
 
 
 def main() -> None:
-    # Seed 100 = the hop-carrying seed (tests/test_drone_flights.py): a CLOSE
-    # Sol pair whose Hohmann ticket fits the drone's 24 t tank. The QA night
-    # 2026-12-16 found the old seed 42 scenario stale: the regenerated galaxy
-    # prices the p1->p2 Hohmann at ~29 km/s -- 161 t of fuel, far past the
-    # tank, so the drone could NEVER become affordable and the e2e was
-    # unrunnable. Same wire path, a seed the physics can fly.
+    # Seed 100 = the REAL universe (no legacy env here): the wire e2e runs
+    # the same world the owner's client connects to. The drone-hop physics
+    # (Pewee TWR refusals on heavy worlds, the honest 60 kWh/kg ISRU) is
+    # pinned in tests/test_drone_flights.py; this scenario pins the WIRE.
     app = create_app(seed=100, tps=60.0, bots=1, runs_root="runs")
     _run(app, _scenario)
 
