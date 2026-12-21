@@ -252,7 +252,7 @@ def test_sentinel_key_value_never_leaks_the_gateway(tmp_path, monkeypatch) -> No
             assert SENTINEL not in e["text"]
     assert SENTINEL not in s.api_notice
     # 3) no sim_event packet (the ring the gateway would broadcast).
-    for pkt in gw._EVENT_OUT.drain():
+    for pkt in s._event_out.drain():
         assert SENTINEL not in pkt
     # 4) no corpus write: events.jsonl + lineage.db, flushed and closed.
     s._close_corpus()
@@ -524,3 +524,60 @@ def test_scheduler_prunes_a_dead_bound_probe(monkeypatch, tmp_path) -> None:
     assert ship_id not in s.api_bindings
     log = s.ai_chats[ship_id]["log"]
     assert any("не найден — привязка ключа снята" in e["text"] for e in log)
+
+
+def test_restart_cancels_the_inflight_llm_call_never_touches_the_new_fleet(
+    monkeypatch, tmp_path
+) -> None:
+    """N31-C (C2-1/C4-4, night 31): a restart while an auto-pilot call is
+    in the air used to execute the STALE decision on the freshly rebuilt
+    universe (the seed-derived ship ids collide across runs -- the audit
+    probe confirmed a ghost deploy landing on the new fleet), log the
+    verdict from the dead ship object, and write its chat lines into the
+    orphaned pre-restart dict. Pins the honest contract: cancel + the
+    generation guard + ONE cancellation line in the NEW run's chat.
+    """
+    monkeypatch.setattr(ai_pkg, "AI_RUNTIME", True)
+    monkeypatch.setattr(gw, "API_DECIDE_STRIDE_TICKS", 600)
+    s = _session(tmp_path)
+    ship_id = next(iter(s.sim.ships))
+    s.api_key_set_cmd("zai-main", "K")
+    s.api_key_bind_cmd(ship_id, "zai-main")
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_transport(entry: dict, payload: dict) -> str:
+        entered.set()
+        release.wait(timeout=5.0)  # the LLM call mid-flight (worker thread)
+        return _fenced(ship_id, {"type": "deploy"})
+
+    monkeypatch.setattr(ai_backend, "http_transport", slow_transport)
+
+    async def _run() -> None:
+        s.sim.step(600)
+        s.api_pilot_pump()
+        for _ in range(200):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.05)
+        assert entered.is_set()
+        # RESTART while the call is in the air: the old run dies.
+        s.restart()
+        release.set()  # the LLM answer arrives AFTER the rebuild
+        await asyncio.gather(*list(s._api_tasks), return_exceptions=True)
+
+    asyncio.run(_run())
+    # The NEW fleet is untouched by the ghost decision: the new ship of the
+    # same id never left orbit (the probe confirmed a deploy landing before).
+    new_ship = s.sim.ships[ship_id]
+    assert new_ship.state == "ORBITING", (
+        f"the stale decision executed on the new fleet: {new_ship.state}"
+    )
+    # ONE honest cancellation line lives in the NEW run's chat.
+    log = s.ai_chats[ship_id]["log"]
+    assert sum("пересобрана" in e["text"] for e in log) == 1, (
+        [e["text"] for e in log]
+    )
+    # The inflight guard is free again (the next stride may fire cleanly).
+    assert ship_id not in s._api_inflight

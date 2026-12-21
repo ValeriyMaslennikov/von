@@ -264,7 +264,14 @@ class SimSession:
         self.overloaded: bool = False
         self.view_planet: str | None = None
         self.runs_root = Path(runs_root) / "realtime"
+        # N31-C (C2-6): the episode id is set per RUN in _build (tied to
+        # the unique corpus dir) -- a restart is a NEW episode, the lineage
+        # DB keys on (episode_id, id).
         self.episode_id = f"rt-{seed}"
+        # N31-C (C2-1): the restart GENERATION -- in-flight auto-pilot
+        # tasks capture it before their LLM await and re-check after:
+        # a decision made against a REBUILT universe never executes.
+        self._generation = 0
         self._bot_module = bot_module
         self._sink: JsonlEventSink | None = None
         self._lineage: LineageRecorder | None = None
@@ -278,6 +285,8 @@ class SimSession:
         self._build(seed, bots, bot_module)
 
     def _build(self, seed: int, bots: int, bot_module: str) -> None:
+        self._generation += 1  # N31-C: any in-flight LLM call of the OLD
+        # run is dead on arrival; the task writes its honest cancel line.
         self.seed = int(seed)
         self.bots_started = int(bots)  # N26-C: /api/sims publishes the start
         self.bus = EventBus()
@@ -302,6 +311,15 @@ class SimSession:
                     break
         self.view_planet = None
         self._open_corpus()
+        # N31-C (C2-6): every (re)build is a NEW episode, tied to the
+        # unique corpus dir (see _open_corpus) -- restarts of the same
+        # seed no longer merge in episode-keyed lineage analysis.
+        self.episode_id = self._corpus_dir.name
+        # N31-C (C2-5): the event outbox is SESSION state (per run), not a
+        # module global: two gateway apps in ONE process (the test
+        # battery builds one app per test) must never broadcast each
+        # other's sim_events, and a restart drops the dead run's packets.
+        self._event_out = _EventOut()
         # N27-D (leftover 6): the bounded world-event history ring (session
         # state, NOT sim state). _build runs on __init__ AND restart, so a
         # rebuilt run starts with an empty ring -- the new run's past is not
@@ -392,6 +410,12 @@ class SimSession:
         -- the explicit directive REPLACES the resolved session params.
         The env is only ever READ (_resolve_galaxy_params), never mutated.
         """
+        # N31-C (C2-1/C4-4): cancel the in-flight auto-pilot tasks of the
+        # OLD run -- a decision mid-LLM-call must never land on the new
+        # fleet (the generation guard inside the task is the belt to this
+        # braces: a task past its await still checks before executing).
+        for t in list(self._api_tasks):
+            t.cancel()
         bots = sum(1 for s in self.sim.ships.values() if s.is_bot)
         self._close_corpus()
         if galaxy_seed is not None:
@@ -410,7 +434,23 @@ class SimSession:
 
     def _open_corpus(self) -> None:
         ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
-        run_dir = self.runs_root / f"{ts}-seed{self.seed}"
+        # N31-C (C2-4): the run dir is UNIQUE -- two same-seed sessions
+        # born inside one wall second (a double-click spawn, a rapid
+        # restart, two parallel children) used to share ONE dir and the
+        # second JsonlEventSink TRUNCATED the first run's corpus: a
+        # silent destruction of the scientific record. The pid separates
+        # processes; the retry loop separates two runs of one process.
+        base = f"{ts}-seed{self.seed}-p{os.getpid()}"
+        run_dir = self.runs_root / base
+        n = 1
+        while True:
+            try:
+                run_dir.mkdir(parents=True, exist_ok=False)
+                break
+            except FileExistsError:
+                n += 1
+                run_dir = self.runs_root / f"{base}.{n}"
+        self._corpus_dir = run_dir
         self._sink = JsonlEventSink(run_dir / "events.jsonl")
         self._lineage = LineageRecorder(run_dir / "lineage.db")
         self.bus.subscribe(self._sink)
@@ -690,7 +730,13 @@ class SimSession:
         from vnp_sim.ai.manual import build_prompt_package, load_system_prompt
         from vnp_sim.ai.protocol import build_observation
 
+        # N31-C (C4-5): PEEK, do not CONSUME ship.last_result -- the same
+        # one-shot guard as _ai_chat_full_response: _bot_observation clears
+        # it, and a «КОПИРОВАТЬ ПРОМПТ» click must not erase the deterministic
+        # pilot's just-earned refusal feedback for the next decision cycle.
+        last_result = getattr(ship, "last_result", None)
         obs = build_observation(self.sim, ship)
+        ship.last_result = last_result
         try:
             package = build_prompt_package(load_system_prompt(), obs)
         except ValueError as exc:
@@ -1049,6 +1095,13 @@ class SimSession:
                 return
             from vnp_sim.ai.backend import ApiBackend
             from vnp_sim.ai.protocol import build_observation
+            # N31-C (C2-1): capture the run's GENERATION -- a restart that
+            # rebuilds the universe while the LLM call is in the air makes
+            # this task's world references stale: the returned decision
+            # must NEVER execute on the new fleet (the seed-derived ship
+            # ids collide across runs -- the probe confirmed a ghost deploy
+            # landing on the freshly rebuilt universe).
+            generation = self._generation
             # The observation is built ON the event loop thread (serialized
             # with sim.step -- a consistent read); ONLY the network call
             # leaves for the worker thread.
@@ -1056,6 +1109,16 @@ class SimSession:
             backend = ApiBackend(entry)
             try:
                 envelope = await asyncio.to_thread(backend.decide, obs)
+            except asyncio.CancelledError:
+                # restart() cancels the OLD run's tasks: one honest line in
+                # the NEW run's chat -- not an unretrieved exception.
+                self._chat_state(ship_id)["log"].append(
+                    self._chat_entry(
+                        "system",
+                        f"[авто {key_name}] сессия пересобрана — решение отменено",
+                    )
+                )
+                return
             except Exception as exc:
                 # ApiBackendError carries a SAFE message (no key, no auth
                 # header); extract_envelope's ValueError is safe too.
@@ -1067,14 +1130,49 @@ class SimSession:
                     )
                 )
                 return
+            # The rebuild may have replaced ai_chats mid-call: the lines
+            # below belong to the CURRENT (post-await) world.
+            st = self._chat_state(ship_id)
+            if self._generation != generation:
+                st["log"].append(
+                    self._chat_entry(
+                        "system",
+                        f"[авто {key_name}] сессия пересобрана во время вызова — "
+                        "решение отменено (не исполнено на новой вселенной)",
+                    )
+                )
+                return
             from vnp_sim.ai.runtime import step as ai_step
 
+            # Re-read the ship AFTER the await: the OLD object may belong
+            # to the pre-restart sim; the generation check above guarantees
+            # no rebuild happened, so this is the same live object.
+            ship = self.sim.ships.get(ship_id)
+            if ship is None:
+                st["log"].append(
+                    self._chat_entry(
+                        "system",
+                        f"агент {ship_id} не найден — решение не исполнено",
+                    )
+                )
+                return
             adapter = _PreDecidedBackend(envelope)
             thoughts_before = len(ship.thoughts)
             action = ai_step(self.sim, ship, adapter)
             self._ai_execute(ship, st, action, prefix=f"[авто {key_name}] ")
             for t in list(ship.thoughts)[thoughts_before:][-3:]:
                 st["log"].append(self._chat_entry("sim", f"мысль: {t.get('text', '')}"))
+        except Exception as exc:  # N31-C: no unretrieved-task exceptions
+            try:
+                self._chat_state(ship_id)["log"].append(
+                    self._chat_entry(
+                        "system",
+                        f"[авто {key_name}] сбой исполнения: "
+                        f"{type(exc).__name__}: {exc}",
+                    )
+                )
+            except Exception:
+                pass  # the chat is gone too (a rebuild): nothing left to say
         finally:
             self._api_inflight.discard(ship_id)
 
@@ -1382,7 +1480,7 @@ def _publish_events(session: SimSession) -> None:
     # The viewer needs the TAIL of a huge warp stride, not its head: only the
     # last EVENT_BROADCAST_CAP packets of one publish ride to the clients.
     for pkt in packets[-24:]:
-        _EVENT_OUT.append(pkt)
+        session._event_out.append(pkt)  # N31-C (C2-5): session-scoped ring
 
 
 class _EventOut:
@@ -1400,9 +1498,6 @@ class _EventOut:
     def drain(self) -> list[str]:
         out, self._items = self._items, []
         return out
-
-
-_EVENT_OUT = _EventOut()
 
 
 async def _apply_command(app: FastAPI, cmd: Command) -> None:
@@ -1434,23 +1529,25 @@ async def _apply_command(app: FastAPI, cmd: Command) -> None:
         # DRONE-F manual/researcher dispatch: the sim validates everything
         # (same star, window, Tsiolkovsky fuel) and refuses with a reason.
         # Dispatching always happens from the VIEWED surface (the drone's own).
-        if cmd.unit_id and cmd.planet_id:
-            if session.view_planet is None:
-                _broadcast(
-                    app,
-                    json.dumps(
-                        {"type": "drone_cmd_result", "ok": False,
-                         "reason": "surface_view_required"}
-                    ),
-                )
-            else:
-                ok = sim.drone_travel_to_planet(
-                    session.view_planet, cmd.unit_id, cmd.planet_id
-                )
-                _broadcast(
-                    app,
-                    json.dumps({"type": "drone_cmd_result", "ok": bool(ok)}),
-                )
+        if not cmd.unit_id or not cmd.planet_id:
+            _broadcast(app, json.dumps({"type": "error", "detail": (
+                "drone_travel требует unit_id и planet_id")}))
+        elif session.view_planet is None:
+            _broadcast(
+                app,
+                json.dumps(
+                    {"type": "drone_cmd_result", "ok": False,
+                     "reason": "surface_view_required"}
+                ),
+            )
+        else:
+            ok = sim.drone_travel_to_planet(
+                session.view_planet, cmd.unit_id, cmd.planet_id
+            )
+            _broadcast(
+                app,
+                json.dumps({"type": "drone_cmd_result", "ok": bool(ok)}),
+            )
     elif cmd.type == "set_speed":
         if cmd.ticks_per_second is not None:
             session.tps = min(max(float(cmd.ticks_per_second), MIN_TPS), MAX_TPS)
@@ -1467,20 +1564,38 @@ async def _apply_command(app: FastAPI, cmd: Command) -> None:
         if cmd.multiplier is not None:
             session.multiplier = min(max(1.0, float(cmd.multiplier)), 1e9)
     elif cmd.type == "travel_to":
+        # N31-C (C2-3): a refused/malformed command answers the OWNER, not
+        # the void (LESSONS §8: a stale ship id or an empty field was
+        # silently dropped before).
         if cmd.star_id and cmd.ship_id in sim.ships:
             sim.travel_to(cmd.ship_id, cmd.star_id)
+        else:
+            _broadcast(app, json.dumps({"type": "error", "detail": (
+                f"неизвестный зонд {cmd.ship_id or '—'} или не указана звезда")}))
     elif cmd.type == "travel_to_planet":
         if cmd.planet_id and cmd.ship_id in sim.ships:
             sim.travel_to_planet(cmd.ship_id, cmd.planet_id)
+        else:
+            _broadcast(app, json.dumps({"type": "error", "detail": (
+                f"неизвестный зонд {cmd.ship_id or '—'} или не указана планета")}))
     elif cmd.type == "deploy":
         if cmd.ship_id in sim.ships:
             sim.deploy(cmd.ship_id)
+        else:
+            _broadcast(app, json.dumps({"type": "error", "detail": (
+                f"неизвестный зонд {cmd.ship_id or '—'}")}))
     elif cmd.type == "recall":
         if cmd.ship_id in sim.ships:
             sim.recall(cmd.ship_id)
+        else:
+            _broadcast(app, json.dumps({"type": "error", "detail": (
+                f"неизвестный зонд {cmd.ship_id or '—'}")}))
     elif cmd.type == "build":
         if cmd.ship_id in sim.ships:
             sim.build_child(cmd.ship_id)
+        else:
+            _broadcast(app, json.dumps({"type": "error", "detail": (
+                f"неизвестный зонд {cmd.ship_id or '—'}")}))
     elif cmd.type == "spawn_bot":
         from vnp_sim.universe.bots import load_bot_class
 
@@ -1551,7 +1666,7 @@ async def _apply_command(app: FastAPI, cmd: Command) -> None:
     elif cmd.type == "api_key_unbind":
         session.api_key_unbind_cmd(str(cmd.ship_id or ""))
     _publish_events(session)
-    for pkt in _EVENT_OUT.drain():
+    for pkt in session._event_out.drain():
         _broadcast(app, pkt)
     _broadcast(app, session.snapshot_msg())
 
@@ -1592,7 +1707,18 @@ async def _run_loop(app: FastAPI) -> None:
         try:
             while not app.state.queue.empty():
                 cmd = app.state.queue.get_nowait()  # sync: never block the loop
-                await _apply_command(app, cmd)
+                try:
+                    await _apply_command(app, cmd)
+                except Exception as exc:
+                    # N31-C (C2-3): a raising command (a restart build
+                    # failure, a corrupt payload) answers the owner with
+                    # ONE honest error packet -- never dies into the log
+                    # only. The beat's own except keeps the loop alive.
+                    _broadcast(app, json.dumps({"type": "error", "detail": (
+                        f"команда {cmd.type} не исполнена: "
+                        f"{type(exc).__name__}")}))
+                    log.error("command_failed", cmd=cmd.type,
+                              error=str(exc))
             session: SimSession = app.state.session
             if not session.paused:
                 sim = session.sim
@@ -1614,7 +1740,7 @@ async def _run_loop(app: FastAPI) -> None:
                 # never blocks (the LLM call leaves for a worker thread).
                 session.api_pilot_pump()
                 _publish_events(session)
-                for pkt in _EVENT_OUT.drain():
+                for pkt in session._event_out.drain():
                     _broadcast(app, pkt)
                 _broadcast(app, session.snapshot_msg())
             consecutive_errors = 0
@@ -1849,13 +1975,18 @@ def create_app(
             "tick": s.sim.tick,
             "paused": s.paused,
         }
-        live: list[int] = []
+        live_rows: list[tuple[int, dict]] = []
         dead: list[int] = []
         for port_no, entry in sorted(app.state.sims.items()):
             if entry["proc"].poll() is not None:
                 dead.append(port_no)  # the process is gone: purge honestly
             else:
-                live.append(port_no)
+                # N31-C (C2-2): the row is SNAPSHOT here, BEFORE the await:
+                # a concurrent poll (or a purge) used to be able to remove
+                # the entry from app.state.sims while the health probes
+                # were in flight -- the re-read below then raised KeyError
+                # and the polled endpoint 500ed.
+                live_rows.append((port_no, entry))
         # N31-A (night 31, the owner's parallel-sims report): a FRESH child
         # inside its startup window (age < CHILD_HEALTH_TIMEOUT_S) is
         # honest about being mid-catch-up: the lazy probe must give it a
@@ -1869,23 +2000,22 @@ def create_app(
                     _fetch_json,
                     f"http://127.0.0.1:{p}/api/health",
                     CHILD_HTTP_TIMEOUT_S
-                    if now - app.state.sims[p]["started_at_monotonic"] >= CHILD_HEALTH_TIMEOUT_S
+                    if now - entry["started_at_monotonic"] >= CHILD_HEALTH_TIMEOUT_S
                     else CHILD_HEALTH_POLL_TIMEOUT_S,
                 )
-                for p in live
+                for p, entry in live_rows
             )
         )
         children = [
             {
                 "port": p,
-                "pid": app.state.sims[p]["pid"],
-                "params": app.state.sims[p]["params"],
-                "spawned_at": app.state.sims[p]["spawned_at"],
+                "pid": entry["pid"],
+                "params": entry["params"],
+                "spawned_at": entry["spawned_at"],
                 # warming: the child is still inside its honest startup
                 # window (the spawn POST itself verified it healthy once).
                 "warming": (
-                    now - app.state.sims[p]["started_at_monotonic"]
-                    < CHILD_HEALTH_TIMEOUT_S
+                    now - entry["started_at_monotonic"] < CHILD_HEALTH_TIMEOUT_S
                 ),
                 # alive: the health probe answered ok; years/tick: the child's
                 # OWN clock from that probe (honest live age, not a guess).
@@ -1897,7 +2027,7 @@ def create_app(
                     None if health is None else health.get("tick")
                 ),
             }
-            for p, health in zip(live, checks, strict=True)
+            for (p, entry), health in zip(live_rows, checks, strict=True)
         ]
         for p in dead:
             _purge_child(app, p)
@@ -2029,6 +2159,13 @@ def create_app(
                 proc.wait(timeout=3.0)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                # N31-C (C2-9): reap after the kill -- a dropped Popen handle
+                # with an un-reaped SIGKILLed child leaves a zombie until the
+                # parent exits.
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
         _purge_child(app, port)
         if exit_code is not None:
             detail = (

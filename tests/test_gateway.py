@@ -477,3 +477,166 @@ def test_api_sims_warming_marks_fresh_children() -> None:
         assert kids[18766]["years"] is None
 
     _run(create_app(seed=42, tps=50.0, bots=1), _scenario)
+
+
+def test_same_seed_same_second_runs_never_share_a_corpus(tmp_path) -> None:
+    """N31-C (C2-4): two same-seed sessions born inside one wall second
+    used to open ONE events.jsonl ("w" truncates) and one lineage.db --
+    the second run silently DESTROYED the first run's scientific record.
+    The run dir is now unique (pid + retry), and both corpora survive.
+    """
+    from vnp_sim.gateway.server import SimSession
+
+    s1 = SimSession(seed=42, tps=60.0, bots=0,
+                    bot_module="vnp_sim.units.my_bot", runs_root=tmp_path)
+    s2 = SimSession(seed=42, tps=60.0, bots=0,
+                    bot_module="vnp_sim.units.my_bot", runs_root=tmp_path)
+    assert s1._corpus_dir != s2._corpus_dir, "same-seed runs share a dir"
+    assert s1.episode_id != s2.episode_id, "episodes merged across runs"
+    # Both corpora are alive: the first run's sink still writes its OWN
+    # file (the second open never truncated it).
+    from vnp_sim.core.events import SimEvent
+
+    s1.bus.publish(SimEvent(kind="RUN1", episode_id=s1.episode_id,
+                           tick=1, data={}))
+    s2.bus.publish(SimEvent(kind="RUN2", episode_id=s2.episode_id,
+                           tick=1, data={}))
+    s1._close_corpus()
+    s2._close_corpus()
+    p1 = (s1._corpus_dir / "events.jsonl").read_text()
+    p2 = (s2._corpus_dir / "events.jsonl").read_text()
+    assert "RUN1" in p1 and "RUN2" not in p1
+    assert "RUN2" in p2 and "RUN1" not in p2
+
+
+def test_restart_is_a_new_episode_and_a_new_generation(tmp_path) -> None:
+    """N31-C (C2-6): restart REGENERATES the episode id (the lineage DB
+    keys on (episode_id, id) -- all restarts of one seed merging into one
+    episode is an analysis lie) and bumps the generation guard (C2-1)."""
+    from vnp_sim.gateway.server import SimSession
+
+    s = SimSession(seed=42, tps=60.0, bots=0,
+                   bot_module="vnp_sim.units.my_bot", runs_root=tmp_path)
+    gen_before = s._generation
+    ep_before = s.episode_id
+    s.restart()
+    assert s._generation == gen_before + 1
+    assert s.episode_id != ep_before
+    s._close_corpus()
+
+
+def test_fleet_command_refusals_reach_the_owner() -> None:
+    """N31-C (C2-3): a command for a dead/unknown ship or with empty
+    fields must ANSWER the owner with an error packet (LESSONS §8), not
+    vanish silently -- the old code dropped it and the client never knew.
+    """
+
+    async def _scenario(app) -> None:
+        ws = FakeSocket(app)
+        await ws.connect()
+        app.state.session.paused = True
+        ws.send_frame({"type": "deploy", "ship_id": "probe-99"})
+        ws.send_frame({"type": "travel_to", "ship_id": "probe-99",
+                       "star_id": "sol"})
+        ws.send_frame({"type": "recall", "ship_id": ""})
+        await asyncio.sleep(0.3)
+        app.state.session._event_out.drain()  # clear sim-event noise
+        errs = [
+            m for m in
+            [json.loads(x["text"]) for x in ws.sent if "text" in x]
+            if m.get("type") == "error"
+        ]
+        assert len(errs) == 3, errs
+        assert all("неизвестный зонд" in e["detail"] or "не указана" in e["detail"]
+                   for e in errs)
+        await ws.close()
+
+    _run(create_app(seed=123, tps=50.0, bots=1), _scenario)
+
+
+def test_api_sims_concurrent_polls_never_500_on_a_dying_child() -> None:
+    """N31-C (C2-2): the registry scan used to re-read app.state.sims
+    AFTER its await; a concurrent poll purging the dying child made the
+    re-read raise KeyError -> HTTP 500 on the polled endpoint. The rows
+    are snapshotted BEFORE the health-probe await now."""
+
+    class _DyingProc:
+        """Alive on the first poll() (the scan), dead on the second (the
+        concurrent poll's purge path) -- the exact audit interleaving."""
+
+        def __init__(self) -> None:
+            self.calls = 0
+            self.dead = False
+
+        def poll(self) -> int | None:
+            self.calls += 1
+            return 0 if self.dead else None
+
+        def terminate(self) -> None:
+            self.dead = True
+
+        def wait(self, timeout: float = 0.0) -> int:
+            return 0
+
+        def kill(self) -> None:
+            self.dead = True
+
+    async def _scenario(app) -> None:
+        proc = _DyingProc()
+        app.state.sims[18771] = {
+            "port": 18771, "pid": 1,
+            "params": {"seed": 1, "galaxy_seed": None, "galaxy_stars": None,
+                       "bots": 2, "tps": 10.0},
+            "spawned_at": "2026-12-30T00:00:00",
+            "started_at_monotonic": time.monotonic() - 90.0,
+            "proc": proc,
+            "log": None,
+        }
+        route = next(
+            r for r in app.routes if getattr(r, "path", "") == "/api/sims"
+        )
+        # The second poll flips the child dead BEFORE its health probe
+        # resolves: the first request's post-await re-read is the race.
+        def _flip() -> None:
+            proc.dead = True
+
+        probe = asyncio.ensure_future(asyncio.to_thread(time.sleep, 0.0))
+        # two concurrent endpoint calls, the child dies between their scans
+        t1 = asyncio.ensure_future(route.endpoint())
+        await asyncio.sleep(0.05)
+        _flip()
+        t2 = asyncio.ensure_future(route.endpoint())
+        payload1 = await t1
+        payload2 = await t2
+        await probe
+        assert payload1 is not None and payload2 is not None
+
+    _run(create_app(seed=42, tps=50.0, bots=1), _scenario)
+
+
+def test_event_outbox_is_scoped_to_the_session_not_the_module() -> None:
+    """N31-C (C2-5): two gateway apps in ONE process (the battery builds
+    one app per test) must never broadcast each other's sim_events, and a
+    restart drops the dead run's pending packets."""
+    async def _scenario(app) -> None:
+        ws = FakeSocket(app)
+        await ws.connect()
+        session = app.state.session
+        session.paused = True
+        # A pending packet of the OLD run must not ride into the NEW run.
+        session._event_out.append('{"type": "sim_event", "marker": "OLD"}')
+        session.restart()
+        # The restart rebuilt the universe_info; no OLD marker may ride.
+        await asyncio.sleep(0.2)
+        texts = [
+            json.loads(m["text"]) for m in ws.sent if "text" in m
+        ]
+        markers = [
+            t for t in texts if str(t).find("OLD") >= 0
+        ]
+        assert not markers, f"the dead run's packet leaked: {markers}"
+        # The NEW session's ring starts empty and serves its own events.
+        assert session._event_out.drain() == []
+        await ws.close()
+
+    _run(create_app(seed=42, tps=50.0, bots=1), _scenario)
