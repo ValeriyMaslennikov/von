@@ -460,48 +460,103 @@ class FleetMixin:
         from vnp_sim.engineering.production import (
             PROP_SYNTH_J_PER_KG,
             chain_budget_kg,
+            synth_plan,
         )
 
         synth_cap = chain_budget_kg(
             ship, self.tick, PROP_SYNTH_J_PER_KG, self._chain_flux(ship)
         )
+        # B-3 / V-11 (cycle 4 2026-12-35): the fuel line is SUBSTANCE-AWARE
+        # like every other conversion seam -- the product kind is the bus
+        # stage's declared tank kind; a refused plan (dry crust for an LH2
+        # bus, xenon) synthesizes NOTHING here and the honest ascent gate
+        # below prices the launch on the tank the ship actually has.
+        kind = ship.synth_product_kind()
+        water = self.crust_water_wt(ship.planet_id)
+        plan = synth_plan(kind, water)
         # B-2: the tanks take only what the FILL POLICY can still place
         # (bus first, auxiliaries in ascending order; carried tanks hold).
         # Uniform: the room IS the pool headroom -- the exact legacy min()
         # and the same depot draw. Designed: what the tanks cannot take
         # stays honest ore in the depot.
-        headroom = (
-            ship.stage_fill_room_kg()
-            if ship.stage_families
-            else min(
-                ship.fuel_cap_kg - ship.fuel_kg,
-                max(0.0, fill_cap - ship.fuel_kg),
-                synth_cap,
+        if plan is not None and (kind in ("", "storable") or water is None):
+            # the exact legacy terms -- byte-identical (ore == product; an
+            # unmeasured crust keeps the 1:1 degenerate for every kind).
+            headroom = (
+                ship.stage_fill_room_kg()
+                if ship.stage_families
+                else min(
+                    ship.fuel_cap_kg - ship.fuel_kg,
+                    max(0.0, fill_cap - ship.fuel_kg),
+                    synth_cap,
+                )
             )
-        )
-        fuel_load = self._take_from_depot(
-            surface,
-            min(
+            fuel_load = self._take_from_depot(
+                surface,
+                min(
+                    ship.fuel_cap_kg - ship.fuel_kg,
+                    max(0.0, fill_cap - ship.fuel_kg),
+                    synth_cap,
+                    headroom,
+                ),
+            )
+            placed_fuel = fuel_load
+            drawn_ore = fuel_load
+            vented_o2 = 0.0
+            ship.fill_stage_tanks(fuel_load)  # the B-2 fill policy (verbatim)
+        elif plan is not None:
+            # the substance-aware batch: the pool/TWR terms stay POOL
+            # terms (the stack must still LIFT what the line places), the
+            # batch sizes in PRODUCT kg and the depot gives the ORE feed
+            # (product / yield); the O2 byproduct places into the LOX
+            # slots within the pool headroom, the excess vents.
+            yield_per_ore = plan[0]
+            pool_room = min(
                 ship.fuel_cap_kg - ship.fuel_kg,
                 max(0.0, fill_cap - ship.fuel_kg),
-                synth_cap,
-                headroom,
-            ),
-        )
-        if fuel_load > 0.0:
+            )
+            product = min(
+                pool_room, synth_cap, ship.stage_kind_room_kg(kind)
+            )
+            drawn_ore = 0.0
+            placed_fuel = 0.0
+            vented_o2 = 0.0
+            if product > 0.0:
+                drawn_ore = self._take_from_depot(surface, product / yield_per_ore)
+                if drawn_ore > 0.0:
+                    product = drawn_ore * yield_per_ore  # the depot may give less
+                    o2_kg = drawn_ore * float(water) - product
+                    o2_room = max(0.0, pool_room - product)
+                    placed_f, placed_o2 = ship.fill_stage_products(
+                        product, min(o2_kg, o2_room)
+                    )
+                    placed_fuel = placed_f + placed_o2
+                    vented_o2 = o2_kg - placed_o2
+        else:
+            # a refused plan: no conversion on this body (the honest
+            # reason reaches the bot through the refine seams; the launch
+            # itself is priced below on the tank the ship actually has).
+            fuel_load = 0.0
+            drawn_ore = 0.0
+            placed_fuel = 0.0
+            vented_o2 = 0.0
+        if drawn_ore > 0.0:
             # The synth IS chain-class bus work: bank + stamp the window
             # (3-R pattern; the reactor aged while producing this energy).
             self._bank_reactor_chain_work(ship)
             ship.chain_tick = self.tick
             ship.burn_draw_w_s = 0.0
-        ship.fill_stage_tanks(fuel_load)
-        if hold_load > 0 or fuel_load > 0:
-            surface.export_mass(hold_load + fuel_load)
+        if hold_load > 0 or drawn_ore > 0:
+            surface.export_mass(hold_load + drawn_ore)
             self._emit(
                 "DEPOT_LOADED",
                 ship_id=ship_id,
                 ore_kg=round(hold_load, 3),
-                fuel_kg=round(fuel_load, 3),
+                fuel_kg=round(placed_fuel, 3),
+                # B-3 additive: the ORE the line consumed and the vented
+                # byproduct (the storable path: drawn == placed, vent 0).
+                drawn_ore_kg=round(drawn_ore, 3),
+                vented_o2_kg=round(vented_o2, 3),
             )
         # 3) Ascent burn -- HONEST Meshchersky launch (PHYS stage 10): the
         #    gravity losses are priced from the craft's REAL ignition stack

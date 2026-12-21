@@ -150,6 +150,13 @@ class WorldState:
         self._weather_atmosphere: str | None = None
         self._weather_composition: str = ""
         self._weather_pressure_bar: float | None = None
+        # B-3 / V-11 (cycle 4 2026-12-35): the crust's H2O mass share the
+        # depot plant electrolyzes (None = no measured chemistry -> the
+        # pre-N26 class-C 1:1 conversion every legacy world replays on;
+        # 0.0 = a measured DRY crust -> the plant refuses honestly).
+        # Attached by the sim's get_surface (the set_weather_period
+        # pattern); direct WorldState constructions keep None.
+        self._crust_water_wt: float | None = None
         # Physical size of one grid cell (km). The equirectangular grid is
         # 2:1 (width = 2*height), so x and y cells match at the equator.
         # Rover travel time is distance / speed, not a fixed number of
@@ -246,6 +253,19 @@ class WorldState:
             atmosphere=self._weather_atmosphere,
             composition=self._weather_composition,
             pressure_bar=self._weather_pressure_bar,
+        )
+
+    def set_crust_water_wt(self, water_wt: float | None) -> None:
+        """Attach the body's measured H2O crust share (B-3 / V-11).
+
+        None (and every historical call shape that never reaches this
+        method) keeps the class-C 1:1 ore->propellant convention; a
+        measured share (including 0.0 -- a dry crust) switches the
+        depot plant onto the honest electrolysis stoichiometry. Pure
+        data: no streams, no RNG, no behavior outside the refuel seam.
+        """
+        self._crust_water_wt = (
+            None if water_wt is None else max(0.0, float(water_wt))
         )
 
     def set_weather_period(
@@ -1220,6 +1240,16 @@ class WorldState:
         Preconditions are the physical ones: at the depot (the landing site),
         tank room, ore in the pile. Duration is recomputed every tick from
         the remaining tank space, so a partial night simply slows the plant.
+
+        B-3 / V-11 (cycle 4 2026-12-35): the rover's drive is the Pewee
+        small NTR (the V-12 catalog row, propellant LH2) -- on a body with
+        MEASURED chemistry the plant pays the honest electrolysis:
+        only the ore's WATER fraction converts (9 kg water per kg H2,
+        the O2 byproduct vents -- the rover has no oxidizer tank). A
+        MEASURED DRY crust (water 0.0 -- sol-earth/mercury/mars, inner
+        draws) refuses `no_water_in_ore` up front: hydrogen cannot be
+        mined where the rock carries none. No measured chemistry (every
+        legacy world) keeps the pre-N26 class-C 1:1 conversion.
         """
         if (unit.x, unit.y) != self.landing_site:
             self._fail(unit, "not_at_base", events)
@@ -1230,6 +1260,14 @@ class WorldState:
         if sum(self.stored_kg.values()) <= 0.0:
             self._fail(unit, "no_ore", events)
             return False
+        from vnp_sim.engineering.production import (
+            SYNTH_REFUSAL_NO_WATER,
+            synth_refusal,
+        )
+
+        if synth_refusal("LH2", self._crust_water_wt) == SYNTH_REFUSAL_NO_WATER:
+            self._fail(unit, SYNTH_REFUSAL_NO_WATER, events)
+            return False
         need_kg = unit.fuel_cap_kg - unit.fuel_kg
         unit.action_ticks_left = max(1, int(-(-need_kg // DRONE_REFUEL_KG_PER_TICK)))
         unit.state_label = "refueling"
@@ -1238,10 +1276,17 @@ class WorldState:
     def _tick_refuel(self, unit: Unit, events: list) -> None:
         """One tick of propellant synthesis: rate-limited and power-limited.
 
-        The conversion draws stored ore 1:1 into the tank (mass conserved via
+        The conversion draws stored ore into the tank (mass conserved via
         the export ledger) and spends DRONE_REFUEL_KWH_PER_KG per kg. A low
         battery throttles the plant to the solar input instead of failing:
         electrolysis does not spoil because the sun set.
+
+        B-3 / V-11: the PRODUCT is the kg the tank gains -- the ore drawn
+        is the product divided by the local yield (the class-C 1:1 on
+        unmeasured crusts; the water 9:1 electrolysis on measured ones,
+        the dry rock + the vented O2 leaving with the drawn ore's export).
+        The energy price stays per kg of PRODUCT (V-13's own convention --
+        60 kWh/kg of H2).
         """
         space_kg = unit.fuel_cap_kg - unit.fuel_kg
         want_kg = min(DRONE_REFUEL_KG_PER_TICK, space_kg)
@@ -1258,17 +1303,31 @@ class WorldState:
         if converted <= 1e-9:
             unit.action_ticks_left += 1  # stall: waiting for daylight
             return
-        taken = self.draw_depot(converted)
+        # B-3: the ore feed per kg of product (1:1 class-C when the crust
+        # is unmeasured; the water share 9:1 when it is).
+        from vnp_sim.engineering.production import synth_plan
+
+        plan = synth_plan("LH2", self._crust_water_wt)
+        if plan is None:
+            self._fail(unit, "no_water_in_ore", events)
+            self._complete_refuel(unit, events)
+            return
+        yield_per_ore = plan[0]
+        ore_need = converted / yield_per_ore if yield_per_ore > 0.0 else converted
+        taken = self.draw_depot(ore_need)
         if taken <= 1e-9:
             self._complete_refuel(unit, events)
             return
-        if not unit.consume(taken * DRONE_REFUEL_KWH_PER_KG):
+        product = taken * yield_per_ore
+        if not unit.consume(product * DRONE_REFUEL_KWH_PER_KG):
             # Rounding edge: put the ore back (world is the truth-owner).
             self.put_depot_exact()
             unit.action_ticks_left += 1
             return
-        unit.fuel_kg += taken
-        self.export_mass(taken)  # ore leaves the planet's books into the tank
+        unit.fuel_kg += product
+        # the drawn ore leaves the planet's books in full: the tank keeps
+        # the product, the dry rock and the vented O2 go overboard.
+        self.export_mass(taken)
         # Note: _tick_action already decremented the counter once this tick;
         # the counter is only a stall bound — completion is physical (tank
         # full / depot dry), never the number itself.

@@ -1411,55 +1411,134 @@ class Ship:
         cap -- the honest transitional state, documented rather than
         silently destroyed propellant. Fresh B-2 spawns write the stocks
         directly (spawn_ship); uniform ships never enter here.
+
+        B-3 (cycle 4): a TWO-SLOT (LOX/LH2, O/F 6.0) stage additionally
+        REDISTRIBUTES its existing one-slot stock into the pair by the
+        burn ratio on the first read -- the stage's own mass, split
+        bit-exactly (ox = stock - stock/(1+O/F)), so the effective
+        burnable stock the B-2 arithmetic read is preserved verbatim and
+        "no invented stock" still holds. Single-slot stages never touch
+        the second field.
         """
         structs = getattr(self, "stage_structs", ())
         if not structs or not self.stage_families:
             return
-        if all("propellant_kg" in st.__dict__ for st in structs):
+        if all(
+            "propellant_kg" in st.__dict__
+            and (not st.propellant_kind_2 or "propellant_2_kg" in st.__dict__)
+            for st in structs
+        ):
             return  # already migrated / natively written
+        from vnp_sim.universe.propulsion import CHEM_STAGE_O_F
+
         bus = self.bus_stage_index
         for j, st in enumerate(structs):
+            # 1) the B-2 pool seeding: a pre-B-2 struct carries no stock
+            #    field -- the pool maps onto the BUS tank, the rest read 0.
             if "propellant_kg" not in st.__dict__:
                 st.propellant_kg = float(self.fuel_kg) if j == bus else 0.0
+            # 2) the B-3 pair redistribution: a stage that OWNS an
+            #    oxidizer slot but carries no pair field splits its
+            #    one-slot stock by the burn O/F (the sum bit-exact: the
+            #    complement) -- a pre-B-2 BUS seeds the pool first, then
+            #    splits it here in the SAME pass (the ordering the
+            #    two-step version got wrong).
+            if st.propellant_kind_2 and "propellant_2_kg" not in st.__dict__:
+                total = float(st.propellant_kg)
+                st.propellant_kg = total / (1.0 + CHEM_STAGE_O_F)
+                st.propellant_2_kg = total - st.propellant_kg
 
     def stage_fuel_kg(self, stage: int) -> float:
-        """The LIVE stock of one stage's own tank (B-2). Lazy-seeded."""
+        """The stage's EFFECTIVE burnable mixture stock (B-2 read; B-3
+        two-slot aware).
+
+        A LOX/LH2 stage burns mixture M only with BOTH slots holding
+        their shares (M/(1+O/F) fuel + M*O/F/(1+O/F) oxidizer), so the
+        effective stock is min(M*(1+O/F) fuel-side, M*(1+O/F)/O_F
+        oxidizer-side). For an in-ratio stock this reads EXACTLY the
+        stored total (the B-2 number); single-slot stages read their one
+        field verbatim. Every consumer that sizes or gates a burn
+        (book_cluster_burn's deficit filter, the reserve gates, the
+        bench clamps) reads THIS -- one seam, so the B-3 pair needs zero
+        changes in any consumer.
+        """
         if not self.stage_families or not getattr(self, "stage_structs", ()):
             return self.fuel_kg  # uniform: the pool IS the implicit bus tank
         self._seed_stage_stocks_once()
         structs = self.stage_structs
         j = max(0, min(int(stage), len(structs) - 1))
-        return float(structs[j].propellant_kg)
+        st = structs[j]
+        if not st.propellant_kind_2:
+            return float(st.propellant_kg)
+        from vnp_sim.universe.propulsion import CHEM_STAGE_O_F
+
+        return min(
+            float(st.propellant_kg) * (1.0 + CHEM_STAGE_O_F),
+            float(st.propellant_2_kg) * (1.0 + CHEM_STAGE_O_F) / CHEM_STAGE_O_F,
+        )
 
     def stage_fuel_cap_kg(self, stage: int) -> float:
-        """The stage tank's design capacity (f_j x fuel_cap_kg; B-2 read)."""
+        """The stage tank's design capacity (f_j x fuel_cap_kg; B-2 read;
+        B-3: a two-slot stage's capacity is the PAIR -- its declared share
+        split by the O/F, so the effective capacity reads exactly the
+        stage's share, the number the birth gate and the benches gate on)."""
         structs = getattr(self, "stage_structs", ())
         if not structs or not self.stage_families:
             return self.fuel_cap_kg  # uniform: one implicit bus tank
         j = max(0, min(int(stage), len(structs) - 1))
-        return float(structs[j].propellant_cap_kg)
+        st = structs[j]
+        if st.propellant_kind_2:
+            return float(st.propellant_cap_kg) + float(st.propellant_cap_2_kg)
+        return float(st.propellant_cap_kg)
 
     def _sync_fuel_from_stocks(self) -> None:
         """Resync the ship-level pool to the tanks' sum (fixed ascending
         index order -- deterministic float order; every struct rides the
-        books, carried tanks included: their mass is aboard)."""
+        books, carried tanks included: their mass is aboard; B-3: a
+        two-slot stage's SECOND slot rides the same pool -- it is mass
+        aboard exactly like the first)."""
         structs = getattr(self, "stage_structs", ())
         if not structs or not self.stage_families:
             return
         total = 0.0
         for st in structs:
             total += float(st.propellant_kg)
+            if st.propellant_kind_2:
+                total += float(st.propellant_2_kg)
         self.fuel_kg = total
 
     def _fill_tank(self, stage: int, kg: float) -> float:
-        """Credit one stage's tank (capped at its design capacity); the
-        amount actually placed."""
+        """Credit one stage's tank as MIXTURE (capped at its design
+        capacity; the amount actually placed).
+
+        B-3: a two-slot stage places the mixture into BOTH slots by the
+        burn ratio (fuel = m/(1+O/F), oxidizer = m - fuel -- the split is
+        mass-conserving by construction); single-slot stages take the
+        exact B-2 float path.
+        """
         structs = self.stage_structs
         j = max(0, min(int(stage), len(structs) - 1))
         st = structs[j]
-        room = max(0.0, float(st.propellant_cap_kg) - float(st.propellant_kg))
+        if not st.propellant_kind_2:
+            room = max(0.0, float(st.propellant_cap_kg) - float(st.propellant_kg))
+            take = min(max(0.0, float(kg)), room)
+            st.propellant_kg = float(st.propellant_kg) + take
+            return take
+        from vnp_sim.universe.propulsion import CHEM_STAGE_O_F
+
+        # the mixture room: both slots must hold their shares of m
+        lh2_room = max(0.0, float(st.propellant_cap_kg) - float(st.propellant_kg))
+        lox_room = max(
+            0.0, float(st.propellant_cap_2_kg) - float(st.propellant_2_kg)
+        )
+        room = min(
+            lh2_room * (1.0 + CHEM_STAGE_O_F),
+            lox_room * (1.0 + CHEM_STAGE_O_F) / CHEM_STAGE_O_F,
+        )
         take = min(max(0.0, float(kg)), room)
-        st.propellant_kg = float(st.propellant_kg) + take
+        fuel = take / (1.0 + CHEM_STAGE_O_F)
+        st.propellant_kg = float(st.propellant_kg) + fuel
+        st.propellant_2_kg = float(st.propellant_2_kg) + (take - fuel)
         return take
 
     def fill_stage_tanks(self, kg: float) -> float:
@@ -1494,28 +1573,65 @@ class Ship:
         return kg - left
 
     def stage_fill_room_kg(self) -> float:
-        """How much the fill policy can still place (B-2): the bus tank
-        first, then the attached auxiliaries -- carried tanks excluded.
-        Uniform: exactly the legacy headroom expression."""
+        """How much MIXTURE the fill policy can still place (B-2): the
+        bus tank first, then the attached auxiliaries -- carried tanks
+        excluded. B-3: a two-slot stage's mixture room is the
+        binding-slot room (both slots must hold their share of m); for
+        an in-ratio stock this is EXACTLY the stage's total room -- the
+        B-2 number. Uniform: exactly the legacy headroom expression."""
         if not self.stage_families or not getattr(self, "stage_structs", ()):
             return self.fuel_cap_kg - self.fuel_kg
         self._seed_stage_stocks_once()
         bus = self.bus_stage_index
-        room = max(0.0, self.stage_fuel_cap_kg(bus) - self.stage_fuel_kg(bus))
+        room = max(0.0, self._stage_mix_room_kg(bus))
         # The attached-state set again (D-14: carried tanks hold).
         for j in self.burn_set_stages(None):
             if j == bus:
                 continue
-            room += max(0.0, self.stage_fuel_cap_kg(j) - self.stage_fuel_kg(j))
+            room += max(0.0, self._stage_mix_room_kg(j))
         return room
 
-    def _draw_tank(self, stage: int, kg: float) -> None:
-        """Debit one stage's own tank (never another's -- the B-2
-        independence rule; no cross-feed exists to borrow through)."""
+    def _stage_mix_room_kg(self, stage: int) -> float:
+        """One stage's room for MIXTURE mass (single-slot: cap - stock;
+        two-slot: the binding-slot room, exactly the total room in-ratio)."""
         structs = self.stage_structs
         j = max(0, min(int(stage), len(structs) - 1))
         st = structs[j]
-        st.propellant_kg = max(0.0, float(st.propellant_kg) - max(0.0, float(kg)))
+        if not st.propellant_kind_2:
+            return float(st.propellant_cap_kg) - float(st.propellant_kg)
+        from vnp_sim.universe.propulsion import CHEM_STAGE_O_F
+
+        lh2_room = max(0.0, float(st.propellant_cap_kg) - float(st.propellant_kg))
+        lox_room = max(
+            0.0, float(st.propellant_cap_2_kg) - float(st.propellant_2_kg)
+        )
+        return min(
+            lh2_room * (1.0 + CHEM_STAGE_O_F),
+            lox_room * (1.0 + CHEM_STAGE_O_F) / CHEM_STAGE_O_F,
+        )
+
+    def _draw_tank(self, stage: int, kg: float) -> None:
+        """Debit one stage's own tank (never another's -- the B-2
+        independence rule; no cross-feed exists to borrow through).
+
+        B-3 / V-11 (the scout map's ONE choke point): a two-slot
+        LOX/LH2 stage debits the O/F SPLIT -- fuel = kg/(1+O/F),
+        oxidizer = kg - fuel (the complement, mass-conserving
+        bit-exactly). The booking that priced the burn read the stage's
+        EFFECTIVE stock (stage_fuel_kg), so a booked kg never overdraws
+        either slot. Single-slot stages keep the exact B-2 subtraction."""
+        structs = self.stage_structs
+        j = max(0, min(int(stage), len(structs) - 1))
+        st = structs[j]
+        if not st.propellant_kind_2:
+            st.propellant_kg = max(0.0, float(st.propellant_kg) - max(0.0, float(kg)))
+            return
+        from vnp_sim.universe.propulsion import CHEM_STAGE_O_F
+
+        kg = max(0.0, float(kg))
+        fuel = kg / (1.0 + CHEM_STAGE_O_F)
+        st.propellant_kg = max(0.0, float(st.propellant_kg) - fuel)
+        st.propellant_2_kg = max(0.0, float(st.propellant_2_kg) - (kg - fuel))
 
     def draw_stage_fuel(self, stage: int, kg: float) -> None:
         """Debit ONE stage's tank (the bus tickets and the per-stage bench
@@ -1579,16 +1695,112 @@ class Ship:
             return
         self._seed_stage_stocks_once()
         structs = self.stage_structs
+        from vnp_sim.universe.propulsion import CHEM_STAGE_O_F
+
         if per_stage is None:
             for st in structs:
                 st.propellant_kg = 0.0
+                if st.propellant_kind_2:
+                    st.propellant_2_kg = 0.0
             self.fill_stage_tanks(float(kg))
             return
         for j, st in enumerate(structs):
-            st.propellant_kg = (
-                max(0.0, float(per_stage[j])) if j < len(per_stage) else 0.0
-            )
+            m = max(0.0, float(per_stage[j])) if j < len(per_stage) else 0.0
+            if st.propellant_kind_2:
+                # the white-box mixture convention: an in-ratio pair
+                fuel = m / (1.0 + CHEM_STAGE_O_F)
+                st.propellant_kg = fuel
+                st.propellant_2_kg = m - fuel
+            else:
+                st.propellant_kg = m
         self._sync_fuel_from_stocks()
+
+    # ---------------- B-3 / V-11: the substance-aware ISRU seams --------------
+    def synth_product_kind(self) -> str:
+        """The SUBSTANCE the onboard synthesis produces (B-3): the BUS
+        stage's own declared kind (the D-14 bus-first doctrine extended
+        to substances -- the landing/ascent tickets fire the bus tank).
+        Uniform ships and undeclared stages read "storable" -- the
+        historical class-C default every anchor replays on."""
+        structs = getattr(self, "stage_structs", ())
+        if not structs or not self.stage_families:
+            return "storable"
+        st = structs[self.bus_stage_index]
+        return st.propellant_kind or "storable"
+
+    def stage_kind_room_kg(self, kind: str, second: bool = False) -> float:
+        """The PRODUCT-side room of one SUBSTANCE's slots over the
+        ATTACHED set (B-3): the sum of (cap - stock) per slot whose kind
+        matches (the primary slot when second=False, the oxidizer slot of
+        the matching pair when second=True). The synthesis sizes its
+        batch by THIS (never the total room: a xenon cruise stage's room
+        cannot size an LH2 batch). For an all-storable stack with
+        kind="storable" this is exactly stage_fill_room_kg()."""
+        if not self.stage_families or not getattr(self, "stage_structs", ()):
+            return self.fuel_cap_kg - self.fuel_kg  # uniform: the pool room
+        self._seed_stage_stocks_once()
+        structs = self.stage_structs
+        room = 0.0
+        for j in self.burn_set_stages(None):
+            st = structs[j]
+            if second:
+                if st.propellant_kind_2 == kind:
+                    room += max(
+                        0.0,
+                        float(st.propellant_cap_2_kg) - float(st.propellant_2_kg),
+                    )
+            elif (st.propellant_kind or "storable") == kind:
+                room += max(
+                    0.0, float(st.propellant_cap_kg) - float(st.propellant_kg)
+                )
+        return room
+
+    def fill_stage_products(self, fuel_kg: float, o2_kg: float) -> tuple[float, float]:
+        """Place the ISRU SYNTHESIS PRODUCTS per substance (B-3): the
+        fuel (LH2) into the fuel slots of the attached pair-bearing
+        stages, the O2 byproduct into the oxidizer slots -- the D-14
+        order (bus first, then auxiliaries ascending), each slot capped
+        at its own capacity. Returns (fuel_placed, o2_placed); the CALLER
+        owns the unplaced byproduct (the vent) and reports it honestly.
+        This is NOT the mixture fill (fill_stage_tanks): the electrolysis
+        ratio (8:1) deliberately differs from the engine's O/F (6:1), so
+        the products enter their own slots and the pair finds its burn
+        ratio only at the caps."""
+        if not self.stage_families or not getattr(self, "stage_structs", ()):
+            # uniform: there are no pair slots; the caller's kind is
+            # storable (never this path) -- defensive honest zero.
+            return (0.0, 0.0)
+        self._seed_stage_stocks_once()
+        structs = self.stage_structs
+        bus = self.bus_stage_index
+        left_f = max(0.0, float(fuel_kg))
+        left_o = max(0.0, float(o2_kg))
+        placed_f = 0.0
+        placed_o = 0.0
+        order = [bus] + [j for j in self.burn_set_stages(None) if j != bus]
+        for j in order:
+            if left_f <= 0.0 and left_o <= 0.0:
+                break
+            st = structs[j]
+            if left_f > 0.0 and st.propellant_kind == "LH2":
+                room = max(
+                    0.0, float(st.propellant_cap_kg) - float(st.propellant_kg)
+                )
+                take = min(left_f, room)
+                st.propellant_kg = float(st.propellant_kg) + take
+                left_f -= take
+                placed_f += take
+            if left_o > 0.0 and st.propellant_kind_2 == "LOX":
+                room = max(
+                    0.0,
+                    float(st.propellant_cap_2_kg) - float(st.propellant_2_kg),
+                )
+                take = min(left_o, room)
+                st.propellant_2_kg = float(st.propellant_2_kg) + take
+                left_o -= take
+                placed_o += take
+        self._sync_fuel_from_stocks()
+        return (placed_f, placed_o)
 
     def cluster_flow_shares(
         self, fire: tuple[int, ...], theta: float
@@ -2503,6 +2715,15 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     return p
         raise KeyError(planet_id)
 
+    def crust_water_wt(self, planet_id: str) -> float | None:
+        """The body's H2O crust share (B-3 / V-11) -- None = the body
+        carries no measured chemistry (the class-C 1:1 degenerate);
+        0.0 = a measured DRY crust (sol-earth/mercury/mars, inner draws).
+        The single read the four conversion seams size their batches by."""
+        from vnp_sim.world.geochem import water_wt as geochem_water_wt
+
+        return geochem_water_wt(self.planet(planet_id).chemistry)
+
     def planet_angle(self, planet: Planet, tick: int | None = None) -> float:
         """Keplerian phase (P3-T1: the math lives in universe.orbits)."""
         return planet_angle_orbit(
@@ -2622,6 +2843,12 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     composition=planet.atmosphere_composition,
                     pressure_bar=planet.surface_pressure_bar,
                 )
+            # B-3 / V-11 (cycle 4 2026-12-35): the crust's H2O share for
+            # the rover's depot plant (state._tick_refuel). None keeps the
+            # pre-N26 class-C 1:1 convention for every legacy call shape;
+            # a stored float is pure data (no streams, no behavior until
+            # a declared-kind synthesis reads it).
+            surface.set_crust_water_wt(self.crust_water_wt(planet_id))
             self.surfaces[planet_id] = surface
         return self.surfaces[planet_id]
 

@@ -133,6 +133,11 @@ class ScriptedBrain:
             self.refuel_dry = True
         if obs.last_result == "tank_full":
             self.refuel_dry = True
+        # B-3 / V-11: a MEASURED-DRY crust refuses the plant up front --
+        # the same back-off as an empty pile (one refused attempt per
+        # mining cycle: the flag clears when the next unload lands).
+        if obs.last_result == "no_water_in_ore":
+            self.refuel_dry = True
 
         # Sensor merge (spec 9.1): learn visible cells, forget re-observed depleted ones.
         visible = {(x, y): ab for x, y, _kind, ab in obs.visible_deposits}

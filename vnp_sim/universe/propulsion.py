@@ -281,6 +281,14 @@ ENGINES: dict[str, Engine] = {
     )
 }
 
+# B-3 / V-11 (cycle 4, 2026-12-35): the CHEMICAL family's oxidizer/fuel
+# MASS ratio O/F = 6.0 -- the RS-25's own operating point (PROPULSION_REALISM
+# §1, the catalog row "RS-25 vacuum (LOX/LH2)"; the shuttle-era mainstage
+# mixture ratio band ~5.5-6.5 with 6.0 the standard RPL point). ONE source:
+# the stage tank pair (stages.py), the burn debit split (sim._draw_tank) and
+# the synthesis pins all read THIS constant.
+CHEM_STAGE_O_F = 6.0
+
 # Engine wear (PHYS stage 3, owner instruction section 6: rated operating
 # time and efficiency loss past the resource).
 # The efficiency loss is linear between 50% and 150% of the rated operating

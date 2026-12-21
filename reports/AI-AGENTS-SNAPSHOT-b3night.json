@@ -1,0 +1,1837 @@
+{
+ "date": "2026-12-21",
+ "acceptance": "instructions.md §58.8.2 (RULE backend, live fleet)",
+ "seed": 20261211,
+ "bot_module": "vnp_sim.units.my_bot",
+ "years": 25.0,
+ "ticks": 13140000,
+ "protocol_version": 3,
+ "snapshot_type": "space_snapshot",
+ "ships": 4,
+ "agents": [
+  {
+   "ship_id": "probe-01",
+   "role": "quartermaster",
+   "state": "ORBITING",
+   "current_thought": {
+    "tick": 13125000,
+    "ship_id": "probe-01",
+    "kind": "reflect",
+    "text": "Наблюдаю (ORBITING): топливо 101 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+   },
+   "thoughts": [
+    {
+     "tick": 9000000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "LANDED: топливо 204 т, трюм 20 т, склад 13 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9000000,
+     "ship_id": "probe-01",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 20 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9000000,
+     "ship_id": "probe-01",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9125000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "LANDED: топливо 207 т, трюм 17 т, склад 2 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9125000,
+     "ship_id": "probe-01",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 17 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9125000,
+     "ship_id": "probe-01",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9250000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "LANDED: топливо 210 т, трюм 15 т, склад 7 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9250000,
+     "ship_id": "probe-01",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 15 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9250000,
+     "ship_id": "probe-01",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9375000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "LANDED: топливо 212 т, трюм 13 т, склад 17 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9375000,
+     "ship_id": "probe-01",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 13 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9375000,
+     "ship_id": "probe-01",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9500000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "LANDED: топливо 212 т, трюм 13 т, склад 32 т.",
+     "action_type": "recall"
+    },
+    {
+     "tick": 9500000,
+     "ship_id": "probe-01",
+     "kind": "plan",
+     "text": "Склад планеты полон (32 т): всплываю, руда и топливо — на борт.",
+     "action_type": "recall"
+    },
+    {
+     "tick": 9500000,
+     "ship_id": "probe-01",
+     "kind": "act",
+     "text": "recall",
+     "action_type": "recall"
+    },
+    {
+     "tick": 9625000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 231 т, трюм 47 т, склад 0 т.",
+     "action_type": "travel_to_planet"
+    },
+    {
+     "tick": 9625000,
+     "ship_id": "probe-01",
+     "kind": "plan",
+     "text": "Курс на sol-mars: в баке 231 т — билет туда и посадка вмещается.",
+     "action_type": "travel_to_planet"
+    },
+    {
+     "tick": 9625000,
+     "ship_id": "probe-01",
+     "kind": "act",
+     "text": "travel_to_planet",
+     "action_type": "travel_to_planet"
+    },
+    {
+     "tick": 10750000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 101 т, трюм 47 т, склад 0 т."
+    },
+    {
+     "tick": 10750000,
+     "ship_id": "probe-01",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 101 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 10875000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 101 т, трюм 47 т, склад 0 т."
+    },
+    {
+     "tick": 10875000,
+     "ship_id": "probe-01",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 101 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 11000000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 101 т, трюм 47 т, склад 0 т."
+    },
+    {
+     "tick": 11000000,
+     "ship_id": "probe-01",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 101 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 11125000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 101 т, трюм 47 т, склад 0 т."
+    },
+    {
+     "tick": 11125000,
+     "ship_id": "probe-01",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 101 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 11250000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 101 т, трюм 47 т, склад 0 т."
+    },
+    {
+     "tick": 11250000,
+     "ship_id": "probe-01",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 101 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 11375000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 101 т, трюм 47 т, склад 0 т."
+    },
+    {
+     "tick": 11375000,
+     "ship_id": "probe-01",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 101 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 11500000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 101 т, трюм 47 т, склад 0 т."
+    },
+    {
+     "tick": 11500000,
+     "ship_id": "probe-01",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 101 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 11625000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 101 т, трюм 47 т, склад 0 т."
+    },
+    {
+     "tick": 11625000,
+     "ship_id": "probe-01",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 101 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 11750000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 101 т, трюм 47 т, склад 0 т."
+    },
+    {
+     "tick": 11750000,
+     "ship_id": "probe-01",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 101 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 11875000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 101 т, трюм 47 т, склад 0 т."
+    },
+    {
+     "tick": 11875000,
+     "ship_id": "probe-01",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 101 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 12000000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 101 т, трюм 47 т, склад 0 т."
+    },
+    {
+     "tick": 12000000,
+     "ship_id": "probe-01",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 101 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 12125000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 101 т, трюм 47 т, склад 0 т."
+    },
+    {
+     "tick": 12125000,
+     "ship_id": "probe-01",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 101 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 12250000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 101 т, трюм 47 т, склад 0 т."
+    },
+    {
+     "tick": 12250000,
+     "ship_id": "probe-01",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 101 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 12375000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 101 т, трюм 47 т, склад 0 т."
+    },
+    {
+     "tick": 12375000,
+     "ship_id": "probe-01",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 101 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 12500000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 101 т, трюм 47 т, склад 0 т."
+    },
+    {
+     "tick": 12500000,
+     "ship_id": "probe-01",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 101 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 12625000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 101 т, трюм 47 т, склад 0 т."
+    },
+    {
+     "tick": 12625000,
+     "ship_id": "probe-01",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 101 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 12750000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 101 т, трюм 47 т, склад 0 т."
+    },
+    {
+     "tick": 12750000,
+     "ship_id": "probe-01",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 101 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 12875000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 101 т, трюм 47 т, склад 0 т."
+    },
+    {
+     "tick": 12875000,
+     "ship_id": "probe-01",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 101 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 13000000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 101 т, трюм 47 т, склад 0 т."
+    },
+    {
+     "tick": 13000000,
+     "ship_id": "probe-01",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 101 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 13020000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 101 т, трюм 47 т, склад 0 т."
+    },
+    {
+     "tick": 13020000,
+     "ship_id": "probe-01",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 101 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 13055000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 101 т, трюм 47 т, склад 0 т."
+    },
+    {
+     "tick": 13055000,
+     "ship_id": "probe-01",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 101 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 13090000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 101 т, трюм 47 т, склад 0 т."
+    },
+    {
+     "tick": 13090000,
+     "ship_id": "probe-01",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 101 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 13125000,
+     "ship_id": "probe-01",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 101 т, трюм 47 т, склад 0 т."
+    },
+    {
+     "tick": 13125000,
+     "ship_id": "probe-01",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 101 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    }
+   ],
+   "counters": {
+    "decisions": {
+     "deploy": 3,
+     "none": 35,
+     "recall": 3,
+     "travel_to_planet": 2,
+     "refine": 51,
+     "load_depot": 1
+    },
+    "total": 95,
+    "verdicts": {
+     "accepted": 95
+    },
+    "recent": [
+     null,
+     null,
+     null
+    ]
+   },
+   "ai_fitness": 30.0,
+   "api_key": ""
+  },
+  {
+   "ship_id": "probe-02",
+   "role": "quartermaster",
+   "state": "TRANSIT",
+   "current_thought": {
+    "tick": 12625000,
+    "ship_id": "probe-02",
+    "kind": "act",
+    "text": "travel_to_planet",
+    "action_type": "travel_to_planet"
+   },
+   "thoughts": [
+    {
+     "tick": 10000000,
+     "ship_id": "probe-02",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10125000,
+     "ship_id": "probe-02",
+     "kind": "perceive",
+     "text": "LANDED: топливо 188 т, трюм 69 т, склад 25 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10125000,
+     "ship_id": "probe-02",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 69 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10125000,
+     "ship_id": "probe-02",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10250000,
+     "ship_id": "probe-02",
+     "kind": "perceive",
+     "text": "LANDED: топливо 191 т, трюм 67 т, склад 36 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10250000,
+     "ship_id": "probe-02",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 67 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10250000,
+     "ship_id": "probe-02",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10375000,
+     "ship_id": "probe-02",
+     "kind": "perceive",
+     "text": "LANDED: топливо 194 т, трюм 64 т, склад 44 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10375000,
+     "ship_id": "probe-02",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 64 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10375000,
+     "ship_id": "probe-02",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10500000,
+     "ship_id": "probe-02",
+     "kind": "perceive",
+     "text": "LANDED: топливо 197 т, трюм 61 т, склад 56 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10500000,
+     "ship_id": "probe-02",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 61 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10500000,
+     "ship_id": "probe-02",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10625000,
+     "ship_id": "probe-02",
+     "kind": "perceive",
+     "text": "LANDED: топливо 200 т, трюм 58 т, склад 58 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10625000,
+     "ship_id": "probe-02",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 58 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10625000,
+     "ship_id": "probe-02",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10750000,
+     "ship_id": "probe-02",
+     "kind": "perceive",
+     "text": "LANDED: топливо 202 т, трюм 55 т, склад 66 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10750000,
+     "ship_id": "probe-02",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 55 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10750000,
+     "ship_id": "probe-02",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10875000,
+     "ship_id": "probe-02",
+     "kind": "perceive",
+     "text": "LANDED: топливо 205 т, трюм 53 т, склад 78 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10875000,
+     "ship_id": "probe-02",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 53 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10875000,
+     "ship_id": "probe-02",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 11000000,
+     "ship_id": "probe-02",
+     "kind": "perceive",
+     "text": "LANDED: топливо 208 т, трюм 50 т, склад 5 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 11000000,
+     "ship_id": "probe-02",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 50 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 11000000,
+     "ship_id": "probe-02",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 11125000,
+     "ship_id": "probe-02",
+     "kind": "perceive",
+     "text": "LANDED: топливо 211 т, трюм 47 т, склад 10 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 11125000,
+     "ship_id": "probe-02",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 47 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 11125000,
+     "ship_id": "probe-02",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 11250000,
+     "ship_id": "probe-02",
+     "kind": "perceive",
+     "text": "LANDED: топливо 214 т, трюм 44 т, склад 12 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 11250000,
+     "ship_id": "probe-02",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 44 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 11250000,
+     "ship_id": "probe-02",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 11375000,
+     "ship_id": "probe-02",
+     "kind": "perceive",
+     "text": "LANDED: топливо 217 т, трюм 41 т, склад 14 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 11375000,
+     "ship_id": "probe-02",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 41 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 11375000,
+     "ship_id": "probe-02",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 11500000,
+     "ship_id": "probe-02",
+     "kind": "perceive",
+     "text": "LANDED: топливо 219 т, трюм 38 т, склад 17 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 11500000,
+     "ship_id": "probe-02",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 38 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 11500000,
+     "ship_id": "probe-02",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 11625000,
+     "ship_id": "probe-02",
+     "kind": "perceive",
+     "text": "LANDED: топливо 222 т, трюм 36 т, склад 21 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 11625000,
+     "ship_id": "probe-02",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 36 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 11625000,
+     "ship_id": "probe-02",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 11750000,
+     "ship_id": "probe-02",
+     "kind": "perceive",
+     "text": "LANDED: топливо 225 т, трюм 33 т, склад 25 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 11750000,
+     "ship_id": "probe-02",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 33 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 11750000,
+     "ship_id": "probe-02",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 11875000,
+     "ship_id": "probe-02",
+     "kind": "perceive",
+     "text": "LANDED: топливо 228 т, трюм 30 т, склад 30 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 11875000,
+     "ship_id": "probe-02",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 30 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 11875000,
+     "ship_id": "probe-02",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 12000000,
+     "ship_id": "probe-02",
+     "kind": "perceive",
+     "text": "LANDED: топливо 231 т, трюм 27 т, склад 32 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 12000000,
+     "ship_id": "probe-02",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 27 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 12000000,
+     "ship_id": "probe-02",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 12125000,
+     "ship_id": "probe-02",
+     "kind": "perceive",
+     "text": "LANDED: топливо 234 т, трюм 24 т, склад 39 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 12125000,
+     "ship_id": "probe-02",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 24 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 12125000,
+     "ship_id": "probe-02",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 12250000,
+     "ship_id": "probe-02",
+     "kind": "perceive",
+     "text": "LANDED: топливо 235 т, трюм 23 т, склад 44 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 12250000,
+     "ship_id": "probe-02",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 23 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 12250000,
+     "ship_id": "probe-02",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 12375000,
+     "ship_id": "probe-02",
+     "kind": "perceive",
+     "text": "LANDED: топливо 235 т, трюм 23 т, склад 48 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 12375000,
+     "ship_id": "probe-02",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 23 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 12375000,
+     "ship_id": "probe-02",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 12500000,
+     "ship_id": "probe-02",
+     "kind": "perceive",
+     "text": "LANDED: топливо 235 т, трюм 23 т, склад 51 т.",
+     "action_type": "recall"
+    },
+    {
+     "tick": 12500000,
+     "ship_id": "probe-02",
+     "kind": "plan",
+     "text": "Склад планеты полон (51 т): всплываю, руда и топливо — на борт.",
+     "action_type": "recall"
+    },
+    {
+     "tick": 12500000,
+     "ship_id": "probe-02",
+     "kind": "act",
+     "text": "recall",
+     "action_type": "recall"
+    },
+    {
+     "tick": 12625000,
+     "ship_id": "probe-02",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 254 т, трюм 76 т, склад 0 т.",
+     "action_type": "travel_to_planet"
+    },
+    {
+     "tick": 12625000,
+     "ship_id": "probe-02",
+     "kind": "plan",
+     "text": "Курс на sol-mars: в баке 254 т — билет туда и посадка вмещается.",
+     "action_type": "travel_to_planet"
+    },
+    {
+     "tick": 12625000,
+     "ship_id": "probe-02",
+     "kind": "act",
+     "text": "travel_to_planet",
+     "action_type": "travel_to_planet"
+    }
+   ],
+   "counters": {
+    "decisions": {
+     "deploy": 3,
+     "none": 13,
+     "recall": 3,
+     "travel_to_planet": 2,
+     "refine": 69,
+     "load_depot": 6
+    },
+    "total": 96,
+    "verdicts": {
+     "accepted": 96
+    },
+    "recent": [
+     null,
+     null,
+     null
+    ]
+   },
+   "ai_fitness": 20.0,
+   "api_key": ""
+  },
+  {
+   "ship_id": "probe-03",
+   "role": "quartermaster",
+   "state": "ORBITING",
+   "current_thought": {
+    "tick": 13125000,
+    "ship_id": "probe-03",
+    "kind": "reflect",
+    "text": "Наблюдаю (ORBITING): топливо 77 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+   },
+   "thoughts": [
+    {
+     "tick": 9125000,
+     "ship_id": "probe-03",
+     "kind": "act",
+     "text": "deploy",
+     "action_type": "deploy"
+    },
+    {
+     "tick": 9250000,
+     "ship_id": "probe-03",
+     "kind": "perceive",
+     "text": "LANDED: топливо 164 т, трюм 49 т, склад 7 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9250000,
+     "ship_id": "probe-03",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 49 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9250000,
+     "ship_id": "probe-03",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9375000,
+     "ship_id": "probe-03",
+     "kind": "perceive",
+     "text": "LANDED: топливо 173 т, трюм 41 т, склад 17 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9375000,
+     "ship_id": "probe-03",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 41 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9375000,
+     "ship_id": "probe-03",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9500000,
+     "ship_id": "probe-03",
+     "kind": "perceive",
+     "text": "LANDED: топливо 175 т, трюм 38 т, склад 0 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9500000,
+     "ship_id": "probe-03",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 38 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9500000,
+     "ship_id": "probe-03",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9625000,
+     "ship_id": "probe-03",
+     "kind": "perceive",
+     "text": "LANDED: топливо 178 т, трюм 35 т, склад 4 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9625000,
+     "ship_id": "probe-03",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 35 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9625000,
+     "ship_id": "probe-03",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9750000,
+     "ship_id": "probe-03",
+     "kind": "perceive",
+     "text": "LANDED: топливо 181 т, трюм 32 т, склад 8 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9750000,
+     "ship_id": "probe-03",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 32 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9750000,
+     "ship_id": "probe-03",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9875000,
+     "ship_id": "probe-03",
+     "kind": "perceive",
+     "text": "LANDED: топливо 184 т, трюм 29 т, склад 10 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9875000,
+     "ship_id": "probe-03",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 29 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9875000,
+     "ship_id": "probe-03",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10000000,
+     "ship_id": "probe-03",
+     "kind": "perceive",
+     "text": "LANDED: топливо 187 т, трюм 27 т, склад 18 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10000000,
+     "ship_id": "probe-03",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 27 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10000000,
+     "ship_id": "probe-03",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10125000,
+     "ship_id": "probe-03",
+     "kind": "perceive",
+     "text": "LANDED: топливо 190 т, трюм 24 т, склад 25 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10125000,
+     "ship_id": "probe-03",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 24 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10125000,
+     "ship_id": "probe-03",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10250000,
+     "ship_id": "probe-03",
+     "kind": "perceive",
+     "text": "LANDED: топливо 192 т, трюм 21 т, склад 36 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10250000,
+     "ship_id": "probe-03",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 21 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10250000,
+     "ship_id": "probe-03",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10375000,
+     "ship_id": "probe-03",
+     "kind": "perceive",
+     "text": "LANDED: топливо 195 т, трюм 18 т, склад 44 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10375000,
+     "ship_id": "probe-03",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 18 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10375000,
+     "ship_id": "probe-03",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10500000,
+     "ship_id": "probe-03",
+     "kind": "perceive",
+     "text": "LANDED: топливо 198 т, трюм 15 т, склад 56 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10500000,
+     "ship_id": "probe-03",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 15 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10500000,
+     "ship_id": "probe-03",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10625000,
+     "ship_id": "probe-03",
+     "kind": "perceive",
+     "text": "LANDED: топливо 201 т, трюм 12 т, склад 58 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10625000,
+     "ship_id": "probe-03",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 12 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10625000,
+     "ship_id": "probe-03",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10750000,
+     "ship_id": "probe-03",
+     "kind": "perceive",
+     "text": "LANDED: топливо 204 т, трюм 10 т, склад 66 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10750000,
+     "ship_id": "probe-03",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 10 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10750000,
+     "ship_id": "probe-03",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 10875000,
+     "ship_id": "probe-03",
+     "kind": "perceive",
+     "text": "LANDED: топливо 205 т, трюм 8 т, склад 78 т.",
+     "action_type": "recall"
+    },
+    {
+     "tick": 10875000,
+     "ship_id": "probe-03",
+     "kind": "plan",
+     "text": "Склад планеты полон (78 т): всплываю, руда и топливо — на борт.",
+     "action_type": "recall"
+    },
+    {
+     "tick": 10875000,
+     "ship_id": "probe-03",
+     "kind": "act",
+     "text": "recall",
+     "action_type": "recall"
+    },
+    {
+     "tick": 11000000,
+     "ship_id": "probe-03",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 224 т, трюм 86 т, склад 0 т.",
+     "action_type": "travel_to_planet"
+    },
+    {
+     "tick": 11000000,
+     "ship_id": "probe-03",
+     "kind": "plan",
+     "text": "Курс на sol-mars: в баке 224 т — билет туда и посадка вмещается.",
+     "action_type": "travel_to_planet"
+    },
+    {
+     "tick": 11000000,
+     "ship_id": "probe-03",
+     "kind": "act",
+     "text": "travel_to_planet",
+     "action_type": "travel_to_planet"
+    },
+    {
+     "tick": 12500000,
+     "ship_id": "probe-03",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 77 т, трюм 86 т, склад 0 т."
+    },
+    {
+     "tick": 12500000,
+     "ship_id": "probe-03",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 77 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 12625000,
+     "ship_id": "probe-03",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 77 т, трюм 86 т, склад 0 т."
+    },
+    {
+     "tick": 12625000,
+     "ship_id": "probe-03",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 77 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 12750000,
+     "ship_id": "probe-03",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 77 т, трюм 86 т, склад 0 т."
+    },
+    {
+     "tick": 12750000,
+     "ship_id": "probe-03",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 77 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 12875000,
+     "ship_id": "probe-03",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 77 т, трюм 86 т, склад 0 т."
+    },
+    {
+     "tick": 12875000,
+     "ship_id": "probe-03",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 77 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 13000000,
+     "ship_id": "probe-03",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 77 т, трюм 86 т, склад 0 т."
+    },
+    {
+     "tick": 13000000,
+     "ship_id": "probe-03",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 77 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 13020000,
+     "ship_id": "probe-03",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 77 т, трюм 86 т, склад 0 т."
+    },
+    {
+     "tick": 13020000,
+     "ship_id": "probe-03",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 77 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 13055000,
+     "ship_id": "probe-03",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 77 т, трюм 86 т, склад 0 т."
+    },
+    {
+     "tick": 13055000,
+     "ship_id": "probe-03",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 77 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 13090000,
+     "ship_id": "probe-03",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 77 т, трюм 86 т, склад 0 т."
+    },
+    {
+     "tick": 13090000,
+     "ship_id": "probe-03",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 77 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 13125000,
+     "ship_id": "probe-03",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 77 т, трюм 86 т, склад 0 т."
+    },
+    {
+     "tick": 13125000,
+     "ship_id": "probe-03",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 77 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    }
+   ],
+   "counters": {
+    "decisions": {
+     "deploy": 3,
+     "none": 23,
+     "recall": 3,
+     "travel_to_planet": 2,
+     "refine": 56,
+     "load_depot": 5
+    },
+    "total": 92,
+    "verdicts": {
+     "accepted": 92
+    },
+    "recent": [
+     null,
+     null,
+     null
+    ]
+   },
+   "ai_fitness": 30.0,
+   "api_key": ""
+  },
+  {
+   "ship_id": "probe-04",
+   "role": "quartermaster",
+   "state": "ORBITING",
+   "current_thought": {
+    "tick": 13125000,
+    "ship_id": "probe-04",
+    "kind": "reflect",
+    "text": "Наблюдаю (ORBITING): топливо 75 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+   },
+   "thoughts": [
+    {
+     "tick": 8625000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "LANDED: топливо 164 т, трюм 23 т, склад 60 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 8625000,
+     "ship_id": "probe-04",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 23 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 8625000,
+     "ship_id": "probe-04",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 8750000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "LANDED: топливо 167 т, трюм 21 т, склад 78 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 8750000,
+     "ship_id": "probe-04",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 21 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 8750000,
+     "ship_id": "probe-04",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 8875000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "LANDED: топливо 170 т, трюм 18 т, склад 0 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 8875000,
+     "ship_id": "probe-04",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 18 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 8875000,
+     "ship_id": "probe-04",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9000000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "LANDED: топливо 173 т, трюм 15 т, склад 0 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9000000,
+     "ship_id": "probe-04",
+     "kind": "plan",
+     "text": "Плавлю руду в топливо (p-smelter): трюм 15 т.",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9000000,
+     "ship_id": "probe-04",
+     "kind": "act",
+     "text": "refine",
+     "action_type": "refine"
+    },
+    {
+     "tick": 9125000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "LANDED: топливо 173 т, трюм 15 т, склад 2 т.",
+     "action_type": "recall"
+    },
+    {
+     "tick": 9125000,
+     "ship_id": "probe-04",
+     "kind": "plan",
+     "text": "Склад планеты полон (2 т): всплываю, руда и топливо — на борт.",
+     "action_type": "recall"
+    },
+    {
+     "tick": 9125000,
+     "ship_id": "probe-04",
+     "kind": "act",
+     "text": "recall",
+     "action_type": "recall"
+    },
+    {
+     "tick": 9250000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 193 т, трюм 17 т, склад 0 т.",
+     "action_type": "travel_to_planet"
+    },
+    {
+     "tick": 9250000,
+     "ship_id": "probe-04",
+     "kind": "plan",
+     "text": "Курс на sol-mars: в баке 193 т — билет туда и посадка вмещается.",
+     "action_type": "travel_to_planet"
+    },
+    {
+     "tick": 9250000,
+     "ship_id": "probe-04",
+     "kind": "act",
+     "text": "travel_to_planet",
+     "action_type": "travel_to_planet"
+    },
+    {
+     "tick": 10750000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 75 т, трюм 17 т, склад 0 т."
+    },
+    {
+     "tick": 10750000,
+     "ship_id": "probe-04",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 75 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 10875000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 75 т, трюм 17 т, склад 0 т."
+    },
+    {
+     "tick": 10875000,
+     "ship_id": "probe-04",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 75 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 11000000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 75 т, трюм 17 т, склад 0 т."
+    },
+    {
+     "tick": 11000000,
+     "ship_id": "probe-04",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 75 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 11125000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 75 т, трюм 17 т, склад 0 т."
+    },
+    {
+     "tick": 11125000,
+     "ship_id": "probe-04",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 75 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 11250000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 75 т, трюм 17 т, склад 0 т."
+    },
+    {
+     "tick": 11250000,
+     "ship_id": "probe-04",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 75 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 11375000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 75 т, трюм 17 т, склад 0 т."
+    },
+    {
+     "tick": 11375000,
+     "ship_id": "probe-04",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 75 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 11500000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 75 т, трюм 17 т, склад 0 т."
+    },
+    {
+     "tick": 11500000,
+     "ship_id": "probe-04",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 75 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 11625000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 75 т, трюм 17 т, склад 0 т."
+    },
+    {
+     "tick": 11625000,
+     "ship_id": "probe-04",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 75 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 11750000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 75 т, трюм 17 т, склад 0 т."
+    },
+    {
+     "tick": 11750000,
+     "ship_id": "probe-04",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 75 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 11875000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 75 т, трюм 17 т, склад 0 т."
+    },
+    {
+     "tick": 11875000,
+     "ship_id": "probe-04",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 75 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 12000000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 75 т, трюм 17 т, склад 0 т."
+    },
+    {
+     "tick": 12000000,
+     "ship_id": "probe-04",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 75 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 12125000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 75 т, трюм 17 т, склад 0 т."
+    },
+    {
+     "tick": 12125000,
+     "ship_id": "probe-04",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 75 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 12250000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 75 т, трюм 17 т, склад 0 т."
+    },
+    {
+     "tick": 12250000,
+     "ship_id": "probe-04",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 75 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 12375000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 75 т, трюм 17 т, склад 0 т."
+    },
+    {
+     "tick": 12375000,
+     "ship_id": "probe-04",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 75 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 12500000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 75 т, трюм 17 т, склад 0 т."
+    },
+    {
+     "tick": 12500000,
+     "ship_id": "probe-04",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 75 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 12625000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 75 т, трюм 17 т, склад 0 т."
+    },
+    {
+     "tick": 12625000,
+     "ship_id": "probe-04",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 75 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 12750000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 75 т, трюм 17 т, склад 0 т."
+    },
+    {
+     "tick": 12750000,
+     "ship_id": "probe-04",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 75 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 12875000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 75 т, трюм 17 т, склад 0 т."
+    },
+    {
+     "tick": 12875000,
+     "ship_id": "probe-04",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 75 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 13000000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 75 т, трюм 17 т, склад 0 т."
+    },
+    {
+     "tick": 13000000,
+     "ship_id": "probe-04",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 75 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 13020000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 75 т, трюм 17 т, склад 0 т."
+    },
+    {
+     "tick": 13020000,
+     "ship_id": "probe-04",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 75 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 13055000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 75 т, трюм 17 т, склад 0 т."
+    },
+    {
+     "tick": 13055000,
+     "ship_id": "probe-04",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 75 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 13090000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 75 т, трюм 17 т, склад 0 т."
+    },
+    {
+     "tick": 13090000,
+     "ship_id": "probe-04",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 75 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    },
+    {
+     "tick": 13125000,
+     "ship_id": "probe-04",
+     "kind": "perceive",
+     "text": "ORBITING: топливо 75 т, трюм 17 т, склад 0 т."
+    },
+    {
+     "tick": 13125000,
+     "ship_id": "probe-04",
+     "kind": "reflect",
+     "text": "Наблюдаю (ORBITING): топливо 75 т не покрывает ни один билет меню (32 целей) — копить нечего, жду."
+    }
+   ],
+   "counters": {
+    "decisions": {
+     "deploy": 2,
+     "none": 44,
+     "recall": 2,
+     "travel_to_planet": 2,
+     "refine": 35,
+     "load_depot": 7
+    },
+    "total": 92,
+    "verdicts": {
+     "accepted": 92
+    },
+    "recent": [
+     null,
+     null,
+     null
+    ]
+   },
+   "ai_fitness": 30.0,
+   "api_key": ""
+  }
+ ],
+ "hook_stats": {
+  "calls": 375,
+  "empty_ring_after_call": 0
+ },
+ "bot_errors": []
+}

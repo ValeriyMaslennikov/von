@@ -162,6 +162,80 @@ NON_PRODUCIBLE = ("PEEK-polymer",)
 PROP_SYNTH_KWH_PER_KG = 60.0
 PROP_SYNTH_J_PER_KG = PROP_SYNTH_KWH_PER_KG * 3.6e6  # 216.0 MJ/kg
 
+# --- B-3 / V-11 MASS chemistry: ore -> working fluid stoichiometry ------------
+# (TZ-CORE-1-VARIANT-B §5.3, TZ-PHYSICAL-ENGINEERING-REALISM §9.1; cycle 4,
+# 2026-12-35). V-13 closed the ENERGY side; this section closes the MASS side
+# for every tank that NAMES its substance (components.REAGENTS). The scout
+# map (night 32, journal appendix) measured the anchor facts this design
+# obeys: the witness/golden fleets are UNIFORM (the implicit storable bus
+# tank -- the 1:1 class-C convention below), no refine fires inside the
+# witness horizon, and the views stay frozen until B-5.
+#
+# Stoichiometry (exact, Class-A -- the electrolysis of water):
+#   2 H2O -> 2 H2 + O2 :  18.015 x 2 g water -> 2.016 x 2 g H2 + 31.998 g O2
+#   per 1 kg H2: 8.903 kg water (the model's 9.1 band -> 9.0 kg) and the
+#   byproduct O2 = water - H2 = 8.0 kg per kg H2 (the exact complement).
+# The engine side is SEPARATE: the RS-25 burns at O/F 6.0 (PROPULSION_REALISM
+# §1 -- the catalog's own row), so the electrolysis byproduct ratio (8:1)
+# EXCEEDS the engine's burn ratio (6:1): a full-water electrolysis feeding a
+# LOX/LH2 stage VENTS the 2 kg excess per kg H2 -- honest chemistry, pinned.
+STORAGE_WATER_PER_H2_KG = 9.0  # kg water per kg H2 (the 9:1 electrolysis)
+STORAGE_O2_PER_H2_KG = 8.0  # the exact byproduct complement (water - H2)
+CHEM_BURN_O_F = 6.0  # RS-25 O/F (the engine-side ratio, catalog §1)
+
+# The refusal reasons of the substance-aware synthesis (the honest
+# ACTION_FAILED semantics at the four conversion seams).
+SYNTH_REFUSAL_NO_WATER = "no_water_in_ore"
+SYNTH_REFUSAL_NOT_MINEABLE = "substance_not_mineable"
+
+
+def synth_plan(
+    kind: str, crust_water_wt: float | None
+) -> tuple[float, float, str] | None:
+    """The ore -> propellant MASS plan for one tank substance (B-3).
+
+    Returns ``(product_per_ore, o2_per_ore, reason)`` -- the product and
+    the O2 byproduct per ONE kg of drawn ore -- or ``None`` for a refusal
+    (``reason`` in SYNTH_REFUSAL_*). ``None`` for ``crust_water_wt``
+    means the body carries NO measured chemistry (every legacy/test
+    world): the pre-N26 class-C convention holds -- the ore converts 1:1
+    with no byproduct, for EVERY kind (the registered degenerate the
+    anchors and the whole legacy battery replay on).
+
+    - "storable" (and "" -- the historical water-like default): the
+      registered V-11 class-C share -- 1:1 from the ore, whatever the
+      crust. Re-pricing the storable path rotates every uniform anchor
+      and the N33 departure economy: an owner-gated slice, never a
+      night decision.
+    - "LH2": the ore's WATER electrolyzed 9:1 (+8:1 O2 byproduct). A dry
+      crust (water_wt == 0 -- measured sol-earth/mercury/mars, every
+      inner basaltic draw) refuses SYNTH_REFUSAL_NO_WATER: hydrogen
+      cannot be mined where the rock carries none (the honest ISRU
+      geography, TZ §9.1).
+    - "xenon" (or any other table substance): SYNTH_REFUSAL_NOT_MINEABLE
+      -- xenon is 0.1 ppm crustal (the catalog's own note): recycling and
+      transfers only, never synthesis.
+    """
+    if crust_water_wt is None:
+        return (1.0, 0.0, "")  # the pre-N26 class-C degenerate (no chemistry)
+    if kind in ("", "storable"):
+        return (1.0, 0.0, "")  # V-11's registered class-C share
+    if kind == "LH2":
+        if crust_water_wt <= 0.0:
+            return None  # SYNTH_REFUSAL_NO_WATER
+        return (crust_water_wt / STORAGE_WATER_PER_H2_KG, crust_water_wt
+                - crust_water_wt / STORAGE_WATER_PER_H2_KG, "")
+    return None  # xenon and anything not mineable: SYNTH_REFUSAL_NOT_MINEABLE
+
+
+def synth_refusal(kind: str, crust_water_wt: float | None) -> str:
+    """The honest refusal reason a plan-less synthesis reports (or "")."""
+    if kind in ("", "storable") or crust_water_wt is None:
+        return ""
+    if kind == "LH2":
+        return "" if crust_water_wt > 0.0 else SYNTH_REFUSAL_NO_WATER
+    return SYNTH_REFUSAL_NOT_MINEABLE
+
 # --- fabrication: materials -> spare parts -----------------------------------
 FAB_E_J_PER_KG = 1.5e6  # machining/printing
 # V-14: electronic-grade polysilicon is 92-137 kWh/kg (Fraunhofer ISE 2025

@@ -484,13 +484,15 @@ def test_pickle_round_trip_carries_the_typed_books(alloy_sim) -> None:
     # The struct object's stored fields, pinned: the slice-3 set plus the
     # slice-5 state, plus the B-1 / V-17 trio (2026-12-29, the design-side
     # reagent keys), plus the B-2 live stock (N32, 2026-12-31 -- the ONE
-    # live field the stage owns; the composition itself stays pure).
+    # live field the stage owns; the composition itself stays pure), plus
+    # the B-3 pair stock (N35, 2026-12-35 -- the oxidizer slot's live
+    # field, 3-R default 0.0, single-slot stages never write it).
     fields = {f.name for f in StageStructure.__dataclass_fields__.values()}
     assert fields == {
         "family", "dry_kg", "tank_shell_kg", "propellant_cap_kg",
         "engines_n", "module_s", "modules_announced", "state",
         "propellant_kind", "propellant_kind_2", "propellant_cap_2_kg",
-        "propellant_kg",
+        "propellant_kg", "propellant_2_kg",
     }
 
 

@@ -424,6 +424,22 @@ def silicate_scale(chem: tuple[tuple[str, float], ...]) -> float:
     return float(np.clip(sio2 / _SILICATE_REF_SIO2, _SCALE_MIN, _SCALE_MAX))
 
 
+def water_wt(chem: tuple[tuple[str, float], ...] | None) -> float | None:
+    """The crust's H2O MASS FRACTION (B-3 / V-11, the ISRU feed share).
+
+    None for an EMPTY/absent chemistry: the body carries no measured
+    composition, so the caller keeps the pre-N26 class-C convention (the
+    ore converts 1:1 -- the registered degenerate the anchors replay on).
+    A measured chemistry without an H2O pair reads 0.0: the crust is DRY
+    (sol-earth/mercury/mars and every inner basaltic draw) -- hydrogen
+    cannot be mined there, the honest ISRU geography of TZ §9.1. Ceres
+    reads 0.27 (Dawn), icy hulls 0.05-0.50, mini-Neptune hulls 0.25-0.65.
+    """
+    if not chem:
+        return None
+    return oxide(chem, "H2O") / 100.0
+
+
 __all__ = [
     "CERES_CHEMISTRY",
     "EARTH_CHEMISTRY",
@@ -448,4 +464,5 @@ __all__ = [
     "palette_stops",
     "rgb_to_hex",
     "silicate_scale",
+    "water_wt",
 ]

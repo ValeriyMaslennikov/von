@@ -1156,21 +1156,28 @@ class EconomyMixin:
         return True
 
     def refine_propellant(self, ship_id: str) -> bool:
-        """Onboard ISRU: hold ore -> propellant, 1:1 (the p-smelter at work).
+        """Onboard ISRU: hold ore -> propellant (the p-smelter at work).
 
         The frozen-fleet diagnosis (2026-12-06) showed probes starving for
         fuel WITH ore in the hold: the refinery lived only on the surface
         (depot plant), so an orbiting bus could not convert its own cargo
         and could not afford the landing that starts the mining loop. The
         probe's own furnace (engineering/probe.py p-smelter) closes that
-        loop honestly: the same 1:1 mass conversion the depot plant performs
+        loop honestly: the same mass conversion the depot plant performs
         -- but V-13 (2026-12-28) prices every kilogram at the sourced
         PROP_SYNTH_KWH_PER_KG out of the bus energy, so the conversion
         runs in OPEN-WINDOW batches (chain_budget_kg over the ticks since
         the last chain work; a fresh ship's window carries one decision
         period of idle accumulation -- the first call HARVESTS). Mass is
-        conserved: hold -= X, fuel += X -- both fleet-level books, no
+        conserved: the hold loses the ORE batch, the tanks gain the
+        PRODUCT (+ the placed O2 byproduct) -- fleet-level books, no
         planet ledger involved.
+
+        B-3 / V-11 (cycle 4): substance-aware exactly like refine() --
+        the bus kind x the local crust (storable 1:1 class-C verbatim;
+        LH2 water 9:1 + O2 8:1 into the LOX slots; dry crust ->
+        no_water_in_ore; xenon -> substance_not_mineable; unmeasured
+        crust -> the pre-N26 1:1 degenerate).
         Refusals: tank_full, nothing_to_refine, plant_busy (a chain
         sibling already spent the window).
         """
@@ -1191,34 +1198,63 @@ class EconomyMixin:
         from vnp_sim.engineering.production import (
             PROP_SYNTH_J_PER_KG,
             chain_budget_kg,
+            synth_plan,
+            synth_refusal,
         )
 
-        # B-2: the tanks take what the FILL POLICY can place (bus first,
-        # then the auxiliaries) -- the conversion clamps at the placeable
-        # amount and the unplaced ore stays in the hold (uniform: the room
-        # IS the pool headroom, the exact legacy min()).
-        conv = min(
-            space,
-            ship.hold_kg,
-            chain_budget_kg(
-                ship, self.tick, PROP_SYNTH_J_PER_KG, self._chain_flux(ship)
-            ),
-            (
-                ship.stage_fill_room_kg()
-                if ship.stage_families
-                else float("inf")
-            ),
-        )
-        if conv <= 1e-9:
-            return self._fail(ship, "plant_busy")  # window drained/busy
-        ship.hold_kg -= conv
-        ship.fill_stage_tanks(conv)
+        # B-3: the substance plan BEFORE sizing (refuse before books).
+        kind = ship.synth_product_kind()
+        water = self.crust_water_wt(ship.planet_id) if ship.planet_id else None
+        plan = synth_plan(kind, water)
+        if plan is None:
+            return self._fail(ship, synth_refusal(kind, water))
+        yield_per_ore = plan[0]
+        if kind in ("", "storable") or water is None:
+            # B-2: the tanks take what the FILL POLICY can place (bus first,
+            # then the auxiliaries) -- the conversion clamps at the placeable
+            # amount and the unplaced ore stays in the hold (uniform: the room
+            # IS the pool headroom, the exact legacy min()). The unmeasured
+            # crust keeps the 1:1 degenerate for every kind.
+            conv = min(
+                space,
+                ship.hold_kg,
+                chain_budget_kg(
+                    ship, self.tick, PROP_SYNTH_J_PER_KG, self._chain_flux(ship)
+                ),
+                (
+                    ship.stage_fill_room_kg()
+                    if ship.stage_families
+                    else float("inf")
+                ),
+            )
+            if conv <= 1e-9:
+                return self._fail(ship, "plant_busy")  # window drained/busy
+            ship.hold_kg -= conv
+            ship.fill_stage_tanks(conv)
+            ore_kg = conv
+        else:
+            # the substance-aware batch (product terms; the ORE feed is
+            # product / yield; the O2 byproduct places into the LOX
+            # slots, the excess vents).
+            conv = min(
+                space,
+                ship.hold_kg * yield_per_ore,
+                chain_budget_kg(
+                    ship, self.tick, PROP_SYNTH_J_PER_KG, self._chain_flux(ship)
+                ),
+                ship.stage_kind_room_kg(kind),
+            )
+            if conv <= 1e-9:
+                return self._fail(ship, "plant_busy")  # window drained/busy
+            ore_kg = conv / yield_per_ore
+            ship.hold_kg -= ore_kg
+            ship.fill_stage_products(conv, ore_kg * float(water) - conv)
         # M3 (night 23): the p-smelter draws the partitions ore-first too --
         # the same rebalance_after_take the chain refine performs (a no-op
         # unless the split exists); the phantom-ore class is closed.
         from vnp_sim.engineering.production import rebalance_after_take
 
-        rebalance_after_take(ship, conv)
+        rebalance_after_take(ship, ore_kg)
         # The synth IS chain-class bus work: bank the reactor window and
         # stamp (3-R pattern). refine_tick stays as telemetry only.
         self._bank_reactor_chain_work(ship)
@@ -1227,9 +1263,11 @@ class EconomyMixin:
         ship.refine_tick = self.tick
         # PHASE 7 slice (engineering/quality.py): the smelter WEARS with the
         # tonnes it refines (ungated ledger accrual; consumers are gated).
+        # B-3: the wear follows the ORE processed (the rock is the feed;
+        # on the class-C path ore == conv -- unchanged).
         from vnp_sim.engineering.quality import SMELTER_WEAR_PER_KG
 
-        ship.plant_wear = min(1.0, ship.plant_wear + conv * SMELTER_WEAR_PER_KG)
+        ship.plant_wear = min(1.0, ship.plant_wear + ore_kg * SMELTER_WEAR_PER_KG)
         self._emit(
             "SHIP_ISRU", ship_id=ship_id, kg=round(conv, 1), state=ship.state
         )
@@ -1704,7 +1742,7 @@ class EconomyMixin:
     def refine(self, ship_id: str, kg: float | None = None) -> bool:
         """Bus ISRU plant: HOLD ORE -> PROPellant, in orbit or on the ground.
 
-        The bus carries the same 1:1 refining plant its rovers use (it built
+        The bus carries the same refining plant its rovers use (it built
         them; recall() has always converted depot ore into the tank at
         ascent). Refining needs no planet -- the limiting resource is the
         ore itself, not plumbing. 2026-12-05 (owner: fleet freeze diag):
@@ -1715,6 +1753,19 @@ class EconomyMixin:
 
         `kg` clamps to [0, min(hold, tank space)]; None = as much as fits.
         Mass moves hold -> tank (one substance ledger, never created).
+
+        B-3 / V-11 (cycle 4 2026-12-35): the conversion is SUBSTANCE-AWARE
+        -- the product kind is the BUS stage's declared tank kind
+        (synth_product_kind). "storable" (every uniform ship, every
+        undeclared design) keeps the exact legacy 1:1 class-C path
+        byte-identical. A declared "LH2" bus electrolyzes the ore's WATER
+        (9:1, +8:1 O2 byproduct into the LOX slots, the excess vented);
+        a measured DRY crust refuses `no_water_in_ore`; a declared
+        "xenon" bus refuses `substance_not_mineable` (0.1 ppm crustal:
+        recycling/transfers only); a body with NO measured chemistry
+        keeps the pre-N26 1:1 degenerate. The plant wear follows the
+        ORE processed (the rock is the physical feed); the energy budget
+        stays per kg of PRODUCT (V-13's own 60 kWh/kg).
         """
         ship = self.ships[ship_id]
         if ship.state not in ("ORBITING", "LANDED"):
@@ -1734,6 +1785,8 @@ class EconomyMixin:
         from vnp_sim.engineering.production import (
             PROP_SYNTH_J_PER_KG,
             chain_budget_kg,
+            synth_plan,
+            synth_refusal,
         )
 
         # An empty hold/bay is the more fundamental refusal -- it stays
@@ -1746,25 +1799,58 @@ class EconomyMixin:
         )
         if budget <= 1e-9:
             return self._fail(ship, "plant_busy")
-        conv = max(0.0, min(want, space, budget))
-        # B-2: as above -- the conversion cannot exceed what the tanks can
-        # still place; the difference stays honest ore in the hold.
-        if ship.stage_families:
-            conv = min(conv, ship.stage_fill_room_kg())
-        if conv <= 1e-9:
-            return self._fail(ship, "nothing_to_refine")
-        ship.hold_kg -= conv
-        ship.fill_stage_tanks(conv)
+        # B-3: the substance plan (the bus kind x the local crust).
+        kind = ship.synth_product_kind()
+        water = self.crust_water_wt(ship.planet_id) if ship.planet_id else None
+        plan = synth_plan(kind, water)
+        if plan is None:
+            # the honest refusal BEFORE any book moves (dry crust / not
+            # mineable); refusals never stamp the window (3-R).
+            return self._fail(ship, synth_refusal(kind, water))
+        yield_per_ore = plan[0]
+        if kind in ("", "storable") or water is None:
+            # the exact legacy class-C path (1:1) -- byte-identical. An
+            # UNMEASURED crust keeps the same 1:1 degenerate for EVERY
+            # kind (the pre-N26 convention: the conversion does not
+            # depend on a chemistry the body never declared).
+            conv = max(0.0, min(want, space, budget))
+            # B-2: as above -- the conversion cannot exceed what the tanks
+            # can still place; the difference stays honest ore in the hold.
+            if ship.stage_families:
+                conv = min(conv, ship.stage_fill_room_kg())
+            if conv <= 1e-9:
+                return self._fail(ship, "nothing_to_refine")
+            ship.hold_kg -= conv
+            ship.fill_stage_tanks(conv)
+            ore_kg = conv
+            o2_kg = 0.0
+            vented_o2 = 0.0
+        else:
+            # the substance-aware batch: the PRODUCT terms size it; the
+            # ore feed is product / yield; the O2 byproduct goes to the
+            # LOX slots (fill_stage_products, bus-first) and the excess
+            # vents honestly (there is no O2 store aboard).
+            room_kg = ship.stage_kind_room_kg(kind)
+            conv = max(0.0, min(want * yield_per_ore, space, budget, room_kg))
+            if conv <= 1e-9:
+                return self._fail(ship, "nothing_to_refine")
+            ore_kg = conv / yield_per_ore
+            water_kg = ore_kg * float(water)
+            o2_kg = water_kg - conv
+            ship.hold_kg -= ore_kg
+            _, placed_o2 = ship.fill_stage_products(conv, o2_kg)
+            vented_o2 = o2_kg - placed_o2
         # PHASE 7 deeper: the p-smelter draws the partitions ore-first too
         # (the honest feed order; a no-op unless the split exists).
         from vnp_sim.engineering.production import rebalance_after_take
 
-        rebalance_after_take(ship, conv)
+        rebalance_after_take(ship, ore_kg)
         # PHASE 7 slice: the same smelter WEARS here too (one plant, one
-        # ledger; accrual ungated, consumers gated).
+        # ledger; accrual ungated, consumers gated). B-3: the wear follows
+        # the ORE processed (the rock is the physical feed).
         from vnp_sim.engineering.quality import SMELTER_WEAR_PER_KG
 
-        ship.plant_wear = min(1.0, ship.plant_wear + conv * SMELTER_WEAR_PER_KG)
+        ship.plant_wear = min(1.0, ship.plant_wear + ore_kg * SMELTER_WEAR_PER_KG)
         # The synth IS chain-class bus work: bank the reactor window and
         # stamp (the 3-R single-bookkeeping pattern; refusals never stamp).
         self._bank_reactor_chain_work(ship)
@@ -1777,6 +1863,11 @@ class EconomyMixin:
             planet_id=ship.planet_id,
             kg=round(conv, 3),
             fuel_kg=round(ship.fuel_kg, 1),
+            # B-3 additive fields (the class-C path keeps the same numbers:
+            # ore == kg, zero byproduct).
+            ore_kg=round(ore_kg, 3),
+            o2_kg=round(o2_kg, 3),
+            vented_o2_kg=round(vented_o2, 3),
         )
         return True
 
