@@ -836,6 +836,152 @@ func _run() -> void:
         else:
                 bad("restart form sends the parameterized restart command",
                         JSON.stringify(menu.last_restart_command))
+        # N31-A (night 31) pins: the honest parallel-sims/notice machinery.
+        # (a) A warming child row says «стартует…», not «не отвечает».
+        menu.call("apply_sims_payload", {
+                "me": {
+                        "port": 8765, "seed": 42, "tps": 20.0, "bots": 3,
+                        "galaxy": null, "years": 2.0, "tick": 1000,
+                },
+                "children": [
+                        {
+                                "port": 8801, "pid": 77,
+                                "params": {"seed": 5, "galaxy_seed": 0,
+                                        "galaxy_stars": null, "bots": 2,
+                                        "tps": 10.0},
+                                "spawned_at": "2026-12-30T00:00:00",
+                                "warming": true, "alive": false,
+                                "years": null, "tick": null,
+                        },
+                        {
+                                "port": 8802, "pid": 78,
+                                "params": {"seed": 6, "galaxy_seed": 0,
+                                        "galaxy_stars": null, "bots": 2,
+                                        "tps": 10.0},
+                                "spawned_at": "2026-12-01T00:00:00",
+                                "warming": false, "alive": false,
+                                "years": 1.0, "tick": 300,
+                        },
+                ],
+        }, true)
+        await _frames(3)
+        var warming_seen := false
+        var dead_seen := false
+        for row_c in menu.list_v.get_children():
+                if row_c is HBoxContainer:
+                        var row_texts := ""
+                        for rc in row_c.get_children():
+                                if rc is Label:
+                                        row_texts += (rc as Label).text + "|"
+                        if row_texts.find(":8801") >= 0 and row_texts.find("стартует…") >= 0:
+                                warming_seen = true
+                        if row_texts.find(":8802") >= 0 and row_texts.find("не отвечает") >= 0:
+                                dead_seen = true
+        if warming_seen and dead_seen:
+                ok("warming child renders «стартует…», cold dead child «не отвечает»")
+        else:
+                bad("warming child renders «стартует…», cold dead child «не отвечает»",
+                        "warming=%s dead=%s" % [str(warming_seen), str(dead_seen)])
+        # (b) The spawn POST result is named by cause, not «код 0»:
+        # a Godot RESULT_TIMEOUT must surface the honest window.
+        menu.call("_on_spawn_completed", HTTPRequest.RESULT_TIMEOUT, 0,
+                PackedStringArray(), PackedByteArray())
+        await _frames(2)
+        if str(menu.status_l.text).find("не пришёл") >= 0 \
+                        and str(menu.status_l.text).find("60") >= 0:
+                ok("spawn timeout is named by cause (the 60 s window)")
+        else:
+                bad("spawn timeout is named by cause (the 60 s window)",
+                        menu.status_l.text)
+        menu.call("_on_spawn_completed", HTTPRequest.RESULT_CANT_CONNECT, 0,
+                PackedStringArray(), PackedByteArray())
+        await _frames(2)
+        if str(menu.status_l.text).find("не принял соединение") >= 0:
+                ok("spawn cant-connect names the transport cause")
+        else:
+                bad("spawn cant-connect names the transport cause",
+                        menu.status_l.text)
+        # The busy guard: a second press while the POST is in flight is an
+        # honest «уже в полёте», never a silent ERR_BUSY.
+        menu._http_spawn_busy = true
+        var launch_btn2: Button = _find_button_by_text(menu, "ЗАПУСТИТЬ ПАРАЛЛЕЛЬНО")
+        if launch_btn2 != null:
+                launch_btn2.emit_signal("pressed")
+                await _frames(2)
+        if str(menu.status_l.text).find("уже в полёте") >= 0:
+                ok("second launch press is answered honestly (busy)")
+        else:
+                bad("second launch press is answered honestly (busy)",
+                        menu.status_l.text)
+        # A completed spawn frees the busy flag and the button even when
+        # the menu is closed mid-flight (the former permanent disable).
+        menu._http_spawn_busy = true
+        menu.call("close")
+        menu.call("_on_spawn_completed", HTTPRequest.RESULT_TIMEOUT, 0,
+                PackedStringArray(), PackedByteArray())
+        menu.call("open")
+        await _frames(2)
+        if not menu._http_spawn_busy and launch_btn2 != null \
+                        and not launch_btn2.disabled:
+                ok("spawn completion frees busy+button even if menu was closed")
+        else:
+                bad("spawn completion frees busy+button even if menu was closed",
+                        "busy=%s disabled=%s" % [str(menu._http_spawn_busy),
+                        str(launch_btn2.disabled if launch_btn2 != null else true)])
+        # (c) Restart RESETS the panel (C1-1): a second universe_info under
+        # a pending restart must clear the old universe's event tape and
+        # AI chat, per the documented contract.
+        main._event_log.append({"tick": 999, "kind": "OLD_WORLD", "data": {}})
+        main._ai_chat_history.append({"role": "user", "content": "old world"})
+        menu._restart_pending = true
+        menu.call("on_universe_rebuilt")
+        await _frames(3)
+        if main._event_log.is_empty() and main._ai_chat_history.is_empty() \
+                        and str(menu.status_l.text).find("Перезапуск подтверждён") >= 0:
+                ok("restart confirmation resets the client tape and chat")
+        else:
+                bad("restart confirmation resets the client tape and chat",
+                        "events=%d chat=%d" % [main._event_log.size(),
+                        main._ai_chat_history.size()])
+        # (d) A gateway `error` refusal is VISIBLE (LESSONS §8), not a
+        # debug-console push_warning.
+        main.call("_on_message", {"type": "error", "detail": "тест-отказ-шлюза",
+                        "protocol_version": 3})
+        await _frames(2)
+        if str(main.hud_status.text).find("тест-отказ-шлюза") >= 0:
+                ok("gateway error refusal is visible in the HUD")
+        else:
+                bad("gateway error refusal is visible in the HUD",
+                        main.hud_status.text)
+        # (e) Protocol drift warning (C2-10): a mismatched protocol_version
+        # on any message is surfaced, parsing continues.
+        main.call("_on_message", {"type": "sim_event", "tick": 1,
+                        "kind": "X", "data": {}, "protocol_version": 99})
+        await _frames(2)
+        if str(main.hud_status.text).find("версия протокола") >= 0:
+                ok("protocol drift warning is visible")
+        else:
+                bad("protocol drift warning is visible", main.hud_status.text)
+        # (f) _send honesty (C1-3): a dead socket must SAY the command did
+        # not leave — the UI may not claim «отправлено».
+        main.peer = WebSocketPeer.new()
+        var sent_ok: bool = main.call("_send", {"type": "pause"})
+        await _frames(2)
+        if not sent_ok and str(main.hud_status.text).find("не ушла") >= 0:
+                ok("_send refuses honestly on a dead socket")
+        else:
+                bad("_send refuses honestly on a dead socket",
+                        "ret=%s hud=%s" % [str(sent_ok), main.hud_status.text])
+        # (g) A dropped live connection is ANNOUNCED (C1-4), not silent.
+        main._ws_was_open = true
+        await _frames(3)
+        if str(main.hud_time.text).find("переподключаемся") >= 0:
+                ok("closed-after-open connection is announced in the HUD")
+        else:
+                bad("closed-after-open connection is announced in the HUD",
+                        main.hud_time.text)
+        main._ws_was_open = false
+        main.peer = null
         # The row ПЕРЕКЛЮЧИТЬСЯ hot-swaps the active peer to the given port.
         menu.call("apply_sims_payload", {
                 "me": {

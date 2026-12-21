@@ -236,7 +236,13 @@ def test_client_check_runtime_green() -> None:
     # the region palette + the per-body sky + both legacy branches),
     # +5 process pins (N27-D: the paused run, the events_history tape
     # seeding + dedupe + the absent-key silence) -> 57 in-scene checks.
-    assert "RESULTS: 57 passed, 0 failed" in proc.stdout, proc.stdout[-2000:]
+    # N31-A (night 31): +10 honest-sims/notice pins (the warming row vs the
+    # cold dead row, the spawn timeout + cant-connect cause texts, the
+    # busy guard + the busy/button release on a menu-closed completion,
+    # the restart tape/chat reset, the visible gateway error, the protocol
+    # drift warning, the dead-socket _send honesty, the dropped-connection
+    # HUD announcement) -> 67 in-scene checks.
+    assert "RESULTS: 67 passed, 0 failed" in proc.stdout, proc.stdout[-2000:]
 
 
 def test_client_check_catches_a_planted_error() -> None:

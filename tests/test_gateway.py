@@ -423,3 +423,57 @@ def test_gateway_loop_survives_repeating_beat_errors(monkeypatch) -> None:
     monkeypatch.setattr(server, "log", stub)
     app = create_app(seed=11, tps=50.0, bots=1)
     _run(app, lambda a: _test_loop_survives_repeating_beat_errors(a, monkeypatch, stub))
+
+
+def test_api_sims_warming_marks_fresh_children() -> None:
+    """N31-A (night 31): a child inside its startup window carries
+    `warming: True` in GET /api/sims so the client renders «стартует…»
+    instead of the alarming «не отвечает» (the owner's parallel-sims
+    report: a fresh child in warp catch-up answered /api/health slower
+    than the lazy probe, so the menu alarmed right after a successful
+    spawn). The row stays honest: the probe result is still `alive`.
+    """
+
+    class _FakeProc:
+        # shutdown-compatible: the lifespan teardown terminates+waits every
+        # registry entry and closes its log handle.
+        def poll(self) -> int | None:
+            return None  # the process lives
+
+        def terminate(self) -> None:
+            pass
+
+        def wait(self, timeout: float = 0.0) -> int:
+            return 0
+
+    class _FakeLog:
+        def close(self) -> None:
+            pass
+
+    async def _scenario(app) -> None:
+        now = time.monotonic()
+        for port, age_s in ((18766, 1.0), (18767, 90.0)):
+            app.state.sims[port] = {
+                "port": port,
+                "pid": 1000 + port,
+                "params": {"seed": 1, "galaxy_seed": None,
+                           "galaxy_stars": None, "bots": 2, "tps": 10.0},
+                "spawned_at": "2026-12-30T00:00:00",
+                "started_at_monotonic": now - age_s,
+                "proc": _FakeProc(),
+                "log": _FakeLog(),
+            }
+        route = next(
+            r for r in app.routes if getattr(r, "path", "") == "/api/sims"
+        )
+        payload = await route.endpoint()
+        kids = {c["port"]: c for c in payload["children"]}
+        assert kids[18766]["warming"] is True
+        assert kids[18767]["warming"] is False
+        # The dead-port probes are honest failures, not crashes: alive is
+        # False for both, and the years/tick stay None (unknown).
+        assert kids[18766]["alive"] is False
+        assert kids[18767]["alive"] is False
+        assert kids[18766]["years"] is None
+
+    _run(create_app(seed=42, tps=50.0, bots=1), _scenario)

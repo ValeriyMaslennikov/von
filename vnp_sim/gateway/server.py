@@ -117,6 +117,11 @@ CHILD_PORT_SCAN = 64  # how many ports to probe for a free one
 CHILD_HEALTH_TIMEOUT_S = 45.0  # the honest start-up window (uvicorn + build + catch-up)
 CHILD_HEALTH_POLL_S = 0.25  # poll cadence inside the window
 CHILD_HTTP_TIMEOUT_S = 5.0  # per-request HTTP timeout (one long beat, not more)
+# N31-A: the lazy GET /api/sims probe for a child STILL INSIDE its startup
+# window: one measured catch-up beat was 4.5 s (N27), so a fresh child
+# gets a wider probe than the steady-state 5 s — «не отвечает» right
+# after a successful spawn was a probe artifact, not a dead child.
+CHILD_HEALTH_POLL_TIMEOUT_S = 10.0
 # The repo root: the child runs `sys.executable -m vnp_sim` with this cwd so
 # it works BOTH from the editable install and from a plain checkout.
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -1851,10 +1856,21 @@ def create_app(
                 dead.append(port_no)  # the process is gone: purge honestly
             else:
                 live.append(port_no)
+        # N31-A (night 31, the owner's parallel-sims report): a FRESH child
+        # inside its startup window (age < CHILD_HEALTH_TIMEOUT_S) is
+        # honest about being mid-catch-up: the lazy probe must give it a
+        # wider window (one long beat measured 4.5 s in N27) and the row
+        # carries `warming` so the client says «стартует…» instead of the
+        # alarming «не отвечает» right after a successful spawn.
+        now = time.monotonic()
         checks = await asyncio.gather(
             *(
                 asyncio.to_thread(
-                    _fetch_json, f"http://127.0.0.1:{p}/api/health"
+                    _fetch_json,
+                    f"http://127.0.0.1:{p}/api/health",
+                    CHILD_HTTP_TIMEOUT_S
+                    if now - app.state.sims[p]["started_at_monotonic"] >= CHILD_HEALTH_TIMEOUT_S
+                    else CHILD_HEALTH_POLL_TIMEOUT_S,
                 )
                 for p in live
             )
@@ -1865,6 +1881,12 @@ def create_app(
                 "pid": app.state.sims[p]["pid"],
                 "params": app.state.sims[p]["params"],
                 "spawned_at": app.state.sims[p]["spawned_at"],
+                # warming: the child is still inside its honest startup
+                # window (the spawn POST itself verified it healthy once).
+                "warming": (
+                    now - app.state.sims[p]["started_at_monotonic"]
+                    < CHILD_HEALTH_TIMEOUT_S
+                ),
                 # alive: the health probe answered ok; years/tick: the child's
                 # OWN clock from that probe (honest live age, not a guess).
                 "alive": bool(health is not None and health.get("ok")),
@@ -1974,6 +1996,9 @@ def create_app(
             "pid": proc.pid,
             "params": params,
             "spawned_at": datetime.now(UTC).isoformat(),
+            # N31-A: monotonic birth mark for the `warming` row field + the
+            # wider lazy-probe window in GET /api/sims.
+            "started_at_monotonic": time.monotonic(),
             "proc": proc,
             "log": log_fh,
         }

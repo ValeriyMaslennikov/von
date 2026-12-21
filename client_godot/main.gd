@@ -353,6 +353,13 @@ var speed_slider: HSlider
 var slider_label: Label
 var panels_collapsed := false
 var _slider_synced := false
+# N31-A (ночь 31): честные отказы шлюза должны доживать до глаз владельца
+# (LESSONS §8), а не перетираться следующим HUD-обновлением: пока метка
+# времени не истекла, периодические строки в hud_status молчат.
+var _gw_notice_until := 0
+# N31-A: был ли сокет когда-либо ОТКРЫТ — после разрыва пишем честную
+# строку в hud_time, а не молчаливый повтор подключений.
+var _ws_was_open := false
 
 # ---- mercator map ----
 var map_layer: CanvasLayer
@@ -591,6 +598,9 @@ func _process(delta: float) -> void:
         peer.poll()
         var st := peer.get_ready_state()
         if st == WebSocketPeer.STATE_OPEN:
+                if not _ws_was_open:
+                        _ws_was_open = true
+                        hud_time.text = ""
                 while peer.get_available_packet_count() > 0:
                         _on_message(JSON.parse_string(peer.get_packet().get_string_from_utf8()))
                 retry_clock = 0.0
@@ -682,6 +692,10 @@ func _process(delta: float) -> void:
                                 _send({"type": "view_lineage"})
                                 _refresh_summary()
         elif st == WebSocketPeer.STATE_CLOSED:
+                # N31-A: разрыв после успешного сеанса — не молчим (LESSONS §8:
+                # «интерфейс говорит»); повтор подключений продолжает идти.
+                if _ws_was_open:
+                        hud_time.text = "нет соединения с шлюзом — переподключаемся…"
                 retry_clock += delta
                 if retry_clock > 2.0:
                         _connect_ws()
@@ -1418,14 +1432,35 @@ func _connect_ws() -> void:
                 hud_time.text = "нет шлюза — запустите start_von.bat"
 
 
-func _send(cmd: Dictionary) -> void:
+## N31-A (ночь 31): видимая строка-отказ/уведомление от шлюза или о
+## сокете. Держится 6 с (периодические hud_status-обновления её не
+## перетирают, пока горит срок) — LESSONS §8 «интерфейс говорит».
+func _gateway_notice(text: String) -> void:
+        hud_status.text = text
+        _gw_notice_until = Time.get_ticks_msec() + 6000
+
+
+func _send(cmd: Dictionary) -> bool:
+        # N31-A: молчаливое проглатывание команд при мёртвом сокете —
+        # зарегистрированный дефект (C1-3): кнопки говорили «отправлено»,
+        # команды не уходили. Теперь честно: сокет закрыт — владелец видит.
         if peer != null and peer.get_ready_state() == WebSocketPeer.STATE_OPEN:
                 peer.send_text(JSON.stringify(cmd))
+                return true
+        _gateway_notice("нет соединения с шлюзом — команда «%s» не ушла"
+                % str(cmd.get("type", "?")))
+        return false
 
 
 func _on_message(data: Variant) -> void:
         if data == null or not data is Dictionary:
                 return
+        # N31-A: контроль дрейфа протокола (C2-10): шлюз штампует каждую
+        # посылку версией; несовместимая версия — видимое предупреждение,
+        # разбор продолжается (аддитивно, без блокировки).
+        var pv := int(data.get("protocol_version", 0))
+        if pv != 0 and pv != 3:
+                _gateway_notice("версия протокола шлюза %d ≠ ожидаемой 3 — возможны несовместимости" % pv)
         match data.get("type", ""):
                 "universe_info":
                         _on_universe_info(data)
@@ -1460,6 +1495,11 @@ func _on_message(data: Variant) -> void:
                         # observation); it goes to the OS clipboard.
                         _on_ai_prompt_msg(data)
                 "error":
+                        # N31-A: отказ шлюза обязан доходить до владельца ТЕКСТОМ в
+                        # интерфейсе (LESSONS §8) — push_warning виден только в
+                        # консоли отладки (зарегистрированный дефект C1-2).
+                        _gateway_notice("ШЛЮЗ ОТКАЗАЛ: %s"
+                                % str(data.get("detail", str(data))))
                         push_warning("gateway error: %s" % [str(data)])
 
 
@@ -3045,9 +3085,11 @@ func _upd_space_hud(d: Dictionary) -> void:
         var rate := _rate_per_sec()
         slider_label.text = "×%s · 1 с ≈ %s" % [_fmt_mult(multiplier), fmt_years(rate)]
         var level_txt := "ГАЛАКТИКА" if view_level == "galaxy" else "СИСТЕМА"
-        hud_status.text = "%s · %s · зондов: %d" % [
-                level_txt, "ПАУЗА" if paused else "идёт", len(d["ships"]),
-        ]
+        # N31-A: живое уведомление шлюза важнее текущего статуса (6 с окно).
+        if Time.get_ticks_msec() >= _gw_notice_until:
+                hud_status.text = "%s · %s · зондов: %d" % [
+                        level_txt, "ПАУЗА" if paused else "идёт", len(d["ships"]),
+                ]
         var lines := ""
         if selected_star != "" and stars.has(selected_star):
                 var sel: Dictionary = stars[selected_star]["data"]
@@ -5321,10 +5363,12 @@ func _on_snapshot(d: Dictionary) -> void:
         # Честная скорость работает и на поверхности: снапшоты участка несут
         # глобальный тик сима (см. _measure_honest_rate).
         _measure_honest_rate(float(int(d["tick"])))
-        hud_status.text = "%s — %s · %s" % [
-                str(d.get("star_name", "")), str(d.get("planet_name", "")),
-                "ПАУЗА" if paused else "идёт",
-        ]
+        # N31-A: живое уведомление шлюза важнее текущего статуса (6 с окно).
+        if Time.get_ticks_msec() >= _gw_notice_until:
+                hud_status.text = "%s — %s · %s" % [
+                        str(d.get("star_name", "")), str(d.get("planet_name", "")),
+                        "ПАУЗА" if paused else "идёт",
+                ]
         var ov_server := bool(d.get("overloaded", false))
         if ov_server or _overloaded():
                 # Первичный детектор — серверный флаг (владелец 2026-12-08:

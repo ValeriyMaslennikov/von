@@ -13,11 +13,17 @@ extends CanvasLayer
 ## первичного). Параллельность честная: одна симуляция = один процесс
 ## шлюза; клиент держит WebSocket только с АКТИВНОЙ симуляцией.
 ##
-## HTTP — узлы HTTPRequest (неблокирующие), таймаут 5 с; ошибки сети
-## подписываются по-русски честно. Перезапуск идёт командой restart по
-## WebSocket (поля galaxy_seed/galaxy_stars протокола N26-C), смена
-## симуляции — горячая подмена активного peer + ПОЛНЫЙ сброс состояния
-## клиента; подтверждение обоих — повторный universe_info от шлюза.
+## HTTP — узлы HTTPRequest (неблокирующие); ошибки сети подписываются
+## по-русски честно. N31-A (ночь 31): таймаут — ПЕР-УЗЛОВОЙ и накрывает
+## ЧЕСТНЫЕ ОКНА СЕРВЕРА: список/карточка — 20 с (ленивые health-пробы детей
+## в ловле Warp-догона держат ответ до ~5 с на ребёнка), запуск — 60 с
+## (сервер ждёт здоровья дочернего шлюза до CHILD_HEALTH_TIMEOUT_S=45 с;
+## прежние единые 5 с обрывали запрос → «Шлюз отказал в запуске: код 0» —
+## зарегистрированный дефект владельца «HTTP 0.0»). Перезапуск идёт
+## командой restart по WebSocket (поля galaxy_seed/galaxy_stars протокола
+## N26-C), смена симуляции — горячая подмена активного peer + ПОЛНЫЙ
+## сброс состояния клиента; подтверждение обоих — повторный universe_info
+## от шлюза.
 
 const COL_TEXT := Color(0.91, 0.93, 0.99)
 const COL_SEC := Color(0.62, 0.69, 0.82)
@@ -26,6 +32,11 @@ const COL_OK := Color(0.36, 0.72, 0.48)
 const REFRESH_PERIOD_S := 2.0
 const CARD_PERIOD_S := 0.5
 const SWITCH_TIMEOUT_MS := 8000
+const RESTART_TIMEOUT_MS := 8000
+# N31-A: честные окна (см. шапку): список/карточка — широкое окно ленивых
+# проб, спавн — серверное окно старта ребёнка (45 с) + запас.
+const LIST_HTTP_TIMEOUT_S := 20.0
+const SPAWN_HTTP_TIMEOUT_S := 60.0
 # Заголовки POST /api/sims (не константа: PackedStringArray — рантайм-тип).
 var JSON_HEADERS := PackedStringArray(["Content-Type: application/json"])
 
@@ -42,6 +53,7 @@ var new_gseed_in: LineEdit
 var new_gstars_in: LineEdit
 var new_bots_sp: SpinBox
 var new_tps_sp: SpinBox
+var new_launch_btn: Button
 # ---- форма «ПЕРЕЗАПУСТИТЬ ТЕКУЩУЮ С ПАРАМЕТРАМИ» ----
 var rst_seed_in: LineEdit
 var rst_galaxy_chk: CheckBox
@@ -54,6 +66,7 @@ var _http_current: HTTPRequest
 var _http_spawn: HTTPRequest
 var _http_list_busy := false
 var _http_current_busy := false
+var _http_spawn_busy := false
 
 # Последние ответы шлюзов (каждое число на экране — отсюда, не выдумано).
 var _primary_payload: Dictionary = {}
@@ -70,6 +83,7 @@ var primary_api_base := ""
 var primary_port := 8765
 var _universe_seen := false
 var _restart_pending := false
+var _restart_sent_ms := 0
 var _switch_pending_port := 0
 var _switch_sent_ms := 0
 var _refresh_clock := 0.0
@@ -80,11 +94,11 @@ func _ready() -> void:
         layer = 30  # над сводкой (20), картой планеты (5) и HUD (10)
         _remember_primary()
         _build_menu()
-        _http_list = _make_http("_on_list_completed")
+        _http_list = _make_http("_on_list_completed", LIST_HTTP_TIMEOUT_S)
         add_child(_http_list)
-        _http_current = _make_http("_on_current_completed")
+        _http_current = _make_http("_on_current_completed", LIST_HTTP_TIMEOUT_S)
         add_child(_http_current)
-        _http_spawn = _make_http("_on_spawn_completed")
+        _http_spawn = _make_http("_on_spawn_completed", SPAWN_HTTP_TIMEOUT_S)
         add_child(_http_spawn)
 
 
@@ -120,9 +134,10 @@ func current_port() -> int:
         return primary_port
 
 
-func _make_http(handler: String) -> HTTPRequest:
+## N31-A: таймаут — аргумент (см. шапку файла): у спавна своё честное окно.
+func _make_http(handler: String, timeout_s: float) -> HTTPRequest:
         var hr := HTTPRequest.new()
-        hr.timeout = 5
+        hr.timeout = timeout_s
         hr.request_completed.connect(Callable(self, handler))
         return hr
 
@@ -303,6 +318,8 @@ func _build_new_form(box: VBoxContainer) -> void:
         tps_row.add_child(new_tps_sp)
         var launch_btn: Button = main._mk_button(
                 "ЗАПУСТИТЬ ПАРАЛЛЕЛЬНО", _on_launch_pressed)
+        new_launch_btn = launch_btn
+        launch_btn.custom_minimum_size = Vector2(240, 0)
         launch_btn.add_theme_font_size_override("font_size", 14)
         box.add_child(launch_btn)
 
@@ -382,6 +399,21 @@ func _on_refresh_btn() -> void:
 # ===================== периодика =====================
 
 func _process(delta: float) -> void:
+        # N31-A: watchdog работают и при закрытом меню — их честные строки
+        # обязаны дойти до владельца, а не зависнуть вместе с окном.
+        if _switch_pending_port > 0 \
+                        and Time.get_ticks_msec() - _switch_sent_ms > SWITCH_TIMEOUT_MS:
+                _set_status("Порт %d не отвечает: шлюз не поднялся или уже закрыт."
+                        % _switch_pending_port, true)
+                _switch_pending_port = 0
+        # N31-A (C1-10): у рестарта — тот же честный watchdog, что и у
+        # переключения: мёртвый шлюз не должен держать «ждём пересборку…»
+        # вечно.
+        if _restart_pending \
+                        and Time.get_ticks_msec() - _restart_sent_ms > RESTART_TIMEOUT_MS:
+                _restart_pending = false
+                _set_status("Шлюз не пересобрал вселенную за %d с — нет ответа; проверьте шлюз."
+                        % (RESTART_TIMEOUT_MS / 1000), true)
         if not is_open():
                 return
         _refresh_clock += delta
@@ -392,13 +424,6 @@ func _process(delta: float) -> void:
         if _card_clock >= CARD_PERIOD_S:
                 _card_clock = 0.0
                 _render_card()
-        # Честный watchdog смены: шлюз обещал вселенную, но её нет — так
-        # и пишем; переподключение продолжает пробовать сам клиент.
-        if _switch_pending_port > 0 \
-                        and Time.get_ticks_msec() - _switch_sent_ms > SWITCH_TIMEOUT_MS:
-                _set_status("Порт %d не отвечает: шлюз не поднялся или уже закрыт."
-                        % _switch_pending_port, true)
-                _switch_pending_port = 0
 
 
 func _refresh_all() -> void:
@@ -459,23 +484,52 @@ func _on_current_completed(_result: int, code: int, _headers: PackedStringArray,
                         _prefill_forms()
 
 
-func _on_spawn_completed(_result: int, code: int, _headers: PackedStringArray,
+func _on_spawn_completed(result: int, code: int, _headers: PackedStringArray,
                 body: PackedByteArray) -> void:
+        # N31-A: кнопка и busy-флаг освобождаются ВСЕГДА — даже если меню
+        # успели закрыть (прежний ранний return оставлял кнопку выключенной
+        # навсегда, зарегистрированный дефект C1-11).
+        _http_spawn_busy = false
+        if new_launch_btn != null:
+                new_launch_btn.disabled = false
         if not is_open():
                 return
-        if code == 200 and body.size() > 0:
+        if result == HTTPRequest.RESULT_SUCCESS and code == 200 \
+                        and body.size() > 0:
                 var data = JSON.parse_string(body.get_string_from_utf8())
                 if data is Dictionary:
                         var port := int(data.get("port", 0))
-                        var ok_txt := "Симуляция запущена на порту %d — нажмите «ПЕРЕКЛЮЧИТЬСЯ» в списке." % port
-                        _set_status(ok_txt)
+                        _set_status("Симуляция запущена на порту %d — нажмите «ПЕРЕКЛЮЧИТЬСЯ» в списке."
+                                % port)
                         _refresh_all()
                         return
-        var detail := "код " + str(code)
-        if body.size() > 0:
-                var err_data = JSON.parse_string(body.get_string_from_utf8())
-                if err_data is Dictionary and str(err_data.get("detail", "")) != "":
-                        detail = str(err_data["detail"])
+        # N31-A (C1-11): result-коды Godot честно подписаны по-русски —
+        # «код 0» без причины и был загадкой владельца («HTTP 0.0»).
+        var cause := ""
+        match result:
+                HTTPRequest.RESULT_CANT_CONNECT:
+                        cause = "первичный шлюз не принял соединение (порт занят или шлюз упал)"
+                HTTPRequest.RESULT_CANT_RESOLVE:
+                        cause = "адрес первичного шлюза не разрешается"
+                HTTPRequest.RESULT_CONNECTION_ERROR:
+                        cause = "соединение оборвалось на середине"
+                HTTPRequest.RESULT_NO_RESPONSE:
+                        cause = "шлюз не дал HTTP-ответа"
+                HTTPRequest.RESULT_TIMEOUT:
+                        cause = "ответ не пришёл за %d с — дочерний шлюз стартует дольше окна; список обновится, когда ребёнок поднимется" \
+                                % int(SPAWN_HTTP_TIMEOUT_S)
+                HTTPRequest.RESULT_REQUEST_FAILED:
+                        cause = "шлюз отверг запрос"
+                _:
+                        cause = "ошибка сети запроса (код результата %d)" % result
+        var detail := cause
+        if result == HTTPRequest.RESULT_SUCCESS:
+                detail = "код " + str(code)
+                if body.size() > 0:
+                        var err_data = JSON.parse_string(body.get_string_from_utf8())
+                        if err_data is Dictionary \
+                                        and str(err_data.get("detail", "")) != "":
+                                detail = str(err_data["detail"])
         _set_status("Шлюз отказал в запуске: %s." % detail, true)
 
 
@@ -598,10 +652,12 @@ func _render_rows() -> void:
                                 p.get("seed"), p.get("galaxy_seed"),
                                 p.get("galaxy_stars"), p.get("bots"), p.get("tps")),
                         ch.get("years"), ch.get("tick"),
-                        bool(ch.get("alive", false)))
+                        bool(ch.get("alive", false)),
+                        bool(ch.get("warming", false)))
 
 
-func _add_row(port: int, p: Dictionary, years_v, tick_v, alive: bool) -> void:
+func _add_row(port: int, p: Dictionary, years_v, tick_v, alive: bool,
+                warming := false) -> void:
         var m = main
         var row := HBoxContainer.new()
         row.add_theme_constant_override("separation", 8)
@@ -623,9 +679,16 @@ func _add_row(port: int, p: Dictionary, years_v, tick_v, alive: bool) -> void:
         row.add_child(info)
         var status := Label.new()
         status.add_theme_font_size_override("font_size", 12)
-        status.text = "жив" if alive else "не отвечает"
+        # N31-A (C2-8): warming — аддитивное поле шлюза (возраст ребёнка ещё
+        # внутри стартового окна 45 с): процесс жив, но догоняет варп;
+        # «не отвечает» для такого ребёнка — ложь, пугавшая владельца
+        # сразу после «Симуляция запущена на порту %d».
+        if warming:
+                status.text = "стартует…" if not alive else "жив (стартует)"
+        else:
+                status.text = "жив" if alive else "не отвечает"
         status.add_theme_color_override(
-                "font_color", COL_OK if alive else COL_WARN)
+                "font_color", COL_OK if alive else COL_SEC if warming else COL_WARN)
         row.add_child(status)
         var btn: Button = main._mk_button(
                 "ПЕРЕКЛЮЧИТЬСЯ", _on_switch_pressed.bind(port))
@@ -651,8 +714,10 @@ func switch_to_port(port: int) -> void:
                 _set_status("Порт %d — это уже активная симуляция." % port)
                 return
         var old = m.peer
-        _reset_client_state()
+        # N31-A (C1-10): сначала НОВЫЙ адрес — потом сброс: карточка в конце
+        # сброса рендерит current_port() и не должна мигать старым портом.
         m.ws_url = "ws://127.0.0.1:%d/ws" % port
+        _reset_client_state()
         m._connect_ws()
         if old != null:
                 old.close()
@@ -757,6 +822,22 @@ func _reset_client_state() -> void:
         m._snap_wall = 0.0
         m._honest_yps = -1.0
         m._rate_last_tick = -1.0
+        # N31-A (C1-5/6/7): меню обязано сбрасывать и СВОЁ кэш-состояние,
+        # не только поля main.*: карточка/форма рестарта показывали сид
+        # ПРЕДЫДУЩЕЙ вселенной после переключения; меню процесса — старые
+        # вехи; слайдер скорости не переприцеплялся к новому темпу.
+        _current_me = {}
+        _primary_payload = {}
+        _rows_sig = ""
+        _restart_pending = false
+        _restart_sent_ms = 0
+        rst_seed_in.text = ""
+        rst_gseed_in.text = ""
+        rst_gstars_in.text = ""
+        rst_galaxy_chk.button_pressed = false
+        if m.process_menu != null:
+                m.process_menu.note_reset()
+        m._slider_synced = false
         _render_card()
 
 
@@ -775,6 +856,12 @@ func on_universe_rebuilt() -> void:
                 _switch_pending_port = 0
         elif _restart_pending:
                 _restart_pending = false
+                # N31-A (C1-1): рестарт = НОВАЯ вселенная на том же сокете.
+                # Контракт в шапке _reset_client_state («смена симуляции ИЛИ
+                # рестарт») прежде не исполнялся на рестарте: лента событий,
+                # чат и агенты показывали мёртвый мир. Сборщик звёзд вызвал
+                # нас ДО своей пересборки — сброс здесь безопасен.
+                _reset_client_state()
                 _set_status("Перезапуск подтверждён: вселенная пересобрана.")
         _render_card()
 
@@ -835,16 +922,29 @@ func _spawn_request_dict() -> Dictionary:
 func _on_launch_pressed() -> void:
         if _http_spawn == null:
                 return
+        # N31-A (C1-11): повторный клик при неответившем POST — не «ошибка
+        # 28» (ERR_BUSY), а честная строка: запрос уже в полёте.
+        if _http_spawn_busy:
+                _set_status("Запуск уже в полёте — шлюз поднимает дочернюю симуляцию (до %d с)."
+                        % int(SPAWN_HTTP_TIMEOUT_S), true)
+                return
         var req := _spawn_request_dict()
         if req.is_empty():
                 return
         last_spawn_request = req.duplicate(true)
         last_spawn_json = JSON.stringify(req)
         last_spawn_url = primary_api_base + "/api/sims"
-        _set_status("Запуск параллельной симуляции…")
+        _http_spawn_busy = true
+        if new_launch_btn != null:
+                new_launch_btn.disabled = true
+        _set_status("Поднимаем дочерний шлюз — до %d с (холодный старт и варп-догон не мгновенны)…"
+                % int(SPAWN_HTTP_TIMEOUT_S))
         var err := _http_spawn.request(
                 last_spawn_url, JSON_HEADERS, HTTPClient.METHOD_POST, last_spawn_json)
         if err != OK:
+                _http_spawn_busy = false
+                if new_launch_btn != null:
+                        new_launch_btn.disabled = false
                 _set_status(
                         "Не удалось отправить запрос запуска (ошибка %d)." % err, true)
 
@@ -878,6 +978,10 @@ func _on_restart_pressed() -> void:
         if cmd.is_empty():
                 return
         last_restart_command = cmd.duplicate(true)
+        # N31-A (C1-3): «отправлено» — только если реально ушло; _send сам
+        # пишет честный отказ при мёртвом сокете (LESSONS §8).
+        if not main._send(cmd):
+                return
         _restart_pending = true
-        main._send(cmd)
+        _restart_sent_ms = Time.get_ticks_msec()
         _set_status("Команда перезапуска отправлена — ждём пересборку вселенной…")

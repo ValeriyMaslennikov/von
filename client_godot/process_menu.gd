@@ -233,6 +233,21 @@ func note_snapshot(d: Dictionary) -> void:
                 _seed_events_history(d["events_history"])
 
 
+## N31-A (ночь 31, C1-6): сброс кэша при смене активной симуляции или
+## рестарте (вызывается из sim_menu._reset_client_state). Прежде кэш
+## переживал переключение: меню процесса показывало сид/вехи/темп
+## ПРЕДЫДУЩЕГО прогона, пока новый шлюз не пришёл первый снапшот.
+## tech = {} возвращает честную строку «блок tech_progress ещё не приходил».
+func note_reset() -> void:
+        run_seed = -1
+        real_tps = -1.0
+        server_overloaded = false
+        snap_tps = 20.0
+        snap_multiplier = 60.0
+        snap_paused = false
+        tech = {}
+
+
 ## N27-D (leftover 6): seed the tape with the run's PAST from the additive
 ## `events_history` snapshot key. Rows already on the live tape (streamed
 ## sim_events — the ring overlaps the stream by construction) are deduped
