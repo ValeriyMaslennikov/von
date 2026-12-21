@@ -41,7 +41,7 @@ def _freeze_state(sim: SimState, ship):
     f_min = max(need / 0.4, 1.5 * keep)   # та же закрытая форма, что у бота
     build_cost = bot._child_build_cost(o)
     # заморозка: топливо ниже потребности (endowment < need), руды хватает
-    ship.fuel_kg = min(ship.fuel_cap_kg, f_min * 0.9)
+    ship.set_tanks(min(ship.fuel_cap_kg, f_min * 0.9))
     ship.hold_kg = build_cost + (f_min - ship.fuel_kg) + 50_000.0
     return bot, o, f_min
 
@@ -199,7 +199,7 @@ def test_deep_fuel_freeze_keeps_the_targeted_refine() -> None:
     sim.spawn_bot_ship(load_bot_class())
     ship = next(iter(sim.ships.values()))
     bot, _o, f_min = _freeze_state(sim, ship)
-    ship.fuel_kg = min(ship.fuel_cap_kg, 0.6 * f_min)
+    ship.set_tanks(min(ship.fuel_cap_kg, 0.6 * f_min))
     o2 = bot._norm(sim._bot_observation(ship))
     assert not bot._endowment_ok(o2)
     # Ночь 25: в глубокой заморозке ветка даёт ЦЕЛЕВУЮ перегонку к
@@ -245,7 +245,7 @@ def test_deep_freeze_no_loop_branch_after_the_committed_target() -> None:
     sim.spawn_bot_ship(load_bot_class())
     ship = next(iter(sim.ships.values()))
     bot, _o, f_min = _freeze_state(sim, ship)
-    ship.fuel_kg = min(ship.fuel_cap_kg, 0.6 * f_min)
+    ship.set_tanks(min(ship.fuel_cap_kg, 0.6 * f_min))
     o2 = bot._norm(sim._bot_observation(ship))
     assert not bot._endowment_ok(o2)
     action = bot.decide(sim._bot_observation(ship))

@@ -42,7 +42,7 @@ def _orbiting(sim: SimState):
 
 def _build(sim: SimState, ship, design: dict) -> bool:
     ship.hold_kg = 2_000_000.0
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     return sim.build_child(ship.id, design=dict(design))
 
 
@@ -119,7 +119,7 @@ def test_refusals_and_photocopies_never_count():
     sim = _sim()
     ship = _orbiting(sim)
     # A refused blueprint: no hardware, no experiment, no fingerprint.
-    ship.fuel_kg = 10_000.0  # drained parent -> the birth guarantee refuses
+    ship.set_tanks(10_000.0)  # drained parent -> the birth guarantee refuses
     ship.hold_kg = 2_000_000.0
     assert not sim.build_child(ship.id, design={"stages": 4, "dry_kg": 260000.0,
                                                 "engines": 2})
@@ -127,10 +127,10 @@ def test_refusals_and_photocopies_never_count():
     assert sim.proven_designs == set()
     # A design-less build prints hardware but proves no blueprint (a plain
     # genome-copy build may still refuse on mutation noise: retry).
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     for _ in range(300):
         ship.hold_kg = 2_000_000.0
-        ship.fuel_kg = ship.fuel_cap_kg
+        ship.set_tanks(ship.fuel_cap_kg)
         if sim.build_child(ship.id, design=None):
             break
     else:

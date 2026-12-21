@@ -80,7 +80,7 @@ def _designed(sim: SimState, ship_id: str = "P-27"):
     sim.spawn_ship(ship_id, "eps-eri", "eps-eri-p1", is_bot=False, genome=genome)
     ship = sim.ships[ship_id]
     ship.state = "ORBITING"
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     ship.hold_kg = 0.0
     return ship
 
@@ -121,27 +121,38 @@ def test_designed_stack_publishes_the_engineering_card() -> None:
     assert b0["spent"] is False
 
 
-def test_spent_reads_the_sequential_burn_book() -> None:
-    """spent: the pool no longer covers the stage's designed share."""
+def test_spent_reads_the_stages_own_live_tank() -> None:
+    """spent (B-2/N32, re-pinned from the pool-derived read with a dated
+    reason): the stage's OWN tank is empty. Pre-B-2 the predicate was
+    DERIVED from the pool against the shares above j -- a number that
+    lied under live tanks (a rich auxiliary masked an empty bus share);
+    with the stage owning its tank the honest read is its own stock, and
+    the bot's cycle below branches on exactly this published boolean."""
     sim = _sim()
     ship = _designed(sim)
-    # full pool -> nothing spent
+    # full tanks -> nothing spent
     obs = sim._bot_observation(ship)
     assert all(b["spent"] is False for b in obs["ship"]["stage_books"])
-    # drain below the bottom stage's share -> the bottom book is spent,
-    # the upper one (its share is still covered) is not
-    ship.fuel_kg = 0.0
+    # the BOTTOM stage's own tank drained, the bus tank still full -> the
+    # bottom book is spent, the bus one is not (the exact scene the old
+    # pool-derived predicate needed a partial-pool drain to stage)
+    ship.set_tanks(0.0, per_stage=(0.0, ship.stage_fuel_cap_kg(1)))
     obs = sim._bot_observation(ship)
     books = obs["ship"]["stage_books"]
     assert books[0]["spent"] is True
     assert books[1]["spent"] is False
+    # every tank empty -> every book spent (the pool-derived predicate
+    # kept the top stage alive at epsilon; the honest tank read does not)
+    ship.set_tanks(0.0)
+    obs = sim._bot_observation(ship)
+    assert all(b["spent"] is True for b in obs["ship"]["stage_books"])
 
 
 def test_uniform_observation_publishes_no_stage_state() -> None:
     """The slice-8 boundary: no stage_books -> no stage state keys at all."""
     sim = _sim()
     ship = sim.spawn_ship("U-27", "eps-eri", "eps-eri-p1", is_bot=False)
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     obs = sim._bot_observation(ship)
     blk = obs["ship"]
     assert "stage_books" not in blk
@@ -181,7 +192,7 @@ def chain_sim(monkeypatch):
 def test_bot_proposes_recycle_stage_on_a_spent_bottom_stage() -> None:
     sim = _sim()
     ship = _designed(sim)
-    ship.fuel_kg = 0.0
+    ship.set_tanks(0.0)
     bot = _bot(sim, ship.id)
     action = bot.decide(sim._bot_observation(ship))
     assert action == {"type": "recycle_stage"}
@@ -194,7 +205,7 @@ def test_hold_full_bot_stays_silent_no_refusal_spam() -> None:
     refine; the pin is the CYCLE's silence)."""
     sim = _sim()
     ship = _designed(sim)
-    ship.fuel_kg = 0.0
+    ship.set_tanks(0.0)
     ship.hold_kg = ship.hold_cap_kg
     obs = sim._bot_observation(ship)
     assert obs["ship"]["stage_verbs"]["recycle_stage"]["reason"] == "no_hold_space"
@@ -208,7 +219,7 @@ def test_the_full_cycle_books_alloy_then_bot_remelts_it(chain_sim) -> None:
     published -> the bot remelts the deterministic sorted-first alloy."""
     sim = chain_sim
     ship = _designed(sim)
-    ship.fuel_kg = 0.0
+    ship.set_tanks(0.0)
     bot = _bot(sim, ship.id)
     first = bot.decide(sim._bot_observation(ship))
     assert first == {"type": "recycle_stage"}
@@ -219,7 +230,7 @@ def test_the_full_cycle_books_alloy_then_bot_remelts_it(chain_sim) -> None:
     # The cycle's second leg must be reachable regardless of the bot's
     # FUEL priority in this universe: refill the tank (the spent stage is
     # already recycled; books[0] is the intact upper stage now).
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     obs = sim._bot_observation(ship)
     chain = obs["chain"]
     assert chain["processes_proven"]["recycling"] is True
@@ -237,7 +248,7 @@ def _carried_spent(sim: SimState):
     owner DETACHED (carried) -- a reuse choice whose dead mass the honest
     cycle now also reclaims (night-27 honest-leftovers item 5)."""
     ship = _designed(sim)
-    ship.fuel_kg = 0.0
+    ship.set_tanks(0.0)
     sim_mod.SimState.dispatch_bot_action(sim, ship.id, {"type": "detach_stage"})
     assert ship.last_result is None
     return ship
@@ -322,9 +333,16 @@ def test_validate_mirror_agrees_on_the_carried_cycle(chain_sim) -> None:
     o = bot._norm(sim._bot_observation(ship))
     # spent + carried + room -> the honest proposal validates
     assert bot._validate({"type": "recycle_stage"}, o) == {"type": "recycle_stage"}
-    # the share covered again (not spent) -> the mirror drops the verb
-    ship.fuel_kg = ship.fuel_cap_kg
+    # B-2/N32 (re-pinned with a dated reason): "the share covered again"
+    # used to be staged by REFILLING the ship -- under live tanks a
+    # CARRIED stage's tank can never be refilled (D-14: no plumbing
+    # reaches a demounted stage), so the honest not-spent scene is a
+    # carried stage that still HOLDS its own stock (a reuse candidate the
+    # pilot chose to carry precisely because its tank is not empty).
+    ship.set_tanks(0.0, per_stage=(ship.stage_fuel_cap_kg(0), 0.0))
     o = bot._norm(sim._bot_observation(ship))
+    assert o["ship"]["stage_books"][0]["spent"] is False
+    # not spent + carried -> the mirror drops the verb
     assert bot._validate({"type": "recycle_stage"}, o) is None
 
 
@@ -339,7 +357,7 @@ def test_validate_mirror_rejects_stale_stage_verbs() -> None:
     kept = bot._validate({"type": "recycle_stage"}, o)
     assert kept is None
     # spent + attached + room -> the honest proposal passes
-    ship.fuel_kg = 0.0
+    ship.set_tanks(0.0)
     o = bot._norm(sim._bot_observation(ship))
     kept = bot._validate({"type": "recycle_stage"}, o)
     assert kept == {"type": "recycle_stage"}

@@ -70,7 +70,7 @@ def test_aged_panels_slow_the_onboard_isru() -> None:
     ship = sim.spawn_bot_ship(Bot)
     ship.hold_kg = 1_000_000.0  # above the window: the PACE itself is the pin
     ship.state = "ORBITING"
-    ship.fuel_kg = 0.0
+    ship.set_tanks(0.0)
     ship.chain_tick = sim.tick  # the window opens NOW
     sim.tick += 1000
     fresh_conv = chain_budget_kg(
@@ -95,7 +95,7 @@ def test_aged_panels_slow_the_onboard_isru() -> None:
     assert ship2.panel_health < ship.panel_health
     ship2.hold_kg = 1_000_000.0
     ship2.state = "ORBITING"
-    ship2.fuel_kg = 0.0
+    ship2.set_tanks(0.0)
     ship2.chain_tick = sim.tick - 1000  # the same-length open window
     aged_conv = chain_budget_kg(
         ship2, sim.tick, PROP_SYNTH_J_PER_KG, sim._chain_flux(ship2)

@@ -453,7 +453,7 @@ def test_rover_dispatch_updates_pairing_and_reunion() -> None:
     assert sim.deploy("probe-77") is True
     assert "ROVER_REDEPLOYED" in [e["event"] for e in sim.drain_events()]
     assert ship.rover_planet_id == "sol-p2"
-    ship.fuel_kg = ship.fuel_cap_kg  # test setup: the ascent reserve
+    ship.set_tanks(ship.fuel_cap_kg)  # test setup: the ascent reserve
     assert sim.recall("probe-77") is True  # boards its own rover again
     assert ship.rover_planet_id == ""
 

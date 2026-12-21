@@ -375,7 +375,12 @@ class EconomyMixin:
             )
         reserve = reserve_ticket[1] if reserve_ticket is not None else 0.0
         grant = max(0.0, min(surface.units[rid].fuel_cap_kg, ship.fuel_kg - reserve))
-        ship.fuel_kg -= grant
+        # B-2: the rover line draws the AUXILIARIES first, the bus tank LAST
+        # (the transfer policy, D-15) -- the ship's own ascent reserve
+        # above rides the bus tank, and the pool-level gate above then
+        # GUARANTEES the bus keeps it (pool - grant >= reserve, and the
+        # auxiliaries drained first). Uniform: the exact legacy `-=`.
+        ship.draw_tanks_ordered(grant)
         surface.units[rid].fuel_kg = grant
         self._emit(
             "ROVER_DEPLOYED",
@@ -505,7 +510,12 @@ class EconomyMixin:
             return self._fail(ship, "hold_full")
         dv_ms = SKIM_DV_KMS * 1000.0
         burn_kg = fuel_for_dv(ship.dry_kg + ship.hold_kg, dv_ms, ship.ue_ms)
-        if ship.fuel_kg < burn_kg:
+        # N32-C: the guard-epsilon alignment -- every other fuel gate in the
+        # kernel compares with `+ 1e-9` on the have-side; the missing
+        # epsilon here let a sub-1e-9 shortfall pass and debit the pool
+        # negative-safe-but-drifting (and the debit had no clamp either).
+        # SMALL_BODIES is owner-gated closed: the anchor paths never skim.
+        if ship.fuel_kg + 1e-9 < burn_kg:
             return self._fail(ship, "not_enough_fuel")
         # H3 (night 23): the yield is clamped to the LEDGER first -- a belt
         # holding its last 500 kg hands over exactly 500 kg (the docstring
@@ -516,7 +526,7 @@ class EconomyMixin:
             SKIM_KG_PER_OP * ship.panel_health,
             self.belt_mass_left[belt.id],
         )
-        ship.fuel_kg -= burn_kg
+        ship.draw_stage_fuel(ship.bus_stage_index, burn_kg)
         ship.hold_kg += kg
         # PHASE 7 deeper: belt mass enters the ONE hold as raw ore.
         from vnp_sim.engineering.production import add_ore
@@ -1183,17 +1193,26 @@ class EconomyMixin:
             chain_budget_kg,
         )
 
+        # B-2: the tanks take what the FILL POLICY can place (bus first,
+        # then the auxiliaries) -- the conversion clamps at the placeable
+        # amount and the unplaced ore stays in the hold (uniform: the room
+        # IS the pool headroom, the exact legacy min()).
         conv = min(
             space,
             ship.hold_kg,
             chain_budget_kg(
                 ship, self.tick, PROP_SYNTH_J_PER_KG, self._chain_flux(ship)
             ),
+            (
+                ship.stage_fill_room_kg()
+                if ship.stage_families
+                else float("inf")
+            ),
         )
         if conv <= 1e-9:
             return self._fail(ship, "plant_busy")  # window drained/busy
         ship.hold_kg -= conv
-        ship.fuel_kg += conv
+        ship.fill_stage_tanks(conv)
         # M3 (night 23): the p-smelter draws the partitions ore-first too --
         # the same rebalance_after_take the chain refine performs (a no-op
         # unless the split exists); the phantom-ore class is closed.
@@ -1424,6 +1443,20 @@ class EconomyMixin:
                 # (or an ascent pool, once refilled from the surface depot)
                 # that cannot be held at all is a physically dead blueprint.
                 child_stranded = True
+            elif (
+                child_is_designed
+                and land_ticket[1] + 1e-9
+                > child_genome.stage_fractions()[-1] * child_genome.fuel_cap_kg
+            ):
+                # B-2 (N32): the designed child LANDS on its BUS stage only
+                # (Q1), and with live per-stage tanks the landing pool must
+                # physically RIDE the bus tank -- a blueprint whose bus
+                # share cannot hold its own landing ticket is a fleet slot
+                # born dead (it would orbit forever: no cross-feed exists
+                # to move the endowment from an auxiliary tank into the
+                # bus). Uniform children never enter (their pool IS the
+                # bus tank).
+                child_stranded = True
             else:
                 # Night 25: the parent endows the LANDING burn (the child is
                 # born in orbit; the landing pool + nothing more must be
@@ -1508,6 +1541,10 @@ class EconomyMixin:
             # family -- a separate deterministic stream per stage, the fuel
             # drawn in stage order. The aggregate telemetry keeps the legacy
             # keys (a defective ANY stage is a defective bench).
+            # B-2: `avail` stays the POOL-level spare (the endowment
+            # earmarked away) -- the clamp semantics of the acceptance fire
+            # are unchanged; the DEBIT drains the parent's tanks through the
+            # transfer policy (auxiliaries first, bus last) right below.
             bench_stages: list[dict[str, Any]] = []
             avail = ship.fuel_kg - child_fuel
             for j, fam in enumerate(child_genome.stage_engines):
@@ -1544,8 +1581,16 @@ class EconomyMixin:
                 tank_defect_p=tank_p,
             )
             bench_wear_stages = None
-        ship.fuel_kg = max(0.0, ship.fuel_kg - bench["burn_kg"])
-        ship.fuel_kg -= child_fuel
+        # B-2: the builder pays the acceptance fire and the endowment out of
+        # its tanks through the transfer policy (auxiliaries first, the bus
+        # LAST -- the parent's own landing reserve rides the bus tank and
+        # the child_stranded gate above guarantees the pool covers
+        # bench + endowment + parent_keep, so the bus keeps its reserve by
+        # the drain order). Uniform ships: the exact legacy pair of float
+        # operations on the pool (the max-clamp selects the same float;
+        # the child draw is non-negative by the same gate).
+        ship.draw_tanks_ordered(bench["burn_kg"])
+        ship.draw_tanks_ordered(child_fuel)
         self.spawn_ship(
             child_id,
             ship.star_id,
@@ -1702,10 +1747,14 @@ class EconomyMixin:
         if budget <= 1e-9:
             return self._fail(ship, "plant_busy")
         conv = max(0.0, min(want, space, budget))
+        # B-2: as above -- the conversion cannot exceed what the tanks can
+        # still place; the difference stays honest ore in the hold.
+        if ship.stage_families:
+            conv = min(conv, ship.stage_fill_room_kg())
         if conv <= 1e-9:
             return self._fail(ship, "nothing_to_refine")
         ship.hold_kg -= conv
-        ship.fuel_kg += conv
+        ship.fill_stage_tanks(conv)
         # PHASE 7 deeper: the p-smelter draws the partitions ore-first too
         # (the honest feed order; a no-op unless the split exists).
         from vnp_sim.engineering.production import rebalance_after_take

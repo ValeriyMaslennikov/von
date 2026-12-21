@@ -479,9 +479,12 @@ class Bot:
             # empty list keeps the legacy predicates byte-identical.
             # N27-C (program stage 5): each book also carries its mount
             # state, its explicit structural mass and the environment's own
-            # `spent` read (the sequential burn book: the pool no longer
-            # covers the stage's designed share) -- the spent-stage cycle
-            # below decides strictly on these PUBLISHED fields.
+            # `spent` read (B-2/N32: the stage's OWN live tank is empty --
+            # the deficit rule drops it from every burn set, its structure
+            # is dead mass) -- the spent-stage cycle below decides strictly
+            # on these PUBLISHED fields. B-2 also publishes the live
+            # `propellant_kg` per book (additive; the cycle does not branch
+            # on it -- spent is the honest boolean the kernel computes).
             "stage_books": (
                 [
                     {
@@ -1773,10 +1776,10 @@ class Bot:
         """СПЕНД-СТЕПЕНЬ: отработавшая нижняя ступень становится запасом.
 
         Строго по ОПУБЛИКОВАННЫМ полям наблюдения (никаких чтений ядра):
-        cycle 1 -- recycle_stage: нижняя ступень со spent=true (бак уже не
-        покрывает её проектной доли: топливо израсходовано выжигами, которые
-        сама среда тарифицирует последовательной книгой «ступень жжёт свою
-        долю, затем сбрасывается») и state="attached" или "carried"
+        cycle 1 -- recycle_stage: нижняя ступень со spent=true (B-2/N32:
+        её СОБСТВЕННЫЙ бак пуст -- дефицитное правило ядра исключает её из
+        каждого firing-set, её структура -- мёртвая масса для всех
+        последующих выжигов) и state="attached" или "carried"
         демонтируется в трюм как производственный лом -- легальность и
         запас трюма уже посчитаны средой в stage_verbs.recycle_stage (трюм
         не принимает массу -- бот честно не предлагает; автобус не

@@ -146,7 +146,7 @@ def test_env_gate_opens_per_run(monkeypatch) -> None:
 
 def _refuel_all(sim) -> None:
     for sh in sim.ships.values():
-        sh.fuel_kg = sh.fuel_cap_kg
+        sh.set_tanks(sh.fuel_cap_kg)
 
 
 def test_refused_hop_retries_with_assist_when_gate_open() -> None:
@@ -167,7 +167,7 @@ def test_refused_hop_retries_with_assist_when_gate_open() -> None:
     monkey.setattr(navigation, "GRAV_ASSISTS", True)
     try:
         sim.tick = 4 * 1440  # away from tick 0 (bot decide grid)
-        ship.fuel_kg = 0.45 * ship.fuel_cap_kg
+        ship.set_tanks(0.45 * ship.fuel_cap_kg)
         ok = sim.travel_to_planet(ship.id, tgt_id)
         if ok:
             assert ship.state == "TRANSIT"
@@ -203,7 +203,7 @@ def test_starved_ship_still_refused_when_gate_closed() -> None:
         pytest.skip("seed has no outbound pair in Sol")
     tgt_id = planets[-1]["id"]
     sim.tick = 4 * 1440
-    ship.fuel_kg = 0.0  # cannot afford anything: refusal, never a route
+    ship.set_tanks(0.0)  # cannot afford anything: refusal, never a route
     assert sim.travel_to_planet(ship.id, tgt_id) is False
 
 
@@ -224,7 +224,7 @@ def test_flyby_horizon_resolves_in_the_slow_path_too() -> None:
     monkey.setattr(navigation, "GRAV_ASSISTS", True)
     try:
         sim.tick = 4 * 1440
-        ship.fuel_kg = 0.45 * ship.fuel_cap_kg
+        ship.set_tanks(0.45 * ship.fuel_cap_kg)
         if not sim.travel_to_planet(ship.id, tgt_id):
             pytest.skip("no assisted route for this seed/pair")
         # Walk tick-by-tick to just past the flyby (slow path).

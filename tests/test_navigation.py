@@ -136,7 +136,7 @@ def test_gate_on_deficit_branch(nav_on) -> None:
     """A tank that cannot cover the correction: the deficit stays honest."""
     sim = _make_sim()
     ship = sim.ships["nav-probe"]
-    ship.fuel_kg = 0.0  # dry tank: the correction is unpayable
+    ship.set_tanks(0.0)  # dry tank: the correction is unpayable
     ship.nav_eps = 0.002
     ship.nav_dv_ms = 5000.0
     sim._nav_correction_burn(ship)
@@ -153,7 +153,7 @@ def test_gate_on_correction_scales_with_eps(nav_on) -> None:
     f0 = ship.fuel_kg
     sim._nav_correction_burn(ship)
     small = f0 - ship.fuel_kg
-    ship.fuel_kg = f0
+    ship.set_tanks(f0)
     ship.nav_eps = 0.002
     ship.nav_dv_ms = 5000.0  # the first correction reset the dv field too
     sim._nav_correction_burn(ship)

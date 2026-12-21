@@ -38,7 +38,18 @@ DESIGNED_ION_NTP = {
     "dry_kg": 300_000.0,
     "engines": 2,
     "stage_engines": [ION, NTP],
-    "stage_fuel_frac": [0.85, 0.15],
+    # B-2/N32 (dated reason): the tank shares moved [0.85, 0.15] ->
+    # [0.25, 0.75]. With LIVE per-stage tanks the child LANDS on its BUS
+    # stage alone (Q1; no cross-feed ever moves the ion stage's propellant
+    # into the bus tank), so the bus tank's design share must be able to
+    # hold the landing pool: at 0.15 the mutated child's bus cap sits far
+    # under its honest landing ticket -- a born-dead fleet slot, exactly
+    # the child_stranded class the birth guarantee exists to refuse. The
+    # window [0.60, 0.75] of bus shares keeps the FIRST build attempt
+    # passing (the deterministic a1 mutation draw) -- the child keeps the
+    # pinned 2-stage ion-cruise/NTP-bus architecture, stage 0 still the
+    # ion cruise; only the tank split follows the physics now.
+    "stage_fuel_frac": [0.25, 0.75],
 }
 
 # The parent's feed: always enough ore and a full tank, re-fed every
@@ -62,7 +73,7 @@ def build_designed_child():
         parent.state = "ORBITING"
         for _ in range(attempts):
             parent.hold_kg = HOLD_FEED_KG
-            parent.fuel_kg = parent.fuel_cap_kg
+            parent.set_tanks(parent.fuel_cap_kg)
             if sim.build_child(parent_id, design=dict(design)):
                 return sim.ships[f"{parent_id}-c1"]
         pytest.fail(

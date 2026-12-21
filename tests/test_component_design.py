@@ -310,7 +310,11 @@ def test_pickle_round_trip_and_legacy_defaults():
 
 _E2E = {
     "engine": ION, "stages": 2, "dry_kg": 300_000.0, "engines": 2,
-    "stage_engines": [ION, NTP], "stage_fuel_frac": [0.85, 0.15],
+    # B-2/N32 (the conftest twin, dated reason): the bus share must be
+    # able to hold the child's own landing pool under live tanks -- the
+    # [0.85, 0.15] ion-heavy split is a born-dead blueprint the birth
+    # guarantee now refuses.
+    "stage_engines": [ION, NTP], "stage_fuel_frac": [0.25, 0.75],
     # the farm sized WITH the hull: at 300 t dry the duty draw is ~730 kW,
     # jitter takes it to ~805 -- the 2000 m2 farm generates 871.6 kW and the
     # 700 kW bus routes it (the coherent design the validator demands)
@@ -343,7 +347,7 @@ def test_component_design_is_one_experiment_and_a_repeat_is_not():
     built = 0
     for _ in range(600):
         ship.hold_kg = 2_000_000.0
-        ship.fuel_kg = ship.fuel_cap_kg
+        ship.set_tanks(ship.fuel_cap_kg)
         if sim.build_child(ship.id, design=dict(_E2E)):
             built += 1
             if built >= 2:

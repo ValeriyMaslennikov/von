@@ -279,7 +279,7 @@ def test_universe_transits_ride_the_scheduler_and_arrive_exactly() -> None:
     assert ship.state == "LANDED"
     # launch an honest transit through the public API: ascend first
     # (recall: depot load + ISRU top-off + the real ascent burn), then hop.
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     assert sim.recall(ship.id), "test setup: ascent refused"
     launched = False
     for planets in sim.planets_by_star.values():

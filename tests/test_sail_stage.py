@@ -67,7 +67,13 @@ def _sail_bus_genome(fuel_frac: float = 2.0) -> Genome:
         hold_frac=1.7,
         engines=2,
         stage_engines=(SAIL_FAMILY, "chemical"),
-        stage_fuel_frac=(0.5, 0.5),
+        # B-2/N32 (dated reason): the sail has ZERO propellant flow (the
+        # free-thrust family) -- under live tanks the ENTIRE mixture
+        # ticket debits the CHEM BUS tank, so the bus must own nearly the
+        # whole tank: (0.05, 0.95). The mixture/ue/hours pins are share-
+        # independent; the honest deficit rule now refuses the old 0.5/0.5
+        # split (the bus tank could never carry the ticket it alone pays).
+        stage_fuel_frac=(0.05, 0.95),
         traits=dict(TRAITS),
     )
 
@@ -144,7 +150,7 @@ def test_station_radius_set_at_spawn_and_arrival():
     a_spawn = sim.planet("alpha-cen-p1").a_au
     assert sim.ships["S-2"].planet_a_au == a_spawn
     sim.spawn_ship("S-3", "alpha-cen", "alpha-cen-p1", is_bot=False)
-    sim.ships["S-3"].fuel_kg = sim.ships["S-3"].fuel_cap_kg
+    sim.ships["S-3"].set_tanks(sim.ships["S-3"].fuel_cap_kg)
     sim.travel_to_planet("S-3", "alpha-cen-p2")
     sim._arrive(sim.ships["S-3"])  # the scheduled arrival callback
     assert sim.ships["S-3"].planet_a_au == sim.planet("alpha-cen-p2").a_au
@@ -198,7 +204,7 @@ def test_design_channel_proposes_the_sail_and_the_child_is_born():
     clamped = sim.apply_design(mother, design)
     assert clamped.stage_engines[0] == SAIL_FAMILY  # accepted at tier <= tech
     mother.hold_kg = mother.hold_cap_kg  # pay for the print honestly
-    mother.fuel_kg = mother.fuel_cap_kg
+    mother.set_tanks(mother.fuel_cap_kg)
     assert sim.build_child("M-1", design=design) is True
     kids = [s for s in sim.ships.values() if s.gen == mother.gen + 1]
     assert kids, "the designed sail stack was built"
@@ -238,10 +244,13 @@ def test_sail_cruise_stage_flies_and_spends_the_wings():
     # (g = 1.91) and the LONG route (dv ~11 km/s) needs a 1.8 Mt tank --
     # the same wings/mixture substance on an honestly affordable flight.
     sim = _sim()
+    # B-2/N32: fuel_frac 4.0 -> 6.0 -- the bus tank (0.95 share) must
+    # hold the full mixture ticket (~1.8 Mt) plus the landing reserve on
+    # its own; the ticket's own numbers are fuel-frac-independent.
     sim.spawn_ship("S-5", "alpha-cen", "alpha-cen-p1", is_bot=False,
-                   genome=_sail_bus_genome(fuel_frac=4.0))
+                   genome=_sail_bus_genome(fuel_frac=6.0))
     ship = sim.ships["S-5"]
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     fuel_before = ship.fuel_kg
     assert sim.travel_to_planet("S-5", "alpha-cen-p3") is True
     # the sail's free-thrust share lifts the mixture ue above the chem ue:
@@ -282,7 +291,7 @@ def test_sail_mixed_stack_long_hop_refuses_honest_fuel():
     sim.spawn_ship("S-6", "alpha-cen", "alpha-cen-p1", is_bot=False,
                    genome=_sail_bus_genome())
     ship = sim.ships["S-6"]
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     assert sim.travel_to_planet("S-6", "alpha-cen-p3") is False
     assert ship.last_result == "not_enough_fuel"
     assert ship.fuel_kg == ship.fuel_cap_kg  # nothing burned on the refusal

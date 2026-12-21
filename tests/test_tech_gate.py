@@ -75,7 +75,7 @@ def _prove(sim: SimState, n: int, design: dict | None = None) -> None:
         if successes >= n:
             return
         ship.hold_kg = 2_000_000.0  # keep the industry stocked
-        ship.fuel_kg = ship.fuel_cap_kg  # ...and the tank full (children
+        ship.set_tanks(ship.fuel_cap_kg)  # ...and the tank full (children
         # are endowed 40% of the parent's fuel per build)
         varied = dict(design)
         varied["dry_kg"] = float(varied.get("dry_kg", 260000.0)) + 1000.0 * (
@@ -215,7 +215,7 @@ def test_ion_birth_needs_a_stocked_parent_and_refusals_do_not_count() -> None:
                   "dry_kg": 260000.0, "engines": 2}
     # 1. the honest refusal branch: a drained parent cannot feed the child.
     ship.hold_kg = 2_000_000.0
-    ship.fuel_kg = 10_000.0
+    ship.set_tanks(10_000.0)
     assert not sim.build_child(ship.id, design=dict(ion_design))
     assert ship.last_result in ("too_heavy_to_lift", "child_stranded")
     assert sim.tech_experiments == 0
@@ -226,7 +226,7 @@ def test_ion_birth_needs_a_stocked_parent_and_refusals_do_not_count() -> None:
     ok = False
     for _ in range(400):
         ship.hold_kg = 2_000_000.0
-        ship.fuel_kg = ship.fuel_cap_kg
+        ship.set_tanks(ship.fuel_cap_kg)
         if sim.build_child(ship.id, design=dict(ion_design)):
             ok = True
             break

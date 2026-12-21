@@ -57,7 +57,7 @@ def test_arrival_surveys_the_target(fog) -> None:
         pytest.skip("seed has no second Sol planet")
     tgt_id = planets[-1]["id"]
     sim.tick = 4 * 1440
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     if not sim.travel_to_planet(ship.id, tgt_id):
         pytest.skip("no affordable hop for a full tank on this seed")
     sim.step(max(1, ship.arrival_tick - sim.tick + 5))

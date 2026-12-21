@@ -71,7 +71,7 @@ def alloy_sim(monkeypatch):
 
     for _ in range(400):
         parent.hold_kg = 2_000_000.0
-        parent.fuel_kg = parent.fuel_cap_kg
+        parent.set_tanks(parent.fuel_cap_kg)
         if sim.build_child("S-1", design=dict(DESIGNED_ION_NTP)):
             break
     else:
@@ -483,12 +483,14 @@ def test_pickle_round_trip_carries_the_typed_books(alloy_sim) -> None:
     )
     # The struct object's stored fields, pinned: the slice-3 set plus the
     # slice-5 state, plus the B-1 / V-17 trio (2026-12-29, the design-side
-    # reagent keys -- no LIVE stock fields, the composition stays pure).
+    # reagent keys), plus the B-2 live stock (N32, 2026-12-31 -- the ONE
+    # live field the stage owns; the composition itself stays pure).
     fields = {f.name for f in StageStructure.__dataclass_fields__.values()}
     assert fields == {
         "family", "dry_kg", "tank_shell_kg", "propellant_cap_kg",
         "engines_n", "module_s", "modules_announced", "state",
         "propellant_kind", "propellant_kind_2", "propellant_cap_2_kg",
+        "propellant_kg",
     }
 
 
@@ -507,7 +509,7 @@ def test_recycle_paths_are_replay_deterministic(monkeypatch) -> None:
 
         for _ in range(400):
             parent.hold_kg = 2_000_000.0
-            parent.fuel_kg = parent.fuel_cap_kg
+            parent.set_tanks(parent.fuel_cap_kg)
             if sim.build_child("S-1", design=dict(DESIGNED_ION_NTP)):
                 break
         child = sim.ships["S-1-c1"]

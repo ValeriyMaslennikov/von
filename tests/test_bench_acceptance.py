@@ -150,7 +150,7 @@ def test_built_child_carries_bench_hours() -> None:
     sim = _sim()
     parent = _ship(sim, "mother")
     parent.hold_kg = CHILD_STOCK_KG
-    parent.fuel_kg = parent.fuel_cap_kg
+    parent.set_tanks(parent.fuel_cap_kg)
     ok = False
     for _ in range(12):  # honest NTP mutations: refused drafts redraw
         if sim.build_child(parent.id):
@@ -183,7 +183,7 @@ def test_bench_burn_is_deterministic_per_child() -> None:
         sim = _sim()
         parent = _ship(sim, "mother")
         parent.hold_kg = CHILD_STOCK_KG
-        parent.fuel_kg = parent.fuel_cap_kg
+        parent.set_tanks(parent.fuel_cap_kg)
         ok = False
         for _ in range(12):  # honest NTP mutations: refused drafts redraw
             if sim.build_child(parent.id):

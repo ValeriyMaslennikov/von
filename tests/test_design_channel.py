@@ -89,7 +89,7 @@ def _mother(
     sim.spawn_ship(ship_id, "sol", pid, is_bot=False, genome=genome)
     ship = sim.ships[ship_id]
     ship.state = "ORBITING"
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     ship.hold_kg = hold_kg
     return ship
 
@@ -581,7 +581,7 @@ def test_build_and_mobilization_judge_the_same_design() -> None:
     # build target f_need(d0) = max(1.25*land/0.4, 1.5*keep_post) = 317.8 t
     # (the endowment side dominates; the keep side re-priced to the
     # post-build mass).
-    mom.fuel_kg = 350_000.0
+    mom.set_tanks(350_000.0)
     bot = _bot(sim, mom)
     o = bot._norm(sim._bot_observation(mom))
     d0 = bot._child_design(o)

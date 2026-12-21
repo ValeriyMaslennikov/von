@@ -148,7 +148,7 @@ def test_refit_refuses_without_stock_and_drive_flies_after() -> None:
     assert sim.refit_drive(ship.id)
     ship.hold_kg = 0.0
     ship.engine_name = "nuclear-pulse"
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     assert sim.travel_to_planet(ship.id, _other_planet(sim, ship))
     assert ship.state == "TRANSIT"
 
@@ -162,7 +162,7 @@ def test_grounded_craft_can_still_print_children() -> None:
     rated = ENGINES[ship.engine_name].rated_burn_s
     ship.engine_s = ENGINE_FAIL_FRACTION * rated
     ship.hold_kg = 1.7 * ship.genome.dry_kg * BUILD_LOSS_FACTOR
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     ok = False
     for _ in range(12):  # honest NTP mutations: refused drafts redraw
         if sim.build_child(ship.id):

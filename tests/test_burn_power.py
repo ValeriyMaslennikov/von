@@ -67,7 +67,11 @@ def _ion_genome(stages: int = 1, bus: str | None = None, fuel_frac: float = 2.0)
     )
     if bus is not None:
         kwargs["stage_engines"] = ("electric-ion", bus)
-        kwargs["stage_fuel_frac"] = (0.5, 0.5)
+        # B-2/N32 (dated reason, the mixed_stack_booking twin): with live
+        # tanks the landing reserve rides the BUS tank -- 0.5/0.5 leaves
+        # the bus 1.9 t short of its honest eps-eri reserve + departure
+        # share. The ticket/ue pins are share-independent.
+        kwargs["stage_fuel_frac"] = (0.3, 0.7)
     return Genome(**kwargs)
 
 
@@ -80,7 +84,7 @@ def _ion_ship(
         genome=_ion_genome(2 if bus else 1, bus, fuel_frac),
     )
     ship = sim.ships[ship_id]
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     return ship
 
 
@@ -207,7 +211,7 @@ def test_departure_event_carries_power_only_for_electric_burns():
     )
     # the NTR (power_kw=0) path publishes NO power field
     sim.spawn_ship("C-2", "alpha-cen", "alpha-cen-p1", is_bot=False)
-    sim.ships["C-2"].fuel_kg = sim.ships["C-2"].fuel_cap_kg
+    sim.ships["C-2"].set_tanks(sim.ships["C-2"].fuel_cap_kg)
     sim.travel_to_planet("C-2", "alpha-cen-p2")
     chem_events = [
         e
@@ -254,7 +258,7 @@ def test_throttled_departure_spends_the_exact_ue_ticket():
     # mixture ticket is re-derived in-test either way.
     _ion_ship(sim, "T-3", "eps-eri", "eps-eri-p1", bus="nuclear-thermal")
     ship = sim.ships["T-3"]
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     planets = [p for p in sim.planets_by_star["eps-eri"] if p.id != "eps-eri-p1"]
     assert sim.travel_to_planet("T-3", planets[0].id) is True
     events = [

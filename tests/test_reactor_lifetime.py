@@ -91,7 +91,7 @@ def _chem_genome(reactor_blocks: int = 0) -> object:
 def _ship(sim: SimState, sid: str, genome) -> Ship:
     sim.spawn_ship(sid, "eps-eri", "eps-eri-p1", is_bot=False, genome=genome)
     ship = sim.ships[sid]
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     return ship
 
 
@@ -424,7 +424,7 @@ def test_born_child_starts_with_a_fresh_ledger(designed_child):
     assert reactor_supply_w(child) == 200_000.0
     assert child.reactor_alive == 2
     # the child's first electric burn banks its real seconds (3-R live)
-    child.fuel_kg = child.fuel_cap_kg
+    child.set_tanks(child.fuel_cap_kg)
     t = child.burn_time_s(2_000.0, 1_000.0)
     assert child.reactor_s == [pytest.approx(t), pytest.approx(t)]
 

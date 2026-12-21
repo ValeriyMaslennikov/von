@@ -90,7 +90,7 @@ def test_landing_and_ascent_burn_fuel() -> None:
     surface = sim.get_surface(ship.planet_id)
     surface.stored_kg["metal_ore"] = ship.hold_cap_kg + 120_000.0
     sim.get_surface(ship.planet_id).units[rover_unit_id(ship.id)].fuel_kg = 0.0
-    ship.fuel_kg = 400_000.0  # the honest NTP ascent of a loaded stack is ~300 t
+    ship.set_tanks(400_000.0)  # the honest NTP ascent of a loaded stack is ~300 t
     # Recall loads the HOLD first (to the blueprint's own cap), then the
     # tanks; the ascent burn is computed on dry+cargo (you launch with the
     # cargo aboard).
@@ -143,7 +143,7 @@ def test_recall_without_ascent_fuel_stays_landed() -> None:
     surface = sim.get_surface(ship.planet_id)
     # Fill the hold to its cap first, so the remainder goes to the tanks.
     surface.stored_kg["metal_ore"] = ship.hold_cap_kg + 30_000.0
-    ship.fuel_kg = 0.0
+    ship.set_tanks(0.0)
     ship.hold_kg = 0.0
     # The scenario is "no propellant anywhere": the rover's own tank (filled
     # by the deploy fuel line) must be dry too, or recall would legitimately
@@ -177,7 +177,7 @@ def test_recall_without_ascent_fuel_stays_landed() -> None:
 def test_probe_can_strand_in_orbit_without_landing_fuel() -> None:
     sim = _sim(bots=1)
     ship = next(iter(sim.ships.values()))
-    ship.fuel_kg = 0.0
+    ship.set_tanks(0.0)
     ship.hold_kg = 0.0
     assert not sim.deploy(ship.id)  # cannot afford the landing burn
     assert ship.state == "ORBITING"
@@ -195,7 +195,7 @@ def test_recall_loads_ore_and_refuels_isru() -> None:
     # White-box: the rover hauled this to the depot.
     surface.stored_kg["metal_ore"] = ship.hold_cap_kg + 120_000.0
     err_before = surface.mass_balance_error  # baseline after the injection
-    ship.fuel_kg = 400_000.0  # the honest NTP ascent of a loaded stack is ~300 t
+    ship.set_tanks(400_000.0)  # the honest NTP ascent of a loaded stack is ~300 t
     # The scenario is "the rover spent its deploy grant": its tank is dry, so
     # the fuel line pumps nothing back and the ISRU bookkeeping below holds.
     sim.get_surface(ship.planet_id).units[rover_unit_id(ship.id)].fuel_kg = 0.0
@@ -243,7 +243,7 @@ def test_build_child_transfers_fuel_and_generation() -> None:
     sim = _sim(bots=1)
     parent = next(iter(sim.ships.values()))
     parent.hold_kg = CHILD_STOCK_KG
-    parent.fuel_kg = 500_000.0
+    parent.set_tanks(500_000.0)
     fuel_total_before = parent.fuel_kg
     # REALISM: honest NTP mutations of the seed are tighter designs (hull
     # closure + the 20 km/s class mission filter ~half the jitter space),
@@ -299,7 +299,7 @@ def test_fleet_limit_enforced(monkeypatch: pytest.MonkeyPatch) -> None:
     while len(sim.ships) < 5:
         assert attempts < 500  # every draw is fresh: this must terminate
         ship.hold_kg = CHILD_STOCK_KG
-        ship.fuel_kg = FUEL_CAP_KG
+        ship.set_tanks(FUEL_CAP_KG)
         sim.build_child(ship.id)
         attempts += 1
     assert len(sim.ships) == 5
@@ -318,7 +318,7 @@ def test_fleet_unlimited_by_default() -> None:
     built = 0
     for _ in range(60):
         ship.hold_kg = CHILD_STOCK_KG
-        ship.fuel_kg = FUEL_CAP_KG
+        ship.set_tanks(FUEL_CAP_KG)
         if sim.build_child(ship.id):
             built += 1
     assert built > 5
@@ -347,7 +347,7 @@ def test_bot_build_veto_uses_blueprint_price_not_constant(monkeypatch) -> None:
     # design (and its price) responds to the observed state, so the pricing
     # pin must use the same snapshot the veto sees.
     ship.hold_kg = 360_000.0
-    ship.fuel_kg = 900_000.0
+    ship.set_tanks(900_000.0)
     obs = sim._bot_observation(ship)
     o = bot._norm(obs)
     design = bot._child_design(o)

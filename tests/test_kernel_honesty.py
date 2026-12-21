@@ -227,7 +227,7 @@ def test_refine_propellant_keeps_the_partition_invariant(monkeypatch) -> None:
     monkeypatch.setattr(prod, "PROD_CHAIN", True)
     sim = SimState.create(_SEED)
     ship = sim.spawn_ship("S-5", "sol", "sol-p1", is_bot=False)
-    ship.fuel_kg = ship.fuel_cap_kg * 0.5  # tank space for the conversion
+    ship.set_tanks(ship.fuel_cap_kg * 0.5)  # tank space for the conversion
     ship.hold_kg = 1000.0
     prod.ensure_stocks(ship)["ore"] = 1000.0  # the split is pure ore
 
@@ -248,7 +248,7 @@ def test_stranded_refund_keeps_the_partition_invariant(monkeypatch) -> None:
     ship = sim.spawn_ship("S-6", "sol", "sol-p1", is_bot=False)
     ship.hold_kg = ship.hold_cap_kg
     prod.ensure_stocks(ship)["ore"] = ship.hold_cap_kg
-    ship.fuel_kg = 0.0  # the parent cannot feed ANY endowment: a design
+    ship.set_tanks(0.0)  # the parent cannot feed ANY endowment: a design
     # that clears the assembly gates is still refused -- landable+ascendable
     # needs fuel the empty tank cannot transfer (headroom == 0).
     # The SEED-mother geometry (260 t dry, 4 stages, 2 NTP pods: +1 t of

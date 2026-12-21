@@ -73,7 +73,7 @@ def _spawn(sim: SimState, pid: str, ship_id: str, engine: str):
     sim.spawn_ship(ship_id, "sol", pid, is_bot=False, genome=genome)
     ship = sim.ships[ship_id]
     ship.state = "ORBITING"
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     ship.hold_kg = 350_000.0
     return ship
 

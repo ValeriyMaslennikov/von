@@ -56,9 +56,9 @@ def test_role_selection_by_telemetry(ai_sim) -> None:
     ship.state = "LANDED"
     assert proto.ship_role(ship) == "engineer"
     ship.state = "TRANSIT"
-    ship.fuel_kg = ship.fuel_cap_kg * 0.2
+    ship.set_tanks(ship.fuel_cap_kg * 0.2)
     assert proto.ship_role(ship) == "quartermaster"
-    ship.fuel_kg = ship.fuel_cap_kg * 0.8
+    ship.set_tanks(ship.fuel_cap_kg * 0.8)
     assert proto.ship_role(ship) == "explorer"
 
 

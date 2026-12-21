@@ -57,7 +57,7 @@ def chain_sim(monkeypatch):
     sim.spawn_ship("V-1", "sol", "sol-p1", is_bot=False)
     ship = sim.ships["V-1"]
     ship.rover_slots = 0  # the fabrication branch will run
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     return sim, ship
 
 
@@ -128,7 +128,7 @@ def test_spare_branch_is_not_production_work_birth_guarantee(monkeypatch) -> Non
     sim.spawn_ship("V-2", "sol", "sol-p1", is_bot=False)
     ship = sim.ships["V-2"]
     assert ship.rover_slots > 0  # the hull carries a spare
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     assert sim.chain_service_record == {}
     slots_before = ship.rover_slots
     assert sim.deploy(ship.id) is True
@@ -369,7 +369,7 @@ def test_chain_off_path_is_the_legacy_one_shot(monkeypatch) -> None:
     sim.spawn_ship("V-9", "sol", "sol-p1", is_bot=False)
     ship = sim.ships["V-9"]
     ship.rover_slots = 0  # the fabrication branch, ungated
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     ship.state = "ORBITING"
     ship.hold_kg = 20_000.0  # the hold carries the cost
     assert sim.deploy(ship.id) is True  # one-shot: the rover appears NOW

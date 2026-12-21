@@ -112,7 +112,7 @@ def test_bot_gets_last_result_feedback() -> None:
     ship = next(iter(sim.ships.values()))
     # Enough to land (the honest NTP landing ticket on this world is
     # ~155 t), far from enough for a hop.
-    ship.fuel_kg = 200_000.0
+    ship.set_tanks(200_000.0)
     assert not sim.travel_to_planet(ship.id, "alpha-cen-p1")
     obs = sim._bot_observation(ship)
     assert obs["last_result"] == "not_enough_fuel"  # one-shot feedback delivered

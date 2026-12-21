@@ -29,7 +29,7 @@ def _build_designed(sim: SimState, ship, design: dict) -> object:
     ship.state = "ORBITING"
     for _ in range(400):
         ship.hold_kg = 2_000_000.0
-        ship.fuel_kg = ship.fuel_cap_kg
+        ship.set_tanks(ship.fuel_cap_kg)
         if sim.build_child(ship.id, design=dict(design)):
             return max(sim.ships.values(), key=lambda s: s.gen)
     raise AssertionError(f"design never built: {ship.last_result}")

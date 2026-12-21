@@ -97,14 +97,14 @@ def test_hop_departure_books_service_refusal_does_not():
     sim.spawn_ship("H-1", "alpha-cen", dep, is_bot=False)
     ship = sim.ships["H-1"]
     # a REFUSED hop books nothing (the honest experience counts flown burns)
-    ship.fuel_kg = 0.0
+    ship.set_tanks(0.0)
     assert sim.travel_to_planet("H-1", arr) is False
     assert ship.last_result == "not_enough_fuel"
     assert sim.engine_service_record == {}
     # a flown hop books the family once per execution; a second attempt
     # cannot book again (the ship is now TRANSIT -- the refusal path)
     sim.spawn_ship("H-2", "alpha-cen", dep, is_bot=False)
-    sim.ships["H-2"].fuel_kg = sim.ships["H-2"].fuel_cap_kg  # a full tank
+    sim.ships["H-2"].set_tanks(sim.ships["H-2"].fuel_cap_kg)  # a full tank
     assert sim.travel_to_planet("H-2", arr) is True
     assert sim.engine_service_record == {"nuclear-thermal": 1}
     assert sim.travel_to_planet("H-2", arr) is False
@@ -125,7 +125,7 @@ def test_service_ledger_visible_in_observability():
     sim = _sim()
     dep, arr = _hop_pair(sim)
     sim.spawn_ship("H-2", "alpha-cen", dep, is_bot=False)
-    sim.ships["H-2"].fuel_kg = sim.ships["H-2"].fuel_cap_kg
+    sim.ships["H-2"].set_tanks(sim.ships["H-2"].fuel_cap_kg)
     assert sim.travel_to_planet("H-2", arr) is True
     tp = sim.tech_progress()
     assert tp["engine_service_record"].get("nuclear-thermal") == 1

@@ -142,7 +142,7 @@ def test_orbiting_a_giant_is_legal_physics(real_env) -> None:
     sim = SimState.create(seed=42)
     sim.spawn_ship("P-1", "sol", "sol-mars", is_bot=False)
     ship = sim.ships["P-1"]
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     ship.hold_kg = 0.0
     # Mars -> Jupiter is a legal Hohmann (a parking orbit needs no surface)
     ok = sim.travel_to_planet("P-1", "sol-jupiter")

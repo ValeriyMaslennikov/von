@@ -68,7 +68,7 @@ def test_staged_ship_pays_less_for_the_same_interstellar_hop() -> None:
     # hop + the HONEST landing reserve at the target (PHYS stage 10) -- the
     # reserve is a required check, the charge itself is the hop fuel only
     # (the landing fuel stays in the tank for the arrival burn).
-    staged.fuel_kg = staged.fuel_cap_kg
+    staged.set_tanks(staged.fuel_cap_kg)
     staged.hold_kg = 0.0
     final_mass = staged.dry_kg
     landing = surface_burn_ticket(
@@ -93,7 +93,7 @@ def test_staged_ship_pays_less_for_the_same_interstellar_hop() -> None:
     expected1 = fuel_for_dv(
         single.dry_kg, dv_ms, single.ue_ms,
     )
-    single.fuel_kg = single.fuel_cap_kg
+    single.set_tanks(single.fuel_cap_kg)
     single.hold_kg = 0.0
     assert sim.travel_to_planet("s1", tgt.id)
     assert single.state == "TRANSIT"

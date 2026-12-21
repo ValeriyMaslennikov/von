@@ -76,7 +76,16 @@ def _ion_genome(
     )
     if bus is not None:
         kwargs["stage_engines"] = ("electric-ion", bus)
-        kwargs["stage_fuel_frac"] = (0.5, 0.5)
+        # B-2/N32 (dated reason): the shares moved 0.5/0.5 -> 0.3/0.7. With
+        # LIVE per-stage tanks the LANDING reserve physically rides the BUS
+        # tank (Q1: the landing fires the bus only; no cross-feed exists to
+        # feed it from the ion stage's tank) -- at 0.5/0.5 the bus cap
+        # (450 t) sits 1.9 t under its honest eps-eri reserve + departure
+        # share and the hop refuses not_enough_fuel (the new honest physics,
+        # the exact scenario the pool abstraction used to wave through).
+        # The MIXTURE pins (theta, ue_eff, F_eff, the hours) are share-
+        # independent -- every pinned number below is unchanged.
+        kwargs["stage_fuel_frac"] = (0.3, 0.7)
     return Genome(**kwargs)
 
 
@@ -87,7 +96,7 @@ def _ion_ship(
         ship_id, star, planet, is_bot=False, genome=_ion_genome(2 if bus else 1, bus)
     )
     ship = sim.ships[ship_id]
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     return ship
 
 
@@ -372,7 +381,7 @@ def test_reactor_banks_the_set_seconds_once():
         genome=_ion_genome(2, bus="nuclear-thermal", reactor_blocks=1),
     )
     ship = sim.ships["M-14"]
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     assert ship.reactor_s == [0.0]
     planets = [p for p in sim.planets_by_star["eps-eri"] if p.id != "eps-eri-p1"]
     dv_ms, _ = hohmann(

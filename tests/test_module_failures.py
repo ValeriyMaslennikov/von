@@ -240,7 +240,7 @@ def test_leak_surcharge_is_charged_and_booked() -> None:
     # family-agnostic mechanics (leak booking on a hop): pulse drive
     ship.engine_name = "nuclear-pulse"
     ship.tank_leak_frac = 0.04
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     others = [p for p in sim.planets_by_star["sol"] if p.id != ship.planet_id]
     fuel0 = ship.fuel_kg
     assert sim.travel_to_planet(ship.id, others[0].id)
@@ -276,7 +276,7 @@ def test_landing_reserve_covers_the_leak() -> None:
     )
     assert land is not None
     ship.tank_leak_frac = 0.10  # a bad seal
-    ship.fuel_kg = fuel_req + land[1]  # exact sealed price: no leak headroom
+    ship.set_tanks(fuel_req + land[1])  # exact sealed price: no leak headroom
     assert not sim.travel_to_planet(ship.id, tgt.id)
     assert ship.last_result == "not_enough_fuel"
 
@@ -300,7 +300,7 @@ def test_child_tank_condition_comes_from_the_bench() -> None:
     sim = _sim()
     parent = _ship(sim, "mother")
     parent.hold_kg = 1.1 * parent.dry_kg * BUILD_LOSS_FACTOR
-    parent.fuel_kg = parent.fuel_cap_kg
+    parent.set_tanks(parent.fuel_cap_kg)
     ok = False
     for _ in range(12):  # honest NTP mutations: refused drafts redraw
         if sim.build_child(parent.id):

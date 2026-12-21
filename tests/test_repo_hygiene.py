@@ -272,3 +272,81 @@ def test_ai_prompt_carries_no_retired_physics_literals() -> None:
             f"the prompt still teaches the retired value «{literal}» "
             f"({why})"
         )
+
+
+def test_ship_fuel_kg_writes_live_only_in_the_tank_primitives() -> None:
+    """N32/B-2 (TZ-CORE-1-VARIANT-B §1.1): `Ship.fuel_kg` on a DESIGNED
+    stack is the SUM of the live per-stage stocks -- a write that bypasses
+    the tank primitives desyncs the pool from the tanks and every guard
+    downstream reads a lie. This gate pins the COMPLETE whitelist of
+    write sites: the Ship primitives themselves (the resync, the uniform
+    legacy branches inside them), the uniform-only single-float branches
+    at the fleet/economy seams the primitives deliberately keep inline
+    (the leak charge, the uniform bench, the uniform nav debit), the
+    spawn pool clamp (the load BEFORE the fill policy distributes it),
+    and the UNIT/rover tanks (a separate ledger -- `Unit.fuel_kg`, not
+    the ship pool). A new write site must either go through a primitive
+    or consciously extend this whitelist with a dated reason."""
+    import ast
+
+    whitelist = {
+        ("vnp_sim/universe/sim.py", "_sync_fuel_from_stocks"),
+        ("vnp_sim/universe/sim.py", "fill_stage_tanks"),
+        ("vnp_sim/universe/sim.py", "draw_stage_fuel"),
+        ("vnp_sim/universe/sim.py", "draw_tanks_ordered"),
+        ("vnp_sim/universe/sim.py", "set_tanks"),
+        ("vnp_sim/universe/sim.py", "draw_cluster_fuel"),
+        ("vnp_sim/universe/fleet.py", "_charge_leak"),
+        ("vnp_sim/universe/fleet.py", "refit_drive"),
+        ("vnp_sim/universe/fleet.py", "_nav_correction_burn"),
+        ("vnp_sim/universe/reproduction.py", "spawn_ship"),
+        ("vnp_sim/units/unit.py", "__init__"),
+        ("vnp_sim/units/unit.py", "from_dict"),
+        ("vnp_sim/world/state.py", "_tick_refuel"),
+        ("vnp_sim/world/state.py", "import_unit"),
+    }
+    offenders: list[str] = []
+    for f in (REPO / "vnp_sim").rglob("*.py"):
+        rel = f.relative_to(REPO).as_posix()
+        tree = ast.parse(f.read_text(encoding="utf-8"))
+        stack: list[str] = [""]
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                stack.append(node.name)
+        # walk with function context (recursive visitor)
+        def _walk(t, fn, rel=rel):
+            if isinstance(t, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fn.append(t.name)
+                for ch in ast.iter_child_nodes(t):
+                    _walk(ch, fn, rel)
+                fn.pop()
+                return
+            if isinstance(t, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+                targets = t.targets if isinstance(t, ast.Assign) else [t.target]
+                for tgt in targets:
+                    if not (isinstance(tgt, ast.Attribute) and tgt.attr == "fuel_kg"):
+                        continue
+                    # UNIT/rover tanks are a SEPARATE ledger (Unit.fuel_kg,
+                    # never the ship pool): a receiver named rover/unit --
+                    # or any `...units[...]` subscript -- is the unit book.
+                    base = tgt.value
+                    if isinstance(base, ast.Subscript):
+                        base = base.value
+                    recv = (
+                        base.id if isinstance(base, ast.Name) else
+                        base.attr if isinstance(base, ast.Attribute) else "?"
+                    )
+                    if recv in ("rover", "unit", "u", "away_rover",
+                                "far_unit", "units") or recv.endswith("units"):
+                        continue
+                    if (rel, fn[-1] or "<module>") not in whitelist:
+                        offenders.append(f"{rel}:{tgt.lineno}: {fn[-1] or '<module>'}")
+            for ch in ast.iter_child_nodes(t):
+                _walk(ch, fn, rel)
+        _walk(tree, [])
+    assert not offenders, (
+        "Ship.fuel_kg written outside the tank primitives (B-2: the pool is "
+        "the SUM of the live stocks -- route the write through "
+        "draw_*/fill_stage_tanks/set_tanks or extend the whitelist with a "
+        f"dated reason): {offenders}"
+    )

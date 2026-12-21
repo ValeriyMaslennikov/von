@@ -135,7 +135,7 @@ def test_effective_thrust_and_ue_skip_carried(designed_child) -> None:
 def test_staged_pricing_counts_the_firing_suffix(designed_child) -> None:
     sim = _sim()
     child = designed_child(sim, "S-1")
-    child.fuel_kg = child.fuel_cap_kg
+    child.set_tanks(child.fuel_cap_kg)
     dry = child.dry_kg + child.hold_kg
     both = child.staged_fuel(dry, 5_000.0)
     assert sim.detach_stage(child.id) is True

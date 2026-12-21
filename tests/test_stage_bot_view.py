@@ -60,7 +60,7 @@ def _designed_ship(sim: SimState, ship_id: str):
     )
     sim.spawn_ship(ship_id, "eps-eri", "eps-eri-p1", is_bot=False, genome=genome)
     ship = sim.ships[ship_id]
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     return ship
 
 
@@ -104,7 +104,7 @@ def test_uniform_observation_gains_no_key() -> None:
     no stage_families, no stage_books -- and the legacy mounted count."""
     sim = _sim()
     ship = sim.spawn_ship("M-32", "eps-eri", "eps-eri-p1", is_bot=False)
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     obs = sim._bot_observation(ship)
     blk = obs["ship"]
     assert "stage_families" not in blk
@@ -140,7 +140,7 @@ def test_bot_uniform_predicate_unchanged() -> None:
     hours >= rated asks for the refit, hours < rated does not."""
     sim = _sim()
     ship = sim.spawn_ship("M-34", "eps-eri", "eps-eri-p1", is_bot=False)
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     bot = _bot(sim, "M-34")
     # Below the passport: no proactive refit request (nothing is due).
     ship.module_s[0] = 0.5 * ENGINE_SERVICE_FRACTION * ship.engine.rated_burn_s
@@ -214,7 +214,7 @@ def test_uniform_due_refit_transit_guard() -> None:
     in TRANSIT -> no refit proposal; in orbit -> the legacy refit."""
     sim = _sim()
     ship = sim.spawn_ship("M-37", "eps-eri", "eps-eri-p1", is_bot=False)
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     ship.module_s[0] = 1.01 * ENGINE_SERVICE_FRACTION * ship.engine.rated_burn_s
     cost = sim._refit_cost_kg(ship)
     ship.hold_kg = max(ship.hold_kg, cost + 10_000.0)
@@ -233,7 +233,7 @@ def test_fuel_blocked_refine_is_not_proposed_in_transit() -> None:
     refine mid-flight -- the poll waits; parked it re-runs ISRU."""
     sim = _sim()
     ship = sim.spawn_ship("M-38", "eps-eri", "eps-eri-p1", is_bot=False)
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     ship.hold_kg = max(ship.hold_kg, 5_000.0)
     bot = _bot(sim, "M-38")
     bot.fuel_blocked = True

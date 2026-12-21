@@ -154,10 +154,10 @@ def test_interstellar_hop_takes_tens_of_thousands_of_years() -> None:
     # ~11.7 km/s) — the refusal arm pins that. The viable 3-stage seed flies
     # from the full tank.
     ship.stages = 1
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     assert not sim.travel_to(ship.id, "alpha-cen")
     ship.stages = 3  # the seed design again
-    ship.fuel_kg = ship.fuel_cap_kg  # white-box: a fully tanked probe
+    ship.set_tanks(ship.fuel_cap_kg)  # white-box: a fully tanked probe
     assert sim.travel_to(ship.id, "alpha-cen")
     span_years = (ship.arrival_tick - ship.depart_tick) / TICKS_PER_YEAR
     # REALISM: the honest NTP cap (8 km/s, DERIVED) puts a 4.37 ly hop at
@@ -176,7 +176,7 @@ def test_ntp_cannot_afford_the_dearest_sol_hop() -> None:
     """
     sim = _sim(bots=1)
     ship = next(iter(sim.ships.values()))
-    ship.fuel_kg = ship.fuel_cap_kg  # a fully tanked honest probe
+    ship.set_tanks(ship.fuel_cap_kg)  # a fully tanked honest probe
     others = [p for p in sim.planets_by_star["sol"] if p.id != ship.planet_id]
     assert not sim.travel_to_planet(ship.id, others[0].id)
     assert ship.last_result == "not_enough_fuel"
@@ -186,7 +186,7 @@ def test_ntp_cannot_afford_the_dearest_sol_hop() -> None:
 def test_travel_rejected_without_fuel() -> None:
     sim = _sim(bots=1)
     ship = next(iter(sim.ships.values()))
-    ship.fuel_kg = 5.0  # not enough for any burn
+    ship.set_tanks(5.0)  # not enough for any burn
     others = [p for p in sim.planets_by_star["sol"] if p.id != ship.planet_id]
     assert not sim.travel_to_planet(ship.id, others[0].id)
     assert ship.state == "ORBITING"  # refusal: still parked

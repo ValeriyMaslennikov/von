@@ -58,7 +58,7 @@ def _uniform_ship(sim: SimState, ship_id: str, engines: int = 2):
     )
     sim.spawn_ship(ship_id, "sol", "sol-p1", is_bot=False, genome=genome)
     ship = sim.ships[ship_id]
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     return ship
 
 
@@ -78,7 +78,7 @@ def _mixed_ship(sim: SimState, ship_id: str, cruise: str, bus: str):
     )
     sim.spawn_ship(ship_id, "eps-eri", "eps-eri-p1", is_bot=False, genome=genome)
     ship = sim.ships[ship_id]
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     assert ship.stage_families == (cruise, bus)
     return ship
 
@@ -171,11 +171,11 @@ def test_hop_reserve_is_priced_by_the_landing_stage_not_the_cruise_ue() -> None:
     assert entry["fuel_kg"] == pytest.approx(hop_fuel + reserve, rel=1e-6)
 
     # The gate brackets at the honest ticket (leak-free craft).
-    ship.fuel_kg = hop_fuel + reserve - 1.0  # one kg short
+    ship.set_tanks(hop_fuel + reserve - 1.0)  # one kg short
     assert sim.travel_to_planet(ship.id, tgt) is False
     assert ship.last_result == "not_enough_fuel"
 
-    ship.fuel_kg = hop_fuel + reserve  # exactly enough
+    ship.set_tanks(hop_fuel + reserve)  # exactly enough
     assert sim.travel_to_planet(ship.id, tgt) is True
     assert ship.state == "TRANSIT"
 

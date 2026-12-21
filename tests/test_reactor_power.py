@@ -236,7 +236,7 @@ def _ion_ship(sim: SimState, ship_id: str, engines: int, reactor_blocks: int):
         genome=_ion_genome(engines, reactor_blocks),
     )
     ship = sim.ships[ship_id]
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     return ship
 
 
@@ -406,7 +406,7 @@ def test_reactor_design_is_one_experiment_and_a_repeat_is_not():
     built = 0
     for _ in range(600):
         ship.hold_kg = 2_000_000.0
-        ship.fuel_kg = ship.fuel_cap_kg
+        ship.set_tanks(ship.fuel_cap_kg)
         if sim.build_child(ship.id, design=dict(_E2E)):
             built += 1
             if built >= 2:

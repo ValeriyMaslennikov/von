@@ -69,8 +69,9 @@ if TYPE_CHECKING:  # hints only: a runtime sim import here would be a cycle
 
 # --- fleet spawn constants (moved verbatim from sim.py, P3-T3) --------------
 # First generation launches ~3/4 fueled. The tank follows the seed genome
-# (REALISM 2026-12-12: NTP seed carries 1.25 fuel fractions = 562.5 t), so
-# the spawn load tracks it instead of the old fixed 340 t of the 450 t tank.
+# (REALISM 2026-12-12 + N32 doc-drift fix: the NTP seed carries fuel_frac
+# 2.0 = a 900 t tank, so START_FUEL_KG = 675 t; the old "1.25 = 562.5 t"
+# comment above had been stale since the seed's fuel fraction moved).
 START_FUEL_KG = round(0.75 * Genome.seed_genome().fuel_cap_kg)
 
 SHIP_COLORS = (
@@ -159,6 +160,16 @@ class ReproductionMixin:
                     st.module_s[0] = w
                 st.modules_announced = set()
             ship.module_s = []
+            # B-2 (TZ-CORE-1-VARIANT-B §5.2): the spawn load is DISTRIBUTED
+            # across the stage tanks at birth -- the fill policy (bus first,
+            # the auxiliaries in ascending order, each tank capped at its
+            # own design share). The bus-first order is the birth guarantee:
+            # a child's LANDING ticket (Q1, the bus stage) is covered by the
+            # bus tank BEFORE any auxiliary takes its share -- a newborn
+            # that cannot land its own endowment was refused at the
+            # child_stranded gate with the bus-cap term it can actually
+            # honor. Uniform ships never enter (the pool is the one tank).
+            ship.fill_stage_tanks(ship.fuel_kg)
         else:
             ship.stage_families = ()
             # PHYS stage 11: a bench-tested module starts with the hours its

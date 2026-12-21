@@ -342,7 +342,7 @@ def test_designed_mother_raises_designed_children_through_plain_designs(designed
     child = None
     for _ in range(400):  # the honest channel: mutation redraws on refusal
         mother.hold_kg = 2_000_000.0
-        mother.fuel_kg = mother.fuel_cap_kg
+        mother.set_tanks(mother.fuel_cap_kg)
         if sim.build_child(mother.id, design=dict(plain)):
             child = sim.ships["X-1-c1-c1"]
             break
@@ -378,7 +378,7 @@ def test_chemical_bus_honestly_refuses_a_heavy_stack_on_a_heavy_world() -> None:
     refusals = 0
     for _ in range(120):
         ship.hold_kg = 2_000_000.0
-        ship.fuel_kg = ship.fuel_cap_kg
+        ship.set_tanks(ship.fuel_cap_kg)
         if not sim.build_child(ship.id, design=dict(design)):
             refusals += 1
     assert refusals > 0, "the chem bus must honestly refuse sometimes"

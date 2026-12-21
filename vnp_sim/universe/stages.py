@@ -120,6 +120,18 @@ class StageStructure:
     propellant_kind: str = "storable"
     propellant_kind_2: str = ""
     propellant_cap_2_kg: float = 0.0
+    # B-2 (TZ-CORE-1-VARIANT-B §1.1/§5.2, cycle 3 2026-12-31): the stage's
+    # LIVE propellant stock -- the tank the stage OWNS (variant A kept one
+    # ship-level pool; variant B makes the burn debits per-tank). Fresh
+    # spawns are filled bus-first by ReproductionMixin.spawn_ship (the
+    # documented fill order); a pre-B-2 pickle carries NO instance
+    # attribute and the ship-level lazy migration seeds the books ONCE on
+    # the first tank read -- the pool maps to the BUS tank, every other
+    # stage reads 0.0 ("no invented stock", the spec's own migration
+    # policy; the sum is preserved bit-exactly). Uniform ships never grow
+    # stage structs, so their pool IS the one implicit bus tank -- every
+    # legacy number stays byte-identical.
+    propellant_kg: float = 0.0
 
     @property
     def mechanism_kg(self) -> float:

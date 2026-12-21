@@ -55,7 +55,7 @@ def _mixed_ship(sim: SimState, ship_id: str, cruise: str, bus: str):
     )
     sim.spawn_ship(ship_id, "eps-eri", "eps-eri-p1", is_bot=False, genome=genome)
     ship = sim.ships[ship_id]
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     assert ship.stage_families == (cruise, bus)
     return ship
 

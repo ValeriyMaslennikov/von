@@ -367,7 +367,7 @@ def test_build_child_drains_the_partitions_ore_first(chain_sim) -> None:
         "spares": {"panel_set": 300.0},
     }
     ship.hold_kg = 32_300.0
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     cost = ship.genome.build_cost_kg
     # A build that CAN afford the price: the hold drains ore-first.
     ship.hold_kg += cost

@@ -108,7 +108,7 @@ def test_isru_block_is_conditional_and_honest_at_birth(sim: SimState) -> None:
 def test_isru_ready_is_exactly_what_the_smelter_converts(sim: SimState) -> None:
     ship = sim.ships["P-1"]
     ship.hold_kg = 500.0
-    ship.fuel_kg = 0.0
+    ship.set_tanks(0.0)
     # V-13: the first call HARVESTS the open window (the idle-flight head
     # start) -- the observation published exactly this batch.
     obs = build_observation(sim, ship)
@@ -182,12 +182,12 @@ def test_world_card_publishes_both_ascent_tickets(sim: SimState) -> None:
     # the worst case prices a FULL bay; the partial prices the load aboard
     assert partial <= worst
     # the readable deadlock: fuel between the two tickets
-    ship.fuel_kg = (partial + worst) / 2.0
+    ship.set_tanks((partial + worst) / 2.0)
     card2 = sim._bot_observation(ship)["ship"]
     assert card2["can_ascend"] is False
     assert card2["can_ascend_partial"] is True
     # and the honest both-false: not enough even light
-    ship.fuel_kg = partial / 2.0
+    ship.set_tanks(partial / 2.0)
     card3 = sim._bot_observation(ship)["ship"]
     assert card3["can_ascend"] is False
     assert card3["can_ascend_partial"] is False

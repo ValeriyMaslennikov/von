@@ -875,7 +875,9 @@ class Ship:
         thr = self._module_fail_s()
         return sum(1 for s in self.module_s if s < thr)
 
-    def bank_burn(self, t: float, stage: int | None = None) -> None:
+    def bank_burn(
+        self, t: float, stage: int | None = None, fire: tuple[int, ...] | None = None
+    ) -> None:
         """Bank t seconds of thrust into every ALIVE module (§15).
 
         Modules fire together; the seconds are real thrust time, so the burn
@@ -895,8 +897,19 @@ class Ship:
         module, the wrong-threshold class the move closed). The firing set
         is exactly burn_set_stages(stage): None -> every attached stage,
         j -> stage j. Uniform ships: the flat book (byte-identical).
+
+        B-2 `fire`: an EXPLICIT firing subset (the deficit-filtered set of
+        a live-tank booking, book_cluster_burn) -- a stage whose tank
+        could not cover its flow share did not fire, so it banks no hours.
+        None (default) keeps the burn_set_stages(stage) semantics exactly;
+        a designed ship never passes fire=() here (an empty booking is a
+        refusal, not a burn).
         """
         if self._has_stage_books():
+            if fire is not None:
+                for j in fire:
+                    self._stage_bank(j, t)
+                return
             for j in self.burn_set_stages(stage):
                 self._stage_bank(j, t)
             return
@@ -950,6 +963,7 @@ class Ship:
         fuel_burned_kg: float,
         thrust_n: float | None = None,
         stage: int | None = None,
+        fire: tuple[int, ...] | None = None,
     ) -> float:
         """Impulsive-burn duration at ignition mass; ALSO banks engine hours.
 
@@ -968,13 +982,20 @@ class Ship:
         # bank_burn retires any module that crosses its fail threshold during
         # this very burn. Non-electric families (demand = 0) and blockless
         # craft bank nothing: bit-identical paths.
-        reactor_load_w = self.electric_burn_demand_w(stage)
+        # B-2: an EXPLICIT firing subset prices the demand over the subset
+        # only (a deficit-dropped stage neither banks hours nor loads the
+        # bus); fire=None keeps the legacy demand exactly.
+        reactor_load_w = (
+            self.set_demand_w(fire)
+            if fire is not None and self._has_stage_books()
+            else self.electric_burn_demand_w(stage)
+        )
         t = burn_time_s(
             dv_ms,
             self.thrust_n if thrust_n is None else thrust_n,
             self.dry_kg + self.hold_kg + fuel_burned_kg,
         )
-        self.bank_burn(t, stage)
+        self.bank_burn(t, stage, fire)
         # The mounted reactor blocks bank the SAME real seconds the engines
         # bank (the 3-T throttle already stretched t to t_nominal/theta
         # through the reduced thrust).
@@ -1120,6 +1141,10 @@ class Ship:
                 "dry_kg": round(s.dry_kg, 1),
                 "tank_shell_kg": round(s.tank_shell_kg, 1),
                 "propellant_cap_kg": round(s.propellant_cap_kg, 1),
+                # B-2 (N32, additive): the stage's LIVE stock -- its own
+                # tank's contents (designed stacks only; uniform ships have
+                # no structures to publish, byte-identical).
+                "propellant_kg": round(self.stage_fuel_kg(j), 1),
                 "engines_n": s.engines_n,
                 # Slice 3 (additive): the stage's own resource snapshot.
                 "modules_alive": self._stage_alive_n(j),
@@ -1357,6 +1382,380 @@ class Ship:
             return self.ue_ms
         return f_eff / flow_total
 
+    # --- CORE-1 variant B / B-2: the LIVE per-stage propellant stocks ----
+    # (TZ-CORE-1-VARIANT-B §1.1/§2, cycle 3 2026-12-31). The stage OWNS its
+    # tank: every burn debits the FIRING stages' own stocks, every fill
+    # fills the tanks in the documented order, transfers out drain the
+    # auxiliaries first so the bus (the landing/ascent stage, Q1) keeps the
+    # surface reserve. `fuel_kg` stays the stored ship-level field -- the
+    # SUM of the attached (and carried) stocks, resynced by every primitive
+    # -- so every legacy reader (telemetry, guards, hashes) keeps the same
+    # number. UNIFORM ships (`stage_families == ()`, no structs) never
+    # materialize tanks at all: the pool IS the one implicit bus tank and
+    # every primitive below takes the exact legacy single-float branch --
+    # byte-identical by construction (the discipline every prior slice
+    # followed; the anchors' fleets are uniform).
+
+    def _seed_stage_stocks_once(self) -> None:
+        """B-2 lazy migration (the 3-R pattern): map the pre-slice pool
+        onto the stage tanks on the FIRST tank read.
+
+        A pre-B-2 pickle of a DESIGNED ship carries structs WITHOUT the
+        `propellant_kg` instance attribute (the class default reads 0.0).
+        The documented migration policy (the spec's own words): the pool
+        reads as "the BUS tank carries it, the others are empty" -- no
+        invented stock, the sum preserved bit-exactly. The bus may
+        legitimately sit ABOVE its design cap in this one transitional
+        read (an old save's pool was never per-tank clamped): an over-full
+        tank drains by burns and never fills again until it is under the
+        cap -- the honest transitional state, documented rather than
+        silently destroyed propellant. Fresh B-2 spawns write the stocks
+        directly (spawn_ship); uniform ships never enter here.
+        """
+        structs = getattr(self, "stage_structs", ())
+        if not structs or not self.stage_families:
+            return
+        if all("propellant_kg" in st.__dict__ for st in structs):
+            return  # already migrated / natively written
+        bus = self.bus_stage_index
+        for j, st in enumerate(structs):
+            if "propellant_kg" not in st.__dict__:
+                st.propellant_kg = float(self.fuel_kg) if j == bus else 0.0
+
+    def stage_fuel_kg(self, stage: int) -> float:
+        """The LIVE stock of one stage's own tank (B-2). Lazy-seeded."""
+        if not self.stage_families or not getattr(self, "stage_structs", ()):
+            return self.fuel_kg  # uniform: the pool IS the implicit bus tank
+        self._seed_stage_stocks_once()
+        structs = self.stage_structs
+        j = max(0, min(int(stage), len(structs) - 1))
+        return float(structs[j].propellant_kg)
+
+    def stage_fuel_cap_kg(self, stage: int) -> float:
+        """The stage tank's design capacity (f_j x fuel_cap_kg; B-2 read)."""
+        structs = getattr(self, "stage_structs", ())
+        if not structs or not self.stage_families:
+            return self.fuel_cap_kg  # uniform: one implicit bus tank
+        j = max(0, min(int(stage), len(structs) - 1))
+        return float(structs[j].propellant_cap_kg)
+
+    def _sync_fuel_from_stocks(self) -> None:
+        """Resync the ship-level pool to the tanks' sum (fixed ascending
+        index order -- deterministic float order; every struct rides the
+        books, carried tanks included: their mass is aboard)."""
+        structs = getattr(self, "stage_structs", ())
+        if not structs or not self.stage_families:
+            return
+        total = 0.0
+        for st in structs:
+            total += float(st.propellant_kg)
+        self.fuel_kg = total
+
+    def _fill_tank(self, stage: int, kg: float) -> float:
+        """Credit one stage's tank (capped at its design capacity); the
+        amount actually placed."""
+        structs = self.stage_structs
+        j = max(0, min(int(stage), len(structs) - 1))
+        st = structs[j]
+        room = max(0.0, float(st.propellant_cap_kg) - float(st.propellant_kg))
+        take = min(max(0.0, float(kg)), room)
+        st.propellant_kg = float(st.propellant_kg) + take
+        return take
+
+    def fill_stage_tanks(self, kg: float) -> float:
+        """Fill the tanks from an EXTERNAL source (depot / ISRU / rover
+        pump-back), the B-2 fill policy (D-14): the BUS tank first (the
+        surface stage, the tank the landing and ascent tickets fire), then
+        the remaining ATTACHED stages in ascending index order, each
+        capped at its own design capacity. Carried tanks receive nothing
+        (their plumbing is the cross-feed class, B-4). Returns the placed
+        kg; the caller keeps the unplaced remainder in its own ledger.
+
+        Uniform ships: the implicit bus tank IS the pool -- the caller's
+        clamp (`fuel_cap_kg - fuel_kg`) already sized the load, so the fill
+        is the exact legacy `+=` (byte-identical float op).
+        """
+        kg = max(0.0, float(kg))
+        if not self.stage_families or not getattr(self, "stage_structs", ()):
+            self.fuel_kg = self.fuel_kg + kg
+            return kg
+        self._seed_stage_stocks_once()
+        left = kg
+        bus = self.bus_stage_index
+        left -= self._fill_tank(bus, left)
+        # The auxiliary order is the ATTACHED-STATE firing set (never a
+        # bare range: after a detach_stage the bottom index is a CARRIED
+        # stage whose tank holds by D-14 -- no fill reaches it, ever).
+        for j in self.burn_set_stages(None):
+            if j == bus or left <= 0.0:
+                continue
+            left -= self._fill_tank(j, left)
+        self._sync_fuel_from_stocks()
+        return kg - left
+
+    def stage_fill_room_kg(self) -> float:
+        """How much the fill policy can still place (B-2): the bus tank
+        first, then the attached auxiliaries -- carried tanks excluded.
+        Uniform: exactly the legacy headroom expression."""
+        if not self.stage_families or not getattr(self, "stage_structs", ()):
+            return self.fuel_cap_kg - self.fuel_kg
+        self._seed_stage_stocks_once()
+        bus = self.bus_stage_index
+        room = max(0.0, self.stage_fuel_cap_kg(bus) - self.stage_fuel_kg(bus))
+        # The attached-state set again (D-14: carried tanks hold).
+        for j in self.burn_set_stages(None):
+            if j == bus:
+                continue
+            room += max(0.0, self.stage_fuel_cap_kg(j) - self.stage_fuel_kg(j))
+        return room
+
+    def _draw_tank(self, stage: int, kg: float) -> None:
+        """Debit one stage's own tank (never another's -- the B-2
+        independence rule; no cross-feed exists to borrow through)."""
+        structs = self.stage_structs
+        j = max(0, min(int(stage), len(structs) - 1))
+        st = structs[j]
+        st.propellant_kg = max(0.0, float(st.propellant_kg) - max(0.0, float(kg)))
+
+    def draw_stage_fuel(self, stage: int, kg: float) -> None:
+        """Debit ONE stage's tank (the bus tickets and the per-stage bench
+        fires). Uniform: the exact legacy single-pool subtraction."""
+        if not self.stage_families or not getattr(self, "stage_structs", ()):
+            self.fuel_kg = max(0.0, self.fuel_kg - kg)
+            return
+        self._seed_stage_stocks_once()
+        self._draw_tank(stage, kg)
+        self._sync_fuel_from_stocks()
+
+    def draw_tanks_ordered(self, kg: float) -> None:
+        """Debit for an EXTERNAL consumer (the child endowment, the rover
+        grant, the builder's bench): the AUXILIARIES first (ascending
+        index), the BUS tank LAST (D-15). The existing pool-level gates
+        (parent_keep / the ascent reserve) then imply the bus tank keeps
+        the reserve: pool - draw >= reserve and the draw drained every
+        auxiliary before touching the bus, so bus_after = pool - draw
+        whenever the auxiliaries were too small to cover it. Uniform: the
+        exact legacy single-pool subtraction."""
+        kg = max(0.0, float(kg))
+        if not self.stage_families or not getattr(self, "stage_structs", ()):
+            self.fuel_kg = max(0.0, self.fuel_kg - kg)
+            return
+        self._seed_stage_stocks_once()
+        bus = self.bus_stage_index
+        # The attached-state set again (D-14: a carried tank's stock is
+        # frozen -- it never feeds a transfer).
+        for j in self.burn_set_stages(None):
+            if j == bus:
+                continue
+            take = min(kg, self.stage_fuel_kg(j))
+            if take > 0.0:
+                self._draw_tank(j, take)
+                kg -= take
+            if kg <= 0.0:
+                break
+        if kg > 0.0:
+            self._draw_tank(bus, kg)
+        self._sync_fuel_from_stocks()
+
+    def set_tanks(
+        self, kg: float, per_stage: tuple[float, ...] | None = None
+    ) -> None:
+        """White-box/test/founder seam (the engine_s setter's discipline):
+        set the craft's propellant state DIRECTLY.
+
+        Designed stacks: `per_stage=None` zeroes every tank then runs the
+        FILL POLICY for `kg` (the bus-first order, each tank capped --
+        what a fresh spawn would hold); an explicit `per_stage` tuple sets
+        each attached tank's stock verbatim (a leftover shorter than the
+        tuple reads 0.0), then the pool resyncs. Uniform ships: the pool
+        assignment itself (their one implicit bus tank IS the pool).
+        PRODUCTION CODE NEVER CALLS THIS -- the tank primitives above are
+        the only sanctioned mutation path, and the write-site whitelist is
+        pinned by the hygiene gate; this seam exists so white-box tests
+        (and a founder's manual probe) can stage a scene without silently
+        desyncing the pool from the tanks."""
+        if not self.stage_families or not getattr(self, "stage_structs", ()):
+            self.fuel_kg = float(kg)
+            return
+        self._seed_stage_stocks_once()
+        structs = self.stage_structs
+        if per_stage is None:
+            for st in structs:
+                st.propellant_kg = 0.0
+            self.fill_stage_tanks(float(kg))
+            return
+        for j, st in enumerate(structs):
+            st.propellant_kg = (
+                max(0.0, float(per_stage[j])) if j < len(per_stage) else 0.0
+            )
+        self._sync_fuel_from_stocks()
+
+    def cluster_flow_shares(
+        self, fire: tuple[int, ...], theta: float
+    ) -> tuple[float, ...]:
+        """Per-stage PROPELLANT FLOW shares w_j of a firing set (B-2):
+        w_j = (F_j*theta_j/ue_j) / sum_k(F_k*theta_k/ue_k) -- the actual
+        mass-flow fractions of the parallel burn (a throttled electric
+        stage passes less flow per newton). The shares sum to 1 (within
+        the last float ulp) and the debit fuel_req*w_j reproduces the
+        mixture's exact total. A sail stage (ue = inf) flows nothing."""
+        flows = []
+        for j in fire:
+            f_j = self.stage_thrust_eff_n(j, theta)
+            ue_j = self.stage_ue_ms(j)
+            flows.append((f_j / ue_j) if ue_j > 0.0 else 0.0)
+        total = sum(flows)
+        if total <= 0.0:
+            return (0.0,) * len(fire)
+        return tuple(f / total for f in flows)
+
+    def set_thrust_eff_n(self, fire: tuple[int, ...], theta: float) -> float:
+        """The booked set thrust over an EXPLICIT firing subset (B-2:
+        deficit-dropped stages contribute nothing -- their theta_j is 0 by
+        the empty-tank rule). Uniform callers never pass a set."""
+        return sum(self.stage_thrust_eff_n(j, theta) for j in fire)
+
+    def set_ue_eff_ms(self, fire: tuple[int, ...], theta: float) -> float:
+        """The flow mixture over an EXPLICIT firing subset (B-2)."""
+        f_eff = 0.0
+        flow_total = 0.0
+        for j in fire:
+            f_j = self.stage_thrust_eff_n(j, theta)
+            f_eff += f_j
+            ue_j = self.stage_ue_ms(j)
+            if ue_j > 0.0:
+                flow_total += f_j / ue_j
+        if flow_total <= 0.0 or f_eff <= 0.0:
+            return self.ue_ms
+        return f_eff / flow_total
+
+    def set_demand_w(self, fire: tuple[int, ...]) -> float:
+        """The electric demand of an EXPLICIT firing subset (B-2: a
+        deficit-dropped stage draws no power -- it did not fire)."""
+        demand = 0.0
+        for j in fire:
+            spec = ENGINES.get(self.stage_families[j], self.engine)
+            if spec.power_kw > 0.0:
+                demand += spec.power_kw * 1000.0 * self.stage_alive_modules(j)
+        return demand
+
+    def draw_cluster_fuel(
+        self, fire: tuple[int, ...], theta: float, fuel_req: float
+    ) -> None:
+        """Debit a whole-cluster burn by its FLOW SHARES (B-2): each firing
+        stage's own tank loses fuel_req*w_j -- the physical parallel-flow
+        split of the priced ticket (the pricing stays the registered
+        staged/mixture convention, C3-3). Uniform: the exact legacy
+        single-pool subtraction."""
+        if not self.stage_families or not getattr(self, "stage_structs", ()):
+            self.fuel_kg = max(0.0, self.fuel_kg - fuel_req)
+            return
+        self._seed_stage_stocks_once()
+        shares = self.cluster_flow_shares(fire, theta)
+        for j, w_j in zip(fire, shares, strict=True):
+            self._draw_tank(j, fuel_req * w_j)
+        self._sync_fuel_from_stocks()
+
+    def book_cluster_burn(
+        self, final_mass_kg: float, dv_ms: float, theta: float
+    ) -> tuple[tuple[int, ...], float, float, float, float] | None:
+        """B-2: the whole-cluster booking with LIVE tanks -- the booked-set
+        fixed point (the deficit rule, TZ §2: "дефицит вещества ступени =
+        её theta_j = 0").
+
+        Iterate: price the ticket on the current set's flow mixture
+        (staged_fuel_for_dv with the set's stage count -- the registered
+        pricing convention), split it by the flow shares, DROP every stage
+        whose own tank cannot cover its share, re-price on the smaller
+        set. Terminates in <= |set| rounds (every round drops at least one
+        stage, ascending-index order is preserved -- deterministic). None
+        when no subset can book the dv (the uniform caller never reaches
+        that: it keeps the legacy pool arithmetic).
+
+        Returns (fire, fuel_req, ue_eff_ms, thrust_eff_n, demand_w) -- the
+        SAME numbers every downstream booking line uses (thrust, hours,
+        power draw, the leak split), so a deficit stage never banks hours
+        or bus power for a burn it did not perform. Uniform craft: the
+        exact legacy expressions (burn_ue_eff_ms(None, theta) is ue_ms
+        IEEE-exactly; _firing_stages_n is the legacy stage count) -- the
+        anchors' byte-identity is by construction.
+        """
+        if not self.stage_families:
+            return (
+                (),
+                staged_fuel_for_dv(
+                    final_mass_kg,
+                    dv_ms,
+                    self.burn_ue_eff_ms(None, theta),
+                    self._firing_stages_n(),
+                ),
+                self.burn_ue_eff_ms(None, theta),
+                self.burn_eff_thrust_n(None, theta),
+                self.electric_burn_demand_w(None),
+            )
+        self._seed_stage_stocks_once()
+        fire = list(self.burn_set_stages(None))
+        for _ in range(len(fire) + 1):
+            if not fire:
+                return None
+            shares = self.cluster_flow_shares(tuple(fire), theta)
+            if sum(shares) <= 0.0:
+                # The DEGENERATE set: no member burns propellant (a pure
+                # sail remnant). The impulsive model cannot book a burn on
+                # photon thrust alone -- staged_fuel_for_dv at ue=inf
+                # collapses the ticket to ~0 and the calendar would bank
+                # dv*m0/F_sail of "hours" onto a free Hohmann. Honest
+                # refusal: the deficit rule may not mint a free ride by
+                # dropping the set's last real engine (the pure-sail
+                # UNIFORM craft keeps its established free-ticket doctrine
+                # -- this guard lives only on the designed live-tank path).
+                return None
+            ue = self.set_ue_eff_ms(tuple(fire), theta)
+            fuel_req = staged_fuel_for_dv(final_mass_kg, dv_ms, ue, len(fire))
+            if math.isinf(fuel_req):
+                return None
+            short = [
+                j
+                for j, w_j in zip(fire, shares, strict=True)
+                if self.stage_fuel_kg(j) + 1e-9 < fuel_req * w_j
+            ]
+            if not short:
+                return (
+                    tuple(fire),
+                    fuel_req,
+                    ue,
+                    self.set_thrust_eff_n(tuple(fire), theta),
+                    self.set_demand_w(tuple(fire)),
+                )
+            short_set = set(short)
+            fire = [j for j in fire if j not in short_set]
+        return None  # pragma: no cover - the loop always settles
+
+    def bus_reserve_shortage_kg(
+        self,
+        fire: tuple[int, ...],
+        theta: float,
+        fuel_req: float,
+        leak_dep: float,
+        landing_fuel: float,
+        leak_land: float,
+    ) -> float:
+        """B-2: how far the BUS tank falls short of what it must carry
+        through a hop -- its own departure flow share (with the departure
+        leak riding it) PLUS the landing/exit reserve, which physically
+        rides the bus tank from departure (the landing fires the bus, Q1;
+        no cross-feed exists to top it up in flight). 0.0 when covered.
+        Uniform: 0.0 always (the pool check IS the check)."""
+        if not self.stage_families or not getattr(self, "stage_structs", ()):
+            return 0.0
+        bus = self.bus_stage_index
+        share = 0.0
+        if bus in fire:
+            shares = self.cluster_flow_shares(fire, theta)
+            share = shares[fire.index(bus)]
+        need = (fuel_req + leak_dep) * share + landing_fuel + leak_land
+        return max(0.0, need - (self.stage_fuel_kg(bus) + 1e-9))
+
     def stage_ue_ms(self, stage: int) -> float:
         """Effective ue of one stack stage: its family's nominal ue degraded
         by the mean of ITS modules' hours (the same §6 discipline, per stage)."""
@@ -1438,27 +1837,42 @@ class Ship:
                 fracs = tuple(f / total for f in reversed(picked))
         return (thrust, j0, ue_seq, fracs)
 
+    def cruise_walk_shares(self) -> tuple[tuple[int, ...], tuple[float, ...] | None]:
+        """(firing suffix, renormalized shares) of the cruise book (B-2 read
+        helper). The SAME walk `staged_fuel`/`dv_budget_kms` price by (the
+        firing sequence, the genome shares renormalized over it) -- exposed
+        so the DEBIT side (the nav correction's per-stage draw, the leak
+        split) can split a priced ticket exactly the way it was walked,
+        without re-deriving the arithmetic (one source, no mirror drift).
+        Uniform ships: ((), None).
+        """
+        if not self.stage_families:
+            return (), None
+        firing = self.burn_set_stages(None)
+        all_fracs = self.genome.stage_fractions() if self.genome else None
+        fracs = None
+        if all_fracs:
+            picked = [all_fracs[j] for j in firing if j < len(all_fracs)]
+            total = sum(picked)
+            if total > 0.0:
+                fracs = tuple(f / total for f in picked)
+        return firing, fracs
+
     def staged_fuel(self, final_mass_kg: float, dv_ms: float) -> float:
         """The staged inverse ticket for a cruise burn (hop/travel/assist).
 
         Uniform ships: `staged_fuel_for_dv` with the legacy arguments (the
         exact pre-Э3 number). Designed ships: the per-stage sequential
-        inverse over each stage's EFFECTIVE ue and the genome's fuel shares.
+        inverse over each stage's EFFECTIVE ue and the genome's fuel shares
+        (the same walk cruise_walk_shares exposes).
         """
         if self.stage_families:
             # Slices 5+6 (§6.5 p.6): the firing sequence is the ATTACHED
             # suffix; the genome shares of the FIRING stages renormalize to
-            # their sum (the firing sequence divides the shared pool -- the
-            # per-stage tanks arrive after CORE-1 per the owner's R2).
-            firing = self.burn_set_stages(None)
-            all_fracs = self.genome.stage_fractions() if self.genome else None
+            # their sum (the pricing walk -- the DEBIT now reads the live
+            # tanks, B-2; the ticket stays the pool-based convention).
+            firing, fracs = self.cruise_walk_shares()
             ue_seq = tuple(self.stage_ue_ms(j) for j in firing)
-            fracs = None
-            if all_fracs:
-                picked = [all_fracs[j] for j in firing if j < len(all_fracs)]
-                total = sum(picked)
-                if total > 0.0:
-                    fracs = tuple(f / total for f in picked)
             return staged_fuel_for_dv_seq(final_mass_kg, dv_ms, ue_seq, fracs)
         return staged_fuel_for_dv(
             final_mass_kg, dv_ms, self.ue_ms, self.attached_stages
@@ -2402,9 +2816,16 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             # propellant by the FLOW MIXTURE of the firing set (uniform craft:
             # ue_eff is ue_ms bit-identically; the all-electric set is
             # theta-invariant -- theta cancels).
-            fuel_req = staged_fuel_for_dv(
-                final_mass, dv_ms, ship.burn_ue_eff_ms(None, theta), ship._firing_stages_n()
-            )
+            # CORE-1 variant B / B-2: the booking runs over the LIVE tanks --
+            # a stage whose tank cannot cover its flow share drops out of
+            # the set (its theta_j is 0) and the ticket RE-PRICES on the
+            # survivors; no bookable subset refuses the hop (not_enough_fuel).
+            # Uniform craft: the booking IS the legacy expression pair
+            # byte-identically (book_cluster_burn's uniform branch).
+            booking = ship.book_cluster_burn(final_mass, dv_ms, theta)
+            if booking is None:
+                return self._fail(ship, "not_enough_fuel")
+            fire, fuel_req, _ue_eff_dep, thrust_eff_dep, draw_demand_w = booking
             # PHYS stage 12 (§15): a leaking seal passes extra propellant on
             # every burn -- the departure surcharge AND the honest landing
             # reserve (the arrival descent leaks too) ride in the tank.
@@ -2420,39 +2841,54 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 if navigation.GRAV_ASSISTS and target.a_au > dep.a_au:
                     route = self._plan_assist_route(dep, target)
                     if route is not None:
-                        # CORE-1 variant A: the assist ticket prices by the
-                        # same flow mixture at the same station's theta.
-                        fuel_fb = staged_fuel_for_dv(
-                            final_mass, route.dv_total_ms,
-                            ship.burn_ue_eff_ms(None, theta), ship._firing_stages_n(),
+                        # CORE-1 variant A/B-2: the assist ticket prices by
+                        # the same live-tank booking at the same theta.
+                        fb_booking = ship.book_cluster_burn(
+                            final_mass, route.dv_total_ms, theta
                         )
-                        leak_fb = self._leak_kg(ship, fuel_fb)
-                        if (ship.fuel_kg + 1e-9 >= fuel_fb + leak_fb
-                                + landing_fuel + leak_land):
-                            return self._book_assist_transit(
-                                ship, dep, target, route, wait_ticks,
-                                fuel_fb, leak_fb, landing_fuel, leak_land,
-                            )
+                        if fb_booking is not None:
+                            fire_fb, fuel_fb, _ue_fb, _th_fb, _dm_fb = fb_booking
+                            leak_fb = self._leak_kg(ship, fuel_fb)
+                            if (
+                                ship.fuel_kg + 1e-9 >= fuel_fb + leak_fb
+                                + landing_fuel + leak_land
+                                and ship.bus_reserve_shortage_kg(
+                                    fire_fb, theta, fuel_fb, leak_fb,
+                                    landing_fuel, leak_land,
+                                ) <= 0.0
+                            ):
+                                return self._book_assist_transit(
+                                    ship, dep, target, route, wait_ticks,
+                                    fb_booking, landing_fuel, leak_land,
+                                )
+                return self._fail(ship, "not_enough_fuel")
+            # B-2: the landing/exit reserve physically rides the BUS tank
+            # from departure (the landing fires the bus, Q1; no cross-feed
+            # exists to top it up mid-flight) -- a rich auxiliary tank
+            # cannot cover a poor bus (the independence rule). Uniform: the
+            # pool check above already decided.
+            if ship.bus_reserve_shortage_kg(
+                fire, theta, fuel_req, leak_dep, landing_fuel, leak_land
+            ) > 0.0:
                 return self._fail(ship, "not_enough_fuel")
             total_s = wait_ticks * TICK_SECONDS + t_h_s
             duration_ticks = max(1, int(total_s / TICK_SECONDS))
-            ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
+            ship.draw_cluster_fuel(fire, theta, fuel_req)
             # PHYS stage 3: the departure burn runs on the ship's own drive.
-            # PHASE 3-T -> CORE-1 variant A (§16 п.6): the whole-cluster burn
-            # books the SET thrust F_eff = sum(F_j*theta_j) -- every firing
-            # stage scales by its own theta_j (the V-2 removal). Uniform
-            # craft: the legacy cluster booking bit-identically. The hours
-            # bank into every alive module (bank_burn(None) -- the stages
-            # fire together one real time).
+            # PHASE 3-T -> CORE-1 variant A (§16 п.6) -> B-2: the burn books
+            # the BOOKED SET's thrust F_eff over the deficit-filtered firing
+            # subset (dropped stages contributed no thrust, bank no hours,
+            # draw no bus power). Uniform craft: the legacy cluster booking
+            # bit-identically.
             # V-8b (§18): the SET demand is read AT IGNITION (the 3-R
             # discipline) and the burn books theta x demand x t from the
             # shared bus -- the same numbers the departure event publishes
             # (burn_power_kw = theta*demand).
-            draw_demand_w = ship.electric_burn_demand_w(None)
             t_dep = ship.burn_time_s(
                 dv_ms,
                 fuel_req,
-                ship.burn_eff_thrust_n(None, theta),
+                thrust_eff_dep,
+                fire=fire,
             )
             ship.book_burn_draw(theta, draw_demand_w, t_dep)
             self._note_engine_service(ship)  # Э6: the hop flew (no refusal)
@@ -2464,7 +2900,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             ship.nav_eps = navigation.draw_burn_error(self.seed, ship.id,
                                                       ship.nav_burn_no)
             ship.nav_dv_ms = dv_ms if ship.nav_eps else 0.0
-            leak = self._charge_leak(ship, fuel_req)
+            leak = self._charge_leak(ship, fuel_req, fire, theta)
             self._announce_module_failures(ship)
             ship.state = "TRANSIT"
             ship.depart_planet_id = dep.id
@@ -2531,44 +2967,51 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # PHYS stage 4: interstellar ticket priced by the staged inverse too
         # (see the intra-system branch); the landing reserve below stays on
         # the non-staged equation, which is conservative for the bus.
-        # CORE-1 variant A (§16 п.7): the whole-cluster burn prices by the
-        # flow mixture of the firing set (uniform: ue_ms bit-identically).
-        fuel_req = staged_fuel_for_dv(
-            final_mass, dv, ship.burn_ue_eff_ms(None, theta), ship._firing_stages_n()
-        )
+        # CORE-1 variant A (§16 п.7) -> B-2: the live-tank booking -- the
+        # deficit rule drops fuel-short stages, the ticket re-prices on the
+        # survivors; uniform craft: the legacy expressions bit-identically.
+        booking = ship.book_cluster_burn(final_mass, dv, theta)
+        if booking is None:
+            return self._fail(ship, "not_enough_fuel")
+        fire, fuel_req, _ue_dep, thrust_eff_dep, draw_demand_w = booking
         # PHYS stage 12 (§15): the leak surcharge rides with the ticket and
         # the landing reserve, exactly like the intra-system branch.
         leak_dep = self._leak_kg(ship, fuel_req)
         leak_land = self._leak_kg(ship, landing_fuel)
         if ship.fuel_kg + 1e-9 < fuel_req + leak_dep + landing_fuel + leak_land:
             return self._fail(ship, "not_enough_fuel")
+        # B-2: the landing/exit reserve rides the BUS tank (see the intra
+        # branch). Uniform: the pool check above already decided.
+        if ship.bus_reserve_shortage_kg(
+            fire, theta, fuel_req, leak_dep, landing_fuel, leak_land
+        ) > 0.0:
+            return self._fail(ship, "not_enough_fuel")
         # N23-1 (night 23): the calendar acceleration is the SAME booked
         # thrust the engine-hours ledger banks -- the firing SET's F_eff
-        # (every attached stage's own theta_j; uniform craft: the whole
-        # ALIVE cluster). The old calendar priced the boost leg on ONE
-        # module's thrust while the same burn's hours banked the cluster:
-        # a 2-module ship dated its own arrival 2x late (calendar, menu and
-        # books disagreed with each other). Sails: burn_eff_thrust_n already
-        # carries the departure-station flux via the thrust_n property.
-        accel = ship.burn_eff_thrust_n(None, theta) / (final_mass + fuel_req)
+        # over the deficit-filtered subset (uniform craft: the whole ALIVE
+        # cluster, the exact legacy number). The old calendar priced the
+        # boost leg on ONE module's thrust while the same burn's hours
+        # banked the cluster: a 2-module ship dated its own arrival 2x late
+        # (calendar, menu and books disagreed with each other). Sails: the
+        # set thrust already carries the departure-station flux.
+        accel = thrust_eff_dep / (final_mass + fuel_req)
         total_s = hop_duration_s(dist_m, v, accel)
         duration_ticks = max(1, int(total_s / TICK_SECONDS))
-        ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
+        ship.draw_cluster_fuel(fire, theta, fuel_req)
         # PHYS stage 3: boost + brake both run this drive (dv = out and back).
-        # PHASE 3-T -> CORE-1 variant A (§16 п.6): the booked thrust is the
-        # SET thrust F_eff (every firing stage scales by its own theta_j;
-        # uniform craft: the legacy cluster booking bit-identically).
+        # PHASE 3-T -> CORE-1 variant A (§16 п.6) -> B-2: the booked thrust,
+        # hours and power draw all read the SAME deficit-filtered subset.
         # V-8b (§18): the SET demand at ignition; the draw books
         # theta x demand x t (the honest boost+brake bus load).
-        draw_demand_w = ship.electric_burn_demand_w(None)
         t_dep = ship.burn_time_s(
             dv,
             fuel_req,
-            ship.burn_eff_thrust_n(None, theta),
+            thrust_eff_dep,
+            fire=fire,
         )
         ship.book_burn_draw(theta, draw_demand_w, t_dep)
         self._note_engine_service(ship)  # Э6: the interstellar hop flew
-        leak = self._charge_leak(ship, fuel_req)
+        leak = self._charge_leak(ship, fuel_req, fire, theta)
         self._announce_module_failures(ship)
         ship.state = "TRANSIT"
         ship.depart_planet_id = dep.id
@@ -2630,8 +3073,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         target: Planet,
         route: FlybyRoute,
         wait_ticks: int,
-        fuel_req: float,
-        leak_dep: float,
+        booking: tuple[tuple[int, ...], float, float, float, float],
         landing_fuel: float,
         leak_land: float,
     ) -> bool:
@@ -2641,33 +3083,35 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         WHOLE ticket dv (the pump gain is gravity's work -- the ship burns
         only its own departure dv onto E0 plus the unchanged capture burn),
         the leak surcharge rides with the ticket, the landing reserve stays
-        in the tank, the drive banks its motoseconds. The class-B burn-error
-        draw (NAV_UNCERTAINTY) applies to the executed burn exactly like the
-        direct ticket's, and the arrival correction still happens at the
-        arrival apsis (fleet._arrive). The flyby is scheduled as a
-        non-cancellable telemetry horizon (SHIP_FLYBY, §6.3) -- gravity
-        cannot be cancelled.
+        in the tank, the drive banks its motoseconds. B-2: `booking` is the
+        caller's live-tank booking (fire, fuel_req, ue, thrust, demand) --
+        the debit, the hours, the power draw and the leak split all read
+        the SAME deficit-filtered subset (uniform: the legacy numbers
+        bit-identically). The class-B burn-error draw (NAV_UNCERTAINTY)
+        applies to the executed burn exactly like the direct ticket's, and
+        the arrival correction still happens at the arrival apsis
+        (fleet._arrive). The flyby is scheduled as a non-cancellable
+        telemetry horizon (SHIP_FLYBY, §6.3) -- gravity cannot be cancelled.
         """
+        fire, fuel_req, _ue_fb, thrust_eff_dep, draw_demand_w = booking
         total_s = wait_ticks * TICK_SECONDS + route.t_leg1_s + route.t_leg2_s
         duration_ticks = max(2, int(total_s / TICK_SECONDS))
         flyby_tick = self.tick + wait_ticks + max(
             1, int(route.t_leg1_s / TICK_SECONDS)
         )
         flyby_tick = min(flyby_tick, self.tick + duration_ticks - 1)
-        ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
         # PHYS stage 3: the departure burn onto E0 runs on the ship's drive.
         # PHASE 3-T: the throttled electric booking banks the REAL duration
         # (theta recomputed at the same station -- the same deterministic
-        # value the travel gate used).
+        # value the travel gate used). B-2: thrust/hours/demand read the
+        # booking's subset.
         theta_a = self._burn_throttle(ship, None)
-        # V-8b (§18): the SET demand at ignition; the assist departure
-        # books theta_a x demand x t like every other hop.
-        draw_demand_w = ship.electric_burn_demand_w(None)
+        ship.draw_cluster_fuel(fire, theta_a, fuel_req)
         t_dep = ship.burn_time_s(
             route.dv_total_ms,
             fuel_req,
-            # CORE-1 variant A (§16 п.6): the SET thrust booking.
-            ship.burn_eff_thrust_n(None, theta_a),
+            thrust_eff_dep,
+            fire=fire,
         )
         ship.book_burn_draw(theta_a, draw_demand_w, t_dep)
         self._note_engine_service(ship)  # Э6: the assist hop flew
@@ -2676,7 +3120,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             self.seed, ship.id, ship.nav_burn_no
         )
         ship.nav_dv_ms = route.dv_total_ms if ship.nav_eps else 0.0
-        leak = self._charge_leak(ship, fuel_req)
+        leak = self._charge_leak(ship, fuel_req, fire, theta_a)
         self._announce_module_failures(ship)
         ship.state = "TRANSIT"
         ship.depart_planet_id = dep.id

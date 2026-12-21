@@ -81,7 +81,7 @@ def _orbiting_mother(sim: SimState, ship_id: str = "M-1"):
     sim.spawn_ship(ship_id, "sol", "sol-earth", is_bot=False, genome=genome)
     ship = sim.ships[ship_id]
     ship.state = "ORBITING"
-    ship.fuel_kg = ship.fuel_cap_kg
+    ship.set_tanks(ship.fuel_cap_kg)
     ship.hold_kg = 400_000.0
     return ship
 
@@ -333,7 +333,7 @@ def test_earth_birth_land_refill_and_liftoff_end_to_end(real_env):
     child = None
     for _ in range(400):
         mom.hold_kg = 400_000.0
-        mom.fuel_kg = mom.fuel_cap_kg
+        mom.set_tanks(mom.fuel_cap_kg)
         if sim.build_child(mom.id, design=dict(star)):
             child = sim.ships["M-1-c1"]
             break
@@ -347,6 +347,6 @@ def test_earth_birth_land_refill_and_liftoff_end_to_end(real_env):
 
     # The depot refill (the ISRU cycle the fleet runs at every depot,
     # compressed): the tank tops to the cap, then the ascent gate.
-    child.fuel_kg = child.fuel_cap_kg
+    child.set_tanks(child.fuel_cap_kg)
     assert sim.recall(child.id) is True, "the Earth liftoff must fly"
     assert child.state == "ORBITING"

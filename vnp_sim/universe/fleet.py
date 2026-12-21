@@ -179,7 +179,16 @@ class FleetMixin:
         leak = self._leak_kg(ship, fuel_req)
         if ship.fuel_kg + 1e-9 < fuel_req + leak:
             return self._fail(ship, "not_enough_fuel")
-        ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
+        # B-2: the landing fires the BUS stage only (Q1), so the ticket
+        # must be covered by the BUS tank -- a rich auxiliary tank cannot
+        # rescue a poor bus (no cross-feed exists, the independence rule).
+        # Uniform: bus_stage_index 0 reads the pool itself -- bit-identical.
+        if (
+            ship.stage_families
+            and ship.stage_fuel_kg(ship.bus_stage_index) + 1e-9 < fuel_req + leak
+        ):
+            return self._fail(ship, "not_enough_fuel")
+        ship.draw_stage_fuel(ship.bus_stage_index, fuel_req)
         # PHASE 3-T: the throttled electric booking banks the REAL duration
         # (t = dv*m0/F_eff = t_nominal/theta -- the 1/theta engine hours).
         # V-8b (TZ-SIM-DEEPENING §18): the descent draws the BUS stage's OWN
@@ -206,7 +215,7 @@ class FleetMixin:
         self._note_engine_service(
             ship, ship.bus_stage_index
         )  # Э6: the landing flew (no refusal)
-        leak = self._charge_leak(ship, fuel_req)
+        leak = self._charge_leak(ship, fuel_req, (ship.bus_stage_index,), (1.0,))
         self._announce_module_failures(ship)
         ship.state = "LANDED"
         # Э8 -> 3-T -> CORE-1 variant A (§16 п.2): the landing publishes the
@@ -350,15 +359,23 @@ class FleetMixin:
             # same substance, one fuel line): the ISRU work it did on the
             # surface must not vanish with the boarding unit. Overflow beyond
             # the ship's tank vents (propellant is fleet-level, off-ledger).
-            moved = min(rover.fuel_kg, max(0.0, ship.fuel_cap_kg - ship.fuel_kg))
+            # B-2: the fill follows the tank policy (bus first, then the
+            # auxiliaries; each tank capped at its own capacity) -- uniform:
+            # the exact legacy `+=` against the pool headroom.
+            room = (
+                ship.stage_fill_room_kg()
+                if ship.stage_families
+                else max(0.0, ship.fuel_cap_kg - ship.fuel_kg)
+            )
+            moved = min(rover.fuel_kg, room)
             if moved > 0:
-                ship.fuel_kg += moved
-                rover.fuel_kg -= moved
+                placed = ship.fill_stage_tanks(moved)
+                rover.fuel_kg -= placed
                 self._emit(
                     "ROVER_FUEL_TRANSFERRED",
                     ship_id=ship_id,
                     unit_id=rid,
-                    fuel_kg=round(moved, 1),
+                    fuel_kg=round(placed, 1),
                 )
             boarded = surface.units[rid]
             surface.export_unit(rid)  # body mass leaves the planet's books
@@ -448,12 +465,27 @@ class FleetMixin:
         synth_cap = chain_budget_kg(
             ship, self.tick, PROP_SYNTH_J_PER_KG, self._chain_flux(ship)
         )
+        # B-2: the tanks take only what the FILL POLICY can still place
+        # (bus first, auxiliaries in ascending order; carried tanks hold).
+        # Uniform: the room IS the pool headroom -- the exact legacy min()
+        # and the same depot draw. Designed: what the tanks cannot take
+        # stays honest ore in the depot.
+        headroom = (
+            ship.stage_fill_room_kg()
+            if ship.stage_families
+            else min(
+                ship.fuel_cap_kg - ship.fuel_kg,
+                max(0.0, fill_cap - ship.fuel_kg),
+                synth_cap,
+            )
+        )
         fuel_load = self._take_from_depot(
             surface,
             min(
                 ship.fuel_cap_kg - ship.fuel_kg,
                 max(0.0, fill_cap - ship.fuel_kg),
                 synth_cap,
+                headroom,
             ),
         )
         if fuel_load > 0.0:
@@ -462,7 +494,7 @@ class FleetMixin:
             self._bank_reactor_chain_work(ship)
             ship.chain_tick = self.tick
             ship.burn_draw_w_s = 0.0
-        ship.fuel_kg += fuel_load
+        ship.fill_stage_tanks(fuel_load)
         if hold_load > 0 or fuel_load > 0:
             surface.export_mass(hold_load + fuel_load)
             self._emit(
@@ -529,7 +561,32 @@ class FleetMixin:
             # Not enough propellant even after pumping: stay LANDED, keep
             # mining (the depot grows). No teleport to orbit, ever.
             return self._fail(ship, "not_enough_fuel")
-        ship.fuel_kg = max(0.0, ship.fuel_kg - fuel_req)
+        # B-2 (the designed sequential climb): the walk's PHASE sequence --
+        # the firing suffix read REVERSED, bus igniting first, exactly the
+        # ue_seq/fracs pair the ticket priced by. Phase k burns its share
+        # fuel_req*fracs[k] OUT OF ITS OWN TANK: a phase whose tank cannot
+        # cover its share aborts the launch (the profile cannot re-price --
+        # the bottom stage must fire first; honest not_enough_fuel, the
+        # craft stays LANDED). Uniform ships never enter the branch (their
+        # single-family ticket debits the pool below, bit-identically).
+        phase_tanks: tuple[int, ...] = ()
+        phase_shares: tuple[float, ...] | None = None
+        if ship.stage_families and basis is not None:
+            firing = ship.burn_set_stages(None)
+            phase_tanks = tuple(reversed(firing))
+            n_ph = len(phase_tanks)
+            phase_shares = (
+                fracs
+                if fracs is not None and len(fracs) == n_ph
+                else (1.0 / n_ph,) * n_ph
+            )
+            for k, jj in enumerate(phase_tanks):
+                if ship.stage_fuel_kg(jj) + 1e-9 < fuel_req * phase_shares[k]:
+                    return self._fail(ship, "not_enough_fuel")
+            for k, jj in enumerate(phase_tanks):
+                ship.draw_stage_fuel(jj, fuel_req * phase_shares[k])
+        else:
+            ship.draw_stage_fuel(ship.bus_stage_index, fuel_req)
         # PHASE 3-T: the throttled booking banks the REAL duration
         # (t = dv*m0/F_eff = t_nominal/theta -- the 1/theta engine hours).
         # V-8b (TZ-SIM-DEEPENING §18): the ascent draws the BUS stage's OWN
@@ -537,20 +594,39 @@ class FleetMixin:
         draw_demand_w = ship.electric_burn_demand_w(ship.bus_stage_index)
         # Slice 4 (TZ-STAGE-OBJECTS §6.3): the ascent FIRES the BUS stage
         # only -- the same bus-scoped hours booking and E6 credit as the
-        # landing (the uniform path stays byte-identical).
+        # landing (the uniform path stays byte-identical). N32-C fix: the
+        # designed branch banks ITS throttled liftoff thrust (thrust_lift
+        # was priced above but thrust_sur read below only on the uniform
+        # branch -- an electric-bus designed stack at theta < 1 raised
+        # UnboundLocalError before this fix; the audit's latent D2 hazard).
+        if basis is not None:
+            booked_lift = (
+                thrust_lift
+                if theta < 1.0 and ship.stage_family_electric(j_lift)
+                else None
+            )
+        else:
+            booked_lift = (
+                thrust_sur
+                if theta < 1.0 and ship.stage_family_electric(ship.bus_stage_index)
+                else None
+            )
         t_lift = ship.burn_time_s(
             dv_ms,
             fuel_req,
-            thrust_sur
-            if theta < 1.0 and ship.stage_family_electric(ship.bus_stage_index)
-            else None,
+            booked_lift,
             stage=ship.bus_stage_index,
         )  # PHYS stage 3: ascent-burn hours
         ship.book_burn_draw(theta, draw_demand_w, t_lift)
         self._note_engine_service(
             ship, ship.bus_stage_index
         )  # Э6: the ascent flew (no refusal)
-        leak = self._charge_leak(ship, fuel_req)
+        if phase_tanks:
+            leak = self._charge_leak(ship, fuel_req, phase_tanks, phase_shares)
+        else:
+            leak = self._charge_leak(
+                ship, fuel_req, (ship.bus_stage_index,), (1.0,)
+            )
         self._announce_module_failures(ship)
         ship.state = "ORBITING"
         # Э8 -> 3-T -> CORE-1 variant A (§16 п.2): the ascent publishes the
@@ -621,16 +697,24 @@ class FleetMixin:
     def _shed_stage(self, ship: Ship, into_hold: bool) -> tuple[float, str] | None:
         """Common honest shed of the BOTTOM (spent-first) stage.
 
-        The per-stage structural share s = dry_kg / attached_stages leaves the
-        stack; the fuel is a pool and does NOT move (the stage's propellant
-        share is the tank's, not the structure's). `into_hold` False: the
-        structure LEAVES the books (debris, like vented cargo -- the §9.2
-        ledger stays closed through the logged event mass). True: the
-        structure moves INTO the hold (reusable stock; the hold cap referees
-        -- no free space, no free mass). Designed stacks: the stage's family
-        and its module-hour block leave with it; the next stage becomes the
-        primary (its family keys the cruise cap from now on -- the honest
-        consequence of having shed the cruise stage). The bus never sheds.
+        The per-stage structural share s = dry_kg / attached_stages leaves
+        the stack. UNIFORM ships keep the pool doctrine: the fuel is one
+        pool and does NOT move (byte-identical legacy). DESIGNED stacks
+        (B-2, TZ-CORE-1-VARIANT-B §1.1): the stage OWNS its tank -- the
+        object leaves the tuple WITH its remaining live stock, and the
+        ship's pool drops by exactly that stock. Without cross-feed
+        hardware (§4, B-4) there is no honest plumbing to pump the tank
+        into the survivors first; the propellant vents with the stage
+        (recycling credits the STRUCTURE's alloys only -- the honest
+        price of shedding a tank that is not empty). `into_hold` False:
+        the structure LEAVES the books (debris, like vented cargo -- the
+        §9.2 ledger stays closed through the logged event mass). True:
+        the structure moves INTO the hold (reusable stock; the hold cap
+        referees -- no free space, no free mass). Designed stacks: the
+        stage's family and its module-hour block leave with it; the next
+        stage becomes the primary (its family keys the cruise cap from
+        now on -- the honest consequence of having shed the cruise
+        stage). The bus never sheds.
         """
         if ship.state not in ("ORBITING", "TRANSIT", "LANDED"):
             return None
@@ -692,6 +776,12 @@ class FleetMixin:
                 from vnp_sim.engineering.production import add_scrap
 
                 add_scrap(ship, share)
+        # B-2 (the seeding ORDER matters here): the lazy migration must map
+        # the pool onto the tanks BEFORE the struct leaves the tuple -- a
+        # pre-B-2 pickle's shed would otherwise resync the pool onto
+        # unseeded (0.0) survivors and silently destroy the propellant.
+        if ship.stage_families:
+            ship._seed_stage_stocks_once()
         if ship.stage_families:
             if not has_books:
                 per = max(1, len(ship.module_s) // len(ship.stage_families))
@@ -725,6 +815,13 @@ class FleetMixin:
         # tuples -- slice 3: WITH its hours book (its finality is the
         # STAGE_JETTISONED/STAGE_RECYCLED event; the detached-state enum is
         # slice 5 of the TZ).
+        # B-2: the struct left WITH its live stock (the stage owns its
+        # tank) -- the ship's pool resyncs to the survivors, dropping by
+        # exactly the shed tank's remaining propellant (vented with the
+        # stage; no cross-feed exists to pump it aboard first). Uniform
+        # ships never enter: no structs, the pool does not move.
+        if ship.stage_families and getattr(ship, "stage_structs", ()):
+            ship._sync_fuel_from_stocks()
         return share, family
 
     def jettison_stage(self, ship_id: str) -> bool:
@@ -971,16 +1068,40 @@ class FleetMixin:
         """
         return ship.tank_leak_frac * max(0.0, priced_fuel_kg)
 
-    def _charge_leak(self, ship: Ship, priced_fuel_kg: float) -> float:
+    def _charge_leak(
+        self,
+        ship: Ship,
+        priced_fuel_kg: float,
+        tanks: tuple[int, ...] = (),
+        shares: tuple[float, ...] | None = None,
+    ) -> float:
         """Deduct the leak surcharge for a burn already priced at fuel_kg.
 
         Returns the leaked mass. The caller has ALREADY checked the tank
         covers priced + leak (the sufficiency checks include the surcharge).
+
+        B-2: the seeped mass passes the FIRING tanks' seals, so the debit
+        splits over the burn's stages exactly like the burn itself -- each
+        tank loses leak x share (the flow shares of a cluster burn, the
+        phase fracs of a sequential ticket, the bus alone for a surface
+        ticket). Uniform ships: the single-pool subtraction bit-identically
+        (tanks=() never splits -- the pool IS the one implicit bus tank).
         """
         leak = self._leak_kg(ship, priced_fuel_kg)
         if leak > 0.0:
-            ship.fuel_kg = max(0.0, ship.fuel_kg - leak)
-            ship.leaked_kg += leak
+            if ship.stage_families and getattr(ship, "stage_structs", ()):
+                ship._seed_stage_stocks_once()
+                js = tuple(tanks) or ship.burn_set_stages(None)
+                if shares is None:
+                    n = len(js)
+                    shares = (1.0 / n,) * n if n else ()
+                for j, w in zip(js, shares, strict=True):
+                    ship._draw_tank(j, leak * w)
+                ship.leaked_kg += leak
+                ship._sync_fuel_from_stocks()
+            else:
+                ship.fuel_kg = max(0.0, ship.fuel_kg - leak)
+                ship.leaked_kg += leak
         return leak
 
     # ---------------- PHYS stage 7: overhaul of a spent drive (§10.4) ----
@@ -1213,6 +1334,10 @@ class FleetMixin:
             defects: list[bool] = []
             for j, fam, idxs in stage_books:
                 st = ship.stage_structs[j]
+                # B-2: the test stand of stage j's cluster is fed by stage
+                # j's OWN tank (its engine, its tank); the acceptance fire
+                # clamps at that tank's live stock -- a stage whose tank is
+                # empty benches an incomplete (blind) batch honestly.
                 bench, hours_s = self._bench_new_drive(
                     stream=f"bench-refit:{ship_id}:{self.tick}:{fam}",
                     thrust_n=(
@@ -1220,14 +1345,14 @@ class FleetMixin:
                     ),
                     engine_name=fam,
                     novelty=0,
-                    fuel_available_kg=ship.fuel_kg,
+                    fuel_available_kg=ship.stage_fuel_kg(j),
                     quality=lot_q,
                 )
                 bench_burn_kg += bench["burn_kg"]
                 bench_hours_s = max(bench_hours_s, hours_s)
                 completes.append(bool(bench["complete"]))
                 defects.append(bool(bench["defect"]))
-                ship.fuel_kg = max(0.0, ship.fuel_kg - bench["burn_kg"])
+                ship.draw_stage_fuel(j, bench["burn_kg"])
                 # The bench samples ONE unit of the batch: the defect hours
                 # go to the batch's first replaced module, the rest start
                 # pristine (the flat book's semantics, per stage object).
@@ -1248,6 +1373,8 @@ class FleetMixin:
             bench_burn_kg = bench["burn_kg"]
             bench_complete = bench["complete"]
             bench_defect = bench["defect"]
+            # Uniform: the one implicit bus tank IS the pool -- the exact
+            # legacy single subtraction (byte-identical).
             ship.fuel_kg = max(0.0, ship.fuel_kg - bench_burn_kg)
             # The bench samples ONE unit of the batch: the defect hours go
             # to the first replaced module, the rest start pristine.
@@ -1490,6 +1617,27 @@ class FleetMixin:
         corr_dv = correction_dv_ms(ship.nav_dv_ms, ship.nav_eps)
         corr_fuel = ship.staged_fuel(ship.dry_kg + ship.hold_kg, corr_dv)
         leak = self._leak_kg(ship, corr_fuel) if corr_fuel > 0.0 else 0.0
+        # B-2: the correction's debit follows the SAME cruise walk that
+        # priced it (the firing suffix with its renormalized shares) -- a
+        # stage whose own tank cannot cover its share leaves the correction
+        # UNPAID (the honest per-stage deficit branch, the same event and
+        # the same semantics as no fuel). Uniform: the single-pool
+        # subtraction bit-identically (the walk is empty).
+        nav_fire, nav_fracs = ship.cruise_walk_shares()
+        if nav_fire:
+            n_nav = len(nav_fire)
+            shares_nav = (
+                nav_fracs
+                if nav_fracs is not None and len(nav_fracs) == n_nav
+                else (1.0 / n_nav,) * n_nav
+            )
+            nav_covered = all(
+                ship.stage_fuel_kg(j) + 1e-9 >= corr_fuel * shares_nav[k]
+                for k, j in enumerate(nav_fire)
+            )
+        else:
+            shares_nav = None
+            nav_covered = True
         # Э8 -> PHASE 3-T: the correction is a real burn of the cruise stage
         # -- a zero supply leaves it UNPAID (the honest deficit branch below,
         # the same answer as no fuel); a partial supply throttles it: the
@@ -1499,8 +1647,13 @@ class FleetMixin:
         if (
             ship.fuel_kg + 1e-9 >= corr_fuel + leak
             and theta_corr > 0.0
+            and nav_covered
         ):
-            ship.fuel_kg = max(0.0, ship.fuel_kg - corr_fuel)
+            if nav_fire:
+                for k, j in enumerate(nav_fire):
+                    ship.draw_stage_fuel(j, corr_fuel * shares_nav[k])
+            else:
+                ship.fuel_kg = max(0.0, ship.fuel_kg - corr_fuel)
             corr_thrust = ship.cruise_thrust_n
             # V-8b (§18): the correction draws the CRUISE stage's demand at
             # ignition (stage 0); both branches book theta_corr x demand x t
@@ -1519,7 +1672,9 @@ class FleetMixin:
                 )
             ship.book_burn_draw(theta_corr, draw_demand_w, t_corr)
             self._note_engine_service(ship, 0)  # Э6: the correction flew
-            leak = self._charge_leak(ship, corr_fuel)
+            leak = self._charge_leak(
+                ship, corr_fuel, nav_fire, shares_nav
+            )
             corr_kw = ship.electric_burn_demand_w(0) / 1000.0
             corr_power: dict[str, Any] = {}
             if corr_kw > 0.0:

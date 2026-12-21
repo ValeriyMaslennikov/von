@@ -50,7 +50,7 @@ def test_build_child_charges_component_sum_and_vents_waste() -> None:
     sim = _sim(bots=1)
     parent = next(iter(sim.ships.values()))
     parent.hold_kg = 360_000.0
-    parent.fuel_kg = 900_000.0
+    parent.set_tanks(900_000.0)
     fleet_before = _fleet_mass(sim)
     ok = False
     for _ in range(12):  # honest NTP mutations: refused drafts redraw
@@ -119,7 +119,7 @@ def test_replacement_rover_is_fabricated_from_hold_not_from_nothing() -> None:
     # REALISM: the honest NTP surface burns drained the tank across the kill
     # cycle above -- top it up (white-box) so the fabrication deploy is
     # affordable again.
-    ship.fuel_kg = 300_000.0
+    ship.set_tanks(300_000.0)
     ship.hold_kg = fab_cost + 10.0
     waste_before = sim.production_waste_kg
     assert sim.deploy(ship.id)
@@ -148,7 +148,7 @@ def test_replacement_rover_is_fabricated_from_hold_not_from_nothing() -> None:
         wrecks_before = len(surface.wrecks)
         # REALISM: top the tank up again -- the honest NTP surface burns
         # across the cycles above drained it below the landing ticket.
-        ship.fuel_kg = 300_000.0
+        ship.set_tanks(300_000.0)
         assert sim.deploy(ship.id)  # the base pays for the replacement
         events = sim.drain_events()
         fab = next(e for e in events if e.get("event") == "ROVER_FABRICATED")
@@ -197,7 +197,7 @@ def test_rover_fabrication_draws_depot_then_wrecks_in_order() -> None:
     ship.hold_kg = 0.0
     # REALISM: top the tank up (white-box) -- the honest NTP kill cycle
     # above drained it below the landing ticket.
-    ship.fuel_kg = 300_000.0
+    ship.set_tanks(300_000.0)
     waste_before = sim.production_waste_kg
     # The staged scrap+wreck break the absolute books by construction (the
     # fixture conjures mass) -- the fab step itself must stay delta-neutral.
@@ -288,7 +288,7 @@ def test_refine_moves_hold_mass_into_the_tank() -> None:
     sim = _sim(bots=1)
     ship = next(iter(sim.ships.values()))
     ship.hold_kg = 40_000.0
-    ship.fuel_kg = 10_000.0
+    ship.set_tanks(10_000.0)
     tank_space = ship.fuel_cap_kg - ship.fuel_kg
     assert sim.refine(ship.id, None)
     # V-13 (2026-12-28): the conversion is WINDOW-PACED (216 MJ/kg from

@@ -85,32 +85,38 @@ def stage_book_extras(ship) -> list[dict]:
     - ``dry_kg`` -- the stage's EXPLICIT structural mass (slice 2 object);
       the mass a recycle_stage of THIS bottom stage would move into the hold;
     - ``propellant_cap_kg`` -- the stage's designed share of the tank
-      (f_j x fuel_cap_kg; the pool is shared -- this is the design book,
-      the same number the shell attribution and the sequential burn
-      tickets read);
+      (f_j x fuel_cap_kg; the design book, the same number the shell
+      attribution and the sequential burn tickets read);
     - ``mechanism_kg`` -- the separation mechanism's attributed mass
       (SEPARATION_MECHANISM_FRACTION x dry_kg, the §6.5 p.2 property);
-    - ``spent`` -- the honest engineering read of the SEQUENTIAL burn book
-      the staged tickets price by (staged_delta_v_seq: a stage burns its
-      share, then sheds): stage j is spent when the pool can no longer
-      cover j's own share, i.e. fuel_kg <= sum of the propellant shares
-      ABOVE j. A spent stage's structure is dead mass every later burn
-      carries -- the pilot's recycle_stage/jettison_stage/keep decision.
+    - ``propellant_kg`` -- B-2: the stage's LIVE stock (its own tank's
+      contents; lazy-seeded by the ship's 3-R migration on first read);
+    - ``spent`` -- B-2 (N32): the honest read of the stage's OWN tank --
+      a stage is spent when its live stock is empty (it cannot fire: the
+      kernel's deficit rule drops it from every burn set, its structure
+      is dead mass every later burn carries -- the pilot's
+      recycle_stage/jettison_stage/keep decision). Pre-B-2 the predicate
+      was DERIVED from the pool against the shares above j -- a number
+      that lies under live tanks (a rich auxiliary could mask an empty
+      bus share and vice versa).
     """
     structs = tuple(getattr(ship, "stage_structs", ()) or ())
     attached = int(getattr(ship, "attached_stages", 0) or 0)
     books = list(structs[: max(0, attached)])
     caps = [float(getattr(s, "propellant_cap_kg", 0.0)) for s in books]
-    fuel = float(getattr(ship, "fuel_kg", 0.0))
     out: list[dict] = []
     for j, st in enumerate(books):
-        above = sum(caps[j + 1:])
+        # B-2: read through the canonical accessor -- it lazily seeds a
+        # pre-B-2 pickle's tanks on first read (the 3-R pattern) so the
+        # observation never reports unseeded zeros against a fueled pool.
+        stock = float(ship.stage_fuel_kg(j))
         out.append(
             {
                 "dry_kg": round(float(st.dry_kg), 1),
                 "propellant_cap_kg": round(caps[j], 1),
                 "mechanism_kg": round(float(getattr(st, "mechanism_kg", 0.0)), 1),
-                "spent": bool(fuel + 1e-9 <= above),
+                "propellant_kg": round(stock, 1),
+                "spent": bool(stock <= 1e-9),
             }
         )
     return out
