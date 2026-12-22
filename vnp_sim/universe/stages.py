@@ -67,6 +67,50 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 
 @dataclass
+class StageEnergy:
+    """B-4 (TZ-CORE-1-VARIANT-B §10 п.1, cycle 7 2026-12-37/38): the
+    stage's OWN local power sources (the Э-3-E pattern at the stage
+    scale).
+
+    The R2 architecture (night 16) keeps the 10-4 bus components on the
+    HULL -- which IS the bus stage: the ship's farm/PMAD/fission ledger
+    ride the bus stage's own fields (the genome's panels_m2/bus_kw/
+    reactor_blocks). This record exists ONLY for the NON-BUS stages that
+    carry their own local hardware: a boost stage with its own panel
+    wing, a cruise stage with its own fission blocks. All fields default
+    zero -- a pre-B-4 pickle reads the class defaults and the stage
+    burns off the ship bus exactly as it always did (the 3-R pattern,
+    zero migration, byte-identical).
+
+    `panels_m2` -- the stage's own solar wing at the exact area (the
+    10-4 exact-area precedent; the assembly already paid its mass);
+    `reactor_blocks` -- discrete SP-100-class units booked into the
+    stage (the ship-level 3-E discipline; the stage's own ledger --
+    its operating hours bank alongside the ship's, one book per stage);
+    `bus_kw` -- the LOCAL PMAD section rating: it caps only what the
+    stage's own sources deliver to the stage (the ship bus is a
+    SEPARATE feed and never routes through a stage's local section).
+    A stage's local sources NEVER feed another stage: without the
+    explicit cross_feed hardware (§4) there is no routing -- the
+    doctrine "the manifold is explicit equipment".
+    """
+
+    panels_m2: float = 0.0
+    reactor_blocks: int = 0
+    bus_kw: float = 0.0
+
+    @property
+    def has_source(self) -> bool:
+        """Whether the stage books any local source at all."""
+        return bool(self.panels_m2) or bool(self.reactor_blocks)
+
+
+# B-4 (§10 п.1): the sentinel for "no local sources" -- the class default
+# every pre-slice pickle reads through the getattr-3-R path.
+STAGE_ENERGY_NONE = StageEnergy()
+
+
+@dataclass
 class StageStructure:
     """One attached stage as a physical object (TZ-STAGE-OBJECTS §2 п.1-п.4).
 
@@ -140,6 +184,17 @@ class StageStructure:
     # the first tank read (the sum preserved bit-exactly, "no invented
     # stock"); single-slot stages never touch the field.
     propellant_2_kg: float = 0.0
+    # B-4 (TZ-CORE-1-VARIANT-B §10 п.1, cycle 7 2026-12-37/38): the
+    # stage's OWN local power sources. None = the pre-B-4 default (no
+    # local hardware, the stage burns off the ship bus -- the exact
+    # legacy path); the accessor `stage_energy()` resolves the 3-R lazy
+    # default so a pre-slice pickle never migrates, it just reads.
+    energy: StageEnergy | None = None
+
+    def stage_energy(self) -> StageEnergy:
+        """B-4: the stage's local power record (3-R lazy, never raises)."""
+        e = self.energy
+        return e if e is not None else STAGE_ENERGY_NONE
 
     @property
     def mechanism_kg(self) -> float:
@@ -295,6 +350,7 @@ def stage_structures(genome: Genome) -> tuple[StageStructure, ...]:
         frac: float,
         kind: str = "storable",
         pair: bool = False,
+        power: tuple[float, int, float] | None = None,
     ) -> StageStructure:
         share = frac * float(genome.fuel_cap_kg)
         if pair:
@@ -310,7 +366,11 @@ def stage_structures(genome: Genome) -> tuple[StageStructure, ...]:
                 propellant_kind=kind,
                 propellant_kind_2="LOX",
                 propellant_cap_2_kg=share - fuel_cap,
+                energy=(StageEnergy(*power) if power is not None else None),
             )
+        energy_rec = (
+            StageEnergy(*power) if power is not None else None
+        )
         return StageStructure(
             family=fam,
             dry_kg=mass,
@@ -318,19 +378,55 @@ def stage_structures(genome: Genome) -> tuple[StageStructure, ...]:
             propellant_cap_kg=share,
             engines_n=engines_n,
             propellant_kind=kind,
+            energy=energy_rec,
         )
 
     _pairs = tuple(chem_pair[j] for j in range(n)) if per_tank else (False,) * n
+
+    # B-4 (§10 п.2): the per-stage LOCAL power hardware joins the stage's
+    # WEIGHT before the bus remainder R settles -- a stage that carries
+    # its own wing/blocks/local-bus PAYS their mass into its own dry
+    # share (the same source tables the ship-level assembly pays:
+    # SOLAR_KG_PER_M2 / REACTOR_BLOCK_KG / BUS_KG_PER_KW). Pure function
+    # of the genome, zero RNG; empty stage_power = the weights stay the
+    # exact pre-B-4 numbers (byte-identical, the empty-tuples pattern).
+    _power = tuple(
+        getattr(genome, "stage_power", ()) or ()
+    )[:n]
+    if _power:
+        from vnp_sim.engineering.probe import (
+            BUS_KG_PER_KW,
+            REACTOR_BLOCK_KG,
+            SOLAR_KG_PER_M2,
+        )
+
+        _pw = []
+        for j, w in enumerate(weights):
+            if j < len(_power) and (j < n - 1):  # the bus stage books nothing local
+                area, blocks, pbus = _power[j]
+                w += (
+                    float(area) * SOLAR_KG_PER_M2
+                    + int(blocks) * REACTOR_BLOCK_KG
+                    + float(pbus) * BUS_KG_PER_KW
+                )
+            _pw.append(w)
+        weights = tuple(_pw)
+        total_w = sum(weights)
 
     if total_w > 0.0 and dry_kg - total_w >= 0.0:
         # The honest decomposition: stages pay their tank shells and their
         # clusters, the bus stage carries the hull + bus components + rovers
         # remainder (R >= 0), the sum equals dry_kg exactly by construction.
         remainder = dry_kg - total_w
+        _power_recs = tuple(
+            (_power[j] if j < len(_power) else None)
+            for j in range(n)
+        ) if _power else (None,) * n
         structs = [
-            _struct(fam, w, s, f, k, p)
-            for fam, w, s, f, k, p in zip(
-                families, weights, shells, fracs, _kinds, _pairs, strict=True
+            _struct(fam, w, s, f, k, p, pw)
+            for fam, w, s, f, k, p, pw in zip(
+                families, weights, shells, fracs, _kinds, _pairs,
+                _power_recs, strict=True,
             )
         ]
         structs[-1] = replace(structs[-1], dry_kg=structs[-1].dry_kg + remainder)

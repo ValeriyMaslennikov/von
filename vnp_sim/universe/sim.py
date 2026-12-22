@@ -494,6 +494,15 @@ def rover_owner_id(unit_id: str) -> str:
     return unit_id[: -len(suffix)] if unit_id.endswith(suffix) else ""
 
 
+# B-4 (§10 п.3): the SP-100 block rating, resolved lazily (genome.py
+# imports this module -- a module-level edge would be a cycle; the same
+# lazy discipline reactor_supply_w uses).
+def _reactor_block_kw_w() -> float:
+    from vnp_sim.universe.genome import REACTOR_BLOCK_KW
+
+    return REACTOR_BLOCK_KW * 1000.0
+
+
 @dataclass
 class Ship:
     """A ship: ORBITING -> TRANSIT -> ORBITING -> LANDED -> ORBITING.
@@ -1273,6 +1282,54 @@ class Ship:
         if supply_w <= 0.0:
             return 0.0
         return supply_w / demand_w
+
+    def stage_local_supply_w(self, stage: int | None, flux_w_m2: float) -> float:
+        """B-4 (TZ-CORE-1-VARIANT-B §10 п.3, cycle 7 2026-12-37/38): the
+        LOCAL power the FIRING stages' own hardware delivers, to THEM.
+
+        The R2 architecture keeps the 10-4 components on the hull -- the
+        bus stage IS the ship's bus, and `chain_power_w` (farm + PMAD +
+        the fission ledger) feeds every attached stage exactly as before.
+        This supplement reads the FIRING stages' `StageEnergy` records:
+        a stage's own panel wing (exact area x eta x the local flux x the
+        ONE ship-level panel_health book -- per-stage ageing is the
+        §10.1 p.3 future slice) plus its own fission blocks at their
+        constant rating (fresh blocks read factor 1.0; per-stage ledgers
+        of operating HOURS are the same future slice -- the stage books
+        whole units exactly as the ship does), capped by the record's
+        OWN local PMAD section (bus_kw clamps only the local feed, never
+        the ship bus). stage=None sums over the whole FIRING set (the
+        whole-cluster burns) -- a stage's locals feed only its own share.
+
+        Zero records (every uniform ship, every pre-B-4 pickle) add
+        EXACTLY 0.0 W: the float sum x + 0.0 = x keeps every legacy
+        theta bit-identical (the empty-tuples pattern; the anchors are
+        uniform fleets).
+        """
+        structs = getattr(self, "stage_structs", ())
+        if not structs or not self.stage_families:
+            return 0.0
+        if stage is None:
+            indexes = tuple(range(self.attached_stages))
+        else:
+            j = max(0, min(int(stage), len(structs) - 1))
+            indexes = (j,)
+        total = 0.0
+        from vnp_sim.engineering.production import ARRAY_ETA
+
+        for j in indexes:
+            rec = structs[j].stage_energy()
+            if not rec.has_source:
+                continue
+            w = (
+                float(rec.panels_m2) * ARRAY_ETA * max(0.0, flux_w_m2)
+                * float(getattr(self, "panel_health", 1.0))
+                + float(rec.reactor_blocks) * _reactor_block_kw_w()
+            )
+            if rec.bus_kw > 0.0:
+                w = min(w, rec.bus_kw * 1000.0)
+            total += w
+        return total
 
     def stage_family_electric(self, stage: int) -> bool:
         """Whether the BOOKED thrust family of a burn is electric (3-T).

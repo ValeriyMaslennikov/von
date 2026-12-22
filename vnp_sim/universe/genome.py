@@ -168,6 +168,20 @@ class Genome:
     # chemical LOX pair from this field (B-1/B-3); the field switches that
     # existing path on from the design channel.
     stage_tank_kinds: tuple[str, ...] = ()
+    # B-4 (TZ-CORE-1-VARIANT-B §10 п.2, cycle 7 2026-12-37/38): the
+    # per-stage LOCAL power hardware -- (panels_m2, reactor_blocks,
+    # bus_kw) per stage in stack order. EMPTY TUPLES = the legacy design
+    # (no stage carries local sources; the ship bus feeds everything --
+    # byte-identical). Design-channel only: the blind mutation ladder
+    # never invents hardware (Э9/10-4); mutate/clamp only RESIZE the
+    # tuple (tail-pad with zero records); apply_design validates every
+    # record with the SAME clamps as the ship-level fields
+    # (PANELS_M2_MIN..MAX / REACTOR_BLOCKS_MAX / BUS_KW_MIN..MAX). The
+    # BUS stage's record stays (0, 0, 0) -- the ship's own farm/bus/
+    # reactor ARE its record (the R2 architecture: the hull IS the bus
+    # stage); a nonzero bus record would double-book the ship's own
+    # fields, so apply_design clamps it to zeros.
+    stage_power: tuple[tuple[float, int, float], ...] = ()
     # --- PHASE 10-4 (TZ-SIM-DEEPENING §3): the component hardware --------
     # 0.0 / the default material = the LEGACY reference hardware: the farm
     # scales with dry mass (700 m2 x dry/120 t), the bus is unrated and the
@@ -297,6 +311,13 @@ class Genome:
             if self.stage_tank_kinds:
                 d["stage_tank_kinds"] = [
                     (k or "storable") for k in self.stage_tank_kinds
+                ]
+            # B-4: the per-stage local power hardware is additive
+            # telemetry the same way (empty = no key, byte-identical).
+            if self.stage_power:
+                d["stage_power"] = [
+                    [round(float(r[0]), 1), int(r[1]), round(float(r[2]), 1)]
+                    for r in self.stage_power
                 ]
         # PHASE 10-4: the component hardware is ADDITIVE telemetry the same
         # way -- a legacy genome keeps the dict byte-identical, a designed
@@ -469,11 +490,22 @@ class Genome:
             for j, fam in enumerate(families):
                 if kinds[j] not in family_legal_kinds(fam):
                     kinds[j] = "storable"
+        # B-4 (§10 п.2): the local power records ride the designed lineage
+        # -- RESIZED with the stack only (grow: zero records pad the new
+        # landing-end stages; trim: the tail cuts; the drawn families
+        # never invalidate power hardware). The ladder never invents
+        # hardware (Э9): a record exists ONLY if the parent booked it.
+        power = list(self.stage_power)
+        if power:
+            while len(power) < child.stages:
+                power.append((0.0, 0, 0.0))
+            power = power[: child.stages]
         return replace(
             child,
             stage_engines=tuple(families),
             stage_fuel_frac=normalize_fuel_fracs(fracs),
             stage_tank_kinds=tuple(kinds) if kinds else (),
+            stage_power=tuple(power) if power else (),
         )
 
     def copy(self) -> Genome:
@@ -539,10 +571,14 @@ class Genome:
                 fam = families[j] if j < len(families) else clamped.engine_name
                 if kinds[j] not in family_legal_kinds(fam):
                     kinds[j] = "storable"
+        # B-4: the local power records carry through the clamp verbatim
+        # (power hardware never contradicts a family; the record tuple
+        # is already the child's own -- replace() copies it whole).
         return replace(
             clamped,
             stage_engines=tuple(families),
             stage_tank_kinds=tuple(kinds) if kinds else (),
+            stage_power=clamped.stage_power,
             traits=dict(clamped.traits),
         )
 
@@ -585,6 +621,14 @@ def design_fingerprint(g: Genome) -> str:
         if g.stage_tank_kinds:
             payload["stage_tank_kinds"] = [
                 (k or "storable") for k in g.stage_tank_kinds
+            ]
+        # B-4: the per-stage local power hardware IS the hardware claim --
+        # a stage with its own wing/blocks is a different proven
+        # configuration (its mass, its theta, its components differ).
+        if g.stage_power:
+            payload["stage_power"] = [
+                [round(float(r[0]), 1), int(r[1]), round(float(r[2]), 1)]
+                for r in g.stage_power
             ]
     # PHASE 10-4: the BUS hardware is hardware too -- a different farm,
     # bus rating or tank material is a different proven configuration.

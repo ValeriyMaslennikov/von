@@ -141,6 +141,16 @@ def stage_book_extras(ship) -> list[dict]:
             entry["propellant_2_kg"] = round(
                 float(getattr(st, "propellant_2_kg", 0.0)), 1
             )
+        # B-4 (TZ-CORE-1-VARIANT-B §10 п.6, cycle 7): the stage's OWN
+        # power hardware -- only when the record books a source (the
+        # 3-R accessor reads the class default on pre-slice pickles; a
+        # no-source stage carries NO new keys, byte-identical).
+        rec = st.stage_energy() if hasattr(st, "stage_energy") else None
+        if rec is not None and rec.has_source:
+            entry["has_source"] = True
+            entry["local_panels_m2"] = round(float(rec.panels_m2), 1)
+            entry["local_reactor_blocks"] = int(rec.reactor_blocks)
+            entry["power_local_kw"] = round(float(rec.bus_kw), 1)
         out.append(entry)
     return out
 

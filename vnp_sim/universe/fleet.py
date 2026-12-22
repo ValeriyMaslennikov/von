@@ -1583,9 +1583,18 @@ class FleetMixin:
             return 1.0  # non-electric burns are bit-identical (witness safe)
         from vnp_sim.engineering.production import chain_power_w
 
-        return ship.burn_throttle_factor(
-            stage, chain_power_w(ship, self._chain_flux(ship))
-        )
+        supply = chain_power_w(ship, self._chain_flux(ship))
+        # B-4 (TZ-CORE-1-VARIANT-B §10 п.3/п.4, cycle 7): the FIRING
+        # stage's LOCAL sources supplement the SHIP-BUS supply for ITS OWN
+        # theta only -- the ship bus feeds every attached stage (the R2
+        # architecture: the hull IS the bus stage), and a stage's own
+        # wing/blocks feed nobody else (no routing without the explicit
+        # cross_feed hardware, §4). The supplement is a PURE additive
+        # term on the same supply the demand shares: an all-zero record
+        # (every uniform ship, every pre-B-4 designed stack) adds EXACTLY
+        # 0.0 W and the float sum stays bit-identical (IEEE: x + 0.0 = x).
+        supply += ship.stage_local_supply_w(stage, self._chain_flux(ship))
+        return ship.burn_throttle_factor(stage, supply)
 
     def _burn_throttle_at(self, ship: Ship, stage: int | None, flux_w_m2: float) -> float:
         """PHASE 3-T: the throttle factor at an ARBITRARY station's flux.
@@ -1599,7 +1608,11 @@ class FleetMixin:
         """
         from vnp_sim.engineering.production import chain_power_w
 
-        return ship.burn_throttle_factor(stage, chain_power_w(ship, flux_w_m2))
+        # B-4: the stage-local supplement at the ARBITRARY station's flux
+        # (the departure's landing reserve prices the TARGET world's sky).
+        supply = chain_power_w(ship, flux_w_m2)
+        supply += ship.stage_local_supply_w(stage, flux_w_m2)
+        return ship.burn_throttle_factor(stage, supply)
 
     def _bench_new_drive(
         self,

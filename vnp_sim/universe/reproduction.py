@@ -526,6 +526,56 @@ class ReproductionMixin:
                 kinds.append(cand if cand in legal else pk)
             stage_kinds = tuple(kinds)
 
+        # --- B-4 (TZ-CORE-1-VARIANT-B §10 п.2, cycle 7 2026-12-37/38): ---
+        # the per-stage LOCAL power records. The provided list may be a
+        # list of [panels_m2, reactor_blocks, bus_kw] records (or 3-lists);
+        # every field clamps with the SAME bounds as the ship-level
+        # component fields; the BUS stage (the LAST index) is FORCED to
+        # zeros -- the ship's own farm/bus/reactor ARE its record (the
+        # R2 architecture; a nonzero bus record would double-book them).
+        # Omission inherits the parent's records, resized exactly like
+        # the families (grow: zero records pad; trim: the tail cuts).
+        # A uniform outcome clamps to () -- the ship bus feeds everything.
+        stage_power: tuple[tuple[float, int, float], ...] = ()
+        parent_power = list(getattr(g, "stage_power", ()) or ())
+        raw_power = design.get("stage_power")
+        if isinstance(raw_power, (list, tuple)) and len(raw_power) > 0:
+            provided_p: list[Any] = list(raw_power)
+        elif parent_power:
+            provided_p = parent_power
+        else:
+            provided_p = []
+        if stage_fams and provided_p:
+            # (the bounds constants come from the module-level genome
+            # import -- ONE source, the same names the ship-level
+            # component fields clamp with)
+
+            def _record(raw) -> tuple[float, int, float]:
+                if isinstance(raw, (list, tuple)) and len(raw) == 3:
+                    try:
+                        p_area = float(raw[0])
+                        blocks = int(raw[1])
+                        p_bus = float(raw[2])
+                    except (TypeError, ValueError):
+                        return (0.0, 0, 0.0)
+                else:
+                    return (0.0, 0, 0.0)
+                p_area = max(0.0, min(PANELS_M2_MAX, p_area))
+                if 0.0 < p_area < PANELS_M2_MIN:
+                    p_area = PANELS_M2_MIN  # below the band: the smallest real wing
+                blocks = max(0, min(REACTOR_BLOCKS_MAX, blocks))
+                p_bus = max(0.0, min(BUS_KW_MAX, p_bus))
+                if 0.0 < p_bus < BUS_KW_MIN:
+                    p_bus = BUS_KW_MIN
+                return (p_area, blocks, p_bus)
+
+            recs = [
+                _record(provided_p[j] if j < len(provided_p) else None)
+                for j in range(len(stage_fams))
+            ]
+            recs[-1] = (0.0, 0, 0.0)  # the bus stage: the ship's own fields ARE it
+            stage_power = tuple(recs)
+
         # --- PHASE 10-4 (TZ-SIM-DEEPENING §3): the component fields --------
         # The bus hardware: the farm area, the PMAD rating and the tank
         # shell material. Omitting a field INHERITS the parent's hardware
@@ -589,6 +639,7 @@ class ReproductionMixin:
             stage_engines=stage_fams,
             stage_fuel_frac=stage_fracs,
             stage_tank_kinds=stage_kinds,
+            stage_power=stage_power,
             panels_m2=panels,
             bus_kw=bus,
             tank_material=tank_mat,
