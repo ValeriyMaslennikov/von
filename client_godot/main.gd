@@ -1514,8 +1514,14 @@ func _on_message(data: Variant) -> void:
         # посылку версией; несовместимая версия — видимое предупреждение,
         # разбор продолжается (аддитивно, без блокировки).
         var pv := int(data.get("protocol_version", 0))
-        if pv != 0 and pv != 3:
-                _gateway_notice("версия протокола шлюза %d ≠ ожидаемой 3 — возможны несовместимости" % pv)
+        # B-5 (protocol v4, cycle 6 2026-12-37): the substances rotation is
+        # additive (old payloads stay valid), the expected version moved
+        # with the kernel in the SAME commit (LESSONS §7 -- mirrors never
+        # drift). An older gateway still parses: the warning is visible,
+        # the reading continues.
+        const EXPECTED_PROTOCOL := 4
+        if pv != 0 and pv != EXPECTED_PROTOCOL:
+                _gateway_notice("версия протокола шлюза %d ≠ ожидаемой %d — возможны несовместимости" % [pv, EXPECTED_PROTOCOL])
         match data.get("type", ""):
                 "universe_info":
                         _on_universe_info(data)
@@ -3238,19 +3244,28 @@ func _ship_card(s: Dictionary) -> String:
                         if not diffs.is_empty():
                                 evo += "\nΔ против родителя: " + ", ".join(diffs)
                         break
+        # B-5 (protocol v4): the stack's propellant SUBSTANCES -- a designed
+        # stack publishes fuel_kinds (uniform ships carry no key, the card
+        # line stays exactly as before); the chemical LOX/LH2 pair shows as
+        # its LH2 stage (the per-slot detail lives in the blueprint card).
+        var kinds := ""
+        if s.has("fuel_kinds"):
+                var kinds_arr: Array = s["fuel_kinds"]
+                if not kinds_arr.is_empty():
+                        kinds = " · «" + "+".join(kinds_arr) + "»"
         return (
                 "ЗОНД %s [поколение %d]\n"
                 + "двигатель %s · ue %s км/с · тяга %s кН\n"
                 + "скорость %s км/с [%s]\n"
                 + "фаза: %s\n"
-                + "топливо %d/%d · груз %d/%d кг · масса %s кг\n"
+                + "топливо %d/%d%s · груз %d/%d кг · масса %s кг\n"
                 + "потомков: %d%s%s"
         ) % [
                 _human_name(str(s["id"])), int(s["gen"]),
                 str(s["engine"]), str(s["exhaust_velocity_kms"]), str(s["thrust_kn"]),
                 str(s["speed_kms"]), str(s["speed_reference"]),
                 str(s["phase"]),
-                int(float(s["fuel_kg"])), int(float(s["fuel_cap_kg"])),
+                int(float(s["fuel_kg"])), int(float(s["fuel_cap_kg"])), kinds,
                 int(float(s["hold_kg"])), int(float(s["hold_cap_kg"])), str(s["mass_kg"]),
                 int(s["children"]), eta, evo,
         ]

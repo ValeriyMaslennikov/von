@@ -240,17 +240,46 @@ def build_observation(sim: Any, ship: Any) -> dict[str, Any]:
         rate = budget / max(1, elapsed)
         started = getattr(ship, "chain_tick", -1)
         started = int(started) if isinstance(started, int) and started >= 0 else None
+        # B-5 (TZ-CORE-1-VARIANT-B §9 п.5, cycle 6 2026-12-37): the
+        # SUBSTANCE context of the local synthesis -- the §8.8 observability
+        # closure. The pilot sees WHAT the plant produces (the bus stage's
+        # own declared kind, synth_product_kind -- the same function the
+        # kernel's refine reads), the local crust's MEASURED H2O share
+        # (None = the body carries no measured chemistry: the 1:1 class-C
+        # degenerate; 0.0 = a measured DRY crust) and the honest VERDICT
+        # the action would get right now ("" = ok; no_water_in_ore /
+        # substance_not_mineable -- xenon is recycling/transfers only,
+        # 0.1 ppm crustal). One truth: the same synth_refusal call the
+        # kernel's refine_propulsion refuses with; the snapshot and the
+        # action fire in the same tick, so there is nothing to diverge.
+        bus_kind = str(getattr(ship, "synth_product_kind", lambda: "storable")())
+        water = (
+            sim.crust_water_wt(ship.planet_id)
+            if ship.planet_id and hasattr(sim, "crust_water_wt")
+            else None
+        )
+        from vnp_sim.engineering.production import synth_refusal
+
         obs["isru"] = {
             "refine_ready_kg": round(ready, 3),
             "rate_kg_per_tick": round(rate, 6),
             "batch_started_tick": started,
+            # B-5: the substance context (additive keys; the storable
+            # degenerate keeps every anchor replaying the same block).
+            "bus_kind": bus_kind,
+            "crust_water_wt": water,
+            "refine_verdict": synth_refusal(bus_kind, water) or "ok",
             "note": (
                 "refine_propellant конвертирует ровно refine_ready_kg за "
                 "открытое окно энергосборы (окно начинается на "
                 "batch_started_tick); 0 при руде в трюме = окно занято "
                 "цепью/выжигом, жди следующего; скорость = реальная "
                 "мощность шины на локальном потоке (износ панелей и "
-                "реакторы внутри), 216 МДж/кг синтеза"
+                "реакторы внутри), 216 МДж/кг синтеза; bus_kind — вещество "
+                "бака буса: LH2 требует воду в местной коре (9:1, излишек "
+                "O2 вентится), ксенон синтезом не добывается — только "
+                "рециклинг/перекачки; refine_verdict — вердикт, который "
+                "вернёт refine_propellant прямо сейчас"
             ),
         }
     obs["role"] = ship_role(ship)
@@ -297,6 +326,27 @@ def build_observation(sim: Any, ship: Any) -> dict[str, Any]:
                 "optional list of positive shares summing to ~1.0 (len = "
                 "stages); omit = the parent's shares when a designed split "
                 "exists, else equal shares"
+            ),
+            # B-5 (TZ-CORE-1-VARIANT-B §9 п.8, cycle 6 2026-12-37): the
+            # per-stage propellant SUBSTANCES the design may declare. The
+            # kernel prices the shells per reagent (V-17: LH2 71 kg/m3 @
+            # 0.25 MPa ullage, xenon 1773 kg/m3 @ 13.79 MPa SCD, storable
+            # 1000 @ 2.0 -- the class-C default), books the chemical LOX
+            # pair itself at the catalog O/F 6:1 (caps 1/7 fuel : 6/7 LOX),
+            # and the synthesis follows the BUS stage's own kind (LH2 needs
+            # water in the local crust at 9:1 with the O2 byproduct venting;
+            # xenon is NOT mineable -- recycling/transfers only). A declared
+            # kind illegal for a stage's drive family clamps to the parent's
+            # kind at that stage.
+            "stage_tank_kinds": (
+                "optional list, one substance per stage (len = stages): "
+                "'storable' (default class-C water-like) | 'LH2' (chemical "
+                "RS-25 / nuclear-thermal NERVA rows; the chemical stage "
+                "auto-books its LOX pair at O/F 6.0) | 'xenon' "
+                "(electric-ion NEXT row; synthesis refuses -- "
+                "recycling/transfers only); legal kinds per family: "
+                "chemical->LH2, nuclear-thermal->LH2, electric-ion->xenon, "
+                "everything->storable; omit = the parent's kinds"
             ),
             # PHASE 10-4 (TZ-SIM-DEEPENING §3): the COMPONENT vocabulary --
             # the bus hardware a design may mount. Every default keeps the

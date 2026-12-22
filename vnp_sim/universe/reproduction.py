@@ -60,6 +60,7 @@ from vnp_sim.universe.genome import (
 from vnp_sim.universe.propulsion import (
     ENGINE_CLUSTER_MAX,
     engine,
+    family_legal_kinds,
     normalize_fuel_fracs,
 )
 from vnp_sim.universe.stages import stage_structures
@@ -97,6 +98,7 @@ class ReproductionMixin:
         parent_id: str = "",
         engine_s: float = 0.0,
         engine_s_stages: list[float] | None = None,
+        fill_kind: str | None = None,
     ) -> Ship:
         if ship_id in self.ships:
             raise ValueError(f"duplicate ship id: {ship_id}")
@@ -169,7 +171,12 @@ class ReproductionMixin:
             # that cannot land its own endowment was refused at the
             # child_stranded gate with the bus-cap term it can actually
             # honor. Uniform ships never enter (the pool is the one tank).
-            ship.fill_stage_tanks(ship.fuel_kg)
+            # B-5b (§9 п.9): a KINDED birth fills ONLY the bus-kind tanks --
+            # the endowment enters the tanks built for its substance, every
+            # other-kind auxiliary starts empty (its plumbing is the
+            # cross-feed class, B-4; the blueprint's endowment never leaks
+            # across substances).
+            ship.fill_stage_tanks(ship.fuel_kg, fill_kind)
         else:
             ship.stage_families = ()
             # PHYS stage 11: a bench-tested module starts with the hours its
@@ -477,6 +484,48 @@ class ReproductionMixin:
                     inherited.append(inherited[-1])
                 stage_fracs = normalize_fuel_fracs(inherited[:n_stages])
 
+        # --- B-5 (TZ-CORE-1-VARIANT-B §9 п.3, cycle 6 2026-12-37): the
+        # per-stage propellant SUBSTANCES --------------------------------
+        # The design may declare each stage's tank kind (keys into
+        # components.REAGENTS). The discipline is the stage fields' own:
+        # a PROVIDED list re-validates per stage against the FAMILIES THIS
+        # DESIGN JUST BUILT (the catalog's legal set, family_legal_kinds --
+        # an LH2 tank feeding an ion stage is a bookkeeping error, not a
+        # design; LOX is never a primary kind -- it rides only as the
+        # chemical pair's second slot, which the kernel books itself);
+        # an illegal entry keeps the PARENT's kind at that stage; an
+        # omitted/empty field INHERITS the parent's kinds, resized exactly
+        # like the families (grow: the last declared kind pads the new
+        # landing-end stages; trim: the tail cuts). Kinds ride DESIGNED
+        # stacks only: a uniform outcome (empty stage_fams) clamps to () --
+        # the substance-blind legacy path, byte-identical.
+        stage_kinds: tuple[str, ...] = ()
+        parent_kinds = list(getattr(g, "stage_tank_kinds", ()) or ())
+        raw_kinds = design.get("stage_tank_kinds")
+        if isinstance(raw_kinds, (list, tuple)) and len(raw_kinds) > 0:
+            provided: list[Any] = list(raw_kinds)
+        elif parent_kinds:
+            provided = parent_kinds
+        else:
+            provided = []
+        if stage_fams and provided:
+            from vnp_sim.engineering.components import REAGENTS
+
+            kinds: list[str] = []
+            for j in range(len(stage_fams)):
+                legal = family_legal_kinds(stage_fams[j])
+                pk = (
+                    parent_kinds[j]
+                    if j < len(parent_kinds) and parent_kinds[j] in legal
+                    else "storable"
+                )
+                raw = provided[j] if j < len(provided) else None
+                cand = raw if isinstance(raw, str) else None
+                if cand == "LOX" or cand not in REAGENTS:
+                    cand = None  # LOX: the pair's second slot only; never primary
+                kinds.append(cand if cand in legal else pk)
+            stage_kinds = tuple(kinds)
+
         # --- PHASE 10-4 (TZ-SIM-DEEPENING §3): the component fields --------
         # The bus hardware: the farm area, the PMAD rating and the tank
         # shell material. Omitting a field INHERITS the parent's hardware
@@ -539,6 +588,7 @@ class ReproductionMixin:
             engines=max(1, min(ENGINE_CLUSTER_MAX, engines)),
             stage_engines=stage_fams,
             stage_fuel_frac=stage_fracs,
+            stage_tank_kinds=stage_kinds,
             panels_m2=panels,
             bus_kw=bus,
             tank_material=tank_mat,

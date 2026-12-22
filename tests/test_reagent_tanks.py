@@ -17,6 +17,7 @@ criterion of TZ-CORE-1-VARIANT-B §5.1).
 """
 
 import pickle
+from dataclasses import replace
 
 import pytest
 
@@ -145,11 +146,10 @@ def test_stage_structures_seam_is_opt_in() -> None:
             rel=1e-12,
         )
     # (b) opt-in: a bottom stage declaring LH2 pays the per-tank cryo
-    # shell instead of the water-like share.
-    class GWithKinds(type(g)):  # a stub attr carrier -- the B-2/B-5 wiring
-        stage_tank_kinds = ("LH2", "", "")
-
-    g2 = GWithKinds(**{f: getattr(g, f) for f in g.__dataclass_fields__})
+    # shell instead of the water-like share. N37/B-5: the kinds are a
+    # REAL dataclass field now -- the stub carrier is retired; the test
+    # declares them exactly the way the design channel does.
+    g2 = replace(g, stage_tank_kinds=("LH2", "", ""))
     try:
         cryo = stage_structures(g2)
     except TypeError:

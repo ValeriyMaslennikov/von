@@ -42,6 +42,7 @@ from vnp_sim.universe.propulsion import (
     SAIL_FAMILY,
     SHIP_DRY_KG,
     engine,
+    family_legal_kinds,
     normalize_fuel_fracs,
 )
 
@@ -153,6 +154,20 @@ class Genome:
     # len(stage_engines) == len(stage_fuel_frac) == stages.
     stage_engines: tuple[str, ...] = ()
     stage_fuel_frac: tuple[float, ...] = ()
+    # B-5 (TZ-CORE-1-VARIANT-B §9 п.1, cycle 6 2026-12-37): the per-stage
+    # propellant SUBSTANCES -- design-side keys into components.REAGENTS
+    # (storable/LH2/xenon; LOX rides only as the chemical pair's second
+    # slot, booked by the kernel at O/F 6:1). EMPTY TUPLES = the UNIFORM
+    # legacy design: every stage flies the water-like class-C "storable"
+    # degenerate and every existing number stays byte-identical. The blind
+    # mutation ladder never INVENTS kinds (the Э9/10-4 precedent) -- children
+    # inherit via replace() unchanged and only the design channel proposes;
+    # the mutation/clamp paths only RESIZE/RE-VALIDATE the declared kinds
+    # against the (possibly drawn/clamped) families -- a clamp, never a draw.
+    # stage_structures() already prices the per-reagent shells and books the
+    # chemical LOX pair from this field (B-1/B-3); the field switches that
+    # existing path on from the design channel.
+    stage_tank_kinds: tuple[str, ...] = ()
     # --- PHASE 10-4 (TZ-SIM-DEEPENING §3): the component hardware --------
     # 0.0 / the default material = the LEGACY reference hardware: the farm
     # scales with dry mass (700 m2 x dry/120 t), the bus is unrated and the
@@ -276,6 +291,13 @@ class Genome:
         if self.is_stage_designed:
             d["stage_engines"] = list(self.stage_engines)
             d["stage_fuel_frac"] = [round(x, 4) for x in self.stage_fractions()]
+            # B-5: the declared substances are part of the designed stack's
+            # telemetry (empty kinds = the storable degenerate: no key, the
+            # legacy dict stays byte-identical -- the witness pins payloads).
+            if self.stage_tank_kinds:
+                d["stage_tank_kinds"] = [
+                    (k or "storable") for k in self.stage_tank_kinds
+                ]
         # PHASE 10-4: the component hardware is ADDITIVE telemetry the same
         # way -- a legacy genome keeps the dict byte-identical, a designed
         # one publishes the bus hardware it carries.
@@ -431,10 +453,27 @@ class Genome:
                 0.02,
                 fracs[j] * (1.0 + rng.uniform(-HARDWARE_MUTATION_SIGMA, HARDWARE_MUTATION_SIGMA)),
             )
+        # B-5 (§9 п.1/п.2): the declared kinds ride the designed lineage --
+        # RESIZED with the families (grow: the new stages join the landing
+        # end, padding the last declared kind; trim: the tail cuts, exactly
+        # the families' own resize rule) and RE-VALIDATED against the drawn
+        # families (an LH2 kind on a stage whose family draw made it
+        # electric degrades to the storable surrogate). A clamp, never a
+        # draw: the blind ladder never invents substances (Э9); zero new
+        # rng streams; empty kinds stay empty -- uniform paths byte-identical.
+        kinds = list(self.stage_tank_kinds)
+        if kinds:
+            while len(kinds) < child.stages:
+                kinds.append(kinds[-1])
+            kinds = kinds[: child.stages]
+            for j, fam in enumerate(families):
+                if kinds[j] not in family_legal_kinds(fam):
+                    kinds[j] = "storable"
         return replace(
             child,
             stage_engines=tuple(families),
             stage_fuel_frac=normalize_fuel_fracs(fracs),
+            stage_tank_kinds=tuple(kinds) if kinds else (),
         )
 
     def copy(self) -> Genome:
@@ -488,7 +527,24 @@ class Genome:
             if engine(fam).tier > tech:
                 families[j] = best.name
         families[0] = clamped.engine_name  # re-assert the primary invariant
-        return replace(clamped, stage_engines=tuple(families), traits=dict(clamped.traits))
+        # B-5 (§9 п.2): a family the tech clamp REPLACED may burn a different
+        # substance than the stage's declared kind -- a stage that was
+        # chemical last tier and clamps to an electric family cannot keep an
+        # LH2 tank. The kind degrades to the storable surrogate (the
+        # always-legal legacy degenerate): a CLAMP, never a draw (the Э9
+        # rule); empty kinds stay empty -- uniform paths byte-identical.
+        kinds = list(clamped.stage_tank_kinds)
+        if kinds:
+            for j in range(len(kinds)):
+                fam = families[j] if j < len(families) else clamped.engine_name
+                if kinds[j] not in family_legal_kinds(fam):
+                    kinds[j] = "storable"
+        return replace(
+            clamped,
+            stage_engines=tuple(families),
+            stage_tank_kinds=tuple(kinds) if kinds else (),
+            traits=dict(clamped.traits),
+        )
 
     @staticmethod
     def _jitter(rng: Any, value: float, sigma: float, lo: float, hi: float) -> float:
@@ -523,6 +579,13 @@ def design_fingerprint(g: Genome) -> str:
     if g.is_stage_designed:
         payload["stage_engines"] = list(g.stage_engines)
         payload["stage_fuel_frac"] = [round(x, 4) for x in g.stage_fractions()]
+        # B-5: the substances ARE the hardware claim -- an LH2 stage prices
+        # its cryo shells (V-17) and books the LOX pair (O/F 6:1), so the
+        # same stack with different kinds is a different proven configuration.
+        if g.stage_tank_kinds:
+            payload["stage_tank_kinds"] = [
+                (k or "storable") for k in g.stage_tank_kinds
+            ]
     # PHASE 10-4: the BUS hardware is hardware too -- a different farm,
     # bus rating or tank material is a different proven configuration.
     if g.is_component_designed:

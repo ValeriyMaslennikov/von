@@ -52,6 +52,7 @@ from vnp_sim.universe.propulsion import (
     surface_burn_ticket,
     surface_burn_ticket_seq,
 )
+from vnp_sim.universe.stages import stage_structures
 
 if TYPE_CHECKING:  # hints only: a runtime sim import here would be a cycle
     from vnp_sim.universe.catalog import Planet
@@ -1401,13 +1402,41 @@ class EconomyMixin:
         rebalance_after_take(ship, cost)
         self.production_waste_kg += cost - design_build.dry_mass_kg
         ship.children += 1
+        # B-5b (TZ-CORE-1-VARIANT-B §9 п.9, cycle 6 2026-12-37): the KINDED
+        # birth map -- the child's per-stage SUBSTANCES, computed BEFORE the
+        # fuel books open. A child whose attached tanks declare a non-storable
+        # substance takes the kind-aware endowment/bench/fill path below;
+        # every storable birth (the whole live uniform fleet, and any
+        # designed child whose tanks are all class-C storable) keeps the
+        # EXACT legacy float path verbatim -- the same draws, the same
+        # fills, the same numbers, byte-identical.
+        _child_structs = (
+            stage_structures(child_genome) if child_genome.is_stage_designed else ()
+        )
+        _child_kinds = tuple(
+            (st.propellant_kind or "storable") for st in _child_structs
+        )
+        _kinded = any(k != "storable" for k in _child_kinds)
+        _bus_kind = _child_kinds[-1] if _child_kinds else "storable"
         # Fuel: the 40% endowment, then a viability top-up. A child that cannot
         # even afford the deorbit burn is a permanently dead fleet slot (it can
         # neither mine nor build from orbit), so the parent feeds it up to at
         # least its own landing cost. Conservation holds: this is transferred,
         # never created, and capped by the parent's remaining tank.
-        child_fuel = ship.fuel_kg * CHILD_FUEL_SHARE
+        # B-5b: a KINDED birth's endowment is a share of the parent's stock
+        # of THE SUBSTANCE the child's bus tank carries (the parent cannot
+        # give what it does not hold); every storable birth keeps the exact
+        # legacy pool share verbatim.
+        child_fuel = (
+            ship.kind_stock_kg(_bus_kind) * CHILD_FUEL_SHARE
+            if _kinded
+            else ship.fuel_kg * CHILD_FUEL_SHARE
+        )
         child_stranded = False
+        # B-5b: the kinded birth's own honest refusal flag (consulted BEFORE
+        # child_stranded so a zero-stock parent reports the CAUSE -- the
+        # missing substance -- not the symptom -- a child that cannot land).
+        child_kind_short = False
         try:
             planet = self.planet(ship.planet_id)
             v_orb = low_orbit_speed_ms(planet)
@@ -1518,7 +1547,26 @@ class EconomyMixin:
                 parent_keep = (
                     parent_keep_ticket[1] if parent_keep_ticket else 0.0
                 )
-                spare = max(0.0, ship.fuel_kg - child_fuel - parent_keep)
+                # B-5b: the kinded top-up's spare is the PARENT'S OWN STOCK of
+                # the child's bus substance, minus the endowment and minus
+                # the parent's own landing reserve when that reserve rides
+                # the SAME substance (a parent whose bus carries a different
+                # substance keeps its reserve in ITS tank -- the kinded
+                # draw cannot eat it). The legacy pool expression stays
+                # verbatim for every storable birth.
+                if _kinded:
+                    spare = max(
+                        0.0,
+                        ship.kind_stock_kg(_bus_kind)
+                        - child_fuel
+                        - (
+                            parent_keep
+                            if ship.bus_tank_kind() == _bus_kind
+                            else 0.0
+                        ),
+                    )
+                else:
+                    spare = max(0.0, ship.fuel_kg - child_fuel - parent_keep)
                 headroom = min(
                     spare, child_genome.fuel_cap_kg - child_fuel, need_land - child_fuel
                 )
@@ -1526,6 +1574,27 @@ class EconomyMixin:
                     child_fuel += headroom
                 if child_fuel + 1e-9 < need_land:
                     child_stranded = True  # fed to the cap and still cannot land
+                # B-5b: the kinded feasibility -- the parent must PHYSICALLY
+                # hold the child's landing endowment in its own attached
+                # tanks of that substance, beyond the same-substance reserve.
+                # The ZERO-stock case fires FIRST and on its own: the 40%
+                # share of an absent substance collapses to a 0 kg endowment,
+                # and without this clause the refusal would masquerade as
+                # child_stranded -- the SYMPTOM -- while the CAUSE (the
+                # parent carries none of what this bus tank drinks) stays
+                # invisible (the §8.8 observability class). A storable parent
+                # proposing a cryo child gets the honest refusal (the bot
+                # saw both stacks' kinds since §9 п.4); the blueprint never
+                # reaches the draws, no slot consumed.
+                if _kinded and (
+                    ship.kind_stock_kg(_bus_kind) <= 1e-9
+                    or ship.kind_stock_kg(_bus_kind) + 1e-9
+                    < child_fuel
+                    + (
+                        parent_keep if ship.bus_tank_kind() == _bus_kind else 0.0
+                    )
+                ):
+                    child_kind_short = True
         except KeyError:
             # M2 (night 23): the birth guarantee (owner decision 2026-12-07)
             # must never be silently skipped: an unresolvable build site
@@ -1537,6 +1606,21 @@ class EconomyMixin:
             add_ore(ship, cost)
             self.production_waste_kg -= cost - design_build.dry_mass_kg
             return self._fail(ship, "invalid_target")
+        if child_kind_short:
+            # B-5b (TZ-CORE-1-VARIANT-B §9 п.9): the substance mismatch
+            # refusal -- the same M3 rollback as the stranded gate (no slot
+            # consumed, the partitions restored), and the honest CAUSE in
+            # the pilot's last_result: the parent does not carry what this
+            # blueprint's bus tank drinks. The RULE bot and the §58.3.1
+            # packet have seen BOTH stacks' kinds since §9 п.4, so an LLM
+            # pilot can propose a design it can actually fuel.
+            ship.children -= 1
+            from vnp_sim.engineering.production import add_ore
+
+            ship.hold_kg += cost
+            add_ore(ship, cost)
+            self.production_waste_kg -= cost - design_build.dry_mass_kg
+            return self._fail(ship, "substance_mismatch")
         if child_stranded:
             ship.children -= 1  # the blueprint was refused: no slot consumed
             # M3 (night 23): the refund restores the PARTITIONS too (the
@@ -1583,8 +1667,19 @@ class EconomyMixin:
             # earmarked away) -- the clamp semantics of the acceptance fire
             # are unchanged; the DEBIT drains the parent's tanks through the
             # transfer policy (auxiliaries first, bus last) right below.
+            # B-5b: a KINDED birth's per-stage clamp is the SUBSTANCE-scoped
+            # spare (the parent's stock of THAT stage's kind, the endowment
+            # earmarked away on the bus kind) -- the same partial-fire
+            # semantics per substance: a starved acceptance fire is an
+            # honest incomplete bench, never a cross-substitute draw.
             bench_stages: list[dict[str, Any]] = []
             avail = ship.fuel_kg - child_fuel
+            _kind_avail: dict[str, float] = {}
+            if _kinded:
+                for _k in set(_child_kinds):
+                    _kind_avail[_k] = ship.kind_stock_kg(_k) - (
+                        child_fuel if _k == _bus_kind else 0.0
+                    )
             for j, fam in enumerate(child_genome.stage_engines):
                 spec = engine(fam)
                 b_j, w_j = self._bench_new_drive(
@@ -1592,10 +1687,17 @@ class EconomyMixin:
                     thrust_n=spec.thrust_n * child_genome.engines,
                     engine_name=fam,
                     novelty=novelty,
-                    fuel_available_kg=avail,
+                    fuel_available_kg=(
+                        max(0.0, _kind_avail[_child_kinds[j]])
+                        if _kinded
+                        else avail
+                    ),
                     tank_defect_p=tank_p,
                 )
-                avail -= b_j["burn_kg"]
+                if _kinded:
+                    _kind_avail[_child_kinds[j]] -= b_j["burn_kg"]
+                else:
+                    avail -= b_j["burn_kg"]
                 b_j["wear_s"] = w_j
                 bench_stages.append(b_j)
             bench_wear_s = sum(b["wear_s"] for b in bench_stages)
@@ -1627,8 +1729,17 @@ class EconomyMixin:
         # the drain order). Uniform ships: the exact legacy pair of float
         # operations on the pool (the max-clamp selects the same float;
         # the child draw is non-negative by the same gate).
-        ship.draw_tanks_ordered(bench["burn_kg"])
-        ship.draw_tanks_ordered(child_fuel)
+        # B-5b: a KINDED birth debits per STAGE SUBSTANCE -- each acceptance
+        # fire burns the kind its stage drinks, the endowment draws the
+        # child's bus kind; the loud short-draw contract in
+        # draw_tanks_ordered makes any accounting hole impossible to miss.
+        if _kinded:
+            for j, b_j in enumerate(bench_stages):
+                ship.draw_tanks_ordered(b_j["burn_kg"], _child_kinds[j])
+            ship.draw_tanks_ordered(child_fuel, _bus_kind)
+        else:
+            ship.draw_tanks_ordered(bench["burn_kg"])
+            ship.draw_tanks_ordered(child_fuel)
         self.spawn_ship(
             child_id,
             ship.star_id,
@@ -1641,6 +1752,10 @@ class EconomyMixin:
             parent_id=ship.id,
             engine_s=bench_wear_s,
             engine_s_stages=bench_wear_stages,
+            # B-5b: the KINDED birth fill -- the endowment may only enter
+            # the child's own bus-kind tanks (other-kind auxiliaries start
+            # empty; their plumbing is the cross-feed class, B-4).
+            fill_kind=(_bus_kind if _kinded else None),
         )
         # PHYS stage 12 (§16 герметичность): the bench's seal check decides
         # the child's tank condition -- a found leak starts the craft's life

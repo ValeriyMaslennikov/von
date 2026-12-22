@@ -12,7 +12,20 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-PROTOCOL_VERSION = 3
+# B-5 (TZ-CORE-1-VARIANT-B §9 п.7, cycle 6 2026-12-37): PROTOCOL_VERSION 4
+# -- the additive substances rotation. The wire stays backward-compatible
+# by the established N26 convention (every new key carries a default so
+# older payloads -- and the regression fixtures -- construct): ShipView
+# gains the per-stage stack facts the kernel already publishes on the
+# wire (`stage_families` since Э3, `fuel_kinds` the B-5 substances), and
+# the AI-side observation carries the stage substances (stage_books
+# entries: propellant_kind / the chemical pair's own second-slot book;
+# isru: bus_kind / crust_water_wt / refine_verdict). A breaking rename or
+# a semantic change of an EXISTING key is what actually bumps a consumer
+# -- none here. The client's expected version moves in the SAME commit
+# (LESSONS §7: mirrors never drift); an older gateway still parses -- the
+# client prints the visible drift warning and keeps reading.
+PROTOCOL_VERSION = 4
 
 
 class _Frozen(BaseModel):
@@ -274,6 +287,17 @@ class ShipView(_Frozen):
     speed_reference: str
     phase: str
     mass_kg: float
+    # Э3 (additive on the wire since the multi-family stacks): the
+    # designed stack's per-stage families -- the raw dicts carry it since
+    # the Э3 telemetry; the model pins the fact (default keeps older
+    # payloads and the regression fixtures valid).
+    stage_families: tuple[str, ...] = ()
+    # B-5 (cycle 6 2026-12-37): the stack's propellant SUBSTANCES -- the
+    # sorted distinct kinds of the attached stages' tanks (designed stacks
+    # only; uniform ships gain no key on the wire, the model default ()
+    # covers them). A chemical LOX/LH2 pair publishes as its LH2 stage;
+    # the per-slot detail lives in the blueprint block.
+    fuel_kinds: tuple[str, ...] = ()
 
 
 class SpaceSnapshot(_Frozen):

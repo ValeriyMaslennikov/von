@@ -26,6 +26,7 @@ pinned degenerate of the historical class-C model:
 from __future__ import annotations
 
 import pickle
+from dataclasses import replace
 
 import pytest
 
@@ -52,10 +53,9 @@ TRAITS = {"boldness": 0.5, "drive": 0.5, "patience": 0.5, "curiosity": 0.5}
 
 
 class _GWithLH2Bus(Genome):  # module scope: the 3-R pickles must resolve it
-    """The B-1 stub-attr carrier (the test_reagent_tanks pattern) with a
-    declared LH2 kind on the second stage -- the genome seam B-5 wires."""
-
-    stage_tank_kinds = ("", "LH2")
+    """Retired with N37/B-5 (kept for the module-scope pickle note): the
+    kinds are a REAL dataclass field now -- the helper below declares
+    them the way the design channel does, no stub attrs left."""
 
 
 # ---------------- the sourced stoichiometry ------------------------------------
@@ -369,9 +369,10 @@ def _chem_pair_ship(sim: SimState, ship_id: str):
         stage_fuel_frac=(0.25, 0.75),
         traits=dict(TRAITS),
     )
-    g2 = _GWithLH2Bus(
-        **{f: getattr(genome, f) for f in genome.__dataclass_fields__}
-    )
+    # N37/B-5: the REAL field replaces the retired stub carrier -- the
+    # declared LH2 kind rides the genome exactly the way the design
+    # channel now wires it (the whole point of the slice).
+    g2 = replace(genome, stage_tank_kinds=("", "LH2"))
     sim.spawn_ship(ship_id, "eps-eri", "eps-eri-p1", is_bot=False, genome=g2)
     ship = sim.ships[ship_id]
     ship.state = "ORBITING"

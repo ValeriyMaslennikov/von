@@ -289,6 +289,35 @@ ENGINES: dict[str, Engine] = {
 # the synthesis pins all read THIS constant.
 CHEM_STAGE_O_F = 6.0
 
+# B-5 (TZ-CORE-1-VARIANT-B §9 п.2, cycle 6, 2026-12-37): the per-family
+# LEGAL propellant SUBSTANCES a design may declare for a stage. The catalog's
+# own `propellant` row is the ONE source (LESSONS §7 -- no second table of
+# the same family facts): the row is projected onto the REAGENTS keys.
+# "storable" is ALWAYS legal -- the historical water-like class-C surrogate
+# every existing design flies (the degenerate 1:1 path). LOX is never a
+# PRIMARY kind: it rides only as the chemical pair's second slot, booked by
+# the kernel itself (B-3, O/F 6:1) when an LH2 stage meets a chemical
+# family. Families whose catalog row names no reagent (pulse charges,
+# fusion fuel, sail photons) keep the storable degenerate only.
+_CATALOG_KIND_ROWS: dict[str, tuple[str, ...]] = {
+    "LOX/LH2": ("LH2",),  # chemical: the RS-25 row; the kernel books the LOX pair
+    "LH2": ("LH2",),      # nuclear-thermal: the NERVA/Pewee hydrogen rows
+    "xenon": ("xenon",),  # electric-ion: the NEXT-C wall row
+}
+
+
+def family_legal_kinds(family: str) -> tuple[str, ...]:
+    """The propellant substances a stage of THIS family may declare (B-5).
+
+    Pure catalog projection (zero constants of its own); used by the design
+    channel clamps (reproduction.apply_design / Genome.clamp_to_tech) so a
+    declared kind never contradicts the drive that burns it -- an LH2 tank
+    feeding an ion stage is not a design, it is a bookkeeping error.
+    """
+    row = ENGINES[family].propellant
+    return ("storable", *_CATALOG_KIND_ROWS.get(row, ()))
+
+
 # Engine wear (PHYS stage 3, owner instruction section 6: rated operating
 # time and efficiency loss past the resource).
 # The efficiency loss is linear between 50% and 150% of the rated operating
@@ -706,7 +735,36 @@ def staged_fuel_for_dv(
     Landing/ascent burns stay on the non-staged equation: the modules are
     already gone by then, and the ledger keeps the full dry mass, which makes
     those burns conservative (they overpay, never underpay).
+
+    Performance (N37, instructions #35 -- the surface_burn_ticket
+    precedent): a bounded memo on the COMPLETE argument tuple. The
+    function is pure (a bisection over the module's own pure forward
+    model, no rng, no state) and it sits under EVERY cruise pricing call
+    (hop menus, travel/assist tickets, the nav correction, and the
+    surface tickets' fuel side), which re-price the same stack every
+    decide round. The result (a float, including the math.inf refusal)
+    is the identical object the bisection would return: bit-identical.
     """
+    key = (final_mass_kg, dv_ms, ue_ms, stages)
+    hit = _FUEL_DV_CACHE.get(key, _FUEL_DV_MISS)
+    if hit is not _FUEL_DV_MISS:
+        return hit
+    result = _staged_fuel_for_dv_compute(final_mass_kg, dv_ms, ue_ms, stages)
+    if len(_FUEL_DV_CACHE) >= _FUEL_DV_CACHE_MAX:
+        _FUEL_DV_CACHE.clear()
+    _FUEL_DV_CACHE[key] = result
+    return result
+
+
+_FUEL_DV_CACHE: dict[tuple, float] = {}
+_FUEL_DV_CACHE_MAX = 200_000
+_FUEL_DV_MISS = object()
+
+
+def _staged_fuel_for_dv_compute(
+    final_mass_kg: float, dv_ms: float, ue_ms: float, stages: int
+) -> float:
+    """The original bisection (the math untouched, called on a miss)."""
     n = max(1, int(stages))
     if dv_ms <= 0.0 or final_mass_kg <= 0.0:
         return 0.0
@@ -823,7 +881,39 @@ def staged_fuel_for_dv_seq(
     Bisection over the monotone forward `staged_delta_v_seq_kms`, the same
     discipline as `staged_fuel_for_dv`. `math.inf` when no finite tank of
     this stack reaches the requested dv.
+
+    Performance (N37, instructions #35 -- the surface_burn_ticket
+    precedent): a bounded memo on the COMPLETE argument tuple (the
+    ue-sequence and the fuel shares -- None or explicit -- are part of
+    the question, exactly like `stages` in the legacy ticket key). The
+    function is pure and the DESIGNED-stack paths (cruise burns, the
+    sequential surface ticket's fuel side) re-ask the same questions
+    every decide round. The result (a float, including the math.inf
+    refusal) is the identical object the bisection would return.
     """
+    key = (final_mass_kg, dv_ms, ue_ms_seq, fracs)
+    hit = _FUEL_DV_SEQ_CACHE.get(key, _FUEL_DV_SEQ_MISS)
+    if hit is not _FUEL_DV_SEQ_MISS:
+        return hit
+    result = _staged_fuel_for_dv_seq_compute(final_mass_kg, dv_ms, ue_ms_seq, fracs)
+    if len(_FUEL_DV_SEQ_CACHE) >= _FUEL_DV_SEQ_CACHE_MAX:
+        _FUEL_DV_SEQ_CACHE.clear()
+    _FUEL_DV_SEQ_CACHE[key] = result
+    return result
+
+
+_FUEL_DV_SEQ_CACHE: dict[tuple, float] = {}
+_FUEL_DV_SEQ_CACHE_MAX = 200_000
+_FUEL_DV_SEQ_MISS = object()
+
+
+def _staged_fuel_for_dv_seq_compute(
+    final_mass_kg: float,
+    dv_ms: float,
+    ue_ms_seq: tuple[float, ...],
+    fracs: tuple[float, ...] | None,
+) -> float:
+    """The original bisection (the math untouched, called on a miss)."""
     n = len(ue_ms_seq)
     if dv_ms <= 0.0 or final_mass_kg <= 0.0 or n == 0:
         return 0.0
@@ -1122,7 +1212,46 @@ def surface_burn_ticket_seq(
     stack, sheds its structural share -- the same book the cruise burns
     walk, Ship.staged_fuel). Uniform ships never take this path (their
     legacy surface_burn_ticket stays bit-identical).
+
+    Performance (N37, instructions #35 -- the surface_burn_ticket
+    precedent): a bounded memo on the COMPLETE argument tuple -- the
+    ue-sequence AND the fuel shares ride the key exactly like `stages`
+    does in the legacy ticket (fracs=None is a legal key component; the
+    separate _SEQ_TICKET_MISS sentinel distinguishes an ABSENT entry
+    from the None REFUSAL value). The function is pure (a fixed point of
+    the module's own pure pricing calls, no rng, no state) and the
+    observation prices the designed ship's ascent twice per decide
+    round. The result (including the None refusal, via the sentinel) is
+    the identical tuple the fixed point would return: bit-identical.
     """
+    key = (final_mass_kg, v_orb_ms, thrust_n, g_ms2, ue_ms_seq, fracs, phase)
+    hit = _SEQ_TICKET_CACHE.get(key, _SEQ_TICKET_MISS)
+    if hit is not _SEQ_TICKET_MISS:
+        return hit
+    result = _surface_burn_ticket_seq_compute(
+        final_mass_kg, v_orb_ms, thrust_n, g_ms2, ue_ms_seq, fracs, phase
+    )
+    if len(_SEQ_TICKET_CACHE) >= _SEQ_TICKET_CACHE_MAX:
+        _SEQ_TICKET_CACHE.clear()
+    _SEQ_TICKET_CACHE[key] = result
+    return result
+
+
+_SEQ_TICKET_CACHE: dict[tuple, tuple[float, float] | None] = {}
+_SEQ_TICKET_CACHE_MAX = 200_000
+_SEQ_TICKET_MISS = object()
+
+
+def _surface_burn_ticket_seq_compute(
+    final_mass_kg: float,
+    v_orb_ms: float,
+    thrust_n: float,
+    g_ms2: float,
+    ue_ms_seq: tuple[float, ...],
+    fracs: tuple[float, ...] | None,
+    phase: str = "ascent",
+) -> tuple[float, float] | None:
+    """The original fixed point (the math untouched, called on a miss)."""
     dv_of = ascent_dv_ms if phase == "ascent" else landing_dv_ms
     if final_mass_kg <= 0.0 or not ue_ms_seq or v_orb_ms <= 0.0:
         return None

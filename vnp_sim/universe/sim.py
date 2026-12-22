@@ -1541,7 +1541,7 @@ class Ship:
         st.propellant_2_kg = float(st.propellant_2_kg) + (take - fuel)
         return take
 
-    def fill_stage_tanks(self, kg: float) -> float:
+    def fill_stage_tanks(self, kg: float, kind: str | None = None) -> float:
         """Fill the tanks from an EXTERNAL source (depot / ISRU / rover
         pump-back), the B-2 fill policy (D-14): the BUS tank first (the
         surface stage, the tank the landing and ascent tickets fire), then
@@ -1553,6 +1553,15 @@ class Ship:
         Uniform ships: the implicit bus tank IS the pool -- the caller's
         clamp (`fuel_cap_kg - fuel_kg`) already sized the load, so the fill
         is the exact legacy `+=` (byte-identical float op).
+
+        B-5b (TZ-CORE-1-VARIANT-B §9 п.9, cycle 6 2026-12-37): `kind`
+        restricts the placement to the tanks whose OWN declared substance
+        matches -- the KINDED birth fill. A substance may only enter the
+        tank built for it: an LH2 endowment must never leak into a xenon
+        auxiliary through the old substance-blind policy (the §8.5
+        stranding class); other-kind tanks simply receive nothing (no
+        cross-feed exists to route them, B-4). kind=None keeps the exact
+        B-2 policy verbatim -- every legacy caller and every uniform ship.
         """
         kg = max(0.0, float(kg))
         if not self.stage_families or not getattr(self, "stage_structs", ()):
@@ -1561,12 +1570,19 @@ class Ship:
         self._seed_stage_stocks_once()
         left = kg
         bus = self.bus_stage_index
-        left -= self._fill_tank(bus, left)
+        if kind is None or (
+            self.stage_structs[bus].propellant_kind or "storable"
+        ) == kind:
+            left -= self._fill_tank(bus, left)
         # The auxiliary order is the ATTACHED-STATE firing set (never a
         # bare range: after a detach_stage the bottom index is a CARRIED
         # stage whose tank holds by D-14 -- no fill reaches it, ever).
         for j in self.burn_set_stages(None):
             if j == bus or left <= 0.0:
+                continue
+            if kind is not None and (
+                self.stage_structs[j].propellant_kind or "storable"
+            ) != kind:
                 continue
             left -= self._fill_tank(j, left)
         self._sync_fuel_from_stocks()
@@ -1643,7 +1659,7 @@ class Ship:
         self._draw_tank(stage, kg)
         self._sync_fuel_from_stocks()
 
-    def draw_tanks_ordered(self, kg: float) -> None:
+    def draw_tanks_ordered(self, kg: float, kind: str | None = None) -> None:
         """Debit for an EXTERNAL consumer (the child endowment, the rover
         grant, the builder's bench): the AUXILIARIES first (ascending
         index), the BUS tank LAST (D-15). The existing pool-level gates
@@ -1651,9 +1667,28 @@ class Ship:
         the reserve: pool - draw >= reserve and the draw drained every
         auxiliary before touching the bus, so bus_after = pool - draw
         whenever the auxiliaries were too small to cover it. Uniform: the
-        exact legacy single-pool subtraction."""
+        exact legacy single-pool subtraction.
+
+        B-5b (TZ-CORE-1-VARIANT-B §9 п.9, cycle 6 2026-12-37): `kind`
+        restricts the debit to the tanks whose OWN declared substance
+        matches -- the KINDED birth draw. A substance the parent does not
+        carry cannot feed a child built for it: the caller's kind-scoped
+        gates refuse BEFORE this draw ever comes up short, so a KINDED
+        endowment/bench never silently strands a newborn. kind=None keeps
+        the exact D-15 order verbatim -- every legacy caller, every
+        uniform ship.
+        """
         kg = max(0.0, float(kg))
         if not self.stage_families or not getattr(self, "stage_structs", ()):
+            if kind is not None and kind != "storable":
+                # The uniform pool IS the one storable tank; a draw of any
+                # other substance is a caller-contract breach -- LOUD
+                # (LESSONS §8), never a silent under-draw that mints mass
+                # in the receiver.
+                raise ValueError(
+                    f"a uniform craft carries no {kind!r}: the caller's "
+                    "gate must refuse first"
+                )
             self.fuel_kg = max(0.0, self.fuel_kg - kg)
             return
         self._seed_stage_stocks_once()
@@ -1663,6 +1698,10 @@ class Ship:
         for j in self.burn_set_stages(None):
             if j == bus:
                 continue
+            if kind is not None and (
+                self.stage_structs[j].propellant_kind or "storable"
+            ) != kind:
+                continue
             take = min(kg, self.stage_fuel_kg(j))
             if take > 0.0:
                 self._draw_tank(j, take)
@@ -1670,8 +1709,65 @@ class Ship:
             if kg <= 0.0:
                 break
         if kg > 0.0:
+            if kind is not None and (
+                self.stage_structs[bus].propellant_kind or "storable"
+            ) != kind:
+                # The caller's kind gate GUARANTEES the matching stock; a
+                # short kind-restricted draw would either cross substances
+                # (the §8.5 stranding class) or silently mint mass in the
+                # child. Fail LOUD (LESSONS §8) instead of either.
+                raise ValueError(
+                    f"kind-restricted draw short by {kg:.3f} kg of "
+                    f"{kind!r}: the caller's gate must refuse first"
+                )
+            if kind is not None and self.stage_fuel_kg(bus) + 1e-9 < kg:
+                # The SAME-kind shortfall: the matching tanks (the bus last,
+                # the auxiliaries already drained above) cannot cover the
+                # request -- the receiver would be credited mass the giver
+                # never lost. Same LOUD contract.
+                raise ValueError(
+                    f"kind-restricted draw short by {kg:.3f} kg of "
+                    f"{kind!r}: the caller's gate must refuse first"
+                )
             self._draw_tank(bus, kg)
         self._sync_fuel_from_stocks()
+
+    def bus_tank_kind(self) -> str:
+        """B-5b (TZ-CORE-1-VARIANT-B §9 п.9): the substance of the craft's
+        OWN bus (landing) tank.
+
+        The kind the parent's landing reserve rides -- a KINDED birth's
+        top-up must respect it when parent and child share the substance.
+        Uniform ships read "storable": the one implicit tank of the
+        historical class-C pool.
+        """
+        structs = getattr(self, "stage_structs", ())
+        if not structs or not self.stage_families:
+            return "storable"
+        st = structs[self.bus_stage_index]
+        return st.propellant_kind or "storable"
+
+    def kind_stock_kg(self, kind: str) -> float:
+        """B-5b: the live stock of the ATTACHED tanks carrying `kind`.
+
+        The substance-scoped pool view the kinded birth gates read: the
+        sum of the EFFECTIVE stocks (stage_fuel_kg -- the lazy 3-R seed
+        rides inside; a chemical pair's mixture reads as ONE stock) over
+        the attached firing set's tanks whose declared primary substance
+        matches. Carried tanks are frozen (D-14) and excluded. Uniform
+        ships: "storable" IS the pool (the one implicit tank); any other
+        substance reads 0.0 -- a uniform parent physically carries none
+        of it, which is exactly what the birth gate must refuse on.
+        """
+        if not self.stage_families or not getattr(self, "stage_structs", ()):
+            return self.fuel_kg if kind == "storable" else 0.0
+        self._seed_stage_stocks_once()
+        total = 0.0
+        for j in self.burn_set_stages(None):
+            st = self.stage_structs[j]
+            if (st.propellant_kind or "storable") == kind:
+                total += self.stage_fuel_kg(j)
+        return total
 
     def set_tanks(
         self, kg: float, per_stage: tuple[float, ...] | None = None
@@ -2464,6 +2560,26 @@ class Ship:
             # ship (uniform ships keep the legacy view byte-identical).
             **({"stage_families": list(self.stage_families)}
                if self.stage_families else {}),
+            # B-5 (TZ-CORE-1-VARIANT-B §9 п.6, cycle 6 2026-12-37): the
+            # stack's propellant SUBSTANCES -- the sorted distinct kinds of
+            # the ATTACHED stages' tanks. Published ONLY on a designed stack
+            # (a uniform ship gains NO key: the anchor fleets are uniform,
+            # to_view/evolution_report stay byte-identical); a chemical
+            # LOX/LH2 pair publishes as its LH2 stage -- the per-slot detail
+            # (kind_2/cap_2/live stock_2) lives in the blueprint block N36
+            # already publishes. The client prints the substance next to
+            # the fuel line of the ship card.
+            **(
+                {"fuel_kinds": sorted({
+                    (st.propellant_kind or "storable")
+                    for st in getattr(self, "stage_structs", ())[
+                        : max(0, self.attached_stages)
+                    ]
+                })}
+                if self._has_stage_books()
+                and getattr(self, "stage_structs", ())
+                else {}
+            ),
             "stages_attached": self.attached_stages,
             "dry_kg": round(self.dry_kg, 1),
             # Э9: the sail family has no exhaust velocity / an unbounded dv

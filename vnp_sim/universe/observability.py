@@ -99,6 +99,16 @@ def stage_book_extras(ship) -> list[dict]:
       was DERIVED from the pool against the shares above j -- a number
       that lies under live tanks (a rich auxiliary could mask an empty
       bus share and vice versa).
+    - B-5 (TZ-CORE-1-VARIANT-B §9 п.4, cycle 6 2026-12-37): the SUBSTANCES.
+      ``propellant_kind`` on every entry, and for a stage whose design
+      books the chemical pair the oxidizer's own live book:
+      ``propellant_kind_2`` / ``propellant_cap_2_kg`` /
+      ``propellant_2_kg``. This closes the §8.5 blindness: the RULE bot
+      and the §58.3.1 AI packet now SEE what each tank holds -- the
+      prerequisite the kernel needs before it may refuse a mismatched
+      transfer without silently stranding the fleet (LESSONS §8). The
+      live stocks read the canonical stage accessors (the lazy 3-R seed
+      rides them exactly as for the primary slot).
     """
     structs = tuple(getattr(ship, "stage_structs", ()) or ())
     attached = int(getattr(ship, "attached_stages", 0) or 0)
@@ -110,15 +120,28 @@ def stage_book_extras(ship) -> list[dict]:
         # pre-B-2 pickle's tanks on first read (the 3-R pattern) so the
         # observation never reports unseeded zeros against a fueled pool.
         stock = float(ship.stage_fuel_kg(j))
-        out.append(
-            {
-                "dry_kg": round(float(st.dry_kg), 1),
-                "propellant_cap_kg": round(caps[j], 1),
-                "mechanism_kg": round(float(getattr(st, "mechanism_kg", 0.0)), 1),
-                "propellant_kg": round(stock, 1),
-                "spent": bool(stock <= 1e-9),
-            }
-        )
+        entry = {
+            "dry_kg": round(float(st.dry_kg), 1),
+            "propellant_cap_kg": round(caps[j], 1),
+            "mechanism_kg": round(float(getattr(st, "mechanism_kg", 0.0)), 1),
+            "propellant_kg": round(stock, 1),
+            "spent": bool(stock <= 1e-9),
+            # B-5: the tank's own SUBSTANCE (the design-side key into
+            # components.REAGENTS; the degenerate "storable" IS the
+            # historical water-like class-C default).
+            "propellant_kind": str(getattr(st, "propellant_kind", "storable") or "storable"),
+        }
+        # B-5: the chemical pair's SECOND slot publishes its own live book
+        # (the oxidizer at the catalog O/F; only when the design books it).
+        if getattr(st, "propellant_kind_2", ""):
+            entry["propellant_kind_2"] = str(st.propellant_kind_2)
+            entry["propellant_cap_2_kg"] = round(
+                float(getattr(st, "propellant_cap_2_kg", 0.0)), 1
+            )
+            entry["propellant_2_kg"] = round(
+                float(getattr(st, "propellant_2_kg", 0.0)), 1
+            )
+        out.append(entry)
     return out
 
 
