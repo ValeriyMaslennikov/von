@@ -2445,6 +2445,16 @@ class Ship:
                 "stages_attached": self.attached_stages,
                 "modules_mounted": sum(s["engines_n"] for s in stages),
                 "decomposed": bool(attached) and self._has_stage_books(),
+                # B-7 (TZ-CORE-1-VARIANT-B §11 п.12, cycle 9): the declared
+                # cross_feed manifold -- additive ONLY when the design
+                # carries the hardware (the owner's schematic shows the
+                # plumbing; a fieldless designed stack and every uniform
+                # ship keep the dict byte-identical, the anchors' fleets).
+                **(
+                    {"cross_feed": True}
+                    if bool(getattr(self.genome, "cross_feed", False))
+                    else {}
+                ),
                 # --- N36: the full card's verdict numbers -------------------
                 # The live pool (uniform: the one book; designed: the sum of
                 # the per-tank stocks) against the capacity.
@@ -4592,6 +4602,16 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     if ship._has_stage_books()
                     else {}
                 ),
+                # B-7 (TZ-CORE-1-VARIANT-B §11 п.12, cycle 9): the declared
+                # cross_feed manifold -- additive ONLY when the design
+                # carries the hardware (the pilot must SEE the plumbing to
+                # propose pumping; uniform/legacy observations stay
+                # byte-identical, the anchors' fleets read no new key).
+                **(
+                    {"cross_feed": True}
+                    if bool(getattr(ship.genome, "cross_feed", False))
+                    else {}
+                ),
                 # PHYS stage 12 (§15): the pilot sees the per-module state and
                 # the tank condition -- the §16 detect-and-decide loop needs
                 # honest telemetry to act on. Slice 8: a designed stack's
@@ -5022,6 +5042,19 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         elif atype == "reattach_stage":
             # The LIFO mirror: the top carried stage returns to firing.
             self.reattach_stage(ship.id)
+        elif atype == "pump_stage":
+            # B-7 (TZ-CORE-1-VARIANT-B §11): pump propellant UP the
+            # coaxial stack through the declared cross_feed manifold --
+            # the pilot's fuel-management move (bottom->up, substance-
+            # checked, bus-window paced, 2% loss). Refusals come back
+            # as ACTION_FAILED verdicts like every other action.
+            self.pump_stage(
+                ship.id,
+                action.get("from_stage"),
+                action.get("to_stage"),
+                action.get("kg"),
+                action.get("slot", 1),
+            )
         elif atype == "recycle_scrap":
             # PHASE 10-3 item 2 (TZ-SIM-DEEPENING section 14): the recycling
             # PROCESS -- structural scrap -> feedstock, opened by proven

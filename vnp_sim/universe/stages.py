@@ -413,6 +413,34 @@ def stage_structures(genome: Genome) -> tuple[StageStructure, ...]:
         weights = tuple(_pw)
         total_w = sum(weights)
 
+    # B-7 (TZ-CORE-1-VARIANT-B §11 п.1/п.3, cycle 9 2026-12-38): the
+    # cross_feed manifold's mass joins the stage weights the SAME way --
+    # one helper = one source (probe.py prints the SAME numbers into the
+    # p-crossfeed blueprint component; here they settle into the stages
+    # BEFORE the bus remainder R). Segments charge their DONOR stage (the
+    # line feeding stage j's tank upward rides it); the pump charges the
+    # BUS stage (R2: the bus stage IS the hull -- bus-powered hardware
+    # rides it). getattr 3-R: a pre-B-7 genome reads False -> no charge,
+    # the weights stay the exact pre-B-7 numbers (byte-identical).
+    if getattr(genome, "cross_feed", False) and n >= 2:
+        from vnp_sim.engineering.components import crossfeed_kit
+
+        _cf_caps = tuple(f * float(genome.fuel_cap_kg) for f in fracs)
+        _cf_segs, _cf_pump = crossfeed_kit(
+            families,
+            engines_n,
+            tuple(_kinds),
+            _cf_caps,
+            material(mat_name),
+            float(getattr(genome, "bus_kw", 0.0) or 0.0),
+        )
+        _w = list(weights)
+        for _j, _seg in enumerate(_cf_segs):
+            _w[_j] += _seg  # the donor stage carries its own run of pipe
+        _w[n - 1] += _cf_pump  # the pump rides the bus stage (the hull)
+        weights = tuple(_w)
+        total_w = sum(weights)
+
     if total_w > 0.0 and dry_kg - total_w >= 0.0:
         # The honest decomposition: stages pay their tank shells and their
         # clusters, the bus stage carries the hull + bus components + rovers

@@ -167,6 +167,20 @@ class Assembly:
                         f"mission flag '{flag}' requires a {kind} component",
                     )
                 )
+        # B-7 (TZ-CORE-1-VARIANT-B §11, cycle 9): the cross_feed manifold
+        # is only certifiable on a REAL multi-stage stack -- a uniform or
+        # single-stage craft has no inter-stage plumbing to certify (no
+        # structures, no lines, no pump seat). The flag rides the design
+        # claim (probe.py sets it ONLY when the blueprint carries the
+        # claim); refusing it here is the design_invalid the birth gate
+        # reports -- a ghost claim never reaches a hull.
+        if self.extra_checks.get("cross_feed") and len(self.stage_families) < 2:
+            out.append(
+                Violation(
+                    "cross_feed_unstacked",
+                    "cross_feed requires a designed per-stage stack (2+)",
+                )
+            )
         return out
 
     def _check_subsystems(self) -> list[Violation]:

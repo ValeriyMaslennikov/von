@@ -1034,6 +1034,143 @@ class FleetMixin:
         )
         return True
 
+    # ------- B-7 (TZ-CORE-1-VARIANT-B §11, cycle 9 2026-12-38) -------------
+
+    def pump_stage(
+        self,
+        ship_id: str,
+        from_stage: Any = None,
+        to_stage: Any = None,
+        kg: Any = None,
+        slot: Any = 1,
+    ) -> bool:
+        """Pump propellant UP the coaxial stack through the declared
+        cross_feed manifold (§4/§11): the ONLY way mass moves between
+        stage tanks (D-14/D-15 still rule fills and external draws).
+
+        The hardware is a DESIGN claim (Genome.cross_feed, apply_design
+        only): without it the tanks are sealed from each other and the
+        verb refuses `no_cross_feed`. Geometry: bottom->up only (k > j),
+        the WHOLE span [j..k] must be attached -- a carried stage breaks
+        the coaxial run (§4: no teleportation through passive mass).
+        Substances: the two slot kinds must match (the B-5 discipline;
+        slot=1 primary, slot=2 the LOX pair half); a mismatch refuses
+        BEFORE any book moves. Pacing: the pump is the THIRD chain
+        customer -- `chain_budget_kg(ship, tick, E_kg, flux)` with
+        E_kg = p_recv/(rho*eta_pump) pays out of the SAME bus window
+        (V-8b/V-13: one bus, one book), and the call stamps chain_tick
+        exactly like refine_propellant. Loss: 2% of the moved mass vents
+        overboard into `leaked_kg` (§4, class-B registered). Uniform
+        ships never carry the flag -- their paths stay byte-identical.
+        """
+        ship = self.ships[ship_id]
+        if ship.state not in ("ORBITING", "LANDED"):
+            return self._fail(ship, "not_in_orbit")
+        if not bool(getattr(ship.genome, "cross_feed", False)):
+            return self._fail(ship, "no_cross_feed")
+        structs = getattr(ship, "stage_structs", ())
+        if not ship.stage_families or not structs:
+            # The validator refuses a cross_feed claim without a real
+            # per-stage stack; a structless read here is a ghost -- refuse.
+            return self._fail(ship, "bad_stage")
+        # §11 п.9: `from == to` / out of range / NON-INT -> bad_stage (a
+        # sloppy wire payload refuses; Python's int() would happily eat
+        # "0" and 0.0 -- the contract demands real ints, bools excluded).
+        if (
+            not isinstance(from_stage, int)
+            or isinstance(from_stage, bool)
+            or not isinstance(to_stage, int)
+            or isinstance(to_stage, bool)
+        ):
+            return self._fail(ship, "bad_stage")
+        j = from_stage
+        k = to_stage
+        n = len(structs)
+        if not (0 <= j < n) or not (0 <= k < n) or j == k:
+            return self._fail(ship, "bad_stage")
+        if k <= j:
+            return self._fail(ship, "wrong_direction")  # bottom->up only (§4)
+        for idx in range(j, k + 1):
+            if getattr(structs[idx], "state", "attached") != "attached":
+                return self._fail(ship, "stage_carried")  # coax run broken
+        if int(slot) not in (1, 2):
+            return self._fail(ship, "bad_stage")
+        slot_i = int(slot)
+        st_d = structs[j]
+        st_r = structs[k]
+        donor_kind = st_d.propellant_kind if slot_i == 1 else st_d.propellant_kind_2
+        recv_kind = st_r.propellant_kind if slot_i == 1 else st_r.propellant_kind_2
+        if slot_i == 2 and not (donor_kind and recv_kind) and donor_kind != recv_kind:
+            # One end has no pair half at all: by the §11 п.8 letter the
+            # slot KINDS disagree (a substance vs no such tank) -- the
+            # same verdict the B-5b birth gate gives a parent that does
+            # not carry the child's substance.
+            return self._fail(ship, "substance_mismatch")
+        if (donor_kind or "storable") != (recv_kind or "storable"):
+            # BEFORE any book moves (§11 п.8): nothing was charged, the
+            # M3 rollback needs nothing.
+            return self._fail(ship, "substance_mismatch")
+        ship._seed_stage_stocks_once()  # the lazy 3-R books must exist
+        donor_stock = st_d.propellant_kg if slot_i == 1 else st_d.propellant_2_kg
+        if donor_stock <= 1e-9:
+            return self._fail(ship, "donor_empty")
+        recv_room = (
+            (st_r.propellant_cap_kg - st_r.propellant_kg)
+            if slot_i == 1
+            else (st_r.propellant_cap_2_kg - st_r.propellant_2_kg)
+        )
+        if recv_room <= 1e-9:
+            # Includes the transitional over-full bus (a pre-B-2 save's
+            # pool mapped onto the bus tank above its design cap): it
+            # drains by burns, never fills until under the cap.
+            return self._fail(ship, "tank_full")
+        want = donor_stock
+        if kg is not None:
+            try:
+                want = max(0.0, float(kg))
+            except (TypeError, ValueError):
+                want = donor_stock
+        from vnp_sim.engineering.components import (
+            CROSSFEED_PUMP_ETA,
+            CROSSFEED_TRANSFER_LOSS,
+            REAGENTS,
+        )
+        from vnp_sim.engineering.production import chain_budget_kg
+
+        spec = REAGENTS[recv_kind or "storable"]
+        e_kg = (
+            spec.storage_pressure_mpa * 1e6
+            / (spec.density_kg_m3 * CROSSFEED_PUMP_ETA)
+        )
+        budget = chain_budget_kg(ship, self.tick, e_kg, self._chain_flux(ship))
+        moved = min(want, donor_stock, recv_room, budget)
+        if moved <= 1e-9:
+            # The window is drained (plant_busy, the refine discipline) or
+            # the pilot asked for zero (nothing to move).
+            return self._fail(ship, "plant_busy" if budget <= 1e-9 else "donor_empty")
+        loss = moved * CROSSFEED_TRANSFER_LOSS
+        if slot_i == 1:
+            st_d.propellant_kg = max(0.0, float(st_d.propellant_kg) - (moved + loss))
+            st_r.propellant_kg = float(st_r.propellant_kg) + moved
+        else:
+            st_d.propellant_2_kg = max(
+                0.0, float(st_d.propellant_2_kg) - (moved + loss)
+            )
+            st_r.propellant_2_kg = float(st_r.propellant_2_kg) + moved
+        ship.leaked_kg += loss  # the 2% vents overboard (mass conserved)
+        ship.chain_tick = self.tick  # the window is spent (the refine stamp)
+        ship._sync_fuel_from_stocks()  # pool == sum invariant (B-2)
+        self._emit(
+            "STAGE_PUMPED",
+            ship_id=ship_id,
+            from_stage=j,
+            to_stage=k,
+            slot=slot_i,
+            moved_kg=round(moved, 3),
+            lost_kg=round(loss, 3),
+        )
+        return True
+
     # ---------------- PHYS stage 12: local component failures (§15) ----
 
     def _announce_module_failures(self, ship: Ship) -> None:

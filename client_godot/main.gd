@@ -3559,6 +3559,11 @@ func _render_blueprint() -> void:
                 int(_bp_f(model.get("modules_ok"))),
                 int(_bp_f(totals.get("modules_mounted"))),
         ]
+        # B-7 (N38): the declared cross-feed manifold -- additive only when
+        # the design carries the plumbing (the gateway publishes the key
+        # exactly then; every other schematic stays byte-identical).
+        if totals.get("cross_feed", false):
+                tot_line += " · межступенчатая магистраль: смонтирована (pump_stage)"
         blueprint_totals_l.text = tot_line
 
 

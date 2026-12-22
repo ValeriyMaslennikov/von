@@ -206,6 +206,143 @@ def tank_component(
     )
 
 
+# --- B-7 (TZ-CORE-1-VARIANT-B §11 п.1-3, cycle 9 2026-12-38) ----------------
+# The EXPLICIT cross_feed manifold (§4): inter-stage propellant lines +
+# pump. Anchors -- the flown Shuttle ET LOX feedline (17-inch diameter
+# carrying 75,800 kg/min, a ~70 ft run against the ET's 8.4 m LOX tank;
+# Wikipedia "Space Shuttle external tank", NASA-Klass ET fact sheet):
+CROSSFEED_DESIGN_FLUX_KG_M2_S = 8630.0  # the flown design flux: 1263.3 kg/s
+#   through pi/4*0.4318^2 m2 of the ET feed line [Class-A-derived]
+CROSSFEED_LINE_TANK_D = 2.54  # the same line runs 21.336 m against the
+#   ET's 8.4 m LOX tank: the coaxial run per tank diameter [Class-B]
+CROSSFEED_PUMP_ETA = 0.5  # [Class-B] conservative centrifugal cryo
+#   transfer-pump efficiency (registered; the band of real units)
+CROSSFEED_TRANSFER_LOSS = 0.02  # §4: 2% of every moved kilogram vents
+#   through the manifold (class-B, registered by the TZ itself)
+
+
+def crossfeed_segment_mass(
+    family: str,
+    engines_n: int,
+    reagent: str,
+    cap_kg: float,
+    mat: Material,
+) -> float:
+    """One coaxial pair (donor j -> j+1) feed line + its valve run, kg.
+
+    The line must carry its DONOR stage's rated burn flow (the biggest
+    flow the hardware class ever carries in flight -- exactly what the ET
+    feedline was sized for): `mdot = thrust_n*n/ue_ms` from the propulsion
+    roster (one source of numbers). Diameter at the flown design flux:
+    `D = sqrt(4*mdot/(pi*J))`. Wall from the thin-wall CYLINDER hoop
+    (the formulas-doc amendment, §11 п.2: a pipe's hoop `sigma = p*r/t`
+    is twice the sphere's -- the honest wall is `t = p*r/(sigma/FOS)`),
+    at the donor's REAGENTS storage pressure, in the design's catalog
+    tank metal. Length: the coaxial run per the donor tank's own sphere
+    diameter (`V = cap/rho -> D = 2*(3V/4pi)^(1/3)`). The same
+    TANK_FEED_FACTOR engineering margin family as the tanks covers the
+    fittings/insulation (one constant, one place, re-applied and
+    registered). A pair donor prices on its PRIMARY substance (the
+    pair rides one manifold -- registered class-C simplification).
+    """
+    eng = ENGINES[family]
+    mdot_kg_s = eng.thrust_n * max(1, int(engines_n)) / eng.exhaust_velocity_ms
+    spec = REAGENTS[reagent or "storable"]
+    d_line = math.sqrt(4.0 * mdot_kg_s / (math.pi * CROSSFEED_DESIGN_FLUX_KG_M2_S))
+    sigma_allow_mpa = mat.yield_mpa / FOS_STRUCTURAL
+    t_m = spec.storage_pressure_mpa * 1e6 * (d_line / 2.0) / (sigma_allow_mpa * 1e6)
+    radius_tank_m = (3.0 * (cap_kg / spec.density_kg_m3) / (4.0 * math.pi)) ** (1.0 / 3.0)
+    length_m = CROSSFEED_LINE_TANK_D * 2.0 * radius_tank_m
+    wall_m3 = math.pi * d_line * t_m * length_m
+    return wall_m3 * mat.density_kg_m3 * TANK_FEED_FACTOR
+
+
+def crossfeed_kit(
+    families: tuple[str, ...],
+    engines_n: int,
+    kinds: tuple[str, ...],
+    caps_kg: tuple[float, ...],
+    mat: Material,
+    bus_kw: float,
+) -> tuple[list[float], float]:
+    """The whole manifold: per-pair segment masses + the pump mass.
+
+    Segments: one per adjacent attached pair, donor j = the LOWER stage
+    (bottom->up coaxial stack, §4). The pump: rated at the ship's own bus
+    (it cannot push more than the switchgear routes; a legacy unrated bus
+    pays the smallest real band floor -- class-C, registered), mass at
+    the SAME specific mass as the p-pmad switchgear (BUS_KG_PER_KW --
+    the power-hardware precedent; no new constant). Pure arithmetic,
+    zero RNG.
+    """
+    n = len(families)
+    segments: list[float] = []
+    for j in range(max(0, n - 1)):
+        kind = kinds[j] if j < len(kinds) else "storable"
+        cap = caps_kg[j] if j < len(caps_kg) else 0.0
+        segments.append(
+            crossfeed_segment_mass(families[j], engines_n, kind, cap, mat)
+        )
+    # The pump cannot push more than the switchgear routes, and never
+    # less than the smallest real bus the catalog flies (BUS_KW_MIN --
+    # a pump plugged into a smaller bus is a fiction; class-C floor,
+    # registered). One source: the band constants live in genome.py.
+    from vnp_sim.universe.genome import BUS_KW_MAX, BUS_KW_MIN
+
+    rating_kw = min(BUS_KW_MAX, max(BUS_KW_MIN, float(bus_kw)))
+    pump_kg = rating_kw * _crossfeed_pump_kg_per_kw()
+    return segments, pump_kg
+
+
+def _crossfeed_pump_kg_per_kw() -> float:
+    """The pump rides the PMAD specific-mass precedent (one import, no
+    duplication -- probe.py owns the constant; a local import keeps the
+    module import order clean)."""
+    from vnp_sim.engineering.probe import BUS_KG_PER_KW
+
+    return BUS_KG_PER_KW
+
+
+def crossfeed_component(
+    families: tuple[str, ...],
+    engines_n: int,
+    kinds: tuple[str, ...],
+    caps_kg: tuple[float, ...],
+    mat: Material,
+    bus_kw: float,
+) -> ComponentSpec:
+    """The p-crossfeed blueprint component (kind="machine"): the whole
+    manifold as ONE buildable -- segments + pump, per §11 п.4. Printed
+    ONLY on a designed genome that declares the hardware; its mass is
+    the SAME number stage_structures charges into the stage weights
+    (this helper is the one source -- probe.py and stages.py import,
+    never re-derive)."""
+    segments, pump_kg = crossfeed_kit(families, engines_n, kinds, caps_kg, mat, bus_kw)
+    total = sum(segments) + pump_kg
+    return ComponentSpec(
+        cid="p-crossfeed",
+        kind="machine",
+        label=(
+            "cross-feed manifold: "
+            f"{len(segments)} inter-stage line(s) + transfer pump"
+        ),
+        material=mat,
+        mass_kg=total,
+        # The pump's instantaneous draw rides the chain window at runtime
+        # (chain_budget_kg); the switchgear loss itself is inside the
+        # conservative rates (class-B, the p-pmad pattern).
+        power_draw_w=0.0,
+        heat_w=0.0,
+        temp_min_c=-120.0,
+        temp_max_c=120.0,
+        extra={
+            "segments_kg": segments,
+            "pump_kg": pump_kg,
+            "pairs": len(segments),
+        },
+    )
+
+
 def solar_component(cid: str, area_m2: float, eta: float, mass_kg: float) -> ComponentSpec:
     return ComponentSpec(
         cid=cid,

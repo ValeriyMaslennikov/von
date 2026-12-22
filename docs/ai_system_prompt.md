@@ -185,6 +185,10 @@
   способ вернуть её массу в производство.
 - `stages_attached` / `stages_carried` / `stages_firing` — сколько ступеней
   в стеке / отстыковано / реально жжёт.
+- `cross_feed: true` — ТВОЙ чертёж несёт межступенчатую магистраль
+  (B-7): доступно действие `pump_stage` (перекачка НИЗ→ВВЕРХ, вещество
+  одно, окно шины, 2 % потерь). Ключа нет — магистрали нет, баки
+  ступеней изолированы (D-14/D-15 правят заполнением и трансферами).
 - `stage_verbs` — карточка легальности ПЯТИ ступенчатых глаголов
   (`jettison_stage`, `recycle_stage`, `detach_stage`, `reattach_stage`,
   `recycle_scrap`): по каждому `{ok, reason}` — ЭТО тот же вердикт, что
@@ -222,6 +226,7 @@
 | `recycle_stage` | — | демонтаж нижней ступени В ТРЮМ: масса конструкции становится запасом производства (лимит трюма) | last_stage, no_hold_space |
 | `detach_stage` | — | отстыковать нижнюю ступень «в перевозку»: остаётся пассивной массой на борту, не жжёт топливо и часы (планируешь повторно её использовать) | last_stage |
 | `reattach_stage` | — | вернуть верхнюю отстыкованную ступень в работу (LIFO: сначала последняя отстыкованная) | nothing_carried |
+| `pump_stage` | `from_stage`, `to_stage`, `kg`?, `slot`? (1\|2, дефолт 1) | ЧЕРТЁЖ несёт `cross_feed: true` (магистраль смонтирована): перекачать рабочее тело НИЗ→ВВЕРХ по соосному стеку между ступенями одного вещества (`from_stage < to_stage`, весь отрезок attached); каждый вызов = окно шины (энергия на кг = давление бака-приёмника / (плотность × КПД насоса)); 2 % перекачанной массы теряется в магистраль (`leaked_kg`); `kg` пусто = весь запас донора до комнаты приёмника | no_cross_feed, not_in_orbit, bad_stage, wrong_direction, stage_carried, substance_mismatch, donor_empty, tank_full, plant_busy |
 | `recycle_scrap` | `kg`?, `material`? | БЕЗ material: есть лом (`chain.scrap_kg`) и процесс ДОКАЗАН: refine+smelt+fabricate по 8 успешных операций каждый (`processes_proven.recycling`) — лом → feedstock без добычи/обогащения (0.6 МДж/кг, потери 3 %). С material: пер-сплавочная переплавка типированного лома ступеней (`chain.alloy_scrap[материал]`, заполняется recycle_stage designed-ступени с ИЗВЕСТНЫМ составом) → готовый материал БЕЗ crust-разбавления (97 % возврата; энергия переплавки = 0.6 МДж/кг × max(1, энергия первичной плавки/алюминий): сталь 0.6, Cu 0.6, Si 0.66, Ti 0.72, SiC 0.72 МДж/кг — V-14 sourcing); тот же доказанный гейт | prod_chain_off, process_not_proven, no_scrap, unknown_material, plant_busy |
 | `skim_belt` | — | TRANSIT; пролёт через пояс астероидов | no_belt_here, not_enough_fuel, belt_mining_off |
 | `drone_send` | `planet_id` (цель из rover.hops) | ровер развёрнут и стоит | rover_not_deployed, drone_in_flight, drone_refused |

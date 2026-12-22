@@ -627,6 +627,20 @@ class ReproductionMixin:
                 reactor = parent_reactor
             reactor = max(0, min(REACTOR_BLOCKS_MAX, reactor))
 
+        # --- B-7 (TZ-CORE-1-VARIANT-B §11, cycle 9 2026-12-38): the -------
+        # cross_feed manifold claim. Strict bool: anything that is not a
+        # bool keeps the parent's claim (the design-channel discipline --
+        # garbage never INVENTS hardware). The claim is NOT clamped here:
+        # the birth validator refuses it on any stack with no inter-stage
+        # plumbing to certify (cross_feed_unstacked -> design_invalid), so
+        # a ghost claim never reaches a hull. Omission inherits the
+        # parent's plumbing (a designed crossfeed lineage keeps it).
+        parent_cf = bool(getattr(g, "cross_feed", False))
+        cf = parent_cf
+        raw_cf = design.get("cross_feed")
+        if isinstance(raw_cf, bool):
+            cf = raw_cf
+
         return replace(
             g,
             engine_name=name,
@@ -640,6 +654,7 @@ class ReproductionMixin:
             stage_fuel_frac=stage_fracs,
             stage_tank_kinds=stage_kinds,
             stage_power=stage_power,
+            cross_feed=cf,
             panels_m2=panels,
             bus_kw=bus,
             tank_material=tank_mat,

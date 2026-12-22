@@ -135,6 +135,13 @@ def build_vn_probe(
     bus_kw: float = 0.0,
     tank_material: str = TANK_MATERIAL_DEFAULT,
     reactor_blocks: int = 0,
+    # B-7 (TZ-CORE-1-VARIANT-B §11, cycle 9): the EXPLICIT cross_feed
+    # manifold. Printed ONLY when a DESIGNED stack declares the hardware
+    # (False/absent = no component, the legacy blueprint byte-identical);
+    # the per-stage reagent kinds ride along because the donor's line is
+    # priced on its OWN substance (V-17 REAGENTS) and its own tank scale.
+    cross_feed: bool = False,
+    stage_tank_kinds: tuple[str, ...] = (),
 ) -> Assembly:
     """Assemble the probe class for a (genome) design point.
 
@@ -189,6 +196,29 @@ def build_vn_probe(
         "p-tank", propellant_kg, PROBE_TANK_PRESSURE_MPA, material(shell)
     )
     n_eng = max(1, min(ENGINE_CLUSTER_MAX, int(engines)))
+    crossfeed_c = None
+    if cross_feed and stage_engines and len(stage_engines) == max(1, int(stages)):
+        # B-7 (§11 п.4): the manifold prints ONLY on the designed stack
+        # that declares it. One helper = one source of truth: the SAME
+        # masses stage_structures charges into the stage weights; the
+        # component's mass rides the hull budget (hull shrinks; a design
+        # that cannot afford its plumbing gets a negative hull and the
+        # validator refuses it -- firewall I-1: no free mass).
+        from vnp_sim.engineering.components import crossfeed_component
+
+        n_st_cf = max(1, int(stages))
+        caps_cf = tuple(
+            max(0.0, float(f)) * propellant_kg
+            for f in (stage_fuel_frac or ())[:n_st_cf]
+        )
+        crossfeed_c = crossfeed_component(
+            tuple(stage_engines[:n_st_cf]),
+            n_eng,
+            tuple((stage_tank_kinds or ())[:n_st_cf]),
+            caps_cf,
+            material(shell),
+            bus_kw,
+        )
     if stage_engines and len(stage_engines) == max(1, int(stages)):
         # The DESIGNED per-stage stack: stage j mounts its own cluster of the
         # stage's family; the components carry their stage index (the
@@ -284,6 +314,7 @@ def build_vn_probe(
         battery_component("p-battery", 2_000.0 * scale, f["battery"] * scale),
         *(() if pmad_c is None else (pmad_c,)),
         *(() if reactor_c is None else (reactor_c,)),
+        *(() if crossfeed_c is None else (crossfeed_c,)),
         radiator_component("p-radiator", 100.0 * scale, f["radiator"] * scale),
         ComponentSpec(
             cid="p-computer", kind="computer", label="avionics + fleet fault mgmt",
@@ -348,7 +379,10 @@ def build_vn_probe(
         stage_families=stage_families,
         stage_fuel_frac=stage_fracs,
         extra_checks={"landing": True, "comms": True, "interstellar": True,
-                      "survey": True},
+                      "survey": True,
+                      # B-7: the manifold claim -- the validator refuses it
+                      # on any stack that has no inter-stage plumbing.
+                      "cross_feed": bool(cross_feed)},
     )
 
 

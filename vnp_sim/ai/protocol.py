@@ -56,6 +56,13 @@ ACTION_TYPES = (
     # LIFO mirror (the pilot's re-use choice, TZ §2 п.11).
     "detach_stage",
     "reattach_stage",
+    # B-7 (TZ-CORE-1-VARIANT-B §11, cycle 9 2026-12-38): pump propellant UP
+    # the coaxial stack through the DECLARED cross_feed manifold (the
+    # design flag, not an invention): {"type": "pump_stage", "from_stage": j,
+    # "to_stage": k>j, "kg": optional, "slot": 1|2 optional}. Bottom->up
+    # only, the whole span attached, the two slot substances must match;
+    # paced by the bus window, 2% of the moved mass vents.
+    "pump_stage",
     "refit",
     "skim_belt",
     "overhaul_plant",
@@ -366,6 +373,21 @@ def build_observation(sim: Any, ship: Any) -> dict[str, Any]:
             "tank_material": (
                 "Ti-6Al-4V (default) | Al-6061-T6 | Steel-304 -- the tank "
                 "shell class; heavier-wall metals cost hull margin"
+            ),
+            # B-7 (TZ-CORE-1-VARIANT-B §11 п.12, cycle 9): the EXPLICIT
+            # inter-stage plumbing. Design-channel ONLY: apply_design is
+            # the one way to set it (the blind mutation ladder never
+            # invents hardware), True requires a REAL multi-stage stack
+            # (a uniform/single-stage design is refused design_invalid),
+            # and the mass (per-pair feed lines at the flown ET feedline
+            # design flux + a bus-rated pump) charges the stage weights
+            # BEFORE the hull remainder settles.
+            "cross_feed": (
+                "bool (default false): mount the inter-stage transfer "
+                "manifold -- enables the pump_stage action (bottom->up, "
+                "substance-checked, bus-window paced, 2% transfer loss); "
+                "design-channel only (apply_design; mutations never "
+                "invent it); requires a designed 2+ stage stack"
             ),
             "traits": {k: "0.0..1.0" for k in TRAIT_KEYS},
         },

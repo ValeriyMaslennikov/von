@@ -1332,6 +1332,15 @@ class EconomyMixin:
             # assembly -- the validator referees the SUM (farm + reactor)
             # and the hull pays the full block mass; legacy genomes pass 0.
             reactor_blocks=int(getattr(child_genome, "reactor_blocks", 0) or 0),
+            # B-7 (§11 п.4): the declared manifold rides to the assembly
+            # -- the hull budget pays its lines+pump (a design that cannot
+            # afford its plumbing gets a negative hull -> design_invalid);
+            # getattr 3-R: a pre-B-7 pickle's genome reads False (no
+            # component, the legacy blueprint byte-identical).
+            cross_feed=bool(getattr(child_genome, "cross_feed", False)),
+            stage_tank_kinds=tuple(
+                getattr(child_genome, "stage_tank_kinds", ()) or ()
+            ),
         )
         violations = design_build.validate()
         if violations:

@@ -483,6 +483,37 @@ class Bot:
                 max(0.0, land_here - ship["fuel_kg"]) * 1.1 + 1000.0,
             )}
 
+        # B-7 (TZ-CORE-1-VARIANT-B §11 п.13, cycle 9): the cross_feed
+        # top-up. ONE pump per decision tick when the design carries the
+        # manifold, the BUS tank has room and a LOWER attached stage still
+        # holds the bus's own substance (the bottom feeds up: the bus
+        # coverage grows and the hop menus grow with it, honestly -- the
+        # transfer pays the bus window and 2% vents). Ships without the
+        # hardware publish no key and never enter this branch (byte-
+        # identical legacy decisions; the anchors' uniform fleets).
+        if bool(ship.get("cross_feed")) and ship.get("stage_books"):
+            books = ship["stage_books"]
+            if len(books) >= 2:
+                bus = books[-1]  # the last stage IS the bus (it never carries)
+                donor = next(
+                    (
+                        (j, b)
+                        for j, b in enumerate(books[:-1])
+                        if b.get("propellant_kind") == bus.get("propellant_kind")
+                        and float(b.get("propellant_kg", 0.0)) > 1e-9
+                    ),
+                    None,
+                )
+                room = float(bus.get("propellant_cap_kg", 0.0)) - float(
+                    bus.get("propellant_kg", 0.0)
+                )
+                if donor is not None and room > 1e-9:
+                    return {
+                        "type": "pump_stage",
+                        "from_stage": donor[0],
+                        "to_stage": len(books) - 1,
+                    }
+
         # Claim an unharvested planet first (resources before travel).
         planet_id = ship["planet_id"]
         if planet_id not in self.harvested and ship["rover_available"]:

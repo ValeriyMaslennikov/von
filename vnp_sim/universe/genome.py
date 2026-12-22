@@ -182,6 +182,19 @@ class Genome:
     # stage); a nonzero bus record would double-book the ship's own
     # fields, so apply_design clamps it to zeros.
     stage_power: tuple[tuple[float, int, float], ...] = ()
+    # B-7 (TZ-CORE-1-VARIANT-B §11, cycle 9 2026-12-38): the EXPLICIT
+    # cross_feed manifold (§4) -- inter-stage propellant lines + pump.
+    # False (the default) = NO hardware: the stages own their tanks and
+    # nothing moves between them (the legacy semantics, byte-identical).
+    # Design-channel ONLY (the Э9/10-4 discipline): the blind mutation
+    # ladder NEVER invents hardware -- mutate/clamp_to_tech do not touch
+    # the field AT ALL, children inherit via replace() unchanged, and
+    # only apply_design can set it (a design is the ONLY proven way to
+    # certify plumbing); True on a NON-designed genome is refused
+    # (no structures -- no manifold to certify). Published/as_dict only
+    # when True (legacy dicts stay byte-identical); design_fingerprint
+    # rotates when True (plumbing IS a proven configuration).
+    cross_feed: bool = False
     # --- PHASE 10-4 (TZ-SIM-DEEPENING §3): the component hardware --------
     # 0.0 / the default material = the LEGACY reference hardware: the farm
     # scales with dry mass (700 m2 x dry/120 t), the bus is unrated and the
@@ -319,6 +332,10 @@ class Genome:
                     [round(float(r[0]), 1), int(r[1]), round(float(r[2]), 1)]
                     for r in self.stage_power
                 ]
+            # B-7: the cross_feed manifold is additive telemetry the same
+            # way -- published ONLY when the design carries the hardware.
+            if self.cross_feed:
+                d["cross_feed"] = True
         # PHASE 10-4: the component hardware is ADDITIVE telemetry the same
         # way -- a legacy genome keeps the dict byte-identical, a designed
         # one publishes the bus hardware it carries.
@@ -630,6 +647,11 @@ def design_fingerprint(g: Genome) -> str:
                 [round(float(r[0]), 1), int(r[1]), round(float(r[2]), 1)]
                 for r in g.stage_power
             ]
+        # B-7: the cross_feed manifold IS a hardware claim -- a stack that
+        # can pump between its stages is a different proven configuration
+        # (its mass budget, its components, its reachable menu differ).
+        if g.cross_feed:
+            payload["cross_feed"] = True
     # PHASE 10-4: the BUS hardware is hardware too -- a different farm,
     # bus rating or tank material is a different proven configuration.
     if g.is_component_designed:
