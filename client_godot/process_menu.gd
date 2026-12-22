@@ -59,6 +59,9 @@ var btn_unit_bp: Button
 # --- captured from the last snapshot (note_snapshot) ---
 var run_seed := -1
 var real_tps := -1.0
+## N36: измеренные шлюзом ТИКИ/с за окно — честный темп, который купил
+## ползунок (не зависит от того, урезан ли stride ниже multiplier).
+var real_ticks_s := -1.0
 var server_overloaded := false
 var snap_tps := 20.0
 var snap_multiplier := 60.0
@@ -219,6 +222,10 @@ func note_snapshot(d: Dictionary) -> void:
                 run_seed = int(d["seed"])
         if d.has("real_tps"):
                 real_tps = float(d["real_tps"])
+        # N36: измеренный темп тиков (дословно; старый шлюз без поля
+        # оставляет -1.0 — строка ниже честно деградирует).
+        if d.has("real_ticks_s"):
+                real_ticks_s = float(d["real_ticks_s"])
         if d.has("overloaded"):
                 server_overloaded = bool(d["overloaded"])
         if d.has("tps"):
@@ -241,6 +248,7 @@ func note_snapshot(d: Dictionary) -> void:
 func note_reset() -> void:
         run_seed = -1
         real_tps = -1.0
+        real_ticks_s = -1.0
         server_overloaded = false
         snap_tps = 20.0
         snap_multiplier = 60.0
@@ -359,8 +367,15 @@ func _pace_text() -> String:
                         nominal,
                         main._rate_line(),
                 ]
-        var svr := "—" if real_tps < 0.0 else "%.2f" % real_tps
-        t += "шлюз: %s тиков/с из %.0f · " % [svr, snap_tps]
+        # N36: тики/с — сравнение с ЗАПРОСОМ (tps × multiplier), не с
+        # битами: варп-бит умышленно длинный (дороже 1/tps), и сравнение
+        # бит/с с tps рисовало ложную «перегрузку» на здоровом варпе.
+        var ticks_s := real_ticks_s
+        if ticks_s < 0.0 and real_tps >= 0.0:
+                ticks_s = real_tps * snap_multiplier  # старый шлюз
+        var req := float(snap_tps) * snap_multiplier
+        var svr := "—" if ticks_s < 0.0 else "%s" % main._fmt_big_ticks(ticks_s)
+        t += "шлюз: %s тиков/с из %s · " % [svr, main._fmt_big_ticks(req)]
         if server_overloaded or main._overloaded():
                 t += "перегрузка: ⚠ ДА — ПК не тянет запрошенный темп\n"
         else:

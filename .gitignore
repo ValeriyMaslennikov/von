@@ -47,3 +47,4 @@ von.bundle
 # night-delivery artifacts and owner-pasted material (not repo content)
 von.bundle
 upload/
+reports/AI-AGENTS-SNAPSHOT-*.json

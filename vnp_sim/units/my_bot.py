@@ -254,6 +254,18 @@ class Bot:
         # search repeats ~95% of the same arguments every window.
         self._staged_fuel_cache = {}
         self._surface_ticket_cache = {}
+        # N36 (инструкция #35, класс фикса ночи 33): мемо максимального
+        # подъёмного трюма. _liftable_hold_kg — ЧИСТАЯ функция своего
+        # ключа (планета рождения g/v_orb, сухая с/без ровера, дизайн
+        # ue/thrust/stages, ёмкость трюма) и стоит ~170 мс на вызов
+        # (бисекция по грузу × 80-итерационный фикспойнт-билет ×
+        # бисекция _staged_fuel — замер ночи 36: 70% стоимости решающего
+        # цикла в орбитном режиме, ~510 мс на раунд на 3 ботов). Годами
+        # орбитирования бот переспрашивает ОДНО И ТО ЖЕ каждый опрос —
+        # теперь платит один раз на состояние. Ключ полный, результат
+        # (включая None) идентичен, решения байт-в-байт.
+        self._liftable_cache = {}
+        self._liftable_missing = object()
         # EVO-V1: чертёж потомка. Симулятор присылает design_limits и
         # tech_unlocked в каждом опросе; без них — консервативные границы v3.
         self.design_limits = {
@@ -896,16 +908,10 @@ class Bot:
         """Максимальный трюм, при котором взлётный билет ещё существует
         (ночь 25). Зеркальные билеты самой среды (_surface_ticket), бисекция
         по грузу: dry+hold+pool против тяги кластера. None — не взлетает и
-        пустым (too_heavy без вариантов: нужен другой чертёж/мир)."""
+        пустым (too_heavy без вариантов: нужен другой чертёж/мир).
+        N36: мемо — чистая функция ключа (планета/сухая/дизайн/трюм),
+        байт-в-байт (класс _staged_fuel, инструкция #35)."""
         ship = o["ship"]
-        birth = self.by_id.get(ship["planet"]) or {}
-        g = _num(birth.get("g"), 0.0)
-        v_orb = _num(birth.get("v_orb"), 0.0)
-        # The recall BOARDS the rover before ignition: its body mass returns
-        # to the dry books (the deploy removed it) -- the mirror must price
-        # the ascent on the dry the craft will actually ignite with.
-        # The ONE rover craft of this ship (the model's per-ship unit):
-        # it boards at recall only when it is HERE (an away rover stays).
         rinfo = ship.get("rover_info") or {}
         rovers_aboard = (
             1
@@ -915,14 +921,28 @@ class Bot:
         )
         d = max(1.0, (_num(self.dry, 0.0) or 0.0)
                 + rovers_aboard * ROVER_BODY_KG)
-        # The bot's OWN ship: the family/modules from the observation, the
-        # stage count from its genome snapshot (the observation publishes
-        # modules_mounted, not the stage count).
         ue, thrust, stages = self._design_basis(
             {"engine": ship.get("engine", DEFAULT_ENGINE),
              "engines": int(_num(ship.get("modules_mounted", 1), 1) or 1),
              "stages": int(_num(self.genome0.get("stages"), 1) or 1)}
         )
+        key = (str(ship.get("planet", "")), d, ue, thrust, stages,
+               max(1.0, _num(ship.get("hold_cap", 0.0), 0.0)))
+        hit = self._liftable_cache.get(key, self._liftable_missing)
+        if hit is not self._liftable_missing:
+            return hit
+        result = self._liftable_compute(o, d, ue, thrust, stages)
+        if len(self._liftable_cache) >= 4096:
+            self._liftable_cache.clear()
+        self._liftable_cache[key] = result
+        return result
+
+    def _liftable_compute(self, o, d, ue, thrust, stages):
+        """Исходная бисекция (математика не тронута, вызывается на промахе)."""
+        ship = o["ship"]
+        birth = self.by_id.get(ship["planet"]) or {}
+        g = _num(birth.get("g"), 0.0)
+        v_orb = _num(birth.get("v_orb"), 0.0)
         if g <= 0.0 or v_orb <= 0.0 or thrust <= 0.0 or ue <= 0.0:
             return None
         if self._surface_ticket(d, v_orb, thrust, g, ue, stages, "ascent") \

@@ -2114,16 +2114,30 @@ class Ship:
             self.ue_ms / 1_000.0,
         )
 
-    def blueprint_view(self) -> dict[str, Any]:
+    def blueprint_view(self, sim: SimState | None = None) -> dict[str, Any]:
         """The ENGINEERING blueprint card (TZ-PROBE-BLUEPRINT, night 24).
 
         The client's schematic renders THIS and nothing else: the stage
         stack bottom-up with each stage's OWN masses (tank shell, engine
         cluster by the catalog, structure, separation mechanism), the bus
-        subsystem budget, and the totals. Uniform ships publish the
-        legacy abstraction HONESTLY (their dry mass is not decomposed --
-        the composition question is the owner-gated stage-1 item), with
-        the cluster still by the catalog.
+        subsystem budget, and the totals.
+
+        N36 (owner directive: «всё ещё нельзя посмотреть полную информацию
+        в чертеже ступеней»): the card now carries the FULL engineering
+        record of every stage -- the live per-tank propellant stocks with
+        their SUBSTANCES (the B-1..B-3 StageStructure fields), the per-module
+        hours book (sum/max/failed), the per-family catalog spec (ue,
+        thrust), the stage's own dry mass -- and the totals add the design
+        Δv budget, the Δv remaining at the current tanks and the liftoff
+        TWR at the current world. Uniform ships publish the burn model's
+        own stage plan HONESTLY: the sequential model burns/sheds exactly
+        1/N shares, so a multi-stage uniform craft shows its N model
+        stages (the cluster on the bottom ignition stage, the flat hours
+        book there, the pool NOT split per stage), every undecomposed
+        mass still flagged, never invented. Zero new physics: the dv
+        numbers are the kernel's own ticket functions (staged_delta_v_kms
+        / staged_delta_v_seq_kms), the TWR is the liftoff cluster's
+        thrust over the current attached mass at the world's g.
         """
         stages: list[dict[str, Any]] = []
         structs = getattr(self, "stage_structs", ())
@@ -2136,7 +2150,8 @@ class Ship:
                     spec.engine_mass_kg if spec else 0.0
                 )
                 struct_kg = st.dry_kg - st.tank_shell_kg - cluster_kg
-                hours = sum(st.module_s) if st.module_s else 0.0
+                hours_list = list(st.module_s) if st.module_s else []
+                hours = sum(hours_list)
                 stages.append({
                     "index": j,
                     "role": "bus" if j == bus_idx else "booster",
@@ -2151,28 +2166,104 @@ class Ship:
                         hours / max(1, st.engines_n) / 3600.0, 2
                     ),
                     "state": st.state,
+                    # --- N36: the full engineering record -----------------------
+                    "dry_kg": round(st.dry_kg, 1),
+                    "propellant_kind": st.propellant_kind,
+                    "propellant_kg": round(st.propellant_kg, 1),
+                    "propellant_kind_2": (
+                        st.propellant_kind_2 or None
+                    ),
+                    "propellant_cap_2_kg": (
+                        round(st.propellant_cap_2_kg, 1)
+                        if st.propellant_cap_2_kg > 0.0 else None
+                    ),
+                    "propellant_2_kg": (
+                        round(st.propellant_2_kg, 1)
+                        if st.propellant_cap_2_kg > 0.0 else None
+                    ),
+                    "module_hours_total": round(hours / 3600.0, 2),
+                    "module_hours_max": round(
+                        max([*hours_list, 0.0]) / 3600.0, 2
+                    ),
+                    "modules_failed": len(st.modules_announced),
+                    # _json_kms (Э9): the sail family's catalog ue is inf
+                    # (no rocket-equation budget) -- None, never Infinity.
+                    "engine_ue_kms": (
+                        _json_kms(spec.ue_kms, 2) if spec else None
+                    ),
+                    "engine_thrust_n": (
+                        _json_kms(float(spec.thrust_n), 1) if spec else None
+                    ),
                 })
         else:
-            # Uniform legacy stack: the cluster is catalog-honest, the rest
-            # is the undecomposed genome mass (documented, not invented).
-            n = max(1, self.engines)
-            cluster_kg = n * self.engine.engine_mass_kg
-            stages.append({
-                "index": 0,
-                "role": "bus",
-                "family": self.engine_name,
-                "engines_n": n,
-                "cluster_mass_kg": round(cluster_kg, 1),
-                "tank_shell_kg": None,
-                "propellant_cap_kg": round(self.fuel_cap_kg, 1),
-                "structure_kg": round(self.dry_kg - cluster_kg, 1),
-                "mechanism_kg": 0.0,
-                "engine_hours_avg": round(
-                    self.engine_hours / 3600.0, 2
-                ),
-                "state": "attached",
-                "attribution": "uniform: масса не разложена (легаси-геном)",
-            })
+            # Uniform legacy stack: the burn MODEL's own stage plan. The
+            # sequential model burns fuel/n per stage and sheds dry/n per
+            # stage (staged_delta_v_kms -- the exact plan the physics
+            # runs), so an N-stage uniform craft shows N model stages.
+            # The engine cluster is shown ON THE BOTTOM stage (the
+            # liftoff ignition configuration of the surface tickets); the
+            # flat module-hours book is the cluster's and rides there;
+            # the live propellant POOL is not split per stage (it is one
+            # book) -- the rows carry None and the totals carry the pool.
+            # Undecomposed masses are flagged, never invented.
+            n = max(1, self.stages)
+            cluster_n = max(1, self.engines)
+            cluster_kg = cluster_n * self.engine.engine_mass_kg
+            share_struct = self.dry_kg / n
+            share_cap = self.fuel_cap_kg / n
+            hours_list = list(self.module_s) if self.module_s else []
+            hours = sum(hours_list)
+            for j in range(n):
+                bottom = j == 0
+                stages.append({
+                    "index": j,
+                    "role": "bus" if j == n - 1 else "booster",
+                    "family": self.engine_name,
+                    "engines_n": cluster_n if bottom else 0,
+                    "cluster_mass_kg": round(cluster_kg, 1) if bottom else 0.0,
+                    "tank_shell_kg": None,
+                    "propellant_cap_kg": round(share_cap, 1),
+                    "structure_kg": round(share_struct, 1),
+                    "mechanism_kg": 0.0,
+                    "engine_hours_avg": round(
+                        hours / max(1, cluster_n) / 3600.0, 2
+                    ) if bottom else 0.0,
+                    "state": "attached",
+                    # --- N36: the record, uniform-honest --------------------
+                    "dry_kg": round(share_struct, 1),
+                    "propellant_kind": "storable",
+                    "propellant_kg": None,
+                    "propellant_kind_2": None,
+                    "propellant_cap_2_kg": None,
+                    "propellant_2_kg": None,
+                    "module_hours_total": round(hours / 3600.0, 2)
+                    if bottom else 0.0,
+                    "module_hours_max": round(
+                        max([*hours_list, 0.0]) / 3600.0, 2
+                    ) if bottom else 0.0,
+                    "modules_failed": (
+                        len(getattr(self, "modules_announced", ()) or ())
+                        if bottom else 0
+                    ),
+                    "engine_ue_kms": _json_kms(self.engine.ue_kms, 2)
+                    if bottom else None,
+                    "engine_thrust_n": _json_kms(float(self.thrust_n), 1)
+                    if bottom else None,
+                    "attribution": (
+                        "uniform: модель выжига — последовательные доли 1/N; "
+                        "масса не разложена (легаси-геном); кластер — "
+                        "нижняя ступень (конфигурация зажигания)"
+                    ) if bottom else (
+                        "uniform: модель выжига — последовательные доли 1/N; "
+                        "масса не разложена (легаси-геном)"
+                    ),
+                })
+            if n == 1:
+                # The historical single-row shape stays recognizable: one
+                # stage, the cluster attributed, the same fields.
+                stages[0]["attribution"] = (
+                    "uniform: масса не разложена (легаси-геном)"
+                )
         g = self.genome
         bus = {
             "panels_m2": round(float(getattr(g, "panels_m2", 0.0) or 0.0), 1),
@@ -2201,8 +2292,127 @@ class Ship:
                 "stages_attached": self.attached_stages,
                 "modules_mounted": sum(s["engines_n"] for s in stages),
                 "decomposed": bool(attached) and self._has_stage_books(),
+                # --- N36: the full card's verdict numbers -------------------
+                # The live pool (uniform: the one book; designed: the sum of
+                # the per-tank stocks) against the capacity.
+                "fuel_kg": round(self.fuel_kg, 1),
+                # _json_kms semantics (Э9): the sail family carries ue = inf
+                # and an UNBOUNDED dv -- publish None, never Infinity (the
+                # whole view must survive a strict JSON round trip).
+                "dv_budget_kms": self._blueprint_dv_rounded(True, False),
+                "dv_remaining_kms": self._blueprint_dv_rounded(False, True),
+                "twr_surface": self._blueprint_twr(sim),
             },
         }
+
+    def _blueprint_dv_rounded(self, at_full: bool, with_hold: bool) -> float | None:
+        """The totals' JSON-safe Δv (N36): None for a drive without a
+        finite budget (the sail family -- the Э9 _json_kms rule), else the
+        km/s value rounded for the view."""
+        v = self._blueprint_dv(at_full, with_hold)
+        if v is None or not math.isfinite(v):
+            return None
+        return round(v, 3)
+
+    def _blueprint_dv(self, at_full: bool, with_hold: bool) -> float | None:
+        """The card's Δv (km/s), by the kernel's own ticket model (N36).
+
+        Returns None for a drive without a finite ue (the sail family:
+        momentum transfer, not a rocket-equation budget — the Э9
+        _json_kms rule; the caller publishes it as None, never inf).
+
+        `at_full=True` prices the DESIGN budget: every firing tank at its
+        capacity, no cargo. `at_full=False` prices the craft's REAL
+        capability now: the firing stages' own EFFECTIVE live stocks
+        (stage_fuel_kg -- the same min() read every burn gate uses) with
+        the current cargo as dead weight. The designed stack walks ITS
+        per-family ue sequence and shares (staged_delta_v_seq_kms, the
+        cruise tickets' own function), the CARRIED attached stages riding
+        as passive mass (dry + their live stock); the uniform facade keeps
+        the legacy equal-share walk (staged_delta_v_kms). View-only: a
+        pure function of published books, zero new physics, zero writes.
+        """
+        hold_kg = max(0.0, self.hold_kg) if with_hold else 0.0
+        if self.stage_families:
+            firing = self.burn_set_stages(None)
+            if not firing:
+                return 0.0
+            stock = sum(
+                (
+                    self.stage_structs[j].propellant_cap_kg
+                    if at_full else self.stage_fuel_kg(j)
+                )
+                for j in firing
+            )
+            if stock <= 0.0:
+                return 0.0
+            ue_seq = tuple(self.stage_ue_ms(j) / 1000.0 for j in firing)
+            if not all(math.isfinite(u) for u in ue_seq):
+                return None  # a sail stage: no rocket-equation budget
+            fracs = tuple(
+                self.stage_structs[j].propellant_cap_kg for j in firing
+            )
+            # A CARRIED attached stage never fires: its dry mass AND its
+            # own tank stock ride every later burn as dead weight (the
+            # honest price of keeping, the same book the mass walk carries).
+            passive = sum(
+                self.stage_structs[j].dry_kg
+                + (
+                    self.stage_structs[j].propellant_cap_kg
+                    if at_full else self.stage_fuel_kg(j)
+                )
+                for j in range(self.attached_stages)
+                if j not in firing
+            )
+            dv = staged_delta_v_seq_kms(
+                sum(self.stage_structs[j].dry_kg for j in firing)
+                + passive + hold_kg,
+                stock,
+                ue_seq,
+                fracs,
+            )
+            return dv if math.isfinite(dv) else None
+        fuel_kg = self.fuel_cap_kg if at_full else self.fuel_kg
+        if fuel_kg <= 0.0:
+            return 0.0
+        if not math.isfinite(self.ue_ms):
+            return None  # the sail family: no rocket-equation budget
+        dv = staged_delta_v_kms(
+            self.dry_kg + hold_kg, fuel_kg,
+            self.attached_stages, self.ue_ms / 1000.0,
+        )
+        return dv if math.isfinite(dv) else None
+
+    def _blueprint_twr(self, sim: SimState | None) -> float | None:
+        """The liftoff TWR at the craft's CURRENT world (N36): the liftoff
+        cluster's thrust over the attached stack's current mass at the
+        local g. None off-world (no planet) or where g is 0. The thrust
+        basis is the surface tickets' own: the uniform cluster / the
+        designed bus stage (the liftoff stage per ascent_burn_basis)."""
+        if sim is None or self.state not in ("LANDED", "ORBITING"):
+            return None
+        if not self.planet_id:
+            return None
+        try:
+            planet = sim.planet(self.planet_id)
+        except KeyError:
+            return None
+        g_ms2 = surface_gravity_ms2(planet)
+        if g_ms2 <= 0.0:
+            return None
+        if self.stage_families:
+            # the landing/ascent basis: the DESIGNED bus stage, non-staged
+            # (surface_burn_params Q1 semantics -- the liftoff cluster is
+            # the bus's own)
+            thrust_n = self.stage_thrust_n(self.bus_stage_index)
+        else:
+            thrust_n = self.thrust_n
+        mass_kg = (
+            self.dry_kg + self.fuel_kg + max(0.0, self.hold_kg)
+        )
+        if mass_kg <= 0.0 or thrust_n <= 0.0:
+            return None
+        return round(thrust_n / (mass_kg * g_ms2), 3)
 
     def to_view(self, tick: int, sim: SimState) -> dict[str, Any]:
         progress = None
@@ -2223,7 +2433,7 @@ class Ship:
             # N24 (TZ-PROBE-BLUEPRINT): the engineering schematic card --
             # unconditional (uniform ships carry the honest legacy block),
             # all masses from the sim ledgers, zero client physics.
-            "blueprint": self.blueprint_view(),
+            "blueprint": self.blueprint_view(sim),
             "depart_tick": self.depart_tick,
             "arrival_tick": self.arrival_tick,
             "progress": progress,

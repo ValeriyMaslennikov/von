@@ -90,6 +90,19 @@ STEP_COST_EMA_W = 0.25
 # step replaces it: beat 1 runs at most int(BEAT_BUDGET_S / STEP_COST_SEED)
 # ticks, so a huge slider cannot stall an unmeasured sim for tens of seconds.
 STEP_COST_SEED = 0.02
+# N36: the warp band's stride controller. One warp call starts at this
+# stride and adapts multiplicatively toward FAST_BEAT_TARGET_S per call;
+# the ladder measurements (night 36, mining fleet) put ~50k ticks at
+# ~80 ms, so 50k is a safe, responsive start that immediately delivers
+# ~1.2 years/s instead of the old ~0.005. The floor stays above
+# simmod.WARP_FAST_THRESHOLD so the band never falls back into the
+# per-tick slow path, and the ceiling keeps even a wild first overshoot
+# bounded (a 5M stride measured 2.0 s -- recoverable in one beat).
+FAST_STRIDE_START = 50_000
+FAST_STRIDE_CEILING = 5_000_000
+# Target wall cost of ONE warp call (80% of the beat budget: the loop
+# still needs headroom for the snapshot build/broadcast inside the beat).
+FAST_BEAT_TARGET_S = 0.8 * BEAT_BUDGET_S
 # Consecutive failing beats before ONE loud structured diagnosis is logged
 # (traceback included); the loop keeps limping, /api/health stays alive.
 LOOP_ERROR_LIMIT = 50# N25 (TZ-AI-API): the AUTO-PILOT decision cadence, SIM ticks (I-5: no wall
@@ -337,6 +350,25 @@ class SimSession:
         # the rebuilt fleet honestly.
         self.step_cost_ema = STEP_COST_SEED
         self.cost_measured = False
+        # N36 (owner 2026-12-36: «двигаю ползунок — шкала не меняется,
+        #   постоянно „не тянет“"): the WARP band keeps its own pacing.
+        #   `fast_stride_cap` bounds one warp call so its expected wall
+        #   cost stays under BEAT_BUDGET_S -- adapted multiplicatively per
+        #   measured call. The slow-path per-tick EMA must NOT gate this
+        #   band: a landed fleet's per-tick cost (~400 us) capped the
+        #   stride at ~505 ticks, FOREVER below WARP_FAST_THRESHOLD=600,
+        #   so the warp path never engaged and the sim crawled at
+        #   ~0.005 years/s no matter the slider (measured, night 36:
+        #   stride 50k costs 80 ms -> 1.2 years/s; the fast path is the
+        #   ONLY honest way to high rates -- its work is bounded by
+        #   WARP_MAX_DECIDE_ROUNDS/WARP_SURFACE_BUDGET_MAX, not by the
+        #   stride). Measured ticks/s of the last window (published
+        #   verbatim so the client never multiplies a beats-rate by a
+        #   multiplier the loop could not honor).
+        self.fast_stride_cap = FAST_STRIDE_START
+        self.fast_cost_ema: float | None = None  # seconds per warp call
+        self.real_ticks_s: float = 0.0  # measured ticks/s (the honest pace)
+        self._win_ticks: int = 0  # ticks advanced inside the rate window
         # Night 25 (slice A): the ai_chat RIDE policy state -- the block
         # rides a snapshot only on content change or on the heartbeat. The
         # last serialized JSON detects changes cheaply; the counter counts
@@ -1260,6 +1292,7 @@ class SimSession:
                     "paused": self.paused,
                     "tps": self.tps,
                     "real_tps": round(self.real_tps, 2),
+                    "real_ticks_s": round(self.real_ticks_s, 1),
                     "overloaded": self.overloaded,
                     "star_name": star.name,
                     "planet_name": planet.name,
@@ -1303,6 +1336,7 @@ class SimSession:
             "paused": self.paused,
             "tps": self.tps,
             "real_tps": round(self.real_tps, 2),
+            "real_ticks_s": round(self.real_ticks_s, 1),
             "overloaded": self.overloaded,
             "multiplier": self.multiplier,
             "ships": ships,
@@ -1727,8 +1761,19 @@ async def _run_loop(app: FastAPI) -> None:
                 stride = _capped_stride(session, remaining)
                 step_t0 = time.monotonic()
                 sim.step(stride, extra_active_planet=session.view_planet)
-                _record_step_cost(session, time.monotonic() - step_t0, stride)
+                step_wall = time.monotonic() - step_t0
+                # N36: the two bands pace independently -- the slow path
+                # feeds the per-tick EMA, a warp call feeds the adaptive
+                # fast cap. Folding a warp call into the per-tick EMA would
+                # poison the slow band (sublinear cost / huge stride reads
+                # as a tiny per-tick number and un-caps the next slow
+                # beat into a multi-second freeze).
+                if stride > simmod.WARP_FAST_THRESHOLD:
+                    _record_fast_cost(session, step_wall, stride)
+                else:
+                    _record_step_cost(session, step_wall, stride)
                 win_steps += 1
+                session._win_ticks += sim.tick - tick_before
                 _measure_rate(
                     session, win_t0, win_steps, sim.tick - tick_before
                 )
@@ -1779,25 +1824,68 @@ async def _run_loop(app: FastAPI) -> None:
 
 
 def _capped_stride(session: SimSession, remaining: int | None) -> int:
-    """Night 25 (slice A): the stride for the next beat, honestly bounded.
+    """Night 25 (slice A) + N36: the stride for the next beat, honestly bounded.
 
-    Pure function (unit-tested in tests/test_gateway.py): the stride is
-    min(multiplier, exact-arrival cap, wall-budget cap), floored at 1. The
-    budget cap keeps the EXPECTED sim.step call under BEAT_BUDGET_S using
-    the measured per-tick cost EMA, so one beat cannot swallow the loop for
-    tens of seconds at a high multiplier; cheap ticks still honor the
-    multiplier in full (the honest path to high sim rates is many capped
-    beats, and if the PC cannot hold even stride 1 the session reports
-    overloaded=True).
+    Pure function (unit-tested in tests/test_gateway.py). Two bands:
+
+    - SLOW band (requested stride <= simmod.WARP_FAST_THRESHOLD): the
+      historical behavior -- min(multiplier, exact-arrival cap, the
+      per-tick cost cap), floored at 1. The budget cap keeps the EXPECTED
+      sim.step call under BEAT_BUDGET_S using the measured per-tick EMA.
+
+    - WARP band (requested stride > simmod.WARP_FAST_THRESHOLD, N36): the
+      stride is min(requested, the adaptive `fast_stride_cap`, the
+      exact-arrival cap). The warp call's work is BOUNDED by the kernel
+      (WARP_MAX_DECIDE_ROUNDS decide rounds, WARP_SURFACE_BUDGET_MAX
+      surface ticks) -- sublinear in the stride -- so the per-tick EMA of
+      the SLOW path must never gate it (the night-36 bug: a mining
+      fleet's ~400 us/tick capped the stride at 505 < 600 forever, the
+      warp never engaged, and every slider position delivered the same
+      ~0.005 years/s while honestly reporting "не тянет"). The cap
+      adapts per measured call in _record_fast_cost.
     """
     stride = max(1, int(session.multiplier))
     if remaining is not None:
         # Never overshoot the next arrival (exact-arrival events).
         stride = min(stride, int(remaining))
-    cost = session.step_cost_ema
-    if cost > 0.0:
-        stride = min(stride, max(1, int(BEAT_BUDGET_S / cost)))
+    warp_threshold = simmod.WARP_FAST_THRESHOLD
+    if stride > warp_threshold:
+        # WARP band: the adaptive cap gates, the slow per-tick EMA NEVER
+        # does (a ~400 us/tick fleet would clip the stride back below the
+        # threshold and the warp would never engage -- the night-36 bug).
+        if stride > int(session.fast_stride_cap):
+            stride = max(
+                warp_threshold + 1, min(stride, int(session.fast_stride_cap))
+            )
+    else:
+        cost = session.step_cost_ema
+        if cost > 0.0:
+            stride = min(stride, max(1, int(BEAT_BUDGET_S / cost)))
     return max(1, stride)
+
+
+def _record_fast_cost(session: SimSession, duration_s: float, stride: int) -> None:
+    """N36: fold one measured WARP call into the adaptive fast-stride cap.
+
+    The warp call's cost is sublinear in the stride (bounded decide rounds
+    + bounded surface budget), so a multiplicative controller converges:
+    the next cap moves toward stride * FAST_BEAT_TARGET_S / duration,
+    smoothed over an EMA of the measured cost to avoid oscillation, and
+    clamped into [WARP_FAST_THRESHOLD+1, FAST_STRIDE_CEILING]. A pause gap
+    or a tiny stride never shrinks the band below the warp threshold (the
+    loop must be able to ask for warp again the instant the owner drags
+    the slider up).
+    """
+    if stride <= simmod.WARP_FAST_THRESHOLD or duration_s <= 0.0:
+        return
+    cost = session.fast_cost_ema
+    session.fast_cost_ema = (
+        duration_s if cost is None else cost * 0.6 + duration_s * 0.4
+    )
+    ratio = min(4.0, max(0.25, FAST_BEAT_TARGET_S / session.fast_cost_ema))
+    cap = int(stride * ratio)
+    floor = simmod.WARP_FAST_THRESHOLD + 1
+    session.fast_stride_cap = max(floor, min(FAST_STRIDE_CEILING, cap))
 
 
 def _record_step_cost(session: SimSession, duration_s: float, stride: int) -> None:
@@ -1830,7 +1918,9 @@ def _measure_rate(
     Called right after sim.step: win_t0/win_steps track real wall time since
     the window opened, win_ticks the sim ticks actually advanced (the stride
     may be clamped by an exact arrival). The snapshot carries real_tps (the
-    measured pace) and overloaded (real_tps < OVERLOAD_FRACTION * tps).
+    measured BEATS pace), real_ticks_s (N36: the measured TICKS pace -- the
+    number the owner's slider actually bought) and overloaded (the ticks
+    pace fell under OVERLOAD_FRACTION of the requested tps*multiplier).
     """
     elapsed = time.monotonic() - win_t0
     if elapsed <= 0.0 or win_steps <= 0:
@@ -1840,9 +1930,14 @@ def _measure_rate(
         # jumps; the window close in the loop refreshes it again.
         est = win_steps / elapsed
         session.real_tps = session.real_tps * 0.7 + est * 0.3
+        ticks_est = session._win_ticks / elapsed
+        session.real_ticks_s = session.real_ticks_s * 0.7 + ticks_est * 0.3
         return
     session.real_tps = win_steps / elapsed
-    session.overloaded = session.real_tps < OVERLOAD_FRACTION * session.tps
+    session.real_ticks_s = session._win_ticks / elapsed
+    requested = max(1.0, session.tps) * max(1.0, session.multiplier)
+    session.overloaded = session.real_ticks_s < OVERLOAD_FRACTION * requested
+    session._win_ticks = 0
 
 
 def _purge_child(app: FastAPI, port: int) -> None:
@@ -1939,6 +2034,7 @@ def create_app(
             "paused": s.paused,
             "tps": s.tps,
             "real_tps": round(s.real_tps, 2),
+            "real_ticks_s": round(s.real_ticks_s, 1),
             "overloaded": s.overloaded,
             "multiplier": s.multiplier,
             "warp": s.multiplier > simmod.WARP_FAST_THRESHOLD,

@@ -350,6 +350,14 @@ var btn_open_region: Button
 var btn_map_back: Button
 var btn_collapse: Button
 var speed_slider: HSlider
+## N36: отложенная отправка ползунка темпа — состояние дренажа (см.
+## _slider_send_flush): драг больше не заливает шлюз командами (каждая
+## команда = полный снапшот всем), финальное значение уходит по
+## отпусканию, промежуточные — не чаще SLIDER_SEND_EVERY_S.
+const SLIDER_SEND_EVERY_S := 0.25
+var _slider_pending := -1.0
+var _slider_flush_clock := 0.0
+var _slider_flush_now := false
 var slider_label: Label
 var panels_collapsed := false
 var _slider_synced := false
@@ -575,6 +583,10 @@ func _ready() -> void:
 
 
 func _process(delta: float) -> void:
+        # N36: отложенная отправка ползунка темпа (не чаще 4/с во время драга:
+        # каждая промежуточная позиция — отдельная команда, а каждая команда
+        # рассылает полный снапшот — драг больше не заливает шлюз и клиент).
+        _slider_send_flush(delta)
         # N25-C: the chat-open resilience is TIME-driven -- a gateway that
         # omits the ai_chat key between changes (or goes silent entirely)
         # must not leave the owner staring at «Ждём первый ответ шлюза…»,
@@ -763,6 +775,21 @@ func _honest_years_per_sec() -> float:
 ## ПК не тянет запрошенный темп: измеренная скорость просела ниже 85% номинала.
 func _overloaded() -> bool:
         return _honest_yps >= 0.0 and _honest_yps < 0.85 * _rate_per_sec() - 1e-12
+
+
+## N36: измеренный темп шлюза -> сим-леты за стенную секунду. Порядок
+## источников: (1) серверный real_ticks_s — измеренные тики/с за окно
+## (дословная правда о том, что реально купил ползунок: не зависит от
+## того, урезал ли шлюз stride ниже multiplier); (2) старая формула
+## real_tps × multiplier — совместимость со старым шлюзом, честна,
+## только пока stride == multiplier. Никакой клиентской физики (I-8):
+## деление опубликованного числа на константу календаря — тот же
+## отображенческий класс, что _rate_line().
+func _honest_rate_of(d: Dictionary, tps_fallback: float, mult: float) -> float:
+        var ticks_s := float(d.get("real_ticks_s", 0.0))
+        if ticks_s > 0.0:
+                return ticks_s / TICKS_PER_YEAR
+        return float(d.get("real_tps", tps_fallback)) * mult / TICKS_PER_YEAR
 
 
 func _rate_line() -> String:
@@ -1089,6 +1116,9 @@ func _build_hud() -> void:
         speed_slider.value = 2.0
         speed_slider.custom_minimum_size = Vector2(190, 20)
         speed_slider.value_changed.connect(_on_slider)
+        # N36: отправка финального T — по отпусканию (мгновенный отклик сима
+        # после драга, промежуточные — таймером в _slider_send_flush).
+        speed_slider.drag_ended.connect(_on_slider_drag_ended)
         hud_top.add_child(speed_slider)
 
         hud_warp = Label.new()
@@ -1368,8 +1398,33 @@ func _on_viewport_size_changed() -> void:
 
 func _on_slider(value: float) -> void:
         var m: float = pow(10.0, value)
+        # N36: подпись — ОПТИМИСТИЧНО (мгновенный отклик ползунка), отправка
+        # — отложенная (_slider_send_flush): не чаще 4/с во время драга,
+        # финальное значение — по отпусканию (drag_ended) или через таймер.
         slider_label.text = "×%s · %s" % [_fmt_mult(m), _rate_line()]
-        _send({"type": "set_time_scale", "multiplier": m})
+        _slider_pending = m
+
+
+## N36: дренаж отложенной команды ползунка. Пока идёт драг, значения
+## копятся; отправляется самое свежее не чаще SLIDER_SEND_EVERY_S
+## (промежуточные позиции никому не нужны — сим применяет только
+## последнее). Отпускание ползунка (drag_ended) флашит сразу — сим
+## стартует с финального T без лишнего окна ожидания.
+func _slider_send_flush(delta: float) -> void:
+        if _slider_pending < 0.0:
+                return
+        _slider_flush_clock += delta
+        if _slider_flush_now or _slider_flush_clock >= SLIDER_SEND_EVERY_S:
+                _send({"type": "set_time_scale", "multiplier": _slider_pending})
+                _slider_pending = -1.0
+                _slider_flush_clock = 0.0
+                _slider_flush_now = false
+
+
+func _on_slider_drag_ended(_changed: bool) -> void:
+        # N36: палец убран — финальный T уходит сразу, не ждя окна.
+        if _slider_pending >= 0.0:
+                _slider_flush_now = true
 
 
 func _sync_slider_from_server(m: float) -> void:
@@ -2698,7 +2753,12 @@ func _on_space_snapshot(d: Dictionary) -> void:
                 # запрошенного, EMA в шлюзе); локальная честная мера — резерв.
                 # Владелец 2026-12-08: раньше предупреждение вылезало почти
                 # никогда — ветка дня/ночи выигрывала приоритет.
-                var real_yps := float(d.get("real_tps", tps)) * multiplier / TICKS_PER_YEAR
+                # N36: шлюз теперь публикует ИЗМЕРЕННЫЙ темп (real_ticks_s,
+                # тики/с за окно) — раньше печаталось real_tps × multiplier,
+                # что честно, только пока шлюз держит stride == multiplier;
+                # когда stride урезан (кост-кэп/бюджет варпа), формула
+                # врала вверх на порядки при честных ~0.005 лет/с.
+                var real_yps := _honest_rate_of(d, tps, multiplier)
                 hud_warp.text = "⚠ ПК не тянет: реально %.2f лет/с из %.1f" % [
                         real_yps, _rate_per_sec(),
                 ]
@@ -3246,6 +3306,34 @@ func _fmt_kg(v) -> String:
                 return "%.1f т" % (f / 1000.0)
         return "%.0f кг" % f
 
+
+## N36: большие тики/с с разрядом-пробелом (меню процесса: «1 234 567»
+## читается лучше, чем «1.234567e6»; отображение, без физики).
+func _fmt_big_ticks(v: float) -> String:
+        if v >= 1e6:
+                return "%.2f млн" % (v / 1e6)
+        if v >= 1e5:
+                return "%.0f тыс." % (v / 1e3)
+        if v >= 1000.0:
+                return "%.1f тыс." % (v / 1e3)
+        return "%.0f" % v
+
+
+## N36: целое с разрядом-пробелом для каталожных тяг (333.6 кН — тяга
+## NERVA-модуля в каталоге; отображение, без физики).
+func _fmt_thousand(v: float) -> String:
+        var s := "%.1f" % v
+        var parts := s.split(".")
+        var int_part := str(int(round(v)))
+        var out := ""
+        while int_part.length() > 3:
+                out = " " + int_part.substr(int_part.length() - 3) + out
+                int_part = int_part.substr(0, int_part.length() - 3)
+        out = int_part + out
+        if parts.size() > 1:
+                out += "." + parts[1]
+        return out
+
 func _bp_kv(parent: VBoxContainer, key: String, val: String) -> void:
         var row := HBoxContainer.new()
         row.add_theme_constant_override("separation", 10)
@@ -3354,22 +3442,60 @@ func _render_blueprint() -> void:
                         ], 13, Color(0.35, 0.62, 0.95))
                 title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
                 var glyphs := Label.new()
-                glyphs.text = "▼".repeat(maxi(1, int(st.get("engines_n", 1))))
+                # N36: uniform-ряды выше нижней несут 0 модулей — ноль
+                # сопел и есть честная картина (repeat(0) = пусто).
+                glyphs.text = "▼".repeat(maxi(0, int(st.get("engines_n", 1))))
                 glyphs.add_theme_font_size_override("font_size", 9)
                 glyphs.add_theme_color_override("font_color",
                         Color(0.75, 0.55, 0.35))
                 hdr.add_child(glyphs)
+                _bp_kv(sv, "Сухая масса ступени",
+                        _fmt_kg(st.get("dry_kg", null)))
                 _bp_kv(sv, "Кластер двигателей",
                         _fmt_kg(st.get("cluster_mass_kg", null)))
                 _bp_kv(sv, "Бак (конструкция)",
                         _fmt_kg(st.get("tank_shell_kg", null)))
-                _bp_kv(sv, "Рабочее тело (ёмкость)",
-                        _fmt_kg(st.get("propellant_cap_kg", null)))
+                var pk := str(st.get("propellant_kind", ""))
+                var cap_s := _fmt_kg(st.get("propellant_cap_kg", null))
+                if pk != "":
+                        cap_s += " · " + pk
+                _bp_kv(sv, "Рабочее тело (ёмкость)", cap_s)
+                # N36: живой запас — только когда книга существует (designed
+                # per-tank; uniform rows честно несут null — пул один, он в
+                # сводке ниже).
+                if st.get("propellant_kg", null) != null:
+                        _bp_kv(sv, "Запас (живой)", "%s / %s" % [
+                                _fmt_kg(st.get("propellant_kg", null)),
+                                _fmt_kg(st.get("propellant_cap_kg", null)),
+                        ])
+                # N36: второй слот пары LOX/LH2 (B-3) — только когда дизайн
+                # его букает.
+                if st.get("propellant_kind_2", null) != null:
+                        _bp_kv(sv, "Окислитель (%s)" % str(
+                                st.get("propellant_kind_2", "")),
+                                "%s / %s" % [
+                                        _fmt_kg(st.get("propellant_2_kg", null)),
+                                        _fmt_kg(st.get("propellant_cap_2_kg", null)),
+                                ])
                 _bp_kv(sv, "Конструкция",
                         _fmt_kg(st.get("structure_kg", null)))
                 if _bp_f(st.get("mechanism_kg")) > 0.0:
                         _bp_kv(sv, "Механизм отделения",
                                 _fmt_kg(st.get("mechanism_kg", null)))
+                # N36: полная книга часов + отказы модулей.
+                if int(st.get("engines_n", 0)) > 0:
+                        _bp_kv(sv, "Часы модулей", "Σ %.1f ч · макс %.1f ч · отказов %d" % [
+                                _bp_f(st.get("module_hours_total")),
+                                _bp_f(st.get("module_hours_max")),
+                                int(st.get("modules_failed", 0)),
+                        ])
+                # N36: спецификация семьи из каталога (ue/тяга).
+                if st.get("engine_ue_kms", null) != null:
+                        _bp_kv(sv, "Двигатель (каталог)",
+                                "ue %.1f км/с · тяга %s кН" % [
+                                        _bp_f(st.get("engine_ue_kms")),
+                                        _fmt_thousand(_bp_f(st.get("engine_thrust_n")) / 1000.0),
+                                ])
                 _bp_kv(sv, "Часы двигателей (средн.)",
                         "%.1f ч" % _bp_f(st.get("engine_hours_avg")))
                 if st.has("attribution"):
@@ -3400,15 +3526,25 @@ func _render_blueprint() -> void:
                                 str(int(_bp_f(comms.get("tx_w")))),
                                 str(comms.get("band", "")),
                         ])
-        # --- the totals ---
-        blueprint_totals_l.text = "СУХАЯ %s · БАК %s · ТРЮМ %s · dv %.1f км/с · модулей %d/%d" % [
+        # --- the totals (N36: the live pool, the remaining Δv with cargo,
+        # the liftoff TWR — every number from the gateway, none computed) ---
+        var tot_line := "СУХАЯ %s · БАК %s · ЗАПАС %s · ТРЮМ %s" % [
                 _fmt_kg(totals.get("dry_kg", null)),
                 _fmt_kg(totals.get("fuel_cap_kg", null)),
+                _fmt_kg(totals.get("fuel_kg", null)),
                 _fmt_kg(totals.get("hold_cap_kg", null)),
-                _bp_f(model.get("dv_budget_kms")),
+        ]
+        tot_line += " · Δv бюджет %.1f км/с · остаток (с грузом) %.1f км/с" % [
+                _bp_f(totals.get("dv_budget_kms")),
+                _bp_f(totals.get("dv_remaining_kms")),
+        ]
+        if totals.get("twr_surface", null) != null:
+                tot_line += " · TWR поверхности %.2f" % _bp_f(totals.get("twr_surface"))
+        tot_line += " · модулей %d/%d" % [
                 int(_bp_f(model.get("modules_ok"))),
                 int(_bp_f(totals.get("modules_mounted"))),
         ]
+        blueprint_totals_l.text = tot_line
 
 
 # ===================== N25/N26-A: the 3D model + the stage menu =====================
@@ -5343,6 +5479,10 @@ func _on_snapshot(d: Dictionary) -> void:
         paused = bool(d.get("paused", false))
         tps = float(d.get("tps", 20.0))
         multiplier = float(d.get("multiplier", 60.0))
+        # N36: единый живой тик — снапшот участка несёт ГЛОБАЛЬНЫЙ тик сима;
+        # раньше sim_tick обновлялся только космо-снапшотами, и возвращение
+        # в космос / сводку читало отстающий источник.
+        sim_tick = int(d["tick"])
         # PHASE 8: the AI agents' thoughts ride the snapshot (additive key).
         var agents_arr: Array = d.get("agents", [])
         if not agents_arr.is_empty():
@@ -5374,7 +5514,12 @@ func _on_snapshot(d: Dictionary) -> void:
                 # Первичный детектор — серверный флаг (владелец 2026-12-08:
                 # предупреждение вылезало почти никогда); приоритет над
                 # презентационными пинами, потому что это actionable.
-                var real_yps := float(d.get("real_tps", tps)) * multiplier / TICKS_PER_YEAR
+                # N36: шлюз теперь публикует ИЗМЕРЕННЫЙ темп (real_ticks_s,
+                # тики/с за окно) — раньше печаталось real_tps × multiplier,
+                # что честно, только пока шлюз держит stride == multiplier;
+                # когда stride урезан (кост-кэп/бюджет варпа), формула
+                # врала вверх на порядки при честных ~0.005 лет/с.
+                var real_yps := _honest_rate_of(d, tps, multiplier)
                 hud_warp.text = "⚠ ПК не тянет: реально %.2f лет/с из %.1f" % [
                         real_yps, _rate_per_sec(),
                 ]
@@ -6196,6 +6341,13 @@ func _set_summary_open(open: bool) -> void:
 
 func _on_lineage_info(d: Dictionary) -> void:
         _lineage = d.get("ships", [])
+        # N36: lineage-тик остаётся только ПОДПИСЬЮ ПАКЕТА (для отладки
+        # свежести); НИКАКОЙ отображаемый год/ETA больше не считается от
+        # него — владелец ловил «время в сводке ≠ время в симуляции»:
+        # lineage приходит по запросу (~1 Гц + латентность очереди), а
+        # снапшоты — каждый бит шлюза; два источника одной правды
+        # расходились на секунды. Единственный источник года теперь
+        # ЖИВОЙ sim_tick (обновляется каждым снапшотом — космо и участка).
         _lineage_tick = int(d.get("tick", 0))
         _lineage_by_id.clear()
         for e in _lineage:
@@ -6240,8 +6392,11 @@ func _lineage_route_text(e: Dictionary) -> String:
                 var tgt := str(e.get("target_planet_id", ""))
                 var eta := ""
                 var at := int(e.get("arrival_tick", 0))
-                if at > _lineage_tick:
-                        eta = " · ETA " + fmt_eta(float(at - _lineage_tick))
+                # N36: ETA от ЖИВОГО тика снапшотов (sim_tick), не от тика
+                # lineage-пакета: прибытия — абсолютные тики, разница с
+                # отстающим источником врала ETA на лаг ответа.
+                if at > sim_tick:
+                        eta = " · ETA " + fmt_eta(float(at - sim_tick))
                 return "%s → %s%s" % [planet, tgt, eta]
         if planet != "":
                 return "%s / %s" % [star, planet]
@@ -7124,7 +7279,11 @@ func _refresh_summary() -> void:
                         dead_n += 1
                 max_gen = maxi(max_gen, int(e.get("gen", 1)))
         summary_year.text = "год %s · ×%s · %s · живых %d · в полёте %d · погибло %d · поколений %d" % [
-                fmt_years(_lineage_tick / TICKS_PER_YEAR),
+                # N36: год сводки — из ЖИВОГО тика снапшотов (тот же
+                # источник, что и часы HUD): раньше брался тик lineage-пакета
+                # (~1 Гц + латентность), и год в сводке отставал/расходился
+                # с годом симуляции на экране.
+                fmt_years(sim_tick / TICKS_PER_YEAR),
                 _fmt_mult(multiplier),
                 _rate_line(),
                 alive_n, transit_n, dead_n, max_gen,

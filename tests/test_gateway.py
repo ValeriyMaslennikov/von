@@ -220,15 +220,27 @@ def test_gateway_step_only_when_paused() -> None:
 class _PaceStub:
     """Duck-typed pacing view of SimSession for the pure helpers.
 
-    `_capped_stride` / `_record_step_cost` only touch `multiplier`,
-    `step_cost_ema` and `cost_measured`; a stub keeps their unit tests
-    free of a full SimState build (the pacing logic must stay pure).
+    `_capped_stride` / `_record_step_cost` / `_record_fast_cost` touch
+    `multiplier`, `step_cost_ema`, `cost_measured`, `fast_stride_cap`
+    and `fast_cost_ema`; a stub keeps their unit tests free of a full
+    SimState build (the pacing logic must stay pure).
     """
 
-    def __init__(self, multiplier: float, cost: float, measured: bool = True) -> None:
+    def __init__(
+        self,
+        multiplier: float,
+        cost: float,
+        measured: bool = True,
+        fast_cap: float | None = None,
+        fast_cost: float | None = None,
+    ) -> None:
         self.multiplier = multiplier
         self.step_cost_ema = cost
         self.cost_measured = measured
+        self.fast_stride_cap = (
+            server.FAST_STRIDE_START if fast_cap is None else fast_cap
+        )
+        self.fast_cost_ema = fast_cost
 
 
 def test_capped_stride_cheap_ticks_allow_big_strides() -> None:
@@ -241,10 +253,15 @@ def test_capped_stride_cheap_ticks_allow_big_strides() -> None:
 
 
 def test_capped_stride_expensive_ticks_cap_under_budget() -> None:
-    """At 50 ms/tick one beat of `multiplier` ticks would take minutes;
-    the expected step must stay under BEAT_BUDGET_S -> 0.2/0.05 = 4."""
-    assert server._capped_stride(_PaceStub(1e6, 0.05), None) == 4
-    assert server._capped_stride(_PaceStub(1e6, 0.4), None) == 1
+    """At 50 ms/tick one SLOW-band beat of `multiplier` ticks would take
+    minutes; the expected step must stay under BEAT_BUDGET_S -> 0.2/0.05 = 4.
+    N36: in the WARP band the same per-tick cost must NOT gate the stride
+    (the warp call's work is kernel-bounded, sublinear in the stride) --
+    the ADAPTIVE fast cap gates instead: 1e6 requested, cap 50k -> 50k."""
+    assert server._capped_stride(_PaceStub(600.0, 0.05), None) == 4
+    assert server._capped_stride(_PaceStub(600.0, 0.4), None) == 1
+    assert server._capped_stride(_PaceStub(1e6, 0.05), None) == 50_000
+    assert server._capped_stride(_PaceStub(1e6, 0.4, fast_cap=2_000), None) == 2_000
 
 
 def test_capped_stride_respects_transit_cap_and_floor() -> None:
@@ -257,12 +274,113 @@ def test_capped_stride_respects_transit_cap_and_floor() -> None:
 
 
 def test_capped_stride_warmup_seed_is_conservative() -> None:
-    """Before the FIRST measurement the seed cost caps beat 1 conservatively:
-    a huge slider must not stall an unmeasured sim for tens of seconds.
-    int(BEAT_BUDGET_S / STEP_COST_SEED) == 10 with the shipped constants."""
-    stride = server._capped_stride(_PaceStub(1e9, server.STEP_COST_SEED), None)
+    """Before the FIRST measurement the seed cost caps a SLOW-band beat
+    conservatively (int(BEAT_BUDGET_S / STEP_COST_SEED) == 10); a warp-band
+    request starts at the bounded FAST_STRIDE_START instead (N36: one warp
+    call's work is kernel-bounded, so the unmeasured warm-up stride is the
+    adaptive controller's safe start, not the per-tick seed math)."""
+    # Slow band, unmeasured: the night-25 conservatism verbatim.
+    stride = server._capped_stride(_PaceStub(600.0, server.STEP_COST_SEED), None)
     assert stride == int(server.BEAT_BUDGET_S / server.STEP_COST_SEED)
     assert 1 <= stride <= 32
+    # Warp band, unmeasured: the bounded start, never a free huge stride.
+    assert (
+        server._capped_stride(_PaceStub(1e9, server.STEP_COST_SEED), None)
+        == server.FAST_STRIDE_START
+    )
+
+
+# ---------- night 36: the two-band stride (the warp never engages bug) -----
+
+
+def test_capped_stride_slow_band_unchanged_under_warp_threshold() -> None:
+    """N36: requested strides at/below WARP_FAST_THRESHOLD keep the
+    night-25 semantics EXACTLY -- the per-tick EMA caps the stride so one
+    beat stays under BEAT_BUDGET_S (the mining regime measured ~400 us/tick
+    -> stride 505; that is honest for the SLOW band)."""
+    # 400 us/tick -> 0.2/0.0004 = 500
+    assert server._capped_stride(_PaceStub(60.0, 4e-4), None) == 60
+    assert server._capped_stride(_PaceStub(600.0, 4e-4), None) == 500
+    assert server._capped_stride(_PaceStub(600.0, 1e-6), None) == 600
+
+
+def test_capped_stride_warp_band_not_gated_by_slow_ema() -> None:
+    """N36 (the owner's bug): a mining fleet's ~400 us/tick used to cap
+    the stride at 505 -- FOREVER below WARP_FAST_THRESHOLD=600, so the
+    warp path never engaged and every slider position delivered the same
+    ~0.005 years/s. In the warp band the SLOW per-tick EMA must not gate:
+    the stride is min(requested, fast_stride_cap, arrival cap), floored at
+    WARP_FAST_THRESHOLD+1 so the band never falls back into the slow
+    path."""
+    import vnp_sim.universe.sim as simmod
+
+    floor = simmod.WARP_FAST_THRESHOLD + 1
+    # Expensive slow path (the old killer: 400 us/tick), huge request:
+    # the warp engages at the adaptive cap, NOT at 505.
+    s = _PaceStub(1e9, 4e-4, fast_cap=50_000)
+    assert server._capped_stride(s, None) == 50_000
+    # A request inside the band rides the multiplier verbatim.
+    assert server._capped_stride(_PaceStub(2_000, 4e-4, fast_cap=50_000), None) == 2_000
+    # The band floor: even a drifted-down cap cannot leave the warp band.
+    assert server._capped_stride(_PaceStub(1e9, 4e-4, fast_cap=100), None) == floor
+    # The exact-arrival cap still wins in the warp band.
+    assert server._capped_stride(_PaceStub(1e9, 4e-4, fast_cap=50_000), 37) == 37
+    # A stride just above the floor with no cap pressure rides verbatim.
+    assert server._capped_stride(_PaceStub(601, 1e-6), None) == 601
+
+
+def test_record_fast_cost_adapts_the_cap_within_bounds() -> None:
+    """N36: the warp cap controller -- one measured warp call moves the
+    cap toward stride * FAST_BEAT_TARGET_S / ema_cost, smoothed, and
+    CLAMPED into [WARP_FAST_THRESHOLD+1, FAST_STRIDE_CEILING]; a slow
+    (non-warp) call or a pause gap never touches it."""
+    import vnp_sim.universe.sim as simmod
+
+    floor = simmod.WARP_FAST_THRESHOLD + 1
+    # A 50k-tick call that took 1.0 s (over budget ~5x): the cap shrinks
+    # multiplicatively but never below the floor.
+    s = _PaceStub(1e9, 1e-6, fast_cap=50_000, fast_cost=None)
+    server._record_fast_cost(s, 1.0, 50_000)
+    assert floor <= s.fast_stride_cap < 50_000
+    # A cheap call grows the cap toward the ceiling but never past it.
+    s2 = _PaceStub(1e9, 1e-6, fast_cap=50_000, fast_cost=0.01)
+    server._record_fast_cost(s2, 0.001, 50_000)
+    assert s2.fast_stride_cap > 50_000
+    s3 = _PaceStub(1e9, 1e-6, fast_cap=server.FAST_STRIDE_CEILING, fast_cost=0.001)
+    server._record_fast_cost(s3, 0.0001, server.FAST_STRIDE_CEILING)
+    assert s3.fast_stride_cap == server.FAST_STRIDE_CEILING
+    # Non-warp strides are not this controller's business.
+    s4 = _PaceStub(60.0, 1e-6, fast_cap=50_000, fast_cost=None)
+    server._record_fast_cost(s4, 5.0, 60)
+    assert s4.fast_cost_ema is None and s4.fast_stride_cap == 50_000
+
+
+def test_measure_rate_overload_uses_measured_ticks() -> None:
+    """N36: `overloaded` compares the measured TICKS pace against the
+    REQUESTED tps*multiplier (the number the owner's slider asked for),
+    not the beats pace against tps: a warp band that holds its stride
+    meets the request with few, long beats and must NOT be flagged."""
+    # Requested 20 tps x 2500 = 50k ticks/s; measured ~990k (the warp cap
+    # over-delivers) -> the request is met, NO honest overload flag.
+    s = _PaceStub(2_500.0, 1e-6, fast_cap=50_000)
+    s.tps = 20.0
+    s.real_tps = 20.0
+    s.real_ticks_s = 0.0
+    s.overloaded = True
+    s._win_ticks = 1_000_000
+    server._measure_rate(s, time.monotonic() - 1.01, 20, 1_000_000)
+    assert s.real_ticks_s >= 900_000.0
+    assert s.overloaded is False
+    # Requested 20 x 1e9 = 2e10 ticks/s; measured ~99k -> honestly flagged.
+    s2 = _PaceStub(1e9, 1e-6, fast_cap=50_000)
+    s2.tps = 20.0
+    s2.real_tps = 2.0
+    s2.real_ticks_s = 0.0
+    s2.overloaded = False
+    s2._win_ticks = 100_000
+    server._measure_rate(s2, time.monotonic() - 1.01, 2, 100_000)
+    assert s2.overloaded is True
+    assert s2._win_ticks == 0
 
 
 def test_record_step_cost_bootstraps_then_smooths() -> None:

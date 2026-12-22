@@ -1031,7 +1031,45 @@ def surface_burn_ticket(
     climb / program-class cap), "landing" -> the descent cannot arrest the
     fall. The fuel side is the STAGED inverse (PHYS stage 4): the stack sheds
     spent modules during the burn exactly as it does on a hop.
+
+    Performance (N36, instructions #35 -- the bot's own _surface_ticket
+    precedent): a bounded memo on the COMPLETE argument tuple. The function
+    is pure (a fixed-point of the module's own pure pricing calls, no rng,
+    no state) and the OBSERVATION re-asks the same questions every decide
+    round -- measured on the owner's sim (seed 42, the mining era): 85% of
+    the calls repeat a key that a previous round already priced (~4.3 ms per
+    miss; 3 tickets per ship per round ride the kernel's own telemetry).
+    The result (including the None refusal, via the sentinel) is the
+    identical object the fixed point would return: bit-identical.
     """
+    key = (final_mass_kg, v_orb_ms, thrust_n, g_ms2, ue_ms, stages, phase)
+    hit = _TICKET_CACHE.get(key, _TICKET_MISS)
+    if hit is not _TICKET_MISS:
+        return hit
+    result = _surface_burn_ticket_compute(
+        final_mass_kg, v_orb_ms, thrust_n, g_ms2, ue_ms, stages, phase
+    )
+    if len(_TICKET_CACHE) >= _TICKET_CACHE_MAX:
+        _TICKET_CACHE.clear()
+    _TICKET_CACHE[key] = result
+    return result
+
+
+_TICKET_CACHE: dict[tuple, tuple[float, float] | None] = {}
+_TICKET_CACHE_MAX = 200_000
+_TICKET_MISS = object()
+
+
+def _surface_burn_ticket_compute(
+    final_mass_kg: float,
+    v_orb_ms: float,
+    thrust_n: float,
+    g_ms2: float,
+    ue_ms: float,
+    stages: int,
+    phase: str,
+) -> tuple[float, float] | None:
+    """The original fixed point (the math untouched, called on a miss)."""
     dv_of = ascent_dv_ms if phase == "ascent" else landing_dv_ms
     if final_mass_kg <= 0.0:
         return None
