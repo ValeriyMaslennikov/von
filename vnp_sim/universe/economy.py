@@ -1092,7 +1092,17 @@ class EconomyMixin:
             return self._fail(ship, "prod_chain_off")
         if ship.state not in ("ORBITING", "LANDED"):
             return self._fail(ship, "not_in_orbit")
-        if ship.panel_health >= 0.999:
+        # B-9 (TZ-CORE-1-VARIANT-B §13 п.4, night 38): the refusal gate
+        # reads the WHOLE farm -- a designed stack's own wing books can
+        # be degraded while the ship book reads fresh (a previous repair
+        # reset the ship book alone; the per-stage books are the §10.1
+        # p.3 remainder this slice closed). One lot = the FULL overhaul.
+        worst = float(getattr(ship, "panel_health", 1.0))
+        for st in getattr(ship, "stage_structs", ()) or ():
+            own = getattr(st, "panel_health", None)
+            if own is not None and own < worst:
+                worst = float(own)
+        if worst >= 0.999:
             return self._fail(ship, "panels_healthy")
         stocks = ensure_stocks(ship)
         scale = max(0.1, ship.dry_kg / SHIP_DRY_REF_KG)
@@ -1109,6 +1119,15 @@ class EconomyMixin:
         ship.hold_kg = max(0.0, ship.hold_kg - panel_kg)
         ship.panel_health = 1.0
         ship.panel_dose = 0.0
+        # B-9 (§13 п.4): the full-farm overhaul -- every stage's OWN wing
+        # book resets with the ship's (class-C: the one lot covers all the
+        # wings the craft flies; the price is unchanged, registered).
+        # None stages carry no book (they follow the ship's) -- nothing to
+        # reset on them.
+        for st in getattr(ship, "stage_structs", ()) or ():
+            if getattr(st, "panel_health", None) is not None:
+                st.panel_health = 1.0
+                st.panel_dose = 0.0
         self._emit(
             "PANELS_REPAIRED",
             ship_id=ship_id,

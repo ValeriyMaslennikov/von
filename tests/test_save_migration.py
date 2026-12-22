@@ -70,6 +70,7 @@ B2_STRUCT_FIELDS = ("propellant_kg",)
 B3_STRUCT_FIELDS = ("propellant_2_kg",)
 B4_STRUCT_FIELDS = ("energy",)
 B8_STRUCT_FIELDS = ("leak_frac",)
+B9_STRUCT_FIELDS = ("panel_dose", "panel_health")
 # The Genome is FROZEN: the dataclass __delattr__ raises, so the strip
 # goes through the base implementation (object.__delattr__) -- the same
 # instance-key removal an old archive performs on load.
@@ -182,7 +183,7 @@ def test_full_era_strip_unpickles_into_the_bus_tank_policy_and_flies() -> None:
     _strip_structs(
         ship,
         B1_STRUCT_FIELDS + B2_STRUCT_FIELDS + B3_STRUCT_FIELDS + B4_STRUCT_FIELDS
-        + B8_STRUCT_FIELDS,
+        + B8_STRUCT_FIELDS + B9_STRUCT_FIELDS,
     )
     _strip_genome(ship, B5_GENOME_FIELDS + B4_GENOME_FIELDS)
     # the Ship keeps its PRE-SLICE pool field: the migration's SOURCE (no

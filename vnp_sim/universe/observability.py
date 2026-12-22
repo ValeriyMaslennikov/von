@@ -166,6 +166,15 @@ def stage_book_extras(ship) -> list[dict]:
         leak = st.stage_leak_frac() if hasattr(st, "stage_leak_frac") else None
         if leak is not None:
             entry["leak_pct"] = round(float(leak) * 100.0, 2)
+        # B-9 (TZ-CORE-1-VARIANT-B §13 п.5, night 38): the stage's OWN
+        # wing book -- ONLY when the stage books a wing of its own (the
+        # same condition the B-4 power keys use; a None book follows the
+        # ship's one book and publishes NOTHING -- the ship chain block
+        # stays its channel). Uniform stacks publish no stage_books at
+        # all, byte-identical.
+        own_h = getattr(st, "panel_health", None)
+        if own_h is not None and float(getattr(rec, "panels_m2", 0.0) or 0.0) > 0.0:
+            entry["panel_health"] = round(float(own_h), 4)
         out.append(entry)
     return out
 
