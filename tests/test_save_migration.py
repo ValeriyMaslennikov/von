@@ -69,6 +69,7 @@ B1_STRUCT_FIELDS = ("propellant_kind", "propellant_kind_2", "propellant_cap_2_kg
 B2_STRUCT_FIELDS = ("propellant_kg",)
 B3_STRUCT_FIELDS = ("propellant_2_kg",)
 B4_STRUCT_FIELDS = ("energy",)
+B8_STRUCT_FIELDS = ("leak_frac",)
 # The Genome is FROZEN: the dataclass __delattr__ raises, so the strip
 # goes through the base implementation (object.__delattr__) -- the same
 # instance-key removal an old archive performs on load.
@@ -180,7 +181,8 @@ def test_full_era_strip_unpickles_into_the_bus_tank_policy_and_flies() -> None:
 
     _strip_structs(
         ship,
-        B1_STRUCT_FIELDS + B2_STRUCT_FIELDS + B3_STRUCT_FIELDS + B4_STRUCT_FIELDS,
+        B1_STRUCT_FIELDS + B2_STRUCT_FIELDS + B3_STRUCT_FIELDS + B4_STRUCT_FIELDS
+        + B8_STRUCT_FIELDS,
     )
     _strip_genome(ship, B5_GENOME_FIELDS + B4_GENOME_FIELDS)
     # the Ship keeps its PRE-SLICE pool field: the migration's SOURCE (no
@@ -220,6 +222,13 @@ def test_full_era_strip_unpickles_into_the_bus_tank_policy_and_flies() -> None:
     assert all(st.stage_energy() == STAGE_ENERGY_NONE for st in r.stage_structs)
     assert r.stage_local_supply_w(0, 1361.0) == 0.0
     assert r.stage_local_supply_w(None, 1361.0) == 0.0
+
+    # 3b) the B-8 lazy default: a struct WITHOUT the verdict reads None
+    #     ("never benched per-stage" -- the leak follows the ship scalar;
+    #     no invented verdict) and the wire publishes no leak key
+    assert all(st.stage_leak_frac() is None for st in r.stage_structs)
+    books0 = restored._bot_observation(r)["ship"]["stage_books"]
+    assert all("leak_pct" not in b for b in books0)
 
     # 4) the observation surfaces stay readable and honest: the books read
     #    through the canonical accessor (seeding rides it), the wire
@@ -277,6 +286,10 @@ def test_full_era_strip_unpickles_into_the_bus_tank_policy_and_flies() -> None:
     assert all("energy" not in st.__dict__ for st in s2.stage_structs)
     assert all(st.stage_energy() == STAGE_ENERGY_NONE for st in s2.stage_structs)
     assert s2.fuel_kg == r.fuel_kg
+    # the B-8 verdict stays lazily resolved too: nothing in this resume
+    # benched or resealed anything, so the structs never materialize it
+    assert all("leak_frac" not in st.__dict__ for st in s2.stage_structs)
+    assert all(st.stage_leak_frac() is None for st in s2.stage_structs)
 
 
 # --- the ERA LATTICE: one slice's default at a time ---------------------------
@@ -388,6 +401,41 @@ def test_lattice_b2_only_strip_maps_the_pool_onto_the_bus_tank(
     assert rchild.stage_fuel_kg(bus) > rchild.stage_fuel_cap_kg(bus)
     # idempotent: the seed marker is the struct key, no ship-level flag
     assert all("propellant_kg" in st.__dict__ for st in rchild.stage_structs)
+
+
+def test_lattice_b8_only_strip_follows_the_ship_scalar() -> None:
+    """Only the B-8 verdict removed: the accessor reads the CLASS default
+    None ("never benched per-stage") and every leak consumer falls back to
+    the ship scalar -- the debit takes the exact legacy scalar total, the
+    reseal prices the aggregate stages, the wire publishes no leak key.
+    The struct never materializes the field on resume (idempotent)."""
+    sim = _sim()
+    ship = _era_ship(sim, "L-B8")
+    # a post-B-8 birth WOULD carry numbers; stage the pre-slice shape by
+    # hand: the verdicts stripped, the scalar keeps the aggregate verdict
+    _strip_structs(ship, B8_STRUCT_FIELDS)
+    ship.tank_leak_frac = 0.04
+    restored = pickle.loads(pickle.dumps(sim))
+    r = restored.ships["L-B8"]
+    assert all(st.stage_leak_frac() is None for st in r.stage_structs)
+    assert all("leak_frac" not in st.__dict__ for st in r.stage_structs)
+    # the debit: the firing set is all-None -> the exact legacy scalar
+    # total split by the flow shares (bit-exact, not approx)
+    fire = r.burn_set_stages(None)
+    shares = r.cluster_flow_shares(fire, 1.0)
+    priced = 10_000.0
+    before = [r.stage_fuel_kg(j) for j in range(len(r.stage_structs))]
+    leaked = restored._charge_leak(r, priced, fire, shares)
+    assert leaked == 0.04 * priced  # bit-exact: frac * max(0, priced)
+    after = [r.stage_fuel_kg(j) for j in range(len(r.stage_structs))]
+    for k, j in enumerate(fire):
+        assert before[j] - after[j] == pytest.approx(
+            leaked * shares[k], rel=1e-9, abs=1e-6
+        )
+    assert r.leaked_kg == pytest.approx(leaked)
+    # the wire keeps the pre-slice shape: no leak key on any stage
+    books = restored._bot_observation(r)["ship"]["stage_books"]
+    assert all("leak_pct" not in b for b in books)
 
 
 # --- the UNIFORM pin ---------------------------------------------------------

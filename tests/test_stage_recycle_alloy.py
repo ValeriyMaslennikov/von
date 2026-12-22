@@ -488,13 +488,16 @@ def test_pickle_round_trip_carries_the_typed_books(alloy_sim) -> None:
     # the B-3 pair stock (N35, 2026-12-35 -- the oxidizer slot's live
     # field, 3-R default 0.0, single-slot stages never write it), plus
     # the B-4 local power record (N37/38, cycle 7 -- the StageEnergy
-    # carrier; None = no local sources, the 3-R lazy default).
+    # carrier; None = no local sources, the 3-R lazy default), plus the
+    # B-8 own seal verdict (N38, cycle 9, 2026-12-38 -- `leak_frac`, the
+    # bench-found STATE the leak debit/reseal/refit read; None = follows
+    # the ship scalar, the 3-R lazy default, never an invented verdict).
     fields = {f.name for f in StageStructure.__dataclass_fields__.values()}
     assert fields == {
         "family", "dry_kg", "tank_shell_kg", "propellant_cap_kg",
         "engines_n", "module_s", "modules_announced", "state",
         "propellant_kind", "propellant_kind_2", "propellant_cap_2_kg",
-        "propellant_kg", "propellant_2_kg", "energy",
+        "propellant_kg", "propellant_2_kg", "energy", "leak_frac",
     }
 
 

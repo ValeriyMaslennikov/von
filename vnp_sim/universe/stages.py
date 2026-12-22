@@ -190,11 +190,29 @@ class StageStructure:
     # legacy path); the accessor `stage_energy()` resolves the 3-R lazy
     # default so a pre-slice pickle never migrates, it just reads.
     energy: StageEnergy | None = None
+    # B-8 (TZ-CORE-1-VARIANT-B §12 п.1, cycle 9, night 38 2026-12-38): the
+    # stage's OWN bench seal verdict (a STATE, not a design -- the leak is
+    # FOUND by the birth bench, the blind mutation ladder never invents
+    # defects, Э9; the design fingerprint does not rotate). None = the
+    # pre-B-8 default the old pickle reads through the class attribute:
+    # "never benched per-stage" -- the stage FOLLOWS THE SHIP SCALAR (the
+    # aggregate verdict is its book; no migration, no invented verdict).
+    # A NUMBER 0.0 is "benched, clean" -- the honest distinction the
+    # observability keys on. The birth bench writes every stage's own
+    # verdict onto its struct; the ship scalar `tank_leak_frac` keeps the
+    # aggregate-max semantics (menus/telemetry stay uniform-compatible).
+    leak_frac: float | None = None
 
     def stage_energy(self) -> StageEnergy:
         """B-4: the stage's local power record (3-R lazy, never raises)."""
         e = self.energy
         return e if e is not None else STAGE_ENERGY_NONE
+
+    def stage_leak_frac(self) -> float | None:
+        """B-8 (TZ-CORE-1-VARIANT-B §12 п.1): the stage's own bench seal
+        verdict -- None | number, read lazily (a pre-slice pickle reads the
+        class default None and follows the ship scalar; never migrates)."""
+        return self.leak_frac
 
     @property
     def mechanism_kg(self) -> float:
@@ -221,6 +239,20 @@ SEPARATION_MECHANISM_FRACTION = 0.02
 # conservative pre-slice path (crust dilution included); never a
 # catalog material, so it can never collide with one.
 STAGE_MIXED = "mixed"
+
+
+def stage_effective_leak(struct: StageStructure, ship_leak_frac: float) -> float:
+    """B-8 (TZ-CORE-1-VARIANT-B §12 п.2/п.4, night 38): the stage's CURRENT
+    leak fraction -- its OWN bench verdict when the struct carries a
+    number, else the ship scalar.
+
+    One rule, three consumers (the debit, the reseal plan, the refit
+    price): a None stage was benched pre-B-8 in the AGGREGATE -- its tank
+    seal reads whatever the ship scalar says (the "None follows the
+    scalar" doctrine; no invented verdict, no invented cleanliness).
+    """
+    own = struct.leak_frac
+    return float(own) if own is not None else float(ship_leak_frac)
 
 
 def stage_structures(genome: Genome) -> tuple[StageStructure, ...]:

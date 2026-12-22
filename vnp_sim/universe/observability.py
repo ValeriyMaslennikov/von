@@ -109,6 +109,12 @@ def stage_book_extras(ship) -> list[dict]:
       transfer without silently stranding the fleet (LESSONS §8). The
       live stocks read the canonical stage accessors (the lazy 3-R seed
       rides them exactly as for the primary slot).
+    - B-8 (TZ-CORE-1-VARIANT-B §12 п.5, night 38): ``leak_pct`` -- the
+      stage's OWN bench seal verdict in percent, ONLY when the struct
+      carries a number (0.0 = benched clean; a None stage was never
+      benched per-stage and publishes nothing -- the ship scalar stays
+      its book). The kernel's debit/reseal/refit all read the same books,
+      so the pilot sees the hole the surcharge actually passes through.
     """
     structs = tuple(getattr(ship, "stage_structs", ()) or ())
     attached = int(getattr(ship, "attached_stages", 0) or 0)
@@ -151,6 +157,15 @@ def stage_book_extras(ship) -> list[dict]:
             entry["local_panels_m2"] = round(float(rec.panels_m2), 1)
             entry["local_reactor_blocks"] = int(rec.reactor_blocks)
             entry["power_local_kw"] = round(float(rec.bus_kw), 1)
+        # B-8 (TZ-CORE-1-VARIANT-B §12 п.5, night 38): the stage's OWN
+        # seal verdict -- ONLY when the struct carries a NUMBER (0.0 =
+        # "benched, clean"; a None stage was never benched per-stage and
+        # publishes NOTHING -- the ship scalar remains its book, the same
+        # percent field the ship block publishes). Uniform stacks publish
+        # no stage_books at all, byte-identical.
+        leak = st.stage_leak_frac() if hasattr(st, "stage_leak_frac") else None
+        if leak is not None:
+            entry["leak_pct"] = round(float(leak) * 100.0, 2)
         out.append(entry)
     return out
 

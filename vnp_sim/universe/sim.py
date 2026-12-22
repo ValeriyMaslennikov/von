@@ -3510,7 +3510,16 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             ship.nav_eps = navigation.draw_burn_error(self.seed, ship.id,
                                                       ship.nav_burn_no)
             ship.nav_dv_ms = dv_ms if ship.nav_eps else 0.0
-            leak = self._charge_leak(ship, fuel_req, fire, theta)
+            # B-8 (TZ-CORE-1-VARIANT-B §12 п.3, night 38): the hop used to
+            # pass the scalar THETA as the leak `shares` -- a float is not
+            # iterable, so a DESIGNED+leaky craft TypeError'd on every hop
+            # and stood grounded on BOT_ERROR (the latent crash the slice
+            # closes). The split is the FIRING SET's flow shares -- the SAME
+            # tuple draw_cluster_fuel split this very burn by (or None for
+            # the uniform 1/n fallback).
+            leak = self._charge_leak(
+                ship, fuel_req, fire, ship.cluster_flow_shares(fire, theta)
+            )
             self._announce_module_failures(ship)
             ship.state = "TRANSIT"
             ship.depart_planet_id = dep.id
@@ -3621,7 +3630,11 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         )
         ship.book_burn_draw(theta, draw_demand_w, t_dep)
         self._note_engine_service(ship)  # Э6: the interstellar hop flew
-        leak = self._charge_leak(ship, fuel_req, fire, theta)
+        # B-8 (TZ §12 п.3): the flow-shares split (the theta-as-shares
+        # TypeError the slice closes -- see the intra-system branch).
+        leak = self._charge_leak(
+            ship, fuel_req, fire, ship.cluster_flow_shares(fire, theta)
+        )
         self._announce_module_failures(ship)
         ship.state = "TRANSIT"
         ship.depart_planet_id = dep.id
@@ -3730,7 +3743,11 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             self.seed, ship.id, ship.nav_burn_no
         )
         ship.nav_dv_ms = route.dv_total_ms if ship.nav_eps else 0.0
-        leak = self._charge_leak(ship, fuel_req, fire, theta_a)
+        # B-8 (TZ §12 п.3): the flow-shares split (the theta-as-shares
+        # TypeError the slice closes -- see the intra-system branch).
+        leak = self._charge_leak(
+            ship, fuel_req, fire, ship.cluster_flow_shares(fire, theta_a)
+        )
         self._announce_module_failures(ship)
         ship.state = "TRANSIT"
         ship.depart_planet_id = dep.id
