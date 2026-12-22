@@ -1278,22 +1278,56 @@ class FleetMixin:
         phase fracs of a sequential ticket, the bus alone for a surface
         ticket). Uniform ships: the single-pool subtraction bit-identically
         (tanks=() never splits -- the pool IS the one implicit bus tank).
+
+        B-8 (TZ-CORE-1-VARIANT-B §12 п.2, night 38): the stage's OWN seal
+        book prices the surcharge. Firing set all-None (every uniform ship,
+        every pre-B-8 designed pickle) -> the exact legacy scalar total
+        (frac * priced) split by the shares, bit-identical. At least one
+        stage carrying a NUMBER -> the per-stage sum
+        sum_j(frac_j * w_j * priced): the seepage each leaking tank passes
+        of ITS OWN flow share; a None stage in the mixed set reads the ship
+        scalar (benched pre-B-8 in the aggregate). The scalar-total vs
+        per-stage-sum IEEE difference is the registered honest
+        designed-change; the TZ §7 p.2 acceptance: a leaky auxiliary over
+        a sealed bus pays ONLY the auxiliary's share.
         """
-        leak = self._leak_kg(ship, priced_fuel_kg)
-        if leak > 0.0:
-            if ship.stage_families and getattr(ship, "stage_structs", ()):
-                ship._seed_stage_stocks_once()
-                js = tuple(tanks) or ship.burn_set_stages(None)
-                if shares is None:
-                    n = len(js)
-                    shares = (1.0 / n,) * n if n else ()
-                for j, w in zip(js, shares, strict=True):
-                    ship._draw_tank(j, leak * w)
+        if ship.stage_families and getattr(ship, "stage_structs", ()):
+            ship._seed_stage_stocks_once()
+            js = tuple(tanks) or ship.burn_set_stages(None)
+            if shares is None:
+                n = len(js)
+                shares = (1.0 / n,) * n if n else ()
+            structs = ship.stage_structs
+            own = tuple(
+                structs[max(0, min(j, len(structs) - 1))].stage_leak_frac()
+                for j in js
+            )
+            if all(f is None for f in own):
+                # the exact legacy scalar total, split by the burn shares
+                leak = self._leak_kg(ship, priced_fuel_kg)
+                if leak > 0.0:
+                    for j, w in zip(js, shares, strict=True):
+                        ship._draw_tank(j, leak * w)
+                    ship.leaked_kg += leak
+                    ship._sync_fuel_from_stocks()
+                return leak
+            base = max(0.0, priced_fuel_kg)
+            per = tuple(
+                (f if f is not None else ship.tank_leak_frac) * w * base
+                for f, w in zip(own, shares, strict=True)
+            )
+            leak = sum(per)
+            if leak > 0.0:
+                for j, kg in zip(js, per, strict=True):
+                    if kg > 0.0:
+                        ship._draw_tank(j, kg)
                 ship.leaked_kg += leak
                 ship._sync_fuel_from_stocks()
-            else:
-                ship.fuel_kg = max(0.0, ship.fuel_kg - leak)
-                ship.leaked_kg += leak
+            return leak
+        leak = self._leak_kg(ship, priced_fuel_kg)
+        if leak > 0.0:
+            ship.fuel_kg = max(0.0, ship.fuel_kg - leak)
+            ship.leaked_kg += leak
         return leak
 
     # ---------------- PHYS stage 7: overhaul of a spent drive (§10.4) ----
@@ -1331,7 +1365,12 @@ class FleetMixin:
                     * BUILD_LOSS_FACTOR
                 )
             if ship.tank_leak_frac > 1e-12:
-                cost += self._tank_seal_kit_kg(ship) * BUILD_LOSS_FACTOR
+                # B-8 (TZ §12 п.4): a DESIGNED stack pays one kit per
+                # CURRENTLY-LEAKING stage (10% of each stage's own V-17
+                # shell; a None stage reads the aggregate scalar -- the
+                # degenerate storable stack's kits sum to the legacy
+                # whole-tank price through the sphere identity).
+                cost += self._tank_seal_kits_kg(ship) * BUILD_LOSS_FACTOR
             return cost
         module_mass = _sim._engine_module_kg().get(ship.engine_name, 0.0)
         rated = ship.engine.rated_burn_s
@@ -1352,6 +1391,29 @@ class FleetMixin:
         """
         mat = str(getattr(ship.genome, "tank_material", "Ti-6Al-4V") or "Ti-6Al-4V")
         return _sim._tank_kg_per_prop(mat) * ship.fuel_cap_kg * 0.10
+
+    def _tank_seal_kits_kg(self, ship: Ship) -> float:
+        """B-8 (TZ-CORE-1-VARIANT-B §12 п.4, night 38): the seal-kit mass
+        the craft's CURRENT leaks need.
+
+        A DESIGNED stack books ONE kit per currently-leaking stage --
+        kit_j = 10% of the stage's own V-17 tank shell (the shell is
+        already substance-priced, so the kit follows its tank); a stage
+        without its own bench number reads the ship scalar (the pre-B-8
+        aggregate verdict -- the same "None follows the scalar" rule the
+        debit uses; a degenerate storable stack's per-stage kits sum to
+        the legacy whole-tank price through the sphere identity). Uniform
+        ships keep the legacy single-kit semantics verbatim.
+        """
+        if not ship._has_stage_books():
+            return self._tank_seal_kit_kg(ship)
+        from vnp_sim.universe.stages import stage_effective_leak
+
+        need = 0.0
+        for st in ship.stage_structs:
+            if stage_effective_leak(st, ship.tank_leak_frac) > 1e-12:
+                need += 0.10 * float(st.tank_shell_kg)
+        return need
 
     def refit_drive(self, ship_id: str) -> bool:
         """Overhaul the components that are due: dead/worn drive modules and
@@ -1441,7 +1503,9 @@ class FleetMixin:
 
         effective_cost = cost
         if PROD_CHAIN:
-            kit_kg = self._tank_seal_kit_kg(ship)
+            # B-8: a designed stack's kit need is the PER-STAGE total
+            # (uniform: the legacy single kit -- the helper's own branch).
+            kit_kg = self._tank_seal_kits_kg(ship)
             spare_take_preview: dict[str, float] = {}
             stocks_preview = ensure_stocks(ship)
             spares_tbl = stocks_preview.get("spares", {})
@@ -1469,7 +1533,8 @@ class FleetMixin:
 
             stocks = ensure_stocks(ship)
             spares_tbl = stocks.get("spares", {})
-            kit_kg = self._tank_seal_kit_kg(ship)
+            # B-8: the same per-stage kit total the preview priced.
+            kit_kg = self._tank_seal_kits_kg(ship)
             need_modules = need_modules_kg
             has_drive = (not replace_count) or float(
                 spares_tbl.get("drive_module", 0.0)
@@ -1576,6 +1641,18 @@ class FleetMixin:
         if leaky:
             # The seal kit is pressure-tested as part of the kit's own
             # acceptance (§16): a reseal is not a fresh defect source.
+            # B-8 (TZ §12 п.4): the overhaul's reseal resets EVERY leaking
+            # stage's own book (the designed stack paid one kit per stage
+            # above) -- the unresealable case does not exist here, the
+            # has_kit gate priced the full per-stage total. A numbered
+            # stage writes its NUMBER 0.0 (known clean); a None stage
+            # keeps following the scalar, which the next line zeroes.
+            # Uniform: the scalar reset verbatim.
+            if ship._has_stage_books():
+                for st in ship.stage_structs:
+                    own = st.stage_leak_frac()
+                    if own is not None and own > 1e-12:
+                        st.leak_frac = 0.0
             ship.tank_leak_frac = 0.0
         # PHASE 7 deeper: WHERE the hardware came from and the lot quality
         # the bench honestly priced (spare = refined lot, emergency =

@@ -70,3 +70,28 @@ class PanelsMixin:
         dose = flux_factor * (n_ticks / TICKS_PER_YEAR)
         ship.panel_dose += dose
         ship.panel_health = panel_health_of_dose(ship.panel_dose)
+        # B-9 (TZ-CORE-1-VARIANT-B §13 п.2, cycle 9, night 38): the OWN
+        # books of a DESIGNED stack's wings. The ship book above is
+        # computed VERBATIM first (uniform ships never enter this block --
+        # no structs; their float sequence is the witness's, byte-for-byte).
+        # A non-bus stage that carries its own wing (StageEnergy.panels_m2,
+        # B-4 -- the bus stage's record is forced zeros: the hull's farm IS
+        # the ship's book, R2) accrues its OWN dose at the SAME flux factor
+        # with the SAME curve -- one flux per ship per call, the class-C
+        # "wings in one environment pocket" reading; no new constants. A
+        # None book (every pre-B-9 pickle) does NOT migrate here: only a
+        # book that already exists ages -- "no invented age" is the whole
+        # 3-R discipline; a freshly designed child's books are SEEDED at
+        # its birth (dose 0.0 / health 1.0, the struct builder).
+        structs = getattr(ship, "stage_structs", ()) or ()
+        if structs:
+            n = len(structs)
+            for j in range(n - 1):  # the bus stage keeps the ship's book
+                st = structs[j]
+                if st.panel_health is None:
+                    continue  # no own book yet: it follows the ship's
+                rec = st.stage_energy()
+                if float(rec.panels_m2) <= 0.0:
+                    continue  # reactor-only / zero records add no dose
+                st.panel_dose = float(st.panel_dose) + dose
+                st.panel_health = panel_health_of_dose(st.panel_dose)

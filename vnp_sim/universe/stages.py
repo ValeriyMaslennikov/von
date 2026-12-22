@@ -190,11 +190,49 @@ class StageStructure:
     # legacy path); the accessor `stage_energy()` resolves the 3-R lazy
     # default so a pre-slice pickle never migrates, it just reads.
     energy: StageEnergy | None = None
+    # B-8 (TZ-CORE-1-VARIANT-B §12 п.1, cycle 9, night 38 2026-12-38): the
+    # stage's OWN bench seal verdict (a STATE, not a design -- the leak is
+    # FOUND by the birth bench, the blind mutation ladder never invents
+    # defects, Э9; the design fingerprint does not rotate). None = the
+    # pre-B-8 default the old pickle reads through the class attribute:
+    # "never benched per-stage" -- the stage FOLLOWS THE SHIP SCALAR (the
+    # aggregate verdict is its book; no migration, no invented verdict).
+    # A NUMBER 0.0 is "benched, clean" -- the honest distinction the
+    # observability keys on. The birth bench writes every stage's own
+    # verdict onto its struct; the ship scalar `tank_leak_frac` keeps the
+    # aggregate-max semantics (menus/telemetry stay uniform-compatible).
+    leak_frac: float | None = None
+    # B-9 (TZ-CORE-1-VARIANT-B §13 п.1, cycle 9, night 38 2026-12-38): the
+    # stage's OWN wing degradation books. None = the class default every
+    # pre-B-9 pickle reads through the class attribute: the stage has no
+    # own book -- its wing (if any) follows the ONE ship-level
+    # panel_dose/panel_health book (the exact pre-B-4/pre-B-9 behavior,
+    # byte-identical; no migration, NO INVENTED AGE). A NUMBER = the stage
+    # keeps its own dose/health pair, aged by the same flux factor and
+    # the same curve (PANEL_EOL_LOSS/PANEL_DOSE_SCALE_YEARS -- no new
+    # constant), written only by _age_ship_panels (the aging driver) and
+    # repair_panels (the full-farm overhaul resets them). The BUS stage
+    # never books its own (R2: the hull's farm IS the ship's book).
+    panel_dose: float | None = None
+    panel_health: float | None = None
 
     def stage_energy(self) -> StageEnergy:
         """B-4: the stage's local power record (3-R lazy, never raises)."""
         e = self.energy
         return e if e is not None else STAGE_ENERGY_NONE
+
+    def stage_leak_frac(self) -> float | None:
+        """B-8 (TZ-CORE-1-VARIANT-B §12 п.1): the stage's own bench seal
+        verdict -- None | number, read lazily (a pre-slice pickle reads the
+        class default None and follows the ship scalar; never migrates)."""
+        return self.leak_frac
+
+    def stage_panel_health(self, ship_health: float) -> float:
+        """B-9 (TZ-CORE-1-VARIANT-B §13 п.1/п.3): the health the stage's
+        OWN wing delivers at -- its own book when it carries one, else the
+        ONE ship-level book (the None-sentinel fallback; never raises)."""
+        h = self.panel_health
+        return float(h) if h is not None else float(ship_health)
 
     @property
     def mechanism_kg(self) -> float:
@@ -221,6 +259,20 @@ SEPARATION_MECHANISM_FRACTION = 0.02
 # conservative pre-slice path (crust dilution included); never a
 # catalog material, so it can never collide with one.
 STAGE_MIXED = "mixed"
+
+
+def stage_effective_leak(struct: StageStructure, ship_leak_frac: float) -> float:
+    """B-8 (TZ-CORE-1-VARIANT-B §12 п.2/п.4, night 38): the stage's CURRENT
+    leak fraction -- its OWN bench verdict when the struct carries a
+    number, else the ship scalar.
+
+    One rule, three consumers (the debit, the reseal plan, the refit
+    price): a None stage was benched pre-B-8 in the AGGREGATE -- its tank
+    seal reads whatever the ship scalar says (the "None follows the
+    scalar" doctrine; no invented verdict, no invented cleanliness).
+    """
+    own = struct.leak_frac
+    return float(own) if own is not None else float(ship_leak_frac)
 
 
 def stage_structures(genome: Genome) -> tuple[StageStructure, ...]:
@@ -357,6 +409,8 @@ def stage_structures(genome: Genome) -> tuple[StageStructure, ...]:
             from vnp_sim.universe.propulsion import CHEM_STAGE_O_F
 
             fuel_cap = share / (1.0 + CHEM_STAGE_O_F)
+            _pair_rec = StageEnergy(*power) if power is not None else None
+            _pair_dose = 0.0 if (_pair_rec and float(_pair_rec.panels_m2) > 0.0) else None
             return StageStructure(
                 family=fam,
                 dry_kg=mass,
@@ -366,11 +420,25 @@ def stage_structures(genome: Genome) -> tuple[StageStructure, ...]:
                 propellant_kind=kind,
                 propellant_kind_2="LOX",
                 propellant_cap_2_kg=share - fuel_cap,
-                energy=(StageEnergy(*power) if power is not None else None),
+                energy=_pair_rec,
+                # B-9: the pair stage's own wing books seed the same way
+                # (a chemical booster may carry its own wing).
+                panel_dose=_pair_dose,
+                panel_health=(1.0 if _pair_dose is not None else None),
             )
         energy_rec = (
             StageEnergy(*power) if power is not None else None
         )
+        # B-9 (§13 п.1/п.2): a stage born with its OWN wing starts its own
+        # degradation books at zero -- a genuinely NEW wing (no invented
+        # age: 0.0/1.0 is the honest birth state, exactly what the ship's
+        # own books read at spawn). Wingless stages (and every pre-B-9
+        # pickle) keep None = "follow the ship's one book" (the sentinel).
+        own_dose = None
+        own_health = None
+        if energy_rec is not None and float(energy_rec.panels_m2) > 0.0:
+            own_dose = 0.0
+            own_health = 1.0
         return StageStructure(
             family=fam,
             dry_kg=mass,
@@ -379,6 +447,8 @@ def stage_structures(genome: Genome) -> tuple[StageStructure, ...]:
             engines_n=engines_n,
             propellant_kind=kind,
             energy=energy_rec,
+            panel_dose=own_dose,
+            panel_health=own_health,
         )
 
     _pairs = tuple(chem_pair[j] for j in range(n)) if per_tank else (False,) * n

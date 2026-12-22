@@ -1291,15 +1291,18 @@ class Ship:
         bus stage IS the ship's bus, and `chain_power_w` (farm + PMAD +
         the fission ledger) feeds every attached stage exactly as before.
         This supplement reads the FIRING stages' `StageEnergy` records:
-        a stage's own panel wing (exact area x eta x the local flux x the
-        ONE ship-level panel_health book -- per-stage ageing is the
-        §10.1 p.3 future slice) plus its own fission blocks at their
-        constant rating (fresh blocks read factor 1.0; per-stage ledgers
-        of operating HOURS are the same future slice -- the stage books
-        whole units exactly as the ship does), capped by the record's
-        OWN local PMAD section (bus_kw clamps only the local feed, never
-        the ship bus). stage=None sums over the whole FIRING set (the
-        whole-cluster burns) -- a stage's locals feed only its own share.
+        a stage's own panel wing (exact area x eta x the local flux x
+        the stage's OWN degradation book -- B-9 closed the §10.1 p.3
+        remainder: a wing that carries its own book ages by it, a None
+        book follows the ONE ship-level panel_health, byte-identical for
+        every pre-B-9 stack and every uniform ship) plus its own fission
+        blocks at their constant rating (fresh blocks read factor 1.0;
+        per-stage ledgers of operating HOURS are the registered next-cycle
+        remainder -- the stage books whole units exactly as the ship
+        does), capped by the record's OWN local PMAD section (bus_kw
+        clamps only the local feed, never the ship bus). stage=None sums
+        over the whole FIRING set (the whole-cluster burns) -- a stage's
+        locals feed only its own share.
 
         Zero records (every uniform ship, every pre-B-4 pickle) add
         EXACTLY 0.0 W: the float sum x + 0.0 = x keeps every legacy
@@ -1323,7 +1326,9 @@ class Ship:
                 continue
             w = (
                 float(rec.panels_m2) * ARRAY_ETA * max(0.0, flux_w_m2)
-                * float(getattr(self, "panel_health", 1.0))
+                * structs[j].stage_panel_health(
+                    float(getattr(self, "panel_health", 1.0))
+                )
                 + float(rec.reactor_blocks) * _reactor_block_kw_w()
             )
             if rec.bus_kw > 0.0:
@@ -3520,7 +3525,16 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             ship.nav_eps = navigation.draw_burn_error(self.seed, ship.id,
                                                       ship.nav_burn_no)
             ship.nav_dv_ms = dv_ms if ship.nav_eps else 0.0
-            leak = self._charge_leak(ship, fuel_req, fire, theta)
+            # B-8 (TZ-CORE-1-VARIANT-B §12 п.3, night 38): the hop used to
+            # pass the scalar THETA as the leak `shares` -- a float is not
+            # iterable, so a DESIGNED+leaky craft TypeError'd on every hop
+            # and stood grounded on BOT_ERROR (the latent crash the slice
+            # closes). The split is the FIRING SET's flow shares -- the SAME
+            # tuple draw_cluster_fuel split this very burn by (or None for
+            # the uniform 1/n fallback).
+            leak = self._charge_leak(
+                ship, fuel_req, fire, ship.cluster_flow_shares(fire, theta)
+            )
             self._announce_module_failures(ship)
             ship.state = "TRANSIT"
             ship.depart_planet_id = dep.id
@@ -3631,7 +3645,11 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         )
         ship.book_burn_draw(theta, draw_demand_w, t_dep)
         self._note_engine_service(ship)  # Э6: the interstellar hop flew
-        leak = self._charge_leak(ship, fuel_req, fire, theta)
+        # B-8 (TZ §12 п.3): the flow-shares split (the theta-as-shares
+        # TypeError the slice closes -- see the intra-system branch).
+        leak = self._charge_leak(
+            ship, fuel_req, fire, ship.cluster_flow_shares(fire, theta)
+        )
         self._announce_module_failures(ship)
         ship.state = "TRANSIT"
         ship.depart_planet_id = dep.id
@@ -3740,7 +3758,11 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             self.seed, ship.id, ship.nav_burn_no
         )
         ship.nav_dv_ms = route.dv_total_ms if ship.nav_eps else 0.0
-        leak = self._charge_leak(ship, fuel_req, fire, theta_a)
+        # B-8 (TZ §12 п.3): the flow-shares split (the theta-as-shares
+        # TypeError the slice closes -- see the intra-system branch).
+        leak = self._charge_leak(
+            ship, fuel_req, fire, ship.cluster_flow_shares(fire, theta_a)
+        )
         self._announce_module_failures(ship)
         ship.state = "TRANSIT"
         ship.depart_planet_id = dep.id

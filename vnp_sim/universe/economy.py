@@ -1092,7 +1092,17 @@ class EconomyMixin:
             return self._fail(ship, "prod_chain_off")
         if ship.state not in ("ORBITING", "LANDED"):
             return self._fail(ship, "not_in_orbit")
-        if ship.panel_health >= 0.999:
+        # B-9 (TZ-CORE-1-VARIANT-B §13 п.4, night 38): the refusal gate
+        # reads the WHOLE farm -- a designed stack's own wing books can
+        # be degraded while the ship book reads fresh (a previous repair
+        # reset the ship book alone; the per-stage books are the §10.1
+        # p.3 remainder this slice closed). One lot = the FULL overhaul.
+        worst = float(getattr(ship, "panel_health", 1.0))
+        for st in getattr(ship, "stage_structs", ()) or ():
+            own = getattr(st, "panel_health", None)
+            if own is not None and own < worst:
+                worst = float(own)
+        if worst >= 0.999:
             return self._fail(ship, "panels_healthy")
         stocks = ensure_stocks(ship)
         scale = max(0.1, ship.dry_kg / SHIP_DRY_REF_KG)
@@ -1109,6 +1119,15 @@ class EconomyMixin:
         ship.hold_kg = max(0.0, ship.hold_kg - panel_kg)
         ship.panel_health = 1.0
         ship.panel_dose = 0.0
+        # B-9 (§13 п.4): the full-farm overhaul -- every stage's OWN wing
+        # book resets with the ship's (class-C: the one lot covers all the
+        # wings the craft flies; the price is unchanged, registered).
+        # None stages carry no book (they follow the ship's) -- nothing to
+        # reset on them.
+        for st in getattr(ship, "stage_structs", ()) or ():
+            if getattr(st, "panel_health", None) is not None:
+                st.panel_health = 1.0
+                st.panel_dose = 0.0
         self._emit(
             "PANELS_REPAIRED",
             ship_id=ship_id,
@@ -1124,6 +1143,24 @@ class EconomyMixin:
         fire a refit performs stays the integrated path); a reseal here is
         not a fresh defect source. Refusals: prod_chain_off, not_in_orbit,
         tank_sealed, no_spare_seal_kit.
+
+        B-8 (TZ-CORE-1-VARIANT-B §12 п.4, night 38): a DESIGNED stack pays
+        ONE kit per CURRENTLY-LEAKING stage -- kit_j = 10% of the stage's
+        own V-17 tank shell (the shell is already substance-priced, so the
+        kit follows its tank) -- resealing in DESCENDING leak order while
+        spares["seal_kit"] lasts: the first uncovered kit STOPS the walk
+        (the worst leak is never skipped for an easier one), the stages it
+        covered write the NUMBER 0.0 (known clean), the scalar recomputes
+        to the worst REMAINING stage (an unresealed None stage keeps the
+        aggregate verdict it reads). Zero resealed stages with a live leak
+        -> no_spare_seal_kit. A stage without its own number reads the
+        ship scalar (the pre-B-8 aggregate pickle -- the same
+        "None follows the scalar" rule the debit uses; its per-stage kits
+        sum to the legacy whole-tank price through the sphere identity on
+        the degenerate storable stack). Uniform ships: the legacy single
+        kit, take and scalar reset VERBATIM. The event's `leak_before`
+        reads the scalar BEFORE the reset -- the old order zeroed first and
+        published 0.0 (the telemetry bug this slice closes).
         """
         ship = self.ships[ship_id]
         from vnp_sim.engineering.production import (
@@ -1137,7 +1174,57 @@ class EconomyMixin:
             return self._fail(ship, "not_in_orbit")
         if ship.tank_leak_frac <= 1e-12:
             return self._fail(ship, "tank_sealed")
+        # B-8: the telemetry fix -- the pre-repair scalar read BEFORE any
+        # reset (the event below used to publish the already-zeroed 0.0).
+        leak_before = ship.tank_leak_frac
         stocks = ensure_stocks(ship)
+        if ship._has_stage_books():
+            from vnp_sim.universe.stages import stage_effective_leak
+
+            # the reseal plan: every currently-leaking stage, worst first
+            plan = [
+                (j, stage_effective_leak(st, leak_before),
+                 0.10 * float(st.tank_shell_kg))
+                for j, st in enumerate(ship.stage_structs)
+            ]
+            plan = [(j, f, k) for j, f, k in plan if f > 1e-12]
+            plan.sort(key=lambda t: (-t[1], t[0]))
+            if not plan:
+                return self._fail(ship, "tank_sealed")
+            spares = stocks.setdefault("spares", {})
+            avail = float(spares.get("seal_kit", 0.0))
+            kit_total = 0.0
+            for j, _f, kit_j in plan:
+                if avail + 1e-9 < kit_j:
+                    break  # descending order: never skip a worse leak
+                avail -= kit_j
+                ship.stage_structs[j].leak_frac = 0.0
+                kit_total += kit_j
+            if kit_total <= 0.0:
+                return self._fail(ship, "no_spare_seal_kit")
+            spares["seal_kit"] = float(spares.get("seal_kit", 0.0)) - kit_total
+            from vnp_sim.engineering.production import _sanitize
+
+            _sanitize(stocks)
+            ship.hold_kg = max(0.0, ship.hold_kg - kit_total)
+            # the scalar recomputes: the worst REMAINING stage (an
+            # unresealed None stage keeps the aggregate verdict it reads;
+            # the resealed ones now carry the number 0.0).
+            remaining = 0.0
+            for st in ship.stage_structs:
+                f = st.stage_leak_frac()
+                if f is None:
+                    f = leak_before
+                if f > remaining:
+                    remaining = f
+            ship.tank_leak_frac = remaining
+            self._emit(
+                "TANK_RESEALED",
+                ship_id=ship_id,
+                kit_kg=round(kit_total, 1),
+                leak_before=round(leak_before, 4),
+            )
+            return True
         kit_kg = self._tank_seal_kit_kg(ship)
         if float(stocks.get("spares", {}).get("seal_kit", 0.0)) + 1e-9 < kit_kg:
             return self._fail(ship, "no_spare_seal_kit")
@@ -1152,7 +1239,7 @@ class EconomyMixin:
             "TANK_RESEALED",
             ship_id=ship_id,
             kit_kg=round(kit_kg, 1),
-            leak_before=round(ship.tank_leak_frac, 4),
+            leak_before=round(leak_before, 4),
         )
         return True
 
@@ -1720,6 +1807,12 @@ class EconomyMixin:
                 "leak_frac": max(b["leak_frac"] for b in bench_stages),
             }
             bench_wear_stages = [b["wear_s"] for b in bench_stages]
+            # B-8 (TZ-CORE-1-VARIANT-B §12 п.1, night 38): stop THROWING
+            # AWAY which stage's seal failed -- the per-stage verdicts ride
+            # to the child below (each onto ITS own struct).
+            bench_leak_stages: list[float] | None = [
+                float(b["leak_frac"]) for b in bench_stages
+            ]
         else:
             bench, bench_wear_s = self._bench_new_drive(
                 stream=f"bench:{child_id}a{ship.build_attempts}",
@@ -1730,6 +1823,7 @@ class EconomyMixin:
                 tank_defect_p=tank_p,
             )
             bench_wear_stages = None
+            bench_leak_stages = None
         # B-2: the builder pays the acceptance fire and the endowment out of
         # its tanks through the transfer policy (auxiliaries first, the bus
         # LAST -- the parent's own landing reserve rides the bus tank and
@@ -1772,6 +1866,19 @@ class EconomyMixin:
         # and decides: refit the seal or fly with the surcharge).
         child = self.ships[child_id]
         child.tank_leak_frac = float(bench["leak_frac"])
+        # B-8 (TZ-CORE-1-VARIANT-B §12 п.1, night 38): the bench ALREADY
+        # measured each designed stage's seal on its own stream -- the
+        # verdict lands on ITS struct now: the defect's measured band share
+        # (0.01..0.05, propulsion.py), or the NUMBER 0.0 = "benched,
+        # clean" (None stays the pre-slice "never benched per-stage" the
+        # 3-R class default reads). The ship scalar above keeps the legacy
+        # aggregate-max semantics -- the menus/telemetry stay
+        # uniform-compatible, the stream verdicts are untouched.
+        if bench_leak_stages is not None:
+            for j, st in enumerate(
+                child.stage_structs[: len(bench_leak_stages)]
+            ):
+                st.leak_frac = bench_leak_stages[j]
         # PHASE 7 slice: the print WEARS the parent's plant; the child
         # INHERITS a fraction of that wear (a worn plant builds a worn
         # plant). Reproduction of production capacity is now an honest
