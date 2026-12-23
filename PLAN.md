@@ -48,14 +48,22 @@
 
 ### 0.3 Ticket rules
 
+> **Update 2026-12-24 (owner directive §6/§7, night 42):** development proceeds in LARGE,
+> logically complete batches (data model + physics + limits + integration + observability +
+> tests + docs as one result), not micro-slices; the former "full suite after every merged
+> ticket" rule is superseded by the tiered testing policy of `instructions.md §32`:
+> targeted tests after local changes, integration checks after a large batch, the FULL
+> suite ONCE at the batch's final integration. Coverage must never shrink.
+
 - Every ticket has: `ID`, `Goal`, `DoD` (checkbox list), `Size` (S/M/L), `Deps`, and touches an
   explicit list of paths.
 - Size means agent sessions: **S ≈ 1 session, M ≈ 2–3, L — must be split** into 2–4 sub-tickets
   before assignment. If a ticket overruns its estimate, stop and re-scope it — do not drift.
 - One ticket = one PR-style change set: code + tests + doc updates + `CHANGELOG.md` entry,
   all in English.
-- After every merged ticket the full test suite must be green and the **determinism smoke test**
-  must pass (see §4.10). Breaking determinism or budget caps is a revert, not a follow-up.
+- After every merged ticket the affected area tests must be green and the **determinism smoke
+  test** must pass when simulation logic changed (see §4.10). Breaking determinism or budget
+  caps is a revert, not a follow-up.
 
 ### 0.4 Invariants (hard rules, see §10)
 
