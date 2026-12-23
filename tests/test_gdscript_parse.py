@@ -255,7 +255,11 @@ def test_client_check_runtime_green() -> None:
     # floor >= 240, the container floor >= 300, the menu column cap
     # <= 400, and the anchor-rect/floors two-branch contract -- the
     # collapsed-viewport bug class) -> 71 in-scene checks.
-    assert "RESULTS: 71 passed, 0 failed" in proc.stdout, proc.stdout[-2000:]
+    # N41 (night 41): +2 strand pins (the live vigil countdown
+    # "СТРАНД, гибель через ..." and the passed-deadline line, fed by
+    # the lineage_info_strand fixture -- the N40 registered client
+    # leftover) -> 73 in-scene checks.
+    assert "RESULTS: 73 passed, 0 failed" in proc.stdout, proc.stdout[-2000:]
 
 
 def test_client_check_catches_a_planted_error() -> None:
