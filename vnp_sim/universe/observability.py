@@ -157,6 +157,17 @@ def stage_book_extras(ship) -> list[dict]:
             entry["local_panels_m2"] = round(float(rec.panels_m2), 1)
             entry["local_reactor_blocks"] = int(rec.reactor_blocks)
             entry["power_local_kw"] = round(float(rec.bus_kw), 1)
+            # B-10 (TZ-CORE-1-VARIANT-B §14 п.5, night 39): the stage's OWN
+            # local fission book -- ONLY when the design books local blocks
+            # (a panels-only stage carries the B-4 card and NO ledger
+            # keys); fresh blocks honestly publish 0.0 hours / 0 failed
+            # (a None book has no age -- "no invented age"). Uniform stacks
+            # publish no stage_books at all, byte-identical.
+            if rec.reactor_blocks > 0:
+                entry["local_reactor_hours"] = round(
+                    float(st.stage_reactor_hours), 2
+                )
+                entry["local_reactor_failed"] = int(st.stage_reactor_failed)
         # B-8 (TZ-CORE-1-VARIANT-B §12 п.5, night 38): the stage's OWN
         # seal verdict -- ONLY when the struct carries a NUMBER (0.0 =
         # "benched, clean"; a None stage was never benched per-stage and

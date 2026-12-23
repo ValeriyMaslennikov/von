@@ -1250,6 +1250,40 @@ class FleetMixin:
                     alive_left=reactor_alive_blocks(ship),
                     supply_kw=round(reactor_supply_w(ship) / 1000.0, 1),
                 )
+        # B-10 (TZ-CORE-1-VARIANT-B §14 п.4, cycle 10, night 39): the STAGES'
+        # OWN local ledgers walk the same announcement point -- designed
+        # stacks only, the FIXED ascending-j order (determinism), the once-
+        # emission discipline per stage book. The event carries the LOCAL
+        # block index and the ADDITIVE `stage` key (its ABSENCE keeps the
+        # ship-ledger card byte-identical -- the uniform stream never
+        # rotates); alive_left = THAT stage's own live blocks, alive_ship =
+        # the ship-ledger live count (whose ledger is which). A stage
+        # without a book (None -- fresh blocks, pre-B-10 pickle) is skipped
+        # exactly like an empty one: nothing has crossed.
+        if ship._has_stage_books():
+            structs = getattr(ship, "stage_structs", ())
+            for j in range(min(len(structs), len(ship.stage_families))):
+                st = structs[j]
+                ledger = getattr(st, "reactor_s", None)
+                if not ledger:
+                    continue
+                st_ann = getattr(st, "reactor_announced", None)
+                if st_ann is None:
+                    st_ann = set()
+                    st.reactor_announced = st_ann
+                alive_local = sum(1 for s in ledger if s < rthr)
+                for i, s in enumerate(ledger):
+                    if s >= rthr and i not in st_ann:
+                        st_ann.add(i)
+                        self._emit(
+                            "REACTOR_BLOCK_FAILED",
+                            ship_id=ship.id,
+                            block_idx=i,
+                            stage=j,
+                            hours=round(s / 3600.0, 2),
+                            alive_left=alive_local,
+                            alive_ship=reactor_alive_blocks(ship),
+                        )
 
     def _leak_kg(self, ship: Ship, priced_fuel_kg: float) -> float:
         """Extra propellant a leaking seal passes during THIS burn (§15).

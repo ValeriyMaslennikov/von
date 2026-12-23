@@ -71,6 +71,7 @@ B3_STRUCT_FIELDS = ("propellant_2_kg",)
 B4_STRUCT_FIELDS = ("energy",)
 B8_STRUCT_FIELDS = ("leak_frac",)
 B9_STRUCT_FIELDS = ("panel_dose", "panel_health")
+B10_STRUCT_FIELDS = ("reactor_s", "reactor_announced")
 # The Genome is FROZEN: the dataclass __delattr__ raises, so the strip
 # goes through the base implementation (object.__delattr__) -- the same
 # instance-key removal an old archive performs on load.
@@ -183,7 +184,7 @@ def test_full_era_strip_unpickles_into_the_bus_tank_policy_and_flies() -> None:
     _strip_structs(
         ship,
         B1_STRUCT_FIELDS + B2_STRUCT_FIELDS + B3_STRUCT_FIELDS + B4_STRUCT_FIELDS
-        + B8_STRUCT_FIELDS + B9_STRUCT_FIELDS,
+        + B8_STRUCT_FIELDS + B9_STRUCT_FIELDS + B10_STRUCT_FIELDS,
     )
     _strip_genome(ship, B5_GENOME_FIELDS + B4_GENOME_FIELDS)
     # the Ship keeps its PRE-SLICE pool field: the migration's SOURCE (no
@@ -224,6 +225,10 @@ def test_full_era_strip_unpickles_into_the_bus_tank_policy_and_flies() -> None:
     assert r.stage_local_supply_w(0, 1361.0) == 0.0
     assert r.stage_local_supply_w(None, 1361.0) == 0.0
 
+    # 3a) the B-10 lazy default: a struct WITHOUT the ledger reads None
+    #     (fresh blocks, factor 1.0 -- no invented age, no migration)
+    assert all(st.reactor_s is None for st in r.stage_structs)
+    assert all("reactor_s" not in st.__dict__ for st in r.stage_structs)
     # 3b) the B-8 lazy default: a struct WITHOUT the verdict reads None
     #     ("never benched per-stage" -- the leak follows the ship scalar;
     #     no invented verdict) and the wire publishes no leak key
@@ -437,6 +442,50 @@ def test_lattice_b8_only_strip_follows_the_ship_scalar() -> None:
     # the wire keeps the pre-slice shape: no leak key on any stage
     books = restored._bot_observation(r)["ship"]["stage_books"]
     assert all("leak_pct" not in b for b in books)
+
+
+def test_lattice_b10_only_strip_reads_fresh_blocks() -> None:
+    """Only the B-10 ledger removed: the struct reads the CLASS default
+    None (FRESH blocks -- factor 1.0 in the supply arithmetic, no invented
+    age), the first bank materializes from ZEROS, and the wire honestly
+    publishes 0.0 hours / 0 failed on the fresh book."""
+    sim = _sim()
+    ship = _era_ship(sim, "L-B10")
+    st0 = ship.stage_structs[0]
+    # a WORN book (a real electric burn on the ion cruise stage banks it)
+    t_worn = ship.burn_time_s(
+        100.0, 1_000.0, thrust_n=ship.stage_thrust_n(0), stage=0
+    )
+    assert st0.reactor_s is not None and st0.reactor_s == [t_worn]
+    supply_worn = ship.stage_local_supply_w(0, 0.0)
+    assert supply_worn == 100_000.0  # one alive block, nowhere near thr
+    # stage the pre-slice shape: the ledger keys removed by hand
+    _strip_structs(ship, B10_STRUCT_FIELDS)
+    restored = pickle.loads(pickle.dumps(sim))
+    r = restored.ships["L-B10"]
+    rst0 = r.stage_structs[0]
+    # the class default: NO book, NO migration, no invented age
+    assert rst0.reactor_s is None
+    assert "reactor_s" not in rst0.__dict__
+    assert rst0.stage_reactor_alive() == 1  # fresh: factor 1.0
+    assert r.stage_local_supply_w(0, 0.0) == supply_worn  # bit-identical
+    # the wire: the B-10 keys still publish on the FRESH book (honest 0.0)
+    books = restored._bot_observation(r)["ship"]["stage_books"]
+    assert books[0]["local_reactor_blocks"] == 1
+    assert books[0]["local_reactor_hours"] == 0.0
+    assert books[0]["local_reactor_failed"] == 0
+    # the blueprint row mirrors the same fresh honesty
+    row0 = r.blueprint_view(restored)["stages"][0]
+    assert row0["local_reactor_blocks"] == 1
+    assert row0["local_reactor_hours"] == 0.0
+    assert row0["local_reactor_failed"] == 0
+    # the first bank after the strip starts from ZEROS (the worn age is
+    # GONE with the book -- never invented back)
+    t_fresh = r.burn_time_s(
+        100.0, 1_000.0, thrust_n=r.stage_thrust_n(0), stage=0
+    )
+    assert t_fresh == t_worn  # the physics is the same clock
+    assert rst0.reactor_s == [t_fresh]
 
 
 # --- the UNIFORM pin ---------------------------------------------------------

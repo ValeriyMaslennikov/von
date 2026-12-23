@@ -215,6 +215,22 @@ class StageStructure:
     # never books its own (R2: the hull's farm IS the ship's book).
     panel_dose: float | None = None
     panel_health: float | None = None
+    # B-10 (TZ-CORE-1-VARIANT-B §14 п.1, cycle 10, night 39 2026-12-23): the
+    # stage's OWN local reactor-block OPERATING-HOUR ledger (the registered
+    # §13 п.6 remainder -- "the same mechanics as the ship 3-R ledger").
+    # None = the class default every pre-B-10 pickle reads through the
+    # class attribute: the stage keeps NO book -- its booked blocks are
+    # FRESH (factor 1.0 in stage_local_supply_w, no invented age, no
+    # migration). The FIRST bank materializes [0.0] * reactor_blocks and
+    # accrues into it (reactor_bank_seconds semantics: alive entries only,
+    # a dead block rests). Threshold/rating are the ONE ship-level source
+    # (propulsion.py REACTOR_RATED_S / REACTOR_FAIL_FRACTION -- the same
+    # SP-100-class hardware, a second table is forbidden). The BUS stage
+    # never books its own (R2: the hull's blocks ARE the ship ledger).
+    reactor_s: list[float] | None = None
+    # Block indices whose REACTOR_BLOCK_FAILED event was emitted already
+    # (the once-emission book, the modules_announced pattern).
+    reactor_announced: set[int] = field(default_factory=set)
 
     def stage_energy(self) -> StageEnergy:
         """B-4: the stage's local power record (3-R lazy, never raises)."""
@@ -233,6 +249,83 @@ class StageStructure:
         ONE ship-level book (the None-sentinel fallback; never raises)."""
         h = self.panel_health
         return float(h) if h is not None else float(ship_health)
+
+    def stage_reactor_bank(self, seconds: float) -> list[int]:
+        """B-10 (TZ-CORE-1-VARIANT-B §14 п.1/п.2): bank operating seconds
+        into every ALIVE local block; return the LOCAL indices that crossed
+        the hard-failure threshold during THIS bank.
+
+        The None sentinel with booked blocks MATERIALIZES the ledger
+        [0.0] * reactor_blocks on the first bank (fresh blocks start from
+        zeros -- no invented age). A dead block banks nothing -- it does
+        not operate. Pure bookkeeping: NO RNG draws, the caller owns the
+        event emission. The empty/absent ledger banks nothing (a stage
+        without local blocks never grows a book).
+        """
+        booked = self.stage_energy().reactor_blocks
+        if booked <= 0 or seconds <= 0.0:
+            return []
+        ledger = self.reactor_s
+        if ledger is None or len(ledger) != booked:
+            # the 3-R lazy materialization: fresh blocks, zeros
+            ledger = [0.0] * booked
+            self.reactor_s = ledger
+        from vnp_sim.universe.propulsion import (
+            REACTOR_FAIL_FRACTION,
+            REACTOR_RATED_S,
+        )
+
+        thr = REACTOR_FAIL_FRACTION * REACTOR_RATED_S
+        crossed: list[int] = []
+        for i, s in enumerate(ledger):
+            if s >= thr:
+                continue
+            ns = s + float(seconds)
+            ledger[i] = ns
+            if ns >= thr:
+                crossed.append(i)
+        return crossed
+
+    def stage_reactor_alive(self) -> int:
+        """B-10 (§14 п.3): live local blocks below the hard-fail threshold.
+
+        No book (None) = every booked block is fresh and alive -- the exact
+        pre-B-10 factor-1.0 arithmetic (never raises)."""
+        booked = self.stage_energy().reactor_blocks
+        if booked <= 0:
+            return 0
+        ledger = self.reactor_s
+        if ledger is None:
+            return booked
+        from vnp_sim.universe.propulsion import (
+            REACTOR_FAIL_FRACTION,
+            REACTOR_RATED_S,
+        )
+
+        thr = REACTOR_FAIL_FRACTION * REACTOR_RATED_S
+        return sum(1 for s in ledger if s < thr)
+
+    @property
+    def stage_reactor_hours(self) -> float:
+        """B-10 (§14 п.5): operating hours of the MOST-WORN local block
+        (0.0 = no blocks / no book -- the honest fresh reading)."""
+        ledger = self.reactor_s
+        return (max(ledger) / 3600.0) if ledger else 0.0
+
+    @property
+    def stage_reactor_failed(self) -> int:
+        """B-10 (§14 п.5): local blocks past the hard-fail point (0 when
+        the stage keeps no book -- fresh blocks never read as failed)."""
+        ledger = self.reactor_s
+        if not ledger:
+            return 0
+        from vnp_sim.universe.propulsion import (
+            REACTOR_FAIL_FRACTION,
+            REACTOR_RATED_S,
+        )
+
+        thr = REACTOR_FAIL_FRACTION * REACTOR_RATED_S
+        return sum(1 for s in ledger if s >= thr)
 
     @property
     def mechanism_kg(self) -> float:

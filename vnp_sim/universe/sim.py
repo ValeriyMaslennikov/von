@@ -1010,8 +1010,62 @@ class Ship:
         # through the reduced thrust).
         if reactor_load_w > 0.0:
             self.bank_reactor_s(t)
+            # B-10 (TZ-CORE-1-VARIANT-B §14 п.2, night 39): the FIRING
+            # stages' OWN local blocks bank the same electric-burn seconds
+            # (in the FIXED ascending-j order; chains never touch them --
+            # the ship bus feeds chains, a local section feeds only its
+            # own burns). A designed burn without local blocks and every
+            # uniform ship bank exactly nothing (the early return below).
+            self._bank_stage_reactor_s(t, fire, stage)
         self.bus_wear += BUS_WEAR_PER_DV_KMS * (dv_ms / 1000.0)
         return t
+
+    def _bank_stage_reactor_s(
+        self,
+        seconds: float,
+        fire: tuple[int, ...] | None,
+        stage: int | None,
+    ) -> None:
+        """B-10 (TZ-CORE-1-VARIANT-B §14 п.2, cycle 10, night 39): the
+        FIRING stages' own LOCAL reactor blocks bank the electric burn's
+        real seconds -- the same t the ship ledger and the engine modules
+        bank, one clock, no second time base.
+
+        The firing set: the explicit `fire` subset when given (a cluster
+        burn's dropped stages neither fire nor bank), else the single
+        `stage` the caller booked (a cruise/surface burn's own ignition
+        configuration), else the whole attached range (the whole-cluster
+        semantics of stage_local_supply_w(stage=None)) -- always walked in
+        the FIXED ascending order (the determinism rule). Only stages whose
+        booked family is ELECTRIC bank: a chemical/NTR stage draws no
+        power, its local section never feeds the burn, so its blocks stay
+        idle (the explicit-manifold doctrine, B-4 п.2).
+
+        Uniform ships (no stage_families) and stages without local blocks
+        bank EXACTLY nothing -- the early returns keep every legacy path
+        bit-identical. Chains never reach this helper (the ship bus feeds
+        chains; a local section feeds only its own burns).
+        """
+        if not self.stage_families:
+            return
+        structs = getattr(self, "stage_structs", ())
+        if not structs:
+            return
+        if fire is not None:
+            indexes = sorted({int(j) for j in fire})
+        elif stage is not None:
+            indexes = (int(stage),)
+        else:
+            indexes = range(self.attached_stages)
+        for j in indexes:
+            if j < 0 or j >= len(structs):
+                continue
+            st = structs[j]
+            if st.stage_energy().reactor_blocks <= 0:
+                continue
+            if not self.stage_family_electric(j):
+                continue
+            st.stage_reactor_bank(seconds)
 
     def book_burn_draw(self, theta: float, demand_w: float, t_s: float) -> None:
         """V-8b (TZ-SIM-DEEPENING §18): book the electrical energy this burn
@@ -1329,7 +1383,12 @@ class Ship:
                 * structs[j].stage_panel_health(
                     float(getattr(self, "panel_health", 1.0))
                 )
-                + float(rec.reactor_blocks) * _reactor_block_kw_w()
+                # B-10 (§14 п.3, night 39): the fission term counts the
+                # stage's LIVE local blocks (a dead block delivers 0 W --
+                # the ship-ledger chain_power_w discipline). No book
+                # (None) = every booked block fresh/alive -- the exact
+                # pre-B-10 factor-1.0 arithmetic, bit-identical.
+                + structs[j].stage_reactor_alive() * _reactor_block_kw_w()
             )
             if rec.bus_kw > 0.0:
                 w = min(w, rec.bus_kw * 1000.0)
@@ -2351,6 +2410,24 @@ class Ship:
                     ),
                     "engine_thrust_n": (
                         _json_kms(float(spec.thrust_n), 1) if spec else None
+                    ),
+                    # B-10 (TZ-CORE-1-VARIANT-B §14 п.5, night 39): the
+                    # stage's OWN local fission books -- additive ONLY when
+                    # the design books local blocks (the B-4 record); a
+                    # blockless stage and every uniform row carry NO keys
+                    # (the uniform block stays byte-identical).
+                    **(
+                        {
+                            "local_reactor_blocks": int(
+                                st.stage_energy().reactor_blocks
+                            ),
+                            "local_reactor_hours": round(
+                                st.stage_reactor_hours, 2
+                            ),
+                            "local_reactor_failed": st.stage_reactor_failed,
+                        }
+                        if st.stage_energy().reactor_blocks > 0
+                        else {}
                     ),
                 })
         else:

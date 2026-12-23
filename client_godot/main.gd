@@ -3575,6 +3575,16 @@ func _render_blueprint() -> void:
                                         _bp_f(st.get("engine_ue_kms")),
                                         _fmt_thousand(_bp_f(st.get("engine_thrust_n")) / 1000.0),
                                 ])
+                # B-10 (N39): the stage's OWN local fission blocks --
+                # published only when the design books them (the row
+                # carries no keys otherwise; uniform rows never do).
+                if int(_bp_f(st.get("local_reactor_blocks", 0))) > 0:
+                        _bp_kv(sv, "Реакторы ступени (локальные)",
+                                "%d шт. · часы %.1f ч · отказов %d" % [
+                                        int(_bp_f(st.get("local_reactor_blocks"))),
+                                        _bp_f(st.get("local_reactor_hours")),
+                                        int(_bp_f(st.get("local_reactor_failed"))),
+                                ])
                 if st.has("attribution") \
                                 and int(_bp_f(st.get("engines_n", 1))) > 0:
                         # N39-A: длинная приписка uniform-модели печатается
@@ -3874,6 +3884,13 @@ func _render_bp_stage_menu(stages: Array, bus: Dictionary,
                                         blueprint_viewer.reactors_drawn]
                         _mk_wrap_label(sv, "реакторы %s · роверы %s" % [
                                 rb_txt, rv_txt], 10, COL_SEC)
+                if int(_bp_f(st.get("local_reactor_blocks", 0))) > 0:
+                        _mk_wrap_label(sv,
+                                "локальные реакторы %d шт. · часы %.1f ч · отказов %d" % [
+                                        int(_bp_f(st.get("local_reactor_blocks"))),
+                                        _bp_f(st.get("local_reactor_hours")),
+                                        int(_bp_f(st.get("local_reactor_failed"))),
+                                ], 10, COL_SEC)
                 # N39-A: приписка uniform-модели — один раз, на строке с
                 # кластером (нижняя); модельные строки без кластера её не
                 # повторяют (убрано «разрозненное» повторение).
