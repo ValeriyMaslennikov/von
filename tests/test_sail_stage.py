@@ -243,15 +243,22 @@ def test_sail_cruise_stage_flies_and_spends_the_wings():
     # fuel) waved the hop through. The honest gate lands only on p3
     # (g = 1.91) and the LONG route (dv ~11 km/s) needs a 1.8 Mt tank --
     # the same wings/mixture substance on an honestly affordable flight.
+    # N42 (V-18) re-pin 2026-12-24: the honest ATOMIC book ends the
+    # virtual-staging discount -- the same route now needs ~2.9 Mt of bus
+    # propellant (fuel_frac 6.0 -> 8.0; the ticket's own numbers are
+    # fuel-frac-independent, the N32 note).
     sim = _sim()
-    # B-2/N32: fuel_frac 4.0 -> 6.0 -- the bus tank (0.95 share) must
-    # hold the full mixture ticket (~1.8 Mt) plus the landing reserve on
-    # its own; the ticket's own numbers are fuel-frac-independent.
     sim.spawn_ship("S-5", "alpha-cen", "alpha-cen-p1", is_bot=False,
-                   genome=_sail_bus_genome(fuel_frac=6.0))
+                   genome=_sail_bus_genome(fuel_frac=8.0))
     ship = sim.ships["S-5"]
     ship.set_tanks(ship.fuel_cap_kg)
     fuel_before = ship.fuel_kg
+    # N42 (V-18) re-pin: the ticket is priced by the mixture AT IGNITION --
+    # the honest 2.9-Mt burn ages the chem modules (ue degrades with the
+    # banked hours), so a POST-flight mixture read is a DIFFERENT engine;
+    # the booking priced the fresh one (the same discipline as the
+    # alive-at-ignition power pin in test_burn_power).
+    ue_at_ignition = ship.burn_ue_eff_ms(None, 1.0)
     assert sim.travel_to_planet("S-5", "alpha-cen-p3") is True
     # the sail's free-thrust share lifts the mixture ue above the chem ue:
     # ue_eff = (F_sail + F_chem) / (F_chem / ue_chem) exactly
@@ -262,16 +269,18 @@ def test_sail_cruise_stage_flies_and_spends_the_wings():
         (f_sail + f_chem) / (f_chem / ue_chem), rel=1e-12
     )
     assert ship.burn_ue_eff_ms(None, 1.0) > ue_chem
-    # the fuel spent is the honest mixture-priced staged ticket
+    # the fuel spent is the honest mixture-priced ATOMIC ticket (N42/V-18
+    # re-pin 2026-12-24: fuel_for_dv on the mixture -- no virtual-staging
+    # credit; the bus's flow share is the whole ticket, exactly what the
+    # debit charges)
     from vnp_sim.universe.orbits import hohmann, star_mu
-    from vnp_sim.universe.propulsion import staged_fuel_for_dv
+    from vnp_sim.universe.propulsion import fuel_for_dv
 
     dep = sim.planet("alpha-cen-p1")
     mu = star_mu(sim.stars[dep.star_id])
     dv_ms, _ = hohmann(dep.a_au, sim.planet("alpha-cen-p3").a_au, mu)
-    ticket = staged_fuel_for_dv(
-        ship.dry_kg + ship.hold_kg, dv_ms,
-        ship.burn_ue_eff_ms(None, 1.0), ship.stages,
+    ticket = fuel_for_dv(
+        ship.dry_kg + ship.hold_kg, dv_ms, ue_at_ignition,
     )
     spent = fuel_before - ship.fuel_kg
     assert spent > 0.0  # the bus's firing is no longer free
@@ -284,9 +293,10 @@ def test_sail_cruise_stage_flies_and_spends_the_wings():
 def test_sail_mixed_stack_long_hop_refuses_honest_fuel():
     """The honest counterpart of the old zero-fuel pin: the same sail+chem
     stack on the LONG route (p1 -> p3, dv 11 km/s) needs the bus's real
-    propellant (1.54 Mt) -- past the tank (0.9 Mt) -- and refuses
+    propellant -- past the stock tank (0.9 Mt) -- and refuses
     not_enough_fuel instead of flying free. The photon field does not buy
-    another family's propellant."""
+    another family's propellant. [N42/V-18: the honest atomic price is
+    ~2.9 Mt -- the refusal class only grew; the pin stands.]"""
     sim = _sim()
     sim.spawn_ship("S-6", "alpha-cen", "alpha-cen-p1", is_bot=False,
                    genome=_sail_bus_genome())

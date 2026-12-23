@@ -4696,6 +4696,22 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 # the honest ticket (the menu the wallet cannot disagree
                 # with -- travel_to_planet charges priced + surcharge).
                 fuel_req *= 1.0 + ship.tank_leak_frac
+                # N42 (V-18, canon 12.4): the affordable flag mirrors THE
+                # GATE completely -- including the BUS-RESERVE rule (D-15:
+                # the landing reserve physically rides the BUS tank; a rich
+                # auxiliary cannot cover a poor bus). The honest atomic
+                # price is bigger than the old virtual-staging discount,
+                # so this edge now binds on real scenes (the leak-regression
+                # pin caught the menu-vs-gate gap). Uniform craft: the
+                # shortage is identically 0.0 -- the rows stay identical.
+                _bus_short_m = ship.bus_reserve_shortage_kg(
+                    booking_menu[0],
+                    theta_menu,
+                    fuel_dep,
+                    self._leak_kg(ship, fuel_dep),
+                    land_req if land_ok else 0.0,
+                    self._leak_kg(ship, land_req) if land_ok else 0.0,
+                )
             except (KeyError, ValueError, OverflowError):
                 continue
             out.append(
@@ -4712,7 +4728,14 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     # PHYS stage 10: whether this craft can physically land
                     # there at all (its cluster thrust vs the target gravity).
                     "land_ok": land_ok,
-                    "affordable": land_ok and ship.fuel_kg + 1e-9 >= fuel_req,
+                    # N42 (V-18): the full gate mirror -- the pool covers the
+                    # ticket AND the bus tank can carry the landing reserve
+                    # (D-15); uniform rows keep their legacy verdict exactly.
+                    "affordable": (
+                        land_ok
+                        and ship.fuel_kg + 1e-9 >= fuel_req
+                        and _bus_short_m <= 0.0
+                    ),
                 }
             )
         out.sort(key=lambda t: (not t["affordable"], t["years"], t["planet_id"]))

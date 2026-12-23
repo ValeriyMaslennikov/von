@@ -249,6 +249,12 @@ def test_a_designed_leaky_ship_hops_the_theta_shares_regression():
     leaking tank pays the surcharge (the acceptance shape at the hop's
     own scale: a leaky ion cruise over a sealed NTP bus)."""
     sim = _sim()
+    # N42 (V-18) re-pin 2026-12-24: shares 0.25/0.75 -> 0.18/0.82 -- the
+    # honest ATOMIC price (no virtual-staging discount) plus the landing
+    # reserve exceeds the old bus tank, and the bus-reserve rule (D-15,
+    # now fully mirrored by the menu's affordable flag) honestly refuses
+    # the hop the old menu waved through. The leak-split substance below
+    # is share-independent (the flow shares do not depend on the tanks).
     genome = Genome(
         engine_name=ION,
         stages=2,
@@ -258,7 +264,7 @@ def test_a_designed_leaky_ship_hops_the_theta_shares_regression():
         hold_frac=1.7,
         engines=2,
         stage_engines=(ION, NTP),
-        stage_fuel_frac=(0.25, 0.75),
+        stage_fuel_frac=(0.18, 0.82),
         traits=dict(TRAITS),
     )
     sim.spawn_ship("H-1", "sol", "sol-p1", is_bot=False, genome=genome)
