@@ -251,7 +251,11 @@ def test_client_check_runtime_green() -> None:
     # the restart tape/chat reset, the visible gateway error, the protocol
     # drift warning, the dead-socket _send honesty, the dropped-connection
     # HUD announcement) -> 67 in-scene checks.
-    assert "RESULTS: 67 passed, 0 failed" in proc.stdout, proc.stdout[-2000:]
+    # N39 (night 39): +4 blueprint-card LAYOUT pins (the 3D viewport
+    # floor >= 240, the container floor >= 300, the menu column cap
+    # <= 400, and the anchor-rect/floors two-branch contract -- the
+    # collapsed-viewport bug class) -> 71 in-scene checks.
+    assert "RESULTS: 71 passed, 0 failed" in proc.stdout, proc.stdout[-2000:]
 
 
 def test_client_check_catches_a_planted_error() -> None:
