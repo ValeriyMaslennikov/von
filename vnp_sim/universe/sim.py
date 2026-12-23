@@ -4691,9 +4691,25 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 rover_surface = self.get_surface(ship.rover_planet_id)
                 rover_unit = rover_surface.units.get(rover_unit_id(ship.id))
                 if rover_unit is not None and rover_unit.alive:
+                    # B-11 §15 p.4 closure (night 41): the tank's SUBSTANCE,
+                    # published from the ONE catalog projection the whole
+                    # fleet reads (DRONE_TANK_KIND -- the Pewee row's own
+                    # propellant, the V-12/V-17 hardware fact). The pilot
+                    # needs no prompt to read it: the grant/pump-back seams
+                    # are substance-checked against THIS kind, and the
+                    # depot refuel synthesizes THIS kind from water -- the
+                    # key makes the observation self-descriptive (the
+                    # clock/isru precedent; the AI prompt stays untouched,
+                    # the owner directive "assemble the tools at the end").
+                    # Anchor-honest: the witness dump carries state scalars
+                    # + events (never this block), the golden scenario
+                    # deploys no rover -- both digests are untouched.
+                    from vnp_sim.engineering.drone import DRONE_TANK_KIND
+
                     rover_info = {
                         "unit_id": rover_unit.id,
                         "planet_id": ship.rover_planet_id,
+                        "tank_kind": DRONE_TANK_KIND,
                         "fuel_kg": round(rover_unit.fuel_kg, 1),
                         "fuel_cap_kg": round(rover_unit.fuel_cap_kg, 1),
                         "cargo_kg": round(rover_unit.cargo_kg, 1),

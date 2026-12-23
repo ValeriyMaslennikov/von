@@ -317,3 +317,40 @@ def test_stage_kind_stock_uniform_and_designed() -> None:
     ship = sim.spawn_ship("S-1", "sol", "sol-p1", is_bot=False)
     assert ship.stage_kind_stock_kg("storable") == ship.fuel_kg
     assert ship.stage_kind_stock_kg("LH2") == 0.0
+
+
+# --------- §15 p.4 closure (night 41): the observation publishes it --------
+
+
+def test_rover_info_publishes_the_tank_kind() -> None:
+    """B-11 §15 p.4 (the registered slice leftover, closed night 41):
+    the rover telemetry block in the bot observation carries the tank's
+    SUBSTANCE -- the one catalog projection the whole fleet reads. The
+    pilot needs no prompt to read the grant/pump-back/depot seams: the
+    key makes the observation self-descriptive (clock/isru precedent).
+    Both fleet classes publish it: a deployed rover is honest telemetry
+    of the ship's OWN craft, not a designed-stack extra. Anchor-safe:
+    the witness dump carries state scalars + events (never this block),
+    the golden scenario deploys no rover."""
+    sim = SimState.create(42)
+    ship = sim.spawn_ship("S-1", "sol", "sol-p1", is_bot=False)
+    ship.state = "LANDED"
+    _spawn_rover(sim, ship)
+    ship.rover_planet_id = ship.planet_id  # the fabrication's pointer, set
+    obs = sim._bot_observation(ship)
+    rover = obs["ship"].get("rover")
+    assert isinstance(rover, dict), "scene guard: the rover block is live"
+    assert rover["tank_kind"] == DRONE_TANK_KIND == "LH2", (
+        "the published substance is the Pewee row's own projection"
+    )
+
+    # the designed twin: same key, same projection (the fleet class does
+    # not fork the observation contract)
+    sim2 = SimState.create(42)
+    ship2 = _designed_ship(sim2, "D-5", ("LH2", "storable"),
+                           stocks=(200_000.0, 950_000.0))
+    _spawn_rover(sim2, ship2)
+    ship2.rover_planet_id = ship2.planet_id
+    rover2 = sim2._bot_observation(ship2)["ship"]["rover"]
+    assert rover2["tank_kind"] == rover["tank_kind"]
+
