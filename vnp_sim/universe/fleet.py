@@ -40,6 +40,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from vnp_sim.core.rng import generator, stream_seed
+from vnp_sim.core.si import DECIDE_EVERY_TICKS
 from vnp_sim.universe import navigation
 from vnp_sim.universe.catalog import TICKS_PER_YEAR
 from vnp_sim.universe.genome import tech_level
@@ -362,24 +363,42 @@ class FleetMixin:
             # same substance, one fuel line): the ISRU work it did on the
             # surface must not vanish with the boarding unit. Overflow beyond
             # the ship's tank vents (propellant is fleet-level, off-ledger).
-            # B-2: the fill follows the tank policy (bus first, then the
-            # auxiliaries; each tank capped at its own capacity) -- uniform:
-            # the exact legacy `+=` against the pool headroom.
-            room = (
-                ship.stage_fill_room_kg()
-                if ship.stage_families
-                else max(0.0, ship.fuel_cap_kg - ship.fuel_kg)
-            )
-            moved = min(rover.fuel_kg, room)
-            if moved > 0:
-                placed = ship.fill_stage_tanks(moved)
-                rover.fuel_kg -= placed
-                self._emit(
-                    "ROVER_FUEL_TRANSFERRED",
-                    ship_id=ship_id,
-                    unit_id=rid,
-                    fuel_kg=round(placed, 1),
-                )
+            # B-11 (TZ-CORE-1-VARIANT-B §15, night 40 -- the registered §9.1
+            # п.1 leftover): on a DESIGNED stack the pump-back is
+            # SUBSTANCE-CHECKED. The rover's tank holds the drone row's own
+            # kind (DRONE_TANK_KIND, the Pewee LH2); its leftover propellant
+            # can only enter tanks BUILT for that substance (the B-3 room /
+            # B-5b kined fill pair the synthesis itself uses). A
+            # storable-only stack places nothing (room 0 -> no event; the
+            # leftover vents at boarding -- the registered fleet-propellant
+            # class-C, the comment below stands). Uniform ships keep the
+            # exact legacy expressions, byte-identical (the anchors).
+            from vnp_sim.engineering.drone import DRONE_TANK_KIND
+
+            if ship.stage_families and getattr(ship, "stage_structs", ()):
+                room = ship.stage_kind_room_kg(DRONE_TANK_KIND)
+                moved = min(rover.fuel_kg, room)
+                if moved > 0:
+                    placed = ship.fill_stage_tanks(moved, kind=DRONE_TANK_KIND)
+                    rover.fuel_kg -= placed
+                    self._emit(
+                        "ROVER_FUEL_TRANSFERRED",
+                        ship_id=ship_id,
+                        unit_id=rid,
+                        fuel_kg=round(placed, 1),
+                    )
+            else:
+                room = max(0.0, ship.fuel_cap_kg - ship.fuel_kg)
+                moved = min(rover.fuel_kg, room)
+                if moved > 0:
+                    placed = ship.fill_stage_tanks(moved)
+                    rover.fuel_kg -= placed
+                    self._emit(
+                        "ROVER_FUEL_TRANSFERRED",
+                        ship_id=ship_id,
+                        unit_id=rid,
+                        fuel_kg=round(placed, 1),
+                    )
             boarded = surface.units[rid]
             surface.export_unit(rid)  # body mass leaves the planet's books
             # 2026-12-04: the boarding rover is hardware AGAIN — its mass
@@ -1785,6 +1804,41 @@ class FleetMixin:
         # climb debits the one bus tank -- the pool for a uniform craft.
         return fuel_post, ship.stage_fuel_kg(ship.bus_stage_index) - fuel_req - leak
 
+    def _ascent_kind_reserve_share(
+        self, ship: Ship, reserve: float, kind: str
+    ) -> float:
+        """B-11 (TZ-CORE-1-VARIANT-B §15, night 40): the ascent's OWN claim on
+        the tanks of ONE substance -- reserve x the matching phases' shares
+        (the same phase walk recall debits by; a matching stage outside the
+        firing set claims nothing -- the climb never burns it). The rover
+        GRANT gate protects exactly THIS against the matching-kind stock:
+        an LH2 auxiliary keeps its own 0.3 share of the ticket, not the
+        whole climb (a whole-ticket gate would zero every grant on stacks
+        whose matching tank is smaller than the full ascent)."""
+        if not (ship.stage_families and getattr(ship, "stage_structs", ())):
+            return 0.0
+        basis = ship.ascent_burn_basis()
+        structs = ship.stage_structs
+        if basis is None:
+            # the designed-no-basis edge: the whole climb debits the bus
+            st_bus = structs[ship.bus_stage_index]
+            if (st_bus.propellant_kind or "storable") == kind:
+                return max(0.0, float(reserve))
+            return 0.0
+        _t, _j, _ue_seq, fracs = basis
+        phase_tanks = tuple(reversed(ship.burn_set_stages(None)))
+        n_ph = len(phase_tanks)
+        shares = (
+            fracs
+            if fracs is not None and len(fracs) == n_ph
+            else (1.0 / n_ph,) * n_ph
+        )
+        share = 0.0
+        for k, j in enumerate(phase_tanks):
+            if (structs[j].propellant_kind or "storable") == kind:
+                share += shares[k]
+        return max(0.0, float(reserve)) * share
+
     def _orbit_strand_state(
         self,
         ship: Ship,
@@ -1942,7 +1996,15 @@ class FleetMixin:
                     ) > 0.0:
                         continue
                     verdict["can_hop"] = True
-        # (3) can_refine -- economy.refine()'s own gates, verbatim.
+        # (3) can_refine -- economy.refine()'s own gates, verbatim, with ONE
+        # honest generalization: the chain-energy window is evaluated at
+        # the NEXT decision boundary (tick + DECIDE_EVERY_TICKS), never at
+        # the instant the caller runs. A window spent THIS tick (the
+        # recall's own launch synthesis stamps it) reopens one decision
+        # period later -- a BOUNDED wait is a live program, not a strand;
+        # reading the instant budget made the recall gate refuse ascents
+        # whose orbit program (hold ore -> propellant) opens one window
+        # later (the night-40 batch catch: recall_loads_ore_and_refuels_isru).
         from vnp_sim.engineering.production import (
             PROP_SYNTH_J_PER_KG,
             chain_budget_kg,
@@ -1951,7 +2013,10 @@ class FleetMixin:
         space = ship.fuel_cap_kg - fuel
         want = ship.hold_kg
         budget = chain_budget_kg(
-            ship, self.tick, PROP_SYNTH_J_PER_KG, self._chain_flux(ship)
+            ship,
+            self.tick + DECIDE_EVERY_TICKS,
+            PROP_SYNTH_J_PER_KG,
+            self._chain_flux(ship),
         )
         kind = ship.synth_product_kind()
         water = self.crust_water_wt(ship.planet_id) if ship.planet_id else None

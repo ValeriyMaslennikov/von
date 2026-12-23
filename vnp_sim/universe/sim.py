@@ -1994,6 +1994,27 @@ class Ship:
                 )
         return room
 
+    def stage_kind_stock_kg(self, kind: str) -> float:
+        """The EFFECTIVE burnable stock held by one SUBSTANCE's tanks over
+        the ATTACHED set (B-11, TZ-CORE-1-VARIANT-B §15): the sum of
+        stage_fuel_kg(j) per ATTACHED stage whose PRIMARY slot's declared
+        kind matches. The B-3 room helper's stock sibling -- the rover
+        GRANT gate sizes the substance-checked transfer by THIS (a tank
+        built for LH2 is the only thing that may give an LH2 rover
+        propellant). Uniform: the pool IS the one implicit tank -- for
+        kind="storable" exactly fuel_kg, for anything else 0.0 (a uniform
+        ship declares no other substance)."""
+        if not self.stage_families or not getattr(self, "stage_structs", ()):
+            return self.fuel_kg if kind == "storable" else 0.0
+        self._seed_stage_stocks_once()
+        structs = self.stage_structs
+        stock = 0.0
+        for j in self.burn_set_stages(None):
+            st = structs[j]
+            if (st.propellant_kind or "storable") == kind:
+                stock += max(0.0, self.stage_fuel_kg(j))
+        return stock
+
     def fill_stage_products(self, fuel_kg: float, o2_kg: float) -> tuple[float, float]:
         """Place the ISRU SYNTHESIS PRODUCTS per substance (B-3): the
         fuel (LH2) into the fuel slots of the attached pair-bearing

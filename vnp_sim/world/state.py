@@ -56,6 +56,9 @@ from vnp_sim.units.unit import (
     DRONE_HOT_WEAR_PER_TICK,
     DRONE_REFUEL_KG_PER_TICK,
     DRONE_REFUEL_KWH_PER_KG,
+    # B-11 (TZ-CORE-1-VARIANT-B §15, night 40): the ONE source of the
+    # rover's tank substance -- the drone row's own catalog projection.
+    DRONE_TANK_KIND,
     HEATER_ENERGY_FLOOR_KWH,
     HEATER_KWH_PER_TICK,
     IDLE_DRAIN_PER_TICK,
@@ -1265,7 +1268,10 @@ class WorldState:
             synth_refusal,
         )
 
-        if synth_refusal("LH2", self._crust_water_wt) == SYNTH_REFUSAL_NO_WATER:
+        if (
+            synth_refusal(DRONE_TANK_KIND, self._crust_water_wt)
+            == SYNTH_REFUSAL_NO_WATER
+        ):
             self._fail(unit, SYNTH_REFUSAL_NO_WATER, events)
             return False
         need_kg = unit.fuel_cap_kg - unit.fuel_kg
@@ -1304,10 +1310,11 @@ class WorldState:
             unit.action_ticks_left += 1  # stall: waiting for daylight
             return
         # B-3: the ore feed per kg of product (1:1 class-C when the crust
-        # is unmeasured; the water share 9:1 when it is).
+        # is unmeasured; the water share 9:1 when it is). B-11: the
+        # substance itself is the drone row's own kind (one source).
         from vnp_sim.engineering.production import synth_plan
 
-        plan = synth_plan("LH2", self._crust_water_wt)
+        plan = synth_plan(DRONE_TANK_KIND, self._crust_water_wt)
         if plan is None:
             self._fail(unit, "no_water_in_ore", events)
             self._complete_refuel(unit, events)

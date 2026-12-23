@@ -15,6 +15,13 @@ from vnp_sim.engineering.components import tank_component
 from vnp_sim.engineering.drone import (
     DRONE_ENGINE_NAME as DRONE_ENGINE_NAME_BUILD,
 )
+
+# B-11 (night 40): the PEP 484 `as`-re-export convention (ruff F401 never
+# strips it) -- world/state.py reads the rover's tank substance from HERE,
+# the units layer's own import surface (the DRONE_ENGINE_NAME pattern).
+from vnp_sim.engineering.drone import (
+    DRONE_TANK_KIND as DRONE_TANK_KIND,
+)
 from vnp_sim.engineering.drone import (
     build_research_drone,
 )
@@ -56,6 +63,11 @@ DRONE_FUEL_CAP_KG = 24_000.0
 # small NTR that ran (111 kN / Isp 845 s) -- no longer the family's
 # ship-scale quad pod (4.44 MN); the drone_hop_plan reads this name.
 DRONE_ENGINE_NAME = DRONE_ENGINE_NAME_BUILD  # == engineering.drone's build row
+# B-11 (TZ-CORE-1-VARIANT-B §15, night 40): the rover's TANK SUBSTANCE --
+# engineering.drone's own catalog projection (the Pewee row -> LH2),
+# re-exported by the import block above so the refuel plant (world/state.py)
+# and the two ship fuel seams (economy grant / fleet pump-back) read ONE
+# source everywhere.
 # ISRU propellant plant: the mechanical rate cap is a class-C
 # approximation; the SPECIFIC ENERGY is the single-sourced honest number
 # (V-13 closed 2026-12-28: electrolysis 39.4 kWh/kg HHV min / ~72% stack

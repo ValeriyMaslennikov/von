@@ -33,6 +33,7 @@ from vnp_sim.engineering.components import (
     tank_component,
 )
 from vnp_sim.engineering.materials import material
+from vnp_sim.universe.propulsion import family_legal_kinds
 
 # The design targets (single source of truth for the drone craft).
 # PHASE 3-D (TZ-MULTISTAGE-TECH Э7, owner directive «существующие
@@ -55,6 +56,21 @@ DRONE_ENGINE_FAMILY = "nuclear-thermal"  # the family the tech ladders rank
 # V-12: the rover's OWN roster row -- Pewee (see propulsion.py for the
 # sourced numbers and the class-B component mass).
 DRONE_ENGINE_NAME = "ntp-pewee"
+# B-11 (TZ-CORE-1-VARIANT-B §15, night 40): the rover's TANK SUBSTANCE --
+# the catalog projection of the rover's OWN roster row (the first declared
+# reagent kind; Pewee's "LH2" -> "LH2", degenerating to "storable" if a row
+# ever declares none). ONE source with the engine: the row changes, the
+# tank kind follows. The rover fuel seams (the deploy grant, the recall
+# pump-back) and the onboard synthesis (world/state.py _tick_refuel) all
+# read THIS name -- no hardcoded "LH2" anywhere else.
+DRONE_TANK_KIND = next(
+    (
+        kind
+        for kind in family_legal_kinds(DRONE_ENGINE_NAME)
+        if kind != "storable"
+    ),
+    "storable",
+)
 
 
 def build_research_drone() -> Assembly:

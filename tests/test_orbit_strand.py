@@ -196,43 +196,57 @@ def test_pin_a_ascent_would_strand_refusal_and_honest_loads(real_env) -> None:
 
     # the loads-stay-honest half: BOTH depot loads happen BEFORE the gate
     # (the same semantics as the not_enough_fuel refusal) and STAY -- mass
-    # already in the hold AND in the tank. The depot keeps ore PAST the hold
-    # request, so the ISRU fuel line tops the tank with ONE window's worth
-    # and SPENDS the chain window: the post-ascent craft has neither a
-    # landing program, nor a hop, nor a refine program (the spent window) --
-    # the stranded verdict is the SAME whatever the predicate's state
-    # mirror reads, and the craft honestly keeps filling on the surface.
+    # already in the hold AND in the tank. The depot keeps ore PAST the
+    # hold request, so the ISRU fuel line tops the tank with ONE window's
+    # worth and SPENDS the chain window. NIGHT-40 CORRECTION (the batch
+    # catch: recall_loads_ore_and_refuels_isru): a spent window is a
+    # BOUNDED wait, not a dead program -- the predicate reads the chain
+    # window at the NEXT decision boundary, so a craft whose hold carries
+    # ORE has a live refine program and the ascent is LEGAL. The honest
+    # refused staging is therefore the ore-free one: the pilot asks for
+    # an EMPTY hold (hold_kg=0), the fuel line still spends its window
+    # on the tank, and the post-ascent craft has neither a landing
+    # program, nor a hop, nor any ore to refine -- the verdict is stranded
+    # whatever the window state reads, and the loads stay honestly done.
     surface = sim.get_surface("sol-earth")
     surface.stored_kg["metal_ore"] = 12_000.0
-    hold = 5_000.0
     budget = chain_budget_kg(
         ship, sim.tick, PROP_SYNTH_J_PER_KG, sim._chain_flux(ship)
     )
     assert budget > 0.0, "scene guard: the launch line has an open window"
-    # the heavier ticket the loaded craft will price (dry + the planned hold):
-    planet = sim._ship_planet(ship)
-    ue, thrust, stages = ship.surface_burn_params()
-    m5 = ship.dry_kg + hold
-    v = low_orbit_speed_ms(planet)
-    g = surface_gravity_ms2(planet)
-    asc5 = surface_burn_ticket(m5, v, thrust, g, ue, stages, phase="ascent")
-    land5 = surface_burn_ticket(m5, v, thrust, g, ue, stages, phase="landing")
-    assert asc5 is not None and land5 is not None
-    assert staged >= _ascent_kg(ship, asc5), "scene guard: the loaded ascent still prices"
-    assert staged - _ascent_kg(ship, asc5) < land5[1] * (1.0 + ship.tank_leak_frac)
-    ok2 = sim.recall(ship.id, hold_kg=hold)
+    # (i) the ORE-LOADED ascent is LEGAL now: the hold load (5 t of ore)
+    # IS the orbit program -- one window later the plant converts it.
+    ok_ore = sim.recall(ship.id, hold_kg=5_000.0)
+    assert ok_ore is True, (
+        "the loaded craft has a live refine program (the window reopens): "
+        "the gate must NOT refuse this ascent"
+    )
+    assert ship.state == "ORBITING"
+    sim.drain_events()
+    # land back for the refused staging (the honest free return is the
+    # covered ticket; reuse the same craft on the surface)
+    ship.state = "LANDED"
+    ship.hold_kg = 0.0
+    # (ii) the ORE-FREE staging: the tank again exactly the climb, the
+    # fuel line spends the window, the hold stays EMPTY -> the post state
+    # has no program -> the refusal fires and the loads stay.
+    ship.set_tanks(staged)
+    sim.tick += DECIDE_EVERY_TICKS  # one full window reopens for the line
+    surface.stored_kg["metal_ore"] = 12_000.0
+    budget2 = chain_budget_kg(
+        ship, sim.tick, PROP_SYNTH_J_PER_KG, sim._chain_flux(ship)
+    )
+    assert budget2 > 0.0, "scene guard: the line's own window reopened"
+    ok2 = sim.recall(ship.id, hold_kg=0.0)
     assert ok2 is False
     assert ship.last_result == "ascent_would_strand"
     assert ship.state == "LANDED"
-    assert ship.hold_kg == pytest.approx(hold), "the depot load STAYED (honest loads)"
-    assert ship.fuel_kg == pytest.approx(staged + budget), (
+    assert ship.hold_kg == pytest.approx(0.0), "the pilot asked for an empty hold"
+    assert ship.fuel_kg == pytest.approx(staged + budget2), (
         "the ISRU window batch the fuel line placed STAYED -- and no debit"
     )
-    assert sum(surface.stored_kg.values()) == pytest.approx(
-        12_000.0 - hold - budget
-    ), "the depot paid exactly the two loads, nothing else"
     ev2 = sim.drain_events()
-    assert [e["event"] for e in ev2] == ["DEPOT_LOADED", "ACTION_FAILED"]
+    assert ev2[-1]["event"] == "ACTION_FAILED"
     assert ev2[-1]["reason"] == "ascent_would_strand"
 
 

@@ -375,13 +375,38 @@ class EconomyMixin:
                 phase="ascent",
             )
         reserve = reserve_ticket[1] if reserve_ticket is not None else 0.0
-        grant = max(0.0, min(surface.units[rid].fuel_cap_kg, ship.fuel_kg - reserve))
-        # B-2: the rover line draws the AUXILIARIES first, the bus tank LAST
-        # (the transfer policy, D-15) -- the ship's own ascent reserve
-        # above rides the bus tank, and the pool-level gate above then
-        # GUARANTEES the bus keeps it (pool - grant >= reserve, and the
-        # auxiliaries drained first). Uniform: the exact legacy `-=`.
-        ship.draw_tanks_ordered(grant)
+        # B-11 (TZ-CORE-1-VARIANT-B §15, night 40 -- the registered §9.1 п.1
+        # leftover): the grant is SUBSTANCE-CHECKED on a DESIGNED stack.
+        # The rover's tank holds the drone row's own kind (DRONE_TANK_KIND,
+        # the Pewee LH2): only tanks BUILT for that substance may give
+        # (draw_tanks_ordered's B-5b kinded draw). The reserve protection
+        # is EXACT per phase shares -- the climb burns each tank by ITS
+        # share (the same phase walk recall debits by), so the matching
+        # tanks keep exactly their OWN claim on the ascent ticket
+        # (_ascent_kind_reserve_share), never the whole climb. No
+        # kind-matching tank -> grant 0: the rover starts dry and fuels
+        # itself from the depot through its own honest synthesis
+        # (_tick_refuel). Uniform ships keep the exact legacy expression
+        # and the substance-blind draw, byte-identical (the anchors).
+        from vnp_sim.engineering.drone import DRONE_TANK_KIND
+
+        if ship.stage_families and getattr(ship, "stage_structs", ()):
+            claim = self._ascent_kind_reserve_share(
+                ship, reserve, DRONE_TANK_KIND
+            )
+            grant = max(
+                0.0,
+                min(
+                    surface.units[rid].fuel_cap_kg,
+                    ship.stage_kind_stock_kg(DRONE_TANK_KIND) - claim,
+                ),
+            )
+            ship.draw_tanks_ordered(grant, kind=DRONE_TANK_KIND)
+        else:
+            grant = max(
+                0.0, min(surface.units[rid].fuel_cap_kg, ship.fuel_kg - reserve)
+            )
+            ship.draw_tanks_ordered(grant)
         surface.units[rid].fuel_kg = grant
         self._emit(
             "ROVER_DEPLOYED",
