@@ -41,16 +41,27 @@ def _sim() -> SimState:
 
 def _mixed_ship(sim: SimState, ship_id: str, cruise: str, bus: str):
     """A designed two-stage craft: `cruise` stage 0 + `bus` landing stage."""
+    # N40 (TZ-SIM-DEEPENING §21): fuel_frac sized for the honest ROUND trip
+    # at eps-eri-p1 -- the recall gate requires the post-ascent state to
+    # carry a return program (the landing-back ticket on the bus tank),
+    # and the old 2.0 tank could not hold landing + ascent + the return
+    # ticket. The burn-hours books this file pins are tank-size-free.
     genome = Genome(
         engine_name=cruise,
         stages=2,
         dry_kg=260_000.0,
         rover_count=2,
-        fuel_frac=2.0,
+        fuel_frac=3.5,
         hold_frac=1.7,
         engines=2,
         stage_engines=(cruise, bus),
-        stage_fuel_frac=(0.5, 0.5),
+        # N40 (§21): the split carries the ROUND trip -- BOTH surface burns
+        # fire the BUS tank alone (Q1), so the bus must hold the landing
+        # ticket + its climb share + the landing-back program; the equal
+        # split stranded the craft on this heavy world (the §21 gate
+        # caught what the pre-slice world silently allowed: an ascent
+        # with no return program). A lander-honest 0.1/0.9 split closes it.
+        stage_fuel_frac=(0.1, 0.9),
         traits=dict(TRAITS),
     )
     sim.spawn_ship(ship_id, "eps-eri", "eps-eri-p1", is_bot=False, genome=genome)
