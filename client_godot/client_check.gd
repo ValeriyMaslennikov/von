@@ -247,6 +247,39 @@ func _run() -> void:
                         "%d ships" % main._lineage.size())
         else:
                 bad("lineage_info cached the tree")
+        # 6b) N41-B (the N40 registered leftover): the STRAND vigil strings.
+        # The fixture `lineage_info_strand` is the same tree with two live
+        # stranded episodes: probe-01's deadline sits 2 years ahead of the
+        # pinned sim clock (the card must read "СТРАНД, гибель через ..."),
+        # probe-02's deadline already passed ("СТРАНД (дедлайн прошёл)").
+        # I-8: the client only FORMATS the sim's own deadline ticks -- the
+        # grace constant never lives here.
+        _feed("lineage_info_strand")
+        await _frames(5)
+        var st_01: Dictionary = main._lineage_by_id.get("probe-01", {})
+        var st_02: Dictionary = main._lineage_by_id.get("probe-02", {})
+        if st_01.is_empty() or st_02.is_empty():
+                bad("strand lineage cached the tree", "probe-01/02 missing")
+        else:
+                var txt_01: String = main._lineage_state_text(st_01)
+                if txt_01.begins_with("СТРАНД, гибель через"):
+                        ok("strand line: the vigil countdown",
+                                txt_01)
+                else:
+                        bad("strand line: the vigil countdown", txt_01)
+                var txt_02: String = main._lineage_state_text(st_02)
+                if txt_02 == "СТРАНД (дедлайн прошёл)":
+                        ok("strand line: the passed deadline", txt_02)
+                else:
+                        bad("strand line: the passed deadline",
+                                "[%s] deadline=%s sim_tick=%d" % [
+                                        txt_02,
+                                        str(st_02.get("stranded_deadline_tick", "NONE")),
+                                        main.sim_tick,
+                                ])
+        # restore the plain tree so later checks see the shipped fixture.
+        _feed("lineage_info")
+        await _frames(5)
         # 7) a sim event lands in the feed.
         _feed("sim_event")
         await _frames(5)
