@@ -2422,6 +2422,10 @@ class Bot:
         ue_child = _ue_of(engine)
         # TZ-DESIGN-CHANNEL: общая точка с поиском (анти-дрейф пола кластера).
         rover_child = self._design_rover_count()
+        # N43 (V-20): the ZBO blocks the mission's cryo tankage demands --
+        # 0 for every local mission, every no-cryo family and every closed
+        # gate (the design key appears only when the physics demands it).
+        zbo_blocks = 0
         if self.role == "local":
             # Грузовик своей системы: Δv почти не нужен, важен трюм.
             dry = round(dry_lo + 0.5 * (dry_hi - dry_lo), 1)
@@ -2500,54 +2504,72 @@ class Bot:
                     mission_fuel = self._staged_fuel(
                         dry, dv_m, ue_fam, stages
                     ) if dv_m > 0.0 else 0.0
-                    # N43 (V-20, canon §14.10): the child's cryo tanks boil
-                    # through the interstellar cruise -- the birth ladder
-                    # adds the no-ZBO deep-cruise floor of the mission
-                    # ticket's own tankage (the ONE physics module, no
-                    # formula copies; a reactor-carrying child prices
-                    # CHEAPER at the real gates -- the estimate errs safe,
-                    # the margin discipline). The pair split follows the
-                    # catalog's O/F so an LH2 ticket rides its own slots.
-                    # GATED: VON_CRYO=0 keeps even the design channel on
-                    # the exact pre-slice books (the differential hatch).
+                    # N43 (V-20, canon §14.10): an interstellar CRYO child
+                    # must hold its tanks through the cruise. The honest
+                    # engineering answer is ZBO: the child books fission
+                    # blocks sized to its own tankage's cooler demand at the
+                    # deep-cruise parasitic floor -- with the coolers fed
+                    # the cruise boils nothing and the mission ticket keeps
+                    # its size (the no-power floor of the same tankage
+                    # exceeds ANY tank: passive LH2 over light-years is
+                    # dead hardware, and a ladder that priced it would stop
+                    # birthing at all -- the physics verdict, not a
+                    # regression). One SP-100 block covers many tanks
+                    # (100 kWe vs a ~7 kW cooler demand per 200 t of LH2);
+                    # the pair split follows the catalog's O/F. The ONE
+                    # physics module does the arithmetic (no formula
+                    # copies). GATED: VON_CRYO=0 keeps even the design
+                    # channel on the exact pre-slice books.
                     if inter_mission is True and mission_fuel > 0.0:
                         from vnp_sim.engineering import cryo as _cryo_mod
+                        from vnp_sim.universe.genome import (
+                            REACTOR_BLOCK_KW,
+                            REACTOR_BLOCKS_MAX,
+                        )
                         from vnp_sim.universe.propulsion import (
                             CHEM_STAGE_O_F,
                             family_legal_kinds,
                         )
-                        from vnp_sim.universe.sim import LIGHT_YEAR_M
 
                         _pair = tuple(
                             k for k in family_legal_kinds(engine)
                             if k in _cryo_mod.CRYO_REAGENT
                         ) if _cryo_mod.CRYO else ()
                         if _pair:
-                            _dist_ly = self._star_dist(
-                                ship_o["star"], target_star
-                            )
-                            if not _dist_ly or _dist_ly <= 0.0:
-                                _dist_ly = 4.0  # the honest default leg
-                            _v_ms = max(
-                                1.0,
-                                CRUISE_STAR_BY_ENGINE.get(
-                                    fam, CRUISE_STAR_KMS
-                                ) * 1000.0,
-                            )
-                            _transit_s = _dist_ly * LIGHT_YEAR_M / _v_ms
                             _shares = (
                                 {
                                     "LH2": 1.0 / (1.0 + CHEM_STAGE_O_F),
-                                    "LOX": CHEM_STAGE_O_F / (1.0 + CHEM_STAGE_O_F),
+                                    "LOX": CHEM_STAGE_O_F
+                                    / (1.0 + CHEM_STAGE_O_F),
                                 }
                                 if len(_pair) > 1
                                 else {_pair[0]: 1.0}
                             )
+                            from vnp_sim.engineering.components import (
+                                REAGENTS,
+                            )
+
+                            _zbo_w = 0.0
                             for _k in _pair:
-                                mission_fuel += _cryo_mod.design_transit_drift_kg(
-                                    mission_fuel * _shares.get(_k, 0.0),
-                                    _k,
-                                    _transit_s,
+                                _mass = mission_fuel * _shares.get(_k, 0.0)
+                                _sat, _vap = _cryo_mod.CRYO_REAGENT[_k]
+                                _area = _cryo_mod.tank_area_m2(
+                                    _mass,
+                                    REAGENTS[_k].density_kg_m3,
+                                )
+                                _zbo_w += _cryo_mod.zbo_watts(
+                                    _cryo_mod.tank_heat_w(
+                                        _area, _sat, 0.0
+                                    ),
+                                    _sat,
+                                )
+                            if _zbo_w > 0.0:
+                                zbo_blocks = min(
+                                    REACTOR_BLOCKS_MAX,
+                                    math.ceil(
+                                        _zbo_w
+                                        / (REACTOR_BLOCK_KW * 1000.0)
+                                    ),
                                 )
                     if tgt is not None and g_birth > 0.0:
                         land = self._surface_ticket(
@@ -2647,6 +2669,15 @@ class Bot:
             "hold_frac": hold,
             # PHYS stage 10: кластер — часть чертежа (переменная конструкции).
             "engines": n_eng,
+            # N43 (V-20, canon §14.10): the interstellar cryo child books its
+            # own cooler power -- additive ONLY when the mission demands it
+            # (a no-cryo design and every VON_CRYO=0 path keep the exact
+            # legacy key set).
+            **(
+                {"reactor_blocks": zbo_blocks}
+                if zbo_blocks > 0
+                else {}
+            ),
             "traits": {k: round(min(1.0, max(0.0, v)), 3) for k, v in traits.items()},
         }
 
