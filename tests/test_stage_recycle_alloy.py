@@ -495,14 +495,18 @@ def test_pickle_round_trip_carries_the_typed_books(alloy_sim) -> None:
     # plus the B-9 own wing degradation books (N38, cycle 9, 2026-12-38
     # -- `panel_dose`/`panel_health`, the aging driver's own pair and
     # the full-farm overhaul's reset; None = the wing follows the ONE
-    # ship book, no invented age).
+    # ship book, no invented age), plus the B-10 local fission hour
+    # ledgers (N39, cycle 10, 2026-12-23 -- `reactor_s`, the staged
+    # blocks' own operating-hours book + `reactor_announced`, the
+    # once-emission set; None = no book = FRESH blocks, factor 1.0,
+    # no invented age; the first electric burn materializes the zeros).
     fields = {f.name for f in StageStructure.__dataclass_fields__.values()}
     assert fields == {
         "family", "dry_kg", "tank_shell_kg", "propellant_cap_kg",
         "engines_n", "module_s", "modules_announced", "state",
         "propellant_kind", "propellant_kind_2", "propellant_cap_2_kg",
         "propellant_kg", "propellant_2_kg", "energy", "leak_frac",
-        "panel_dose", "panel_health",
+        "panel_dose", "panel_health", "reactor_s", "reactor_announced",
     }
 
 
