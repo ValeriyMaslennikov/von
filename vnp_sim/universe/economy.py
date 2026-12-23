@@ -295,6 +295,7 @@ class EconomyMixin:
                 self._bank_reactor_chain_work(ship)
                 ship.chain_tick = self.tick
                 ship.burn_draw_w_s = 0.0
+                ship.zbo_draw_w_s = 0.0  # N43: the coolers' window closes with it
                 if progress + 1e-9 < DRONE_TOTAL_DRY_KG:
                     ship.rover_build_progress_kg = progress
                     return False  # rover_in_build (deploy surfaces; maintain continues)
@@ -749,6 +750,7 @@ class EconomyMixin:
         # V-8b (TZ-SIM-DEEPENING §18): the new accrual window starts clean
         # -- the previous window's burn draw is funded.
         ship.burn_draw_w_s = 0.0
+        ship.zbo_draw_w_s = 0.0  # N43: the coolers' window closes with it
         self._record_chain_op("refine")  # PHASE 10-3 item 2: proven practice
         self._emit(
             "ORE_REFINED",
@@ -814,6 +816,7 @@ class EconomyMixin:
         ship.chain_tick = self.tick
         # V-8b (§18): the new window starts clean (one bookkeeping).
         ship.burn_draw_w_s = 0.0
+        ship.zbo_draw_w_s = 0.0  # N43: the coolers' window closes with it
         self._record_chain_op("smelt")  # PHASE 10-3 item 2: proven practice
         self._emit(
             "MATERIALS_SMELTED",
@@ -932,6 +935,7 @@ class EconomyMixin:
         ship.chain_tick = self.tick
         # V-8b (§18): the new window starts clean (one bookkeeping).
         ship.burn_draw_w_s = 0.0
+        ship.zbo_draw_w_s = 0.0  # N43: the coolers' window closes with it
         self._record_chain_op("fabricate")  # PHASE 10-3 item 2: proven practice
         ship.chain_spare_q[kind] = REFINED_PURITY
         if kind == "smelter_rig":
@@ -1046,6 +1050,7 @@ class EconomyMixin:
             ship.chain_tick = self.tick
             # V-8b (§18): the new window starts clean (one bookkeeping).
             ship.burn_draw_w_s = 0.0
+            ship.zbo_draw_w_s = 0.0  # N43: the coolers' window closes with it
             self._record_chain_op("recycle")  # the proven process is used
             self._emit(
                 "ALLOY_REMELTED",
@@ -1082,6 +1087,7 @@ class EconomyMixin:
         ship.chain_tick = self.tick
         # V-8b (§18): the new window starts clean (one bookkeeping).
         ship.burn_draw_w_s = 0.0
+        ship.zbo_draw_w_s = 0.0  # N43: the coolers' window closes with it
         self._record_chain_op("recycle")  # the proven process is used
         self._emit(
             "SCRAP_RECYCLED",
@@ -1373,6 +1379,7 @@ class EconomyMixin:
         self._bank_reactor_chain_work(ship)
         ship.chain_tick = self.tick
         ship.burn_draw_w_s = 0.0
+        ship.zbo_draw_w_s = 0.0  # N43: the coolers' window closes with it
         ship.refine_tick = self.tick
         # PHASE 7 slice (engineering/quality.py): the smelter WEARS with the
         # tonnes it refines (ungated ledger accrual; consumers are gated).
@@ -2112,6 +2119,7 @@ class EconomyMixin:
         self._bank_reactor_chain_work(ship)
         ship.chain_tick = self.tick
         ship.burn_draw_w_s = 0.0
+        ship.zbo_draw_w_s = 0.0  # N43: the coolers' window closes with it
         ship.refine_tick = self.tick  # telemetry: the last synth harvest
         self._emit(
             "ISRU_REFINED",

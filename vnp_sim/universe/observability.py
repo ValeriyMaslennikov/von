@@ -76,7 +76,7 @@ _SHED_STATES = ("ORBITING", "TRANSIT", "LANDED")
 _PROC_STATES = ("ORBITING", "LANDED")
 
 
-def stage_book_extras(ship) -> list[dict]:
+def stage_book_extras(ship, flux_w_m2: float = 0.0) -> list[dict]:
     """Per attached stage: dry mass, fuel-share tank, mechanism mass, spent.
 
     N27-C additive keys for each `stage_books` entry of a DESIGNED stack
@@ -115,7 +115,14 @@ def stage_book_extras(ship) -> list[dict]:
       benched per-stage and publishes nothing -- the ship scalar stays
       its book). The kernel's debit/reseal/refit all read the same books,
       so the pilot sees the hole the surcharge actually passes through.
+    - N43 (V-20, canon §14.9): ``drift_kg_day`` -- the stage's OWN passive
+      boil-off rate at ``flux_w_m2`` (the caller's station context; the
+      default 0.0 is the deep-space floor), ONLY on a stage with LIVE cryo
+      tanks (a storable-only stage publishes NOTHING -- the early exit,
+      not a zero row). Under VON_CRYO=0 nothing publishes at all.
     """
+    from vnp_sim.engineering import cryo as _cryo_mod
+
     structs = tuple(getattr(ship, "stage_structs", ()) or ())
     attached = int(getattr(ship, "attached_stages", 0) or 0)
     books = list(structs[: max(0, attached)])
@@ -186,6 +193,13 @@ def stage_book_extras(ship) -> list[dict]:
         own_h = getattr(st, "panel_health", None)
         if own_h is not None and float(getattr(rec, "panels_m2", 0.0) or 0.0) > 0.0:
             entry["panel_health"] = round(float(own_h), 4)
+        # N43 (V-20, canon §14.9): the stage's OWN boil-off line -- additive
+        # ONLY on a live cryo stage under the gate (a storable stage and
+        # every uniform stack publish NOTHING, byte-identical).
+        if _cryo_mod.CRYO:
+            _stage_rate = _cryo_mod.stage_drift_kg_day(st, flux_w_m2)
+            if _stage_rate > 0.0:
+                entry["drift_kg_day"] = round(_stage_rate, 3)
         out.append(entry)
     return out
 

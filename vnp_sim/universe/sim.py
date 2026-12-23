@@ -654,6 +654,22 @@ class Ship:
     # terminal state instead of an eternal "I will wait". 3-R lazy: a
     # pre-slice pickle reads None (no episode existed), no migration.
     stranded_tick: int | None = None
+    # N43 (V-20 "CRYO DRIFT", TZ-PHYSICAL-ENGINEERING-REALISM §14): the
+    # cryogenic boil-off book. `cryo_tick` is the last DECIDE-grid stamp the
+    # drift scan ran (-1 = never: a fresh ship and every pre-slice pickle
+    # resume WITHOUT retroactive losses -- "no invented age", the 3-R
+    # pattern). `boiled_kg` is the vented-propellant counter (the
+    # `leaked_kg` prototype: the mass book closes visibly). `zbo_draw_w_s`
+    # is the zero-boil-off coolers' draw inside the CURRENT chain accrual
+    # window (the V-8b window idiom: chain_budget_kg subtracts it on par
+    # with burn_draw_w_s; every chain stamp resets it). `cryo_announced`
+    # guards the ONE CRYO_DRIFT event per ship. Uniform ships (storable
+    # tanks) never walk past the early exit: the fields keep their defaults
+    # and every legacy path stays byte-identical under any gate state.
+    cryo_tick: int = -1
+    boiled_kg: float = 0.0
+    zbo_draw_w_s: float = 0.0
+    cryo_announced: bool = False
     # Last tick the onboard ISRU harvested accumulated output (refine).
     refine_tick: int = -1
     # Э9 (PHASE 3-S): the orbital radius (a, AU) of the craft's CURRENT
@@ -745,6 +761,11 @@ class Ship:
         draw = getattr(self, "burn_draw_w_s", 0.0)
         if not isinstance(draw, (int, float)) or draw < 0.0:
             self.burn_draw_w_s = 0.0
+        # N43 (V-20): the coolers' window ledger is the same non-negative
+        # scalar (the same resume guard).
+        zbo = getattr(self, "zbo_draw_w_s", 0.0)
+        if not isinstance(zbo, (int, float)) or zbo < 0.0:
+            self.zbo_draw_w_s = 0.0
         # §19: the build progress is a non-negative scalar (same pattern).
         prog = getattr(self, "rover_build_progress_kg", 0.0)
         if not isinstance(prog, (int, float)) or prog < 0.0:
@@ -2214,14 +2235,21 @@ class Ship:
         leak_dep: float,
         landing_fuel: float,
         leak_land: float,
+        bus_drift_kg: float = 0.0,
     ) -> float:
         """bus_reserve_shortage_kg with the bus tank level as an ARGUMENT.
 
         TZ-SIM-DEEPENING §21 p.1 (night 40): the anti-strand predicate prices
-        a HYPOTHOTHETICAL post-burn state (the recall gate judges the craft
+        a HYPOTHETICAL post-burn state (the recall gate judges the craft
         AFTER the priced climb) without mutating anything. The expression
         below is the historical one verbatim, only the tank read is the
         caller's argument.
+
+        N43 (V-20, canon §14.8): ``bus_drift_kg`` is the ATOMIC transit drift
+        the bus tank itself will vent during the hop -- the honest
+        projection reads the tank AFTER the coolers' losses. Uniform ships
+        (and every storable designed stack) pass exactly 0.0 and keep the
+        historical arithmetic bit-identically.
         """
         if not self.stage_families or not getattr(self, "stage_structs", ()):
             return 0.0
@@ -2231,7 +2259,8 @@ class Ship:
             shares = self.cluster_flow_shares(fire, theta)
             share = shares[fire.index(bus)]
         need = (fuel_req + leak_dep) * share + landing_fuel + leak_land
-        return max(0.0, need - (bus_fuel_kg + 1e-9))
+        have = bus_fuel_kg - (bus_drift_kg if bus_drift_kg > 0.0 else 0.0)
+        return max(0.0, need - (have + 1e-9))
 
     def bus_reserve_shortage_kg(
         self,
@@ -2241,6 +2270,7 @@ class Ship:
         leak_dep: float,
         landing_fuel: float,
         leak_land: float,
+        bus_drift_kg: float = 0.0,
     ) -> float:
         """B-2: how far the BUS tank falls short of what it must carry
         through a hop -- its own departure flow share (with the departure
@@ -2251,7 +2281,8 @@ class Ship:
 
         §21: the arithmetic lives in _bus_reserve_shortage_at so the
         anti-strand predicate can pass a hypothetical tank level; this
-        wrapper keeps the historical signature and behavior bit-identical.
+        wrapper keeps the historical signature and behavior bit-identical
+        (N43's bus_drift_kg defaults to the exact pre-slice arithmetic).
         """
         return self._bus_reserve_shortage_at(
             self.stage_fuel_kg(self.bus_stage_index),
@@ -2261,6 +2292,7 @@ class Ship:
             leak_dep,
             landing_fuel,
             leak_land,
+            bus_drift_kg,
         )
 
     def stage_ue_ms(self, stage: int) -> float:
@@ -2481,6 +2513,16 @@ class Ship:
         structs = getattr(self, "stage_structs", ())
         attached = list(structs[: self.attached_stages])
         bus_idx = self.bus_stage_index if self.stage_families else 0
+        # N43 (V-20, canon §14.9): the blueprint card's per-stage drift line
+        # -- the craft's LOCAL flux when a sim context exists (a TRANSIT
+        # craft honestly reads the deep floor: its drift was vented
+        # atomically at departure), never computed under a closed gate.
+        from vnp_sim.engineering import cryo as _cryo_mod
+
+        _bp_cryo = _cryo_mod.CRYO
+        _bp_flux = 0.0
+        if _bp_cryo and sim is not None and self.state != "TRANSIT":
+            _bp_flux = sim._chain_flux(self)
         if attached and self._has_stage_books():
             for j, st in enumerate(attached):
                 spec = ENGINES.get(st.family, None)
@@ -2490,6 +2532,11 @@ class Ship:
                 struct_kg = st.dry_kg - st.tank_shell_kg - cluster_kg
                 hours_list = list(st.module_s) if st.module_s else []
                 hours = sum(hours_list)
+                _bp_drift = (
+                    _cryo_mod.stage_drift_kg_day(st, _bp_flux)
+                    if _bp_cryo
+                    else 0.0
+                )
                 stages.append({
                     "index": j,
                     "role": "bus" if j == bus_idx else "booster",
@@ -2548,6 +2595,15 @@ class Ship:
                             "local_reactor_failed": st.stage_reactor_failed,
                         }
                         if st.stage_energy().reactor_blocks > 0
+                        else {}
+                    ),
+                    # N43 (V-20): the stage's own boil-off rate at the
+                    # craft's local flux -- additive ONLY on a live cryo
+                    # stage under the gate (storable rows and every uniform
+                    # row keep the exact legacy key set).
+                    **(
+                        {"drift_kg_day": round(_bp_drift, 3)}
+                        if _bp_drift > 0.0
                         else {}
                     ),
                 })
@@ -2804,6 +2860,26 @@ class Ship:
             if self.stranded_tick is not None and self.state == "ORBITING"
             else None
         )
+        # N43 (V-20, canon §14.9): the cryo drift telemetry -- computed ONLY
+        # on a craft with live cryo tanks under the gate (uniform ships and
+        # every storable stack pay nothing, gain no key). A TRANSIT craft's
+        # drift was debited atomically at departure; its live rate reads the
+        # deep-space context (the physically honest "now").
+        _cryo_view: dict[str, Any] | None = None
+        from vnp_sim.engineering import cryo as _cryo_mod
+
+        if _cryo_mod.CRYO and _cryo_mod.ship_cryo_slots(self):
+            _cryo_flux = (
+                0.0 if self.state == "TRANSIT" else sim._chain_flux(self)
+            )
+            _st_drift = _cryo_mod.ship_drift_state(self, _cryo_flux)
+            _cryo_view = {
+                "rate_kg_day": round(_st_drift["rate_kg_s"] * 86400.0, 3),
+                "zbo_w": round(_st_drift["zbo_w"], 1),
+                "boiled_kg": round(float(getattr(self, "boiled_kg", 0.0)), 1),
+                "lh2_kg": round(_st_drift["lh2_kg"], 1),
+                "lox_kg": round(_st_drift["lox_kg"], 1),
+            }
         return {
             "id": self.id,
             "state": self.state,
@@ -2967,6 +3043,12 @@ class Ship:
                     "reactor_kw": round(reactor_supply_w(self) / 1000.0, 1),
                 }
                 if int(getattr(self.genome, "reactor_blocks", 0) or 0) > 0
+                else {}
+            ),
+            # N43 (V-20): the drift block -- additive ONLY on a cryo craft.
+            **(
+                {"cryo": _cryo_view}
+                if _cryo_view is not None
                 else {}
             ),
             # PHYS stage 10: the honest CLUSTER thrust (modules x family).
@@ -3399,6 +3481,84 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
     def best_planet_of(self, star_id: str) -> Planet:
         return best_planet(self.planets_by_star[star_id])
 
+    # --- N43 (V-20 "CRYO DRIFT", canon §14.7/§14.8): the transit geometry ---
+
+    def _star_chord_au(self, a_id: str, b_id: str) -> float:
+        """The star-to-star chord in AU (the one geometry home: the same
+        ``position_ly`` the intel publishes -- ra/dec/distance spheres,
+        light-years; LY_AU is the cryo module's single conversion)."""
+        sa = self.stars.get(a_id)
+        sb = self.stars.get(b_id)
+        if sa is None or sb is None:
+            return 0.0
+        from vnp_sim.engineering.cryo import LY_AU
+
+        return math.dist(sa.position_ly, sb.position_ly) * LY_AU
+
+    def _hop_transit_drift(self, ship: Ship, parts: dict, tgt: Planet,
+                           fuel_dep: float, theta: float) -> tuple:
+        """(debits, total_kg, bus_kg, zbo_w_s): the ATOMIC transit drift of
+        one hop candidate -- the ONE quote every consumer reads (the V-18
+        doctrine extended to the drift: menu row == strand projection ==
+        booking debit).
+
+        The transit seconds are the MENU's own basis (interstellar: the
+        booked-set accel over dry+fuel_dep at the family's cruise cap;
+        intra: the Hohmann window). The mean flux is the closed form of
+        canon §14.7 (chord piecewise / intra orbit product), the ZBO
+        interception draws on the reactor book alone (canon §14.8), and the
+        per-slot debits split over the craft's own cryo tanks. Uniform
+        ships and storable stacks read the empty tuple with exact zeros --
+        the early exit that keeps every legacy row bit-identical.
+        """
+        from vnp_sim.engineering import cryo
+
+        if not cryo.CRYO:
+            return ((), 0.0, 0.0, 0.0)
+        if not cryo.ship_cryo_slots(ship):
+            return ((), 0.0, 0.0, 0.0)
+        dep = self._ship_planet(ship)
+        if parts["interstellar"]:
+            v = hop_cruise_ms(
+                parts["dep_star_id"], tgt.star_id, ship.engine_name
+            )
+            accel = ship.burn_eff_thrust_n(None, theta) / (
+                parts["dry"] + fuel_dep
+            )
+            total_s = hop_duration_s(parts["dist_m"], v, accel)
+            s_dep = self.stars.get(dep.star_id)
+            s_tgt = self.stars.get(tgt.star_id)
+            mean_flux = cryo.route_mean_flux_w_m2(
+                s_dep.luminosity_solar if s_dep else 1.0,
+                s_tgt.luminosity_solar if s_tgt else 1.0,
+                self._star_chord_au(dep.star_id, tgt.star_id),
+                dep.a_au,
+                tgt.a_au,
+            )
+        else:
+            total_s = parts["total_s"]
+            s_dep = self.stars.get(dep.star_id)
+            l_dep = s_dep.luminosity_solar if s_dep else 1.0
+            # Canon §14.7: the intra-system leg rides THE SAME chord form
+            # with d = |a2 - a1| -- the endpoint floors make its window
+            # degenerate, so the honest closed answer is the max endpoint
+            # flux over the whole leg (the conservative bound; the linear
+            # radius sweep is the registered C-№5 refinement, never the
+            # batch's own shortcut against the committed contract).
+            mean_flux = cryo.route_mean_flux_w_m2(
+                l_dep, l_dep, abs(tgt.a_au - dep.a_au), dep.a_au, tgt.a_au,
+            )
+        from vnp_sim.engineering.production import reactor_supply_w
+
+        debits, zbo_w_s = cryo.transit_debits_at_flux(
+            ship, total_s, mean_flux, reactor_supply_w(ship)
+        )
+        total = sum(kg for _j, _w, _k, kg in debits)
+        bus = sum(
+            kg for j, _w, _k, kg in debits if j == ship.bus_stage_index
+        )
+        return (debits, total, bus, zbo_w_s)
+
     # ---------------- ships ----------------
     # spawn_ship / spawn_bot_ship / lineage_view moved to universe/
     # reproduction.py (P3-T3, move-don't-rewrite): they arrive with the
@@ -3721,7 +3881,27 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             # reserve (the arrival descent leaks too) ride in the tank.
             leak_dep = self._leak_kg(ship, fuel_req)
             leak_land = self._leak_kg(ship, landing_fuel)
-            if ship.fuel_kg + 1e-9 < fuel_req + leak_dep + landing_fuel + leak_land:
+            # N43 (V-20, canon §14.8): the ATOMIC transit drift quote -- the
+            # same closed form the menu row and the strand projection
+            # published for this candidate (price == debit == execution).
+            # Uniform craft and storable stacks read exact zeros: the early
+            # exit keeps every legacy check bit-identical.
+            _dr_debits, drift_kg, bus_drift_kg, zbo_w_s = self._hop_transit_drift(
+                ship,
+                {
+                    "interstellar": False,
+                    "total_s": wait_ticks * TICK_SECONDS + t_h_s,
+                    "dry": final_mass,
+                    "dep_star_id": dep.star_id,
+                    "dist_m": 0.0,
+                },
+                target,
+                fuel_req,
+                theta,
+            )
+            if ship.fuel_kg + 1e-9 < (
+                fuel_req + leak_dep + landing_fuel + leak_land + drift_kg
+            ):
                 # PHASE 4 completion (universe/assists.py, owner-gated
                 # GRAV_ASSISTS): a refused OUTBOUND hop gets one honest
                 # second chance -- a gravity-assist route whose departure
@@ -3758,7 +3938,8 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             # cannot cover a poor bus (the independence rule). Uniform: the
             # pool check above already decided.
             if ship.bus_reserve_shortage_kg(
-                fire, theta, fuel_req, leak_dep, landing_fuel, leak_land
+                fire, theta, fuel_req, leak_dep, landing_fuel, leak_land,
+                bus_drift_kg,
             ) > 0.0:
                 return self._fail(ship, "not_enough_fuel")
             total_s = wait_ticks * TICK_SECONDS + t_h_s
@@ -3800,6 +3981,11 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             leak = self._charge_leak(
                 ship, fuel_req, fire, ship.cluster_flow_shares(fire, theta)
             )
+            # N43 (V-20, canon §14.8): the tanks vent the transit's boil-off
+            # ATOMICALLY at departure -- the impulsive doctrine of the burn
+            # class, one book with the menu's own quote. Uniform: the empty
+            # debits tuple no-ops exactly.
+            self._debit_cryo_drift(ship, _dr_debits, zbo_w_s)
             self._announce_module_failures(ship)
             ship.state = "TRANSIT"
             ship.depart_planet_id = dep.id
@@ -3830,6 +4016,14 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 fuel_spent_kg=round(fuel_req, 1),
                 leaked_kg=round(leak, 1),
                 transfer="hohmann",
+                # N43 (V-20): the transit's atomic boil-off rides the
+                # departure telemetry -- additive-only (a cryo craft's
+                # number; uniform craft keep the exact legacy key set).
+                **(
+                    {"boiled_transit_kg": round(drift_kg, 1)}
+                    if drift_kg > 0.0
+                    else {}
+                ),
                 # Э8 -> 3-T -> N42 (V-18, canon 12.1): the departure publishes
                 # the kW the BOOKING drew at ignition -- the firing set's own
                 # demand (a deficit-dropped stage drew nothing; a module that
@@ -3880,14 +4074,6 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # the landing reserve, exactly like the intra-system branch.
         leak_dep = self._leak_kg(ship, fuel_req)
         leak_land = self._leak_kg(ship, landing_fuel)
-        if ship.fuel_kg + 1e-9 < fuel_req + leak_dep + landing_fuel + leak_land:
-            return self._fail(ship, "not_enough_fuel")
-        # B-2: the landing/exit reserve rides the BUS tank (see the intra
-        # branch). Uniform: the pool check above already decided.
-        if ship.bus_reserve_shortage_kg(
-            fire, theta, fuel_req, leak_dep, landing_fuel, leak_land
-        ) > 0.0:
-            return self._fail(ship, "not_enough_fuel")
         # N23-1 (night 23): the calendar acceleration is the SAME booked
         # thrust the engine-hours ledger banks -- the firing SET's F_eff
         # over the deficit-filtered subset (uniform craft: the whole ALIVE
@@ -3898,6 +4084,35 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # set thrust already carries the departure-station flux.
         accel = thrust_eff_dep / (final_mass + fuel_req)
         total_s = hop_duration_s(dist_m, v, accel)
+        # N43 (V-20, canon §14.8): the ATOMIC transit drift quote for THIS
+        # booking's own calendar -- the same closed form the menu row and
+        # the strand projection published (price == debit == execution).
+        # Uniform craft and storable stacks read exact zeros.
+        _dr_debits, drift_kg, bus_drift_kg, zbo_w_s = self._hop_transit_drift(
+            ship,
+            {
+                "interstellar": True,
+                "total_s": 0.0,
+                "dry": final_mass,
+                "dep_star_id": dep.star_id,
+                "dist_m": dist_m,
+            },
+            target,
+            fuel_req,
+            theta,
+        )
+        if ship.fuel_kg + 1e-9 < (
+            fuel_req + leak_dep + landing_fuel + leak_land + drift_kg
+        ):
+            return self._fail(ship, "not_enough_fuel")
+        # B-2: the landing/exit reserve rides the BUS tank (see the intra
+        # branch). Uniform: the pool check above already decided. N43: the
+        # bus tank's own drift share is projected off it (canon §14.8).
+        if ship.bus_reserve_shortage_kg(
+            fire, theta, fuel_req, leak_dep, landing_fuel, leak_land,
+            bus_drift_kg,
+        ) > 0.0:
+            return self._fail(ship, "not_enough_fuel")
         duration_ticks = max(1, int(total_s / TICK_SECONDS))
         ship.draw_cluster_fuel(fire, theta, fuel_req)
         # PHYS stage 3: boost + brake both run this drive (dv = out and back).
@@ -3918,6 +4133,10 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         leak = self._charge_leak(
             ship, fuel_req, fire, ship.cluster_flow_shares(fire, theta)
         )
+        # N43 (V-20, canon §14.8): the tanks vent the cruise's boil-off
+        # ATOMICALLY at departure -- one book with the menu's own quote.
+        # Uniform: the empty debits tuple no-ops exactly.
+        self._debit_cryo_drift(ship, _dr_debits, zbo_w_s)
         self._announce_module_failures(ship)
         ship.state = "TRANSIT"
         ship.depart_planet_id = dep.id
@@ -3946,6 +4165,14 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             leaked_kg=round(leak, 1),
             cruise_kms=round(v / 1000.0, 1),
             transfer="boost-cruise-brake",
+            # N43 (V-20): the cruise's atomic boil-off rides the departure
+            # telemetry -- additive-only (a cryo craft's number; uniform
+            # craft keep the exact legacy key set).
+            **(
+                {"boiled_transit_kg": round(drift_kg, 1)}
+                if drift_kg > 0.0
+                else {}
+            ),
         )
         return True
 
@@ -4001,6 +4228,34 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         """
         fire, fuel_req, _ue_fb, thrust_eff_dep, draw_demand_w = booking
         total_s = wait_ticks * TICK_SECONDS + route.t_leg1_s + route.t_leg2_s
+        # N43 (V-20, canon §14.8): the assist legs boil the same tanks --
+        # the intra-system closed form over THIS calendar. The caller's
+        # cheap pre-check is drift-blind by design; THIS booking's own gate
+        # carries the honest price (the wallet cannot disagree with the
+        # booking that actually debits). Uniform: exact zeros.
+        _dr_debits, drift_kg, bus_drift_kg, zbo_w_s = self._hop_transit_drift(
+            ship,
+            {
+                "interstellar": False,
+                "total_s": total_s,
+                "dry": ship.dry_kg + ship.hold_kg,
+                "dep_star_id": dep.star_id,
+                "dist_m": 0.0,
+            },
+            target,
+            fuel_req,
+            theta_a := self._burn_throttle(ship, None),
+        )
+        if ship.fuel_kg + 1e-9 < (
+            fuel_req + self._leak_kg(ship, fuel_req) + landing_fuel
+            + leak_land + drift_kg
+        ):
+            return self._fail(ship, "not_enough_fuel")
+        if ship.bus_reserve_shortage_kg(
+            fire, theta_a, fuel_req, self._leak_kg(ship, fuel_req),
+            landing_fuel, leak_land, bus_drift_kg,
+        ) > 0.0:
+            return self._fail(ship, "not_enough_fuel")
         duration_ticks = max(2, int(total_s / TICK_SECONDS))
         flyby_tick = self.tick + wait_ticks + max(
             1, int(route.t_leg1_s / TICK_SECONDS)
@@ -4031,6 +4286,9 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         leak = self._charge_leak(
             ship, fuel_req, fire, ship.cluster_flow_shares(fire, theta_a)
         )
+        # N43 (V-20): the assist legs' boil-off vents atomically here --
+        # the same one book as the direct tickets (canon §14.8).
+        self._debit_cryo_drift(ship, _dr_debits, zbo_w_s)
         self._announce_module_failures(ship)
         ship.state = "TRANSIT"
         ship.depart_planet_id = dep.id
@@ -4636,6 +4894,16 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 if booking_menu is None:
                     continue
                 fuel_dep = booking_menu[1]
+                # N43 (V-20, canon §14.8): the ATOMIC transit drift of THIS
+                # row -- the same closed form the booking will debit at
+                # departure and the strand predicate projects (one quote:
+                # price == debit == execution). Uniform/storable rows read
+                # the exact 0.0 and every legacy verdict stays bit-identical.
+                _dr_m, drift_row_kg, bus_drift_row_kg, _zbo_m = (
+                    self._hop_transit_drift(
+                        ship, parts, tgt, fuel_dep, theta_menu
+                    )
+                )
                 if inter:
                     v = hop_cruise_ms(
                         parts["dep_star_id"], tgt.star_id, ship.engine_name
@@ -4711,6 +4979,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     self._leak_kg(ship, fuel_dep),
                     land_req if land_ok else 0.0,
                     self._leak_kg(ship, land_req) if land_ok else 0.0,
+                    bus_drift_row_kg,
                 )
             except (KeyError, ValueError, OverflowError):
                 continue
@@ -4723,6 +4992,11 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     "dist_ly": round(dist_m / LIGHT_YEAR_M, 3),
                     "dv_kms": round(dv_ms / 1000.0, 2),
                     "fuel_kg": round(fuel_req, 1),
+                    # N43 (V-20): the transit's boil-off the tanks will vent
+                    # en route -- a separate honest line (the burn ticket is
+                    # its own number); affordable requires the stock to cover
+                    # BOTH. 0.0 for every storable row.
+                    "transit_drift_kg": round(drift_row_kg, 1),
                     "years": round(years, 2),
                     "window_wait_days": round(wait * TICK_SECONDS / 86400.0, 1),
                     # PHYS stage 10: whether this craft can physically land
@@ -4733,7 +5007,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     # (D-15); uniform rows keep their legacy verdict exactly.
                     "affordable": (
                         land_ok
-                        and ship.fuel_kg + 1e-9 >= fuel_req
+                        and ship.fuel_kg + 1e-9 >= fuel_req + drift_row_kg
                         and _bus_short_m <= 0.0
                     ),
                 }
@@ -4754,13 +5028,41 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # nothing new -- the observation stays byte-identical).
         _stage_extras: list[dict[str, Any]] = []
         _stage_verbs: dict[str, Any] = {}
+        # N43 (V-20): the cryo drift block -- computed ONLY on a craft with
+        # live cryo tanks under the gate (the uniform path computes nothing,
+        # publishes nothing new; the observation stays byte-identical).
+        _cryo_block: dict[str, Any] | None = None
+        from vnp_sim.engineering import cryo as _cryo_mod
+
+        _cryo_live = (
+            _cryo_mod.CRYO and bool(_cryo_mod.ship_cryo_slots(ship))
+        )
+        if _cryo_live:
+            _cryo_st = _cryo_mod.ship_drift_state(
+                ship,
+                0.0 if ship.state == "TRANSIT" else self._chain_flux(ship),
+            )
+            _cryo_block = {
+                "rate_kg_day": round(_cryo_st["rate_kg_s"] * 86400.0, 3),
+                "zbo_w": round(_cryo_st["zbo_w"], 1),
+                "boiled_kg": round(
+                    float(getattr(ship, "boiled_kg", 0.0)), 1
+                ),
+                "lh2_kg": round(_cryo_st["lh2_kg"], 1),
+                "lox_kg": round(_cryo_st["lox_kg"], 1),
+            }
         if ship._has_stage_books():
             from vnp_sim.universe.observability import (
                 stage_book_extras,
                 stage_verb_legality,
             )
 
-            _stage_extras = stage_book_extras(ship)
+            _stage_extras = stage_book_extras(
+                ship,
+                0.0
+                if ship.state == "TRANSIT"
+                else self._chain_flux(ship),
+            )
             _stage_verbs = stage_verb_legality(self, ship)
         # --- DRONE-F: rover telemetry (the pilot's own asset) ---------------
         # A deployed rover is the ship's craft; its status is honest fleet
@@ -4979,8 +5281,10 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                         "него в баке останется "
                         f"{round(max(0.0, fuel_post_lp), 1)} кг; "
                         "return_fuel_kg — билет возврата (посадка сюда же), "
-                        "hop_min_fuel_kg — самый дешёвый перелёт из меню; "
-                        "would_strand=true значит среда ОТКАЖЕТ взлёту "
+                        "hop_min_fuel_kg — самый дешёвый перелёт из меню "
+                        "(включая transit_drift_kg — выкипание криобаков за "
+                        "перелёт, отдельной строкой в меню); would_strand=true "
+                        "значит среда ОТКАЖЕТ взлёту "
                         "(ascent_would_strand): после орбиты нечем ни "
                         "вернуться, ни улететь — копи/синтезируй топливо, "
                         "сбрось балласт или перебалансируй трюм; линия "
@@ -4988,6 +5292,15 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                         "вердикт от этого только улучшается"
                     ),
                 }
+                # N43 (V-20, canon §14.9): the plan's own hop-min drift -- the
+                # boil-off the cheapest hop's tanks will vent; additive-only
+                # (a cryo craft's key; uniform craft keep the exact legacy
+                # block, the +0.0 sums change nothing).
+                _hop_drift_lp = float(verdict_lp.get("hop_drift_kg", 0.0) or 0.0)
+                if _hop_drift_lp > 0.0:
+                    _launch_plan_block["transit_drift_kg"] = round(
+                        _hop_drift_lp, 1
+                    )
         elif ship.state == "ORBITING" and ship.stranded_tick is not None:
             verdict_st = self._orbit_strand_state(ship)
             _stranded_block = {
@@ -5021,6 +5334,22 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     "иначе действуй чем угодно, что изменит вердикт"
                 ),
             }
+            # N43 (V-20): the strand verdict carries the hop-min drift share
+            # -- the part of the floor the cryo tanks will vent en route
+            # (additive-only; a storable craft's block stays identical, and
+            # a cryo craft's note explains the drift line by name).
+            _hop_drift_st = float(verdict_st.get("hop_drift_kg", 0.0) or 0.0)
+            if _hop_drift_st > 0.0:
+                _stranded_block["transit_drift_kg"] = round(_hop_drift_st, 1)
+                _stranded_block["note"] = (
+                    "аппарат застрял на орбите: после дедлайна погибнет "
+                    "(stranded_in_orbit); hop_min_kg уже включает "
+                    "transit_drift_kg — выкипание криобаков за перелёт "
+                    "(транзит списывается атомарно при отбытии); "
+                    "refine_ready_kg > 0 — единственный честный выход "
+                    "(руда в трюме -> топливо), иначе действуй чем угодно, "
+                    "что изменит вердикт"
+                )
         obs: dict[str, Any] = {
             "tick": self.tick,
             "years": self.years,
@@ -5159,6 +5488,14 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 **(
                     {"dv_burn_kms": _json_kms(ship.dv_burn_kms(), 2)}
                     if ship.stage_families
+                    else {}
+                ),
+                # N43 (V-20, canon §14.9): the cryo drift block -- additive
+                # ONLY on a craft with live cryo tanks (uniform ships and
+                # storable stacks keep the exact legacy observation).
+                **(
+                    {"cryo": _cryo_block}
+                    if _cryo_block is not None
                     else {}
                 ),
                 "landing_fuel_kg": None if landing_fuel is None else round(landing_fuel, 1),
@@ -5694,6 +6031,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             if tick_now % DECIDE_EVERY_TICKS == 0:
                 self._run_bot_decisions()
                 self.maintain_rovers()
+                self._cryo_drift_scan()
                 self._check_fleet_mortality()
             active = {s.planet_id for s in ships.values() if s.state == "LANDED"}
             if extra_active_planet:
@@ -5838,6 +6176,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             if self.tick >= next_decide:
                 self._run_bot_decisions()
                 self.maintain_rovers()
+                self._cryo_drift_scan()
                 self._check_fleet_mortality()
                 next_decide = ((self.tick // decide_every) + 1) * decide_every
             if self.tick >= next_surface:

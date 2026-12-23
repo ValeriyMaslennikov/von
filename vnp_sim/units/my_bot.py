@@ -2500,6 +2500,55 @@ class Bot:
                     mission_fuel = self._staged_fuel(
                         dry, dv_m, ue_fam, stages
                     ) if dv_m > 0.0 else 0.0
+                    # N43 (V-20, canon §14.10): the child's cryo tanks boil
+                    # through the interstellar cruise -- the birth ladder
+                    # adds the no-ZBO deep-cruise floor of the mission
+                    # ticket's own tankage (the ONE physics module, no
+                    # formula copies; a reactor-carrying child prices
+                    # CHEAPER at the real gates -- the estimate errs safe,
+                    # the margin discipline). The pair split follows the
+                    # catalog's O/F so an LH2 ticket rides its own slots.
+                    # GATED: VON_CRYO=0 keeps even the design channel on
+                    # the exact pre-slice books (the differential hatch).
+                    if inter_mission is True and mission_fuel > 0.0:
+                        from vnp_sim.engineering import cryo as _cryo_mod
+                        from vnp_sim.universe.propulsion import (
+                            CHEM_STAGE_O_F,
+                            family_legal_kinds,
+                        )
+                        from vnp_sim.universe.sim import LIGHT_YEAR_M
+
+                        _pair = tuple(
+                            k for k in family_legal_kinds(engine)
+                            if k in _cryo_mod.CRYO_REAGENT
+                        ) if _cryo_mod.CRYO else ()
+                        if _pair:
+                            _dist_ly = self._star_dist(
+                                ship_o["star"], target_star
+                            )
+                            if not _dist_ly or _dist_ly <= 0.0:
+                                _dist_ly = 4.0  # the honest default leg
+                            _v_ms = max(
+                                1.0,
+                                CRUISE_STAR_BY_ENGINE.get(
+                                    fam, CRUISE_STAR_KMS
+                                ) * 1000.0,
+                            )
+                            _transit_s = _dist_ly * LIGHT_YEAR_M / _v_ms
+                            _shares = (
+                                {
+                                    "LH2": 1.0 / (1.0 + CHEM_STAGE_O_F),
+                                    "LOX": CHEM_STAGE_O_F / (1.0 + CHEM_STAGE_O_F),
+                                }
+                                if len(_pair) > 1
+                                else {_pair[0]: 1.0}
+                            )
+                            for _k in _pair:
+                                mission_fuel += _cryo_mod.design_transit_drift_kg(
+                                    mission_fuel * _shares.get(_k, 0.0),
+                                    _k,
+                                    _transit_s,
+                                )
                     if tgt is not None and g_birth > 0.0:
                         land = self._surface_ticket(
                             dry, _num(tgt.get("v_orb"), 0.0), n_eng * thrust_fam,

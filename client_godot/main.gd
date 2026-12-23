@@ -3585,6 +3585,13 @@ func _render_blueprint() -> void:
                                         _bp_f(st.get("local_reactor_hours")),
                                         int(_bp_f(st.get("local_reactor_failed"))),
                                 ])
+                # N43 (V-20): the stage's OWN boil-off rate at the craft's
+                # local flux -- published only on live cryo stages (a
+                # storable row and every uniform row carry no key; the
+                # client prints the gateway's number, I-8).
+                if st.has("drift_kg_day"):
+                        _bp_kv(sv, "Криодрейф ступени",
+                                "%.3f кг/сут" % _bp_f(st.get("drift_kg_day")))
                 if st.has("attribution") \
                                 and int(_bp_f(st.get("engines_n", 1))) > 0:
                         # N39-A: длинная приписка uniform-модели печатается
@@ -3617,6 +3624,19 @@ func _render_blueprint() -> void:
         var n_reactors := int(_bp_f(bus.get("reactor_blocks")))
         _bp_kv(blueprint_bus_v, "Реакторные блоки",
                 "%d шт." % n_reactors if n_reactors > 0 else "—")
+        # N43 (V-20): the craft's cryo drift summary -- the to_view `cryo`
+        # block, published ONLY on a craft with live cryo tanks (uniform
+        # schematics keep the exact legacy rows; display arithmetic only).
+        var cryo_d: Dictionary = model.get("cryo", {})
+        if not cryo_d.is_empty():
+                _bp_kv(blueprint_bus_v, "Криодрейф",
+                        "%.3f кг/сут · ZBO %.0f Вт · выкипело %s · LH2 %s / LOX %s" % [
+                                _bp_f(cryo_d.get("rate_kg_day")),
+                                _bp_f(cryo_d.get("zbo_w")),
+                                _fmt_kg(cryo_d.get("boiled_kg")),
+                                _fmt_kg(cryo_d.get("lh2_kg")),
+                                _fmt_kg(cryo_d.get("lox_kg")),
+                        ])
         var n_rovers := int(_bp_f(bus.get("rover_count")))
         _bp_kv(blueprint_bus_v, "Роверы (проект)",
                 "%d шт." % n_rovers if n_rovers > 0 else "—")

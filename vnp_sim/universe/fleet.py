@@ -40,7 +40,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from vnp_sim.core.rng import generator, stream_seed
-from vnp_sim.core.si import DECIDE_EVERY_TICKS
+from vnp_sim.core.si import DECIDE_EVERY_TICKS, TICK_SECONDS
 from vnp_sim.universe import navigation
 from vnp_sim.universe.catalog import TICKS_PER_YEAR
 from vnp_sim.universe.genome import tech_level
@@ -567,6 +567,7 @@ class FleetMixin:
             self._bank_reactor_chain_work(ship)
             ship.chain_tick = self.tick
             ship.burn_draw_w_s = 0.0
+            ship.zbo_draw_w_s = 0.0  # N43: the coolers' window closes with it
         if hold_load > 0 or drawn_ore > 0:
             surface.export_mass(hold_load + drawn_ore)
             self._emit(
@@ -1911,6 +1912,7 @@ class FleetMixin:
             "landing_kg": None,
             "can_hop": False,
             "hop_min_kg": None,
+            "hop_drift_kg": 0.0,
             "can_refine": False,
             "refine_ready_kg": 0.0,
             "can_skim": False,
@@ -1995,23 +1997,36 @@ class FleetMixin:
                     if booking is None:
                         continue
                     fire, fuel_req_dep, _ue_m, _th_m, _dm_m = booking
+                    # N43 (V-20, canon §14.8): the drift rides the SAME walk --
+                    # the atomic quote the menu published for this candidate
+                    # is the projection the predicate subtracts (one book:
+                    # menu row == strand projection == booking debit). The
+                    # hop-min floor carries it so the pilot sees the price the
+                    # booking pays; uniform craft add the exact 0.0.
+                    _dr_p, drift_p_kg, bus_drift_p_kg, _zbo_p = (
+                        self._hop_transit_drift(
+                            ship, parts, tgt, fuel_req_dep, theta
+                        )
+                    )
                     row_price = (
                         fuel_req_dep + landing_fuel
-                    ) * (1.0 + ship.tank_leak_frac)
+                    ) * (1.0 + ship.tank_leak_frac) + drift_p_kg
                     if (
                         verdict["hop_min_kg"] is None
                         or row_price < verdict["hop_min_kg"]
                     ):
                         verdict["hop_min_kg"] = row_price
+                        verdict["hop_drift_kg"] = drift_p_kg
                     leak_dep = self._leak_kg(ship, fuel_req_dep)
                     if (
                         fuel + 1e-9
                         < fuel_req_dep + leak_dep + landing_fuel + leak_land
+                        + drift_p_kg
                     ):
                         continue
                     if ship._bus_reserve_shortage_at(
                         bus, fire, theta, fuel_req_dep, leak_dep,
-                        landing_fuel, leak_land,
+                        landing_fuel, leak_land, bus_drift_p_kg,
                     ) > 0.0:
                         continue
                     verdict["can_hop"] = True
@@ -2198,6 +2213,142 @@ class FleetMixin:
                     "gen": ship.gen,
                 }
                 del self.ships[ship.id]
+
+    # --- N43 (V-20 "CRYO DRIFT", canon §14.5): the boil-off book ----------
+
+    def _emit_cryo_drift_once(self, ship: Ship, rate_kg_day: float,
+                              zbo_w: float, lh2_kg: float, lox_kg: float) -> None:
+        """The ONE CRYO_DRIFT event of the craft's life (the once-guard
+        pattern of SHIP_STRANDED/modules_announced): the first scan that
+        finds boiled propellant announces the state with the cumulative
+        counter; the live numbers keep flowing through the observation's
+        ``cryo`` block, the event never repeats."""
+        if getattr(ship, "cryo_announced", False):
+            return
+        ship.cryo_announced = True
+        self._emit(
+            "CRYO_DRIFT",
+            ship_id=ship.id,
+            boiled_kg=round(float(getattr(ship, "boiled_kg", 0.0)), 1),
+            rate_kg_day=round(rate_kg_day, 3),
+            zbo_w=round(zbo_w, 1),
+            lh2_kg=round(lh2_kg, 1),
+            lox_kg=round(lox_kg, 1),
+        )
+
+    def _debit_cryo_drift(self, ship: Ship, debits, zbo_w_s: float) -> None:
+        """Apply the per-slot boil-off debits (the scan's station chunk and
+        the booking's ATOMIC transit stream share this one writer).
+
+        Each (stage, which, kind, kg) clamps at its OWN slot's stock (an
+        empty tank cannot go negative; the clamped remainder simply never
+        happened -- the vent is bounded by the liquid that exists), the
+        ship-level pool mirror resyncs, ``boiled_kg`` grows by the actual
+        debited mass and the ZBO window ledger books the coolers' draw.
+        """
+        if not debits and zbo_w_s <= 0.0:
+            return
+        ship._seed_stage_stocks_once()
+        structs = ship.stage_structs
+        vented = 0.0
+        for j, which, _kind, kg in debits:
+            if kg <= 0.0:
+                continue
+            jj = max(0, min(int(j), len(structs) - 1))
+            st = structs[jj]
+            if which == "oxidizer":
+                stock = float(st.propellant_2_kg)
+                take = min(kg, stock)
+                st.propellant_2_kg = stock - take
+            else:
+                stock = float(st.propellant_kg)
+                take = min(kg, stock)
+                st.propellant_kg = stock - take
+            vented += take
+        if vented > 0.0:
+            ship.boiled_kg = float(getattr(ship, "boiled_kg", 0.0)) + vented
+            ship._sync_fuel_from_stocks()
+        if zbo_w_s > 0.0:
+            ship.zbo_draw_w_s = float(getattr(ship, "zbo_draw_w_s", 0.0)) + zbo_w_s
+        if vented > 0.0:
+            # The one-event guard reads the LIVE state (not the caller's
+            # estimate): both the station scan and the atomic transit debit
+            # announce through here with the same contract.
+            flux = self._chain_flux(ship) if ship.state != "TRANSIT" else 0.0
+            state = self._live_cryo_view(ship, flux)
+            self._emit_cryo_drift_once(
+                ship, state["rate_kg_day"], state["zbo_w"],
+                state["lh2_kg"], state["lox_kg"],
+            )
+
+    def _live_cryo_view(self, ship: Ship, flux_w_m2: float) -> dict:
+        """The observation view of the drift state (canon §14.9): the live
+        passive rate, the coolers' demand, the cumulative vent and the
+        per-substance stocks -- all from the ONE physics module, no mirrors."""
+        from vnp_sim.engineering import cryo
+
+        st = cryo.ship_drift_state(ship, flux_w_m2)
+        return {
+            "rate_kg_day": st["rate_kg_s"] * 86400.0,
+            "zbo_w": st["zbo_w"],
+            "boiled_kg": float(getattr(ship, "boiled_kg", 0.0)),
+            "lh2_kg": st["lh2_kg"],
+            "lox_kg": st["lox_kg"],
+        }
+
+    def _cryo_drift_scan(self) -> None:
+        """The DECIDE-grid boil-off scan (canon §14.5; the SAME lattice the
+        mortality scan runs on -- a pilot has a full decision period between
+        the announcement and the next re-check).
+
+        Station states (ORBITING/LANDED) debit continuously: dt is the
+        elapsed grid time since the last stamp (the warp path lands on the
+        same lattice), the flux is the craft's own weather-aware station
+        flux (_chain_flux, ENV-1), the ZBO interception draws on the FULL
+        chain_power_w book (farm + aged reactors + PMAD cap -- the one
+        power source every energy consumer reads) and books its draw into
+        the chain window (chain_budget_kg shares the joules with the ISRU
+        line, the V-8b idiom). TRANSIT ships are SKIPPED: their drift was
+        debited ATOMICALLY at departure (the impulsive doctrine, canon
+        §14.8) -- the scan only re-stamps the clock so the first station
+        period after arrival starts from the grid. Ships without cryo
+        slots exit before ANY state mutation: the uniform fleet's anchors
+        stay byte-identical, and the gate VON_CRYO=0 keeps even the
+        designed cryo stacks on the exact pre-slice paths."""
+        from vnp_sim.engineering import cryo
+
+        if not cryo.CRYO:
+            return
+        for ship in list(self.ships.values()):
+            if not cryo.ship_cryo_slots(ship):
+                continue
+            if ship.state == "TRANSIT":
+                if getattr(ship, "cryo_tick", -1) != self.tick:
+                    ship.cryo_tick = self.tick
+                continue
+            prev = int(getattr(ship, "cryo_tick", -1))
+            if prev < 0:
+                # The honest resume: a fresh/pre-slice craft stamps without
+                # debiting -- no retroactive losses (the 3-R doctrine).
+                ship.cryo_tick = self.tick
+                continue
+            elapsed = self.tick - prev
+            if elapsed <= 0:
+                continue
+            ship.cryo_tick = self.tick
+            dt_s = elapsed * TICK_SECONDS
+            flux = self._chain_flux(ship)
+            from vnp_sim.engineering.production import chain_power_w
+
+            surplus = chain_power_w(ship, flux)
+            rates, draw_w = cryo.drift_debits_after_zbo(ship, flux, surplus)
+            if not rates and draw_w <= 0.0:
+                continue
+            debits = tuple(
+                (j, which, kind, rate * dt_s)
+                for j, which, kind, rate in rates
+            )
+            self._debit_cryo_drift(ship, debits, draw_w * dt_s)
 
     def _family_experience(self, family: str) -> int:
         """Proven practice of one drive family (Э6; PHASE 10-3 single input).

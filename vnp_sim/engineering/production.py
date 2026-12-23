@@ -689,8 +689,15 @@ def chain_budget_kg(ship: Any, tick: int, j_per_kg: float, flux_w_m2: float) -> 
     if power <= 0.0 or j_per_kg <= 0.0:
         return 0.0
     draw_j = float(getattr(ship, "burn_draw_w_s", 0.0) or 0.0)
-    if draw_j > 0.0:
-        energy_j = power * elapsed_ticks * TICK_SECONDS - draw_j
+    # N43 (V-20, canon §14.6): the window's ZBO draw rides the same ledger
+    # discipline as the burns -- the coolers ate their share of the window's
+    # production before the line gets its turn. A clean window (no cryo
+    # tanks -- every uniform ship, every storable designed stack) reads the
+    # exact pre-slice expression: x + 0.0 = x bit-identically.
+    zbo_j = float(getattr(ship, "zbo_draw_w_s", 0.0) or 0.0)
+    debt_j = draw_j + (zbo_j if zbo_j > 0.0 else 0.0)
+    if debt_j > 0.0:
+        energy_j = power * elapsed_ticks * TICK_SECONDS - debt_j
         if energy_j <= 0.0:
             # The window's bus energy went to the burns (impulsive surface
             # tickets do not move the clock -- an overloaded window): the
