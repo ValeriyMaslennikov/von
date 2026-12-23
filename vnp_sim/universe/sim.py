@@ -503,6 +503,19 @@ def _reactor_block_kw_w() -> float:
     return REACTOR_BLOCK_KW * 1000.0
 
 
+# TZ-SIM-DEEPENING §21 p.3 (night 40, the owner's live complaint: a probe
+# ascends, strands in orbit and "waits" forever): the continuous-stranding
+# vigil before the probe is LOST (cause="stranded_in_orbit"). Class-B
+# mission-operations bound, REGISTERED as such (not a physical derivation):
+# attitude/thermal/station-keeping reserves at maintenance draw -- the
+# SP-100 10-year full-load book (PHASE 3-R) bounds the reactor hardware,
+# but the operations doctrine writes a dead-stick craft off after 5
+# continuous stranded years (real safe-mode analogs are shorter by an
+# order of magnitude; 5 years is the generous reading of the owner's
+# directive "die after some time"). One number to change for the owner.
+STRAND_GRACE_TICKS = int(5.0 * TICKS_PER_YEAR)
+
+
 @dataclass
 class Ship:
     """A ship: ORBITING -> TRANSIT -> ORBITING -> LANDED -> ORBITING.
@@ -633,6 +646,15 @@ class Ship:
     # the probe is lost (level 4, terminal). Never resets -- the drive can be
     # overhauled, the hull/power/computers age.
     bus_wear: float = 0.0
+    # TZ-SIM-DEEPENING §21 (night 40): the tick this craft's orbit episode
+    # became STRANDED (None = not stranded). Set by the fleet mortality scan
+    # when the honest predicate sees no executable program left (no
+    # affordable hop, no landing ticket, no refine, no skim); any state
+    # change or recovery resets it honestly. At STRAND_GRACE_TICKS of
+    # continuous stranding the probe is LOST -- the dead mission gets its
+    # terminal state instead of an eternal "I will wait". 3-R lazy: a
+    # pre-slice pickle reads None (no episode existed), no migration.
+    stranded_tick: int | None = None
     # Last tick the onboard ISRU harvested accumulated output (refine).
     refine_tick: int = -1
     # Э9 (PHASE 3-S): the orbital radius (a, AU) of the craft's CURRENT
@@ -2160,6 +2182,34 @@ class Ship:
             fire = [j for j in fire if j not in short_set]
         return None  # pragma: no cover - the loop always settles
 
+    def _bus_reserve_shortage_at(
+        self,
+        bus_fuel_kg: float,
+        fire: tuple[int, ...],
+        theta: float,
+        fuel_req: float,
+        leak_dep: float,
+        landing_fuel: float,
+        leak_land: float,
+    ) -> float:
+        """bus_reserve_shortage_kg with the bus tank level as an ARGUMENT.
+
+        TZ-SIM-DEEPENING §21 p.1 (night 40): the anti-strand predicate prices
+        a HYPOTHOTHETICAL post-burn state (the recall gate judges the craft
+        AFTER the priced climb) without mutating anything. The expression
+        below is the historical one verbatim, only the tank read is the
+        caller's argument.
+        """
+        if not self.stage_families or not getattr(self, "stage_structs", ()):
+            return 0.0
+        bus = self.bus_stage_index
+        share = 0.0
+        if bus in fire:
+            shares = self.cluster_flow_shares(fire, theta)
+            share = shares[fire.index(bus)]
+        need = (fuel_req + leak_dep) * share + landing_fuel + leak_land
+        return max(0.0, need - (bus_fuel_kg + 1e-9))
+
     def bus_reserve_shortage_kg(
         self,
         fire: tuple[int, ...],
@@ -2174,16 +2224,21 @@ class Ship:
         leak riding it) PLUS the landing/exit reserve, which physically
         rides the bus tank from departure (the landing fires the bus, Q1;
         no cross-feed exists to top it up in flight). 0.0 when covered.
-        Uniform: 0.0 always (the pool check IS the check)."""
-        if not self.stage_families or not getattr(self, "stage_structs", ()):
-            return 0.0
-        bus = self.bus_stage_index
-        share = 0.0
-        if bus in fire:
-            shares = self.cluster_flow_shares(fire, theta)
-            share = shares[fire.index(bus)]
-        need = (fuel_req + leak_dep) * share + landing_fuel + leak_land
-        return max(0.0, need - (self.stage_fuel_kg(bus) + 1e-9))
+        Uniform: 0.0 always (the pool check IS the check).
+
+        §21: the arithmetic lives in _bus_reserve_shortage_at so the
+        anti-strand predicate can pass a hypothetical tank level; this
+        wrapper keeps the historical signature and behavior bit-identical.
+        """
+        return self._bus_reserve_shortage_at(
+            self.stage_fuel_kg(self.bus_stage_index),
+            fire,
+            theta,
+            fuel_req,
+            leak_dep,
+            landing_fuel,
+            leak_land,
+        )
 
     def stage_ue_ms(self, stage: int) -> float:
         """Effective ue of one stack stage: its family's nominal ue degraded
@@ -2668,6 +2723,13 @@ class Ship:
         in_window_wait = (
             self.state == "TRANSIT" and tick - self.depart_tick < self.wait_ticks
         )
+        # §21 p.4: the stranded-episode breakdown (computed ONLY while a
+        # vigil is live -- a healthy craft's snapshot pays nothing for it).
+        _st_v = (
+            sim._orbit_strand_state(self)
+            if self.stranded_tick is not None and self.state == "ORBITING"
+            else None
+        )
         return {
             "id": self.id,
             "state": self.state,
@@ -2767,6 +2829,55 @@ class Ship:
             "leaked_kg": round(self.leaked_kg, 1),
             "bus_wear": round(self.bus_wear, 4),
             "panel_health": round(self.panel_health, 4),
+            # TZ-SIM-DEEPENING §21 p.4 (night 40): the STRANDED episode --
+            # additive ONLY while the episode lasts (legacy views and every
+            # healthy craft stay byte-identical, no key). The FULL §21
+            # breakdown (the pilot's WHY: the tickets that cannot close and
+            # the one refine could still make) -- the predicate runs ONLY
+            # for a live episode, so the healthy snapshot pays nothing.
+            **(
+                {
+                    "stranded": {
+                        "since_tick": self.stranded_tick,
+                        "deadline_tick": self.stranded_tick
+                        + STRAND_GRACE_TICKS,
+                        "years_left": round(
+                            max(
+                                0.0,
+                                (
+                                    self.stranded_tick
+                                    + STRAND_GRACE_TICKS
+                                    - tick
+                                )
+                                / TICKS_PER_YEAR,
+                            ),
+                            3,
+                        ),
+                        **(
+                            {
+                                "landing_kg": (
+                                    None
+                                    if _st_v["landing_kg"] is None
+                                    else round(_st_v["landing_kg"], 1)
+                                ),
+                                "hop_min_kg": (
+                                    None
+                                    if _st_v["hop_min_kg"] is None
+                                    else round(_st_v["hop_min_kg"], 1)
+                                ),
+                                "refine_ready_kg": round(
+                                    _st_v["refine_ready_kg"], 1
+                                ),
+                            }
+                            if _st_v is not None
+                            else {}
+                        ),
+                    }
+                }
+                if self.stranded_tick is not None
+                and self.state == "ORBITING"
+                else {}
+            ),
             # PHASE 3-R (TZ-SIM-DEEPENING §13): the reactor blocks' resource
             # -- additive ONLY when the craft books fission blocks (the
             # legacy dicts stay byte-identical). reactor_kw is the ACTUAL
@@ -4355,22 +4466,22 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
     # (P3-T5, move-don't-rewrite): they arrive with the FleetMixin that
     # SimState inherits below; bodies verbatim.
     # ---------------- bot runner (external pilots are untrusted code) -------
-    def reachable_targets(self, ship: Ship) -> list[dict[str, Any]]:
-        """Pre-computed hop menu: what this ship can actually afford, and why.
+    def _hop_candidates(self, ship: Ship):
+        """TZ-SIM-DEEPENING §21 p.1 (night 40): ONE pricing walk shared by the
+        hop menu (reachable_targets) and the anti-strand predicate
+        (fleet._orbit_strand_state) -- one truth, no mirror drift (the
+        N23-12 lesson: "the menu the wallet cannot disagree with"). The
+        expressions are the historical menu's, moved verbatim.
 
-        This is the environment half of the bot API (owner directive
-        2026-12-01): an external agent should not have to re-derive the rocket
-        equation to decide where to fly. Every candidate is scored with the
-        ship's own staged Δv budget; `affordable` is the sim's verdict, so the
-        bot can plan around real physics instead of guessing.
+        Yields one dict per candidate planet:
+          {planet_id, star_id, name, interstellar, dist_m, dv_ms,
+           fuel_dep (the pre-leak departure price), landing_fuel (the
+           pre-leak reserve at the target), land_ok, wait_ticks, total_s}.
+        Pure: no mutation, no RNG, no clock reads; the tickets are the
+        module's own memoized pure functions.
         """
         here = self.planet(ship.planet_id)
         dry = ship.dry_kg + ship.hold_kg
-        # CORE-1 variant A (§16 п.7): the menu prices the hop fuel with the
-        # same flow mixture the ticket will use at THIS station (the station,
-        # not the target, sets the supply). Uniform craft: ue_eff == ue_ms.
-        theta_menu = self._burn_throttle(ship, None)
-        out: list[dict[str, Any]] = []
         for p in self._intel["planets"]:
             pid = str(p["id"])
             if pid == ship.planet_id:
@@ -4385,6 +4496,58 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 if inter:
                     dv_ms = 2.0 * v
                     wait = 0
+                    total_s = 0.0  # interstellar calendar: priced by the menu (hop_duration_s)
+                else:
+                    mu = star_mu(self.stars[here.star_id])
+                    dv_ms, t_h_s = hohmann(here.a_au, tgt.a_au, mu)
+                    wait = self._window_wait_ticks(here, tgt) or 0
+                    total_s = wait * TICK_SECONDS + t_h_s
+            except (KeyError, ValueError, OverflowError):
+                continue
+            yield {
+                "planet_id": pid,
+                "star_id": p["star_id"],
+                "name": p["name"],
+                "interstellar": inter,
+                "dist_m": dist_m,
+                "dv_ms": dv_ms,
+                "wait_ticks": wait,
+                "total_s": total_s,
+                "dry": dry,
+                "dep_star_id": here.star_id,
+            }
+
+    def reachable_targets(self, ship: Ship) -> list[dict[str, Any]]:
+        """Pre-computed hop menu: what this ship can actually afford, and why.
+
+        This is the environment half of the bot API (owner directive
+        2026-12-01): an external agent should not have to re-derive the rocket
+        equation to decide where to fly. Every candidate is scored with the
+        ship's own staged Δv budget; `affordable` is the sim's verdict, so the
+        bot can plan around real physics instead of guessing.
+
+        §21 (night 40): the per-target pricing walk lives in _hop_candidates
+        (shared with the anti-strand predicate); every number below is the
+        historical expression on that walk's output, byte-identical rows.
+        """
+        # CORE-1 variant A (§16 п.7): the menu prices the hop fuel with the
+        # same flow mixture the ticket will use at THIS station (the station,
+        # not the target, sets the supply). Uniform craft: ue_eff == ue_ms.
+        theta_menu = self._burn_throttle(ship, None)
+        out: list[dict[str, Any]] = []
+        for parts in self._hop_candidates(ship):
+            pid = parts["planet_id"]
+            tgt = self.planet(pid)
+            inter = parts["interstellar"]
+            dry = parts["dry"]
+            dist_m = parts["dist_m"]
+            dv_ms = parts["dv_ms"]
+            wait = parts["wait_ticks"]
+            try:
+                if inter:
+                    v = hop_cruise_ms(
+                        parts["dep_star_id"], tgt.star_id, ship.engine_name
+                    )
                     # N23-1 companion (night 23): the menu's years fly on the
                     # same basis the ticket books -- the firing SET's F_eff at
                     # this station's theta over the departure mass plus the
@@ -4399,18 +4562,15 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     menu_accel = ship.burn_eff_thrust_n(None, theta_menu) / (
                         dry + menu_fuel
                     )
-                    total_s = hop_duration_s(dist_m, v, menu_accel)
+                    years = hop_duration_s(dist_m, v, menu_accel) / YEAR_S
                 else:
-                    mu = star_mu(self.stars[here.star_id])
-                    dv_ms, t_h_s = hohmann(here.a_au, tgt.a_au, mu)
-                    wait = self._window_wait_ticks(here, tgt) or 0
-                    total_s = wait * TICK_SECONDS + t_h_s
+                    years = parts["total_s"] / YEAR_S
                 # PHYS stage 4: menu prices match what travel_to_planet
                 # charges (staged inverse for the hop) -- a menu the wallet
                 # cannot disagree with. CORE-1 variant A (§16 п.7): the same
                 # flow mixture at the same station's theta (computed once --
                 # the station, not the target, sets the supply).
-                fuel_req = staged_fuel_for_dv(
+                fuel_dep = staged_fuel_for_dv(
                     dry, dv_ms, ship.burn_ue_eff_ms(None, theta_menu), ship._firing_stages_n()
                 )
                 # Reserve the deorbit burn at the target: a hop must leave the
@@ -4452,19 +4612,18 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 )
                 land_ok = landing_ticket is not None
                 land_req = landing_ticket[1] if land_ok else float("inf")
-                fuel_req += land_req
+                fuel_req = fuel_dep + land_req
                 # PHYS stage 12 (§15): a leaking seal's surcharge is part of
                 # the honest ticket (the menu the wallet cannot disagree
                 # with -- travel_to_planet charges priced + surcharge).
                 fuel_req *= 1.0 + ship.tank_leak_frac
             except (KeyError, ValueError, OverflowError):
                 continue
-            years = total_s / YEAR_S
             out.append(
                 {
                     "planet_id": pid,
-                    "star_id": p["star_id"],
-                    "name": p["name"],
+                    "star_id": parts["star_id"],
+                    "name": parts["name"],
                     "interstellar": inter,
                     "dist_ly": round(dist_m / LIGHT_YEAR_M, 3),
                     "dv_kms": round(dv_ms / 1000.0, 2),
@@ -4622,6 +4781,128 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 ascent_now_ticket is not None
                 and ship.fuel_kg + 1e-9 >= ascent_fuel_now
             )
+        # --- TZ-SIM-DEEPENING §21 p.4 (night 40): the honest LAUNCH PLAN and
+        # the STRANDED episode -- the anti-strand verdicts the kernel itself
+        # enforces, published to EVERY pilot inside the ship block (where
+        # can_land/landing_fuel live; the my_bot mirrors and the §21 test
+        # matrix read them there). LANDED-only / episode-only keys: every
+        # legacy observation stays byte-identical (the isru-precedent
+        # additive discipline). The launch_plan prices the CURRENT tank at
+        # the CURRENT hold: the recall fuel line tops off from the depot
+        # first (the chain window's worth), so the real gate can only see a
+        # BETTER state than this block -- would_strand=true here is the
+        # honest conservative "keep mining/refining first".
+        _launch_plan_block: dict[str, Any] | None = None
+        _stranded_block: dict[str, Any] | None = None
+        if ship.state == "LANDED":
+            planet_lp = self._ship_planet(ship)
+            v_orb_lp = low_orbit_speed_ms(planet_lp)
+            g_lp = surface_gravity_ms2(planet_lp)
+            theta_lp = self._burn_throttle(ship, ship.bus_stage_index)
+            basis_lp = ship.ascent_burn_basis()
+            if basis_lp is not None:
+                thrust_lift_lp, j_lift_lp, ue_seq_lp, fracs_lp = basis_lp
+                if theta_lp < 1.0 and ship.stage_family_electric(j_lift_lp):
+                    thrust_lift_lp *= theta_lp
+                ticket_lp = surface_burn_ticket_seq(
+                    ship.dry_kg + ship.hold_kg, v_orb_lp, thrust_lift_lp,
+                    g_lp, ue_seq_lp, fracs_lp, phase="ascent",
+                )
+            else:
+                ue_sur_lp, thrust_sur_lp, stages_sur_lp = (
+                    ship.surface_burn_params()
+                )
+                if theta_lp < 1.0 and ship.stage_family_electric(
+                    ship.bus_stage_index
+                ):
+                    thrust_sur_lp *= theta_lp
+                ticket_lp = surface_burn_ticket(
+                    ship.dry_kg + ship.hold_kg, v_orb_lp, thrust_sur_lp,
+                    g_lp, ue_sur_lp, stages_sur_lp, phase="ascent",
+                )
+            if ticket_lp is None:
+                # Too heavy to lift at all: the existing too_heavy_to_lift
+                # refusal owns the launch; the plan says so honestly.
+                _launch_plan_block = {
+                    "ascent_fuel_kg": None,
+                    "return_fuel_kg": None,
+                    "hop_min_fuel_kg": None,
+                    "would_strand": True,
+                    "note": (
+                        "стек не поднимается с этой планеты "
+                        "(too_heavy_to_lift): нужен другой чертёж, меньше "
+                        "груза или больше тяги"
+                    ),
+                }
+            else:
+                fuel_req_lp = ticket_lp[1]
+                leak_lp = self._leak_kg(ship, fuel_req_lp)
+                fuel_post_lp, bus_post_lp = self._post_ascent_levels(
+                    ship, fuel_req_lp, leak_lp
+                )
+                verdict_lp = self._orbit_strand_state(
+                    ship, fuel_kg=fuel_post_lp, bus_fuel_kg=bus_post_lp
+                )
+                _launch_plan_block = {
+                    "ascent_fuel_kg": round(fuel_req_lp + leak_lp, 1),
+                    "return_fuel_kg": (
+                        None
+                        if verdict_lp["landing_kg"] is None
+                        else round(verdict_lp["landing_kg"], 1)
+                    ),
+                    "hop_min_fuel_kg": (
+                        None
+                        if verdict_lp["hop_min_kg"] is None
+                        else round(verdict_lp["hop_min_kg"], 1)
+                    ),
+                    "would_strand": bool(verdict_lp["stranded"]),
+                    "note": (
+                        "план взлёта: подъём стоит ascent_fuel_kg, после "
+                        "него в баке останется "
+                        f"{round(max(0.0, fuel_post_lp), 1)} кг; "
+                        "return_fuel_kg — билет возврата (посадка сюда же), "
+                        "hop_min_fuel_kg — самый дешёвый перелёт из меню; "
+                        "would_strand=true значит среда ОТКАЖЕТ взлёту "
+                        "(ascent_would_strand): после орбиты нечем ни "
+                        "вернуться, ни улететь — копи/синтезируй топливо, "
+                        "сбрось балласт или перебалансируй трюм; линия "
+                        "заправки recall доливает бак из депо (окном цепи), "
+                        "вердикт от этого только улучшается"
+                    ),
+                }
+        elif ship.state == "ORBITING" and ship.stranded_tick is not None:
+            verdict_st = self._orbit_strand_state(ship)
+            _stranded_block = {
+                "since_tick": ship.stranded_tick,
+                "deadline_tick": ship.stranded_tick + STRAND_GRACE_TICKS,
+                "years_left": round(
+                    max(
+                        0.0,
+                        (
+                            ship.stranded_tick + STRAND_GRACE_TICKS - self.tick
+                        )
+                        / TICKS_PER_YEAR,
+                    ),
+                    3,
+                ),
+                "landing_kg": (
+                    None
+                    if verdict_st["landing_kg"] is None
+                    else round(verdict_st["landing_kg"], 1)
+                ),
+                "hop_min_kg": (
+                    None
+                    if verdict_st["hop_min_kg"] is None
+                    else round(verdict_st["hop_min_kg"], 1)
+                ),
+                "refine_ready_kg": round(verdict_st["refine_ready_kg"], 1),
+                "note": (
+                    "аппарат застрял на орбите: после дедлайна погибнет "
+                    "(stranded_in_orbit); refine_ready_kg > 0 — "
+                    "единственный честный выход (руда в трюме -> топливо), "
+                    "иначе действуй чем угодно, что изменит вердикт"
+                ),
+            }
         obs: dict[str, Any] = {
             "tick": self.tick,
             "years": self.years,
@@ -4763,6 +5044,20 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     None if ascent_fuel_now is None else round(ascent_fuel_now, 1)
                 ),
                 "can_ascend_partial": can_ascend_now,
+                # §21 p.4 (night 40): the anti-strand verdicts -- additive
+                # keys inside the ship block, ONLY where they apply (the
+                # can_land/landing_fuel neighborhood); every legacy
+                # observation stays byte-identical.
+                **(
+                    {"launch_plan": _launch_plan_block}
+                    if _launch_plan_block is not None
+                    else {}
+                ),
+                **(
+                    {"stranded": _stranded_block}
+                    if _stranded_block is not None
+                    else {}
+                ),
             },
             # --- EVO-V1: the design channel (bot may propose a child build) ---
             "genome": ship.genome.as_dict(),

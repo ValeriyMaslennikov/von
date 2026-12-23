@@ -6520,6 +6520,14 @@ func _lineage_state_text(e: Dictionary) -> String:
                 var cause := str(e.get("death_cause", ""))
                 var yr := fmt_years(float(e.get("death_tick", 0)) / TICKS_PER_YEAR)
                 return "† %s (%s)" % [cause if cause != "" else "утрачен", yr]
+        # N40 (TZ-SIM-DEEPENING §21): the live stranded vigil -- the sim
+        # publishes the episode's since/deadline ticks (I-8: the client
+        # only FORMATS the deadline, it never recomputes the grace).
+        if e.has("stranded_deadline_tick"):
+                var left := float(int(e.get("stranded_deadline_tick", 0)) - sim_tick)
+                if left > 0.0:
+                        return "СТРАНД, гибель через %s" % fmt_eta(left)
+                return "СТРАНД (дедлайн прошёл)"
         match str(e.get("state", "")):
                 "TRANSIT":
                         return "в полёте"

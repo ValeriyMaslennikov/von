@@ -1,0 +1,1010 @@
+"""N40-S1 (night 40, TZ-SIM-DEEPENING §21): the ANTI-STRAND slice test matrix.
+
+The owner's live complaint (night 40): a probe reaches orbit and idles forever
+("not enough fuel, will wait") although waiting cannot help -- propellant does
+not appear in orbit. The §21 slice closes the two honest gaps:
+
+  1. the ASYMMETRY: a hop must carry its landing reserve at the target
+     (PHYS stage 10), but `recall` let a craft burn its tank down to a
+     bare ascent ticket and strand itself in orbit. The new gate refuses
+     `ascent_would_strand` when the POST-ASCENT state has no program.
+  2. the NON-TERMINAL DERELICT: a craft that can neither leave, land,
+     refuel nor skim hung in orbit forever. The mortality scan now opens
+     a SHIP_STRANDED episode and, after STRAND_GRACE_TICKS (5 years,
+     class-B), kills the craft with SHIP_LOST cause="stranded_in_orbit".
+
+THE MATRIX IS RED BY DESIGN: it pins the kernel contract (the names below)
+BEFORE the implementation lands. Every pin must fail against the current
+kernel for its EXPECTED reason (AttributeError: no `stranded_tick` / no
+`_orbit_strand_state`; KeyError: no `launch_plan`/`stranded` block; the
+missing `ascent_would_strand` refusal; the missing SHIP_STRANDED/SHIP_LOST
+events) -- never for an import/syntax error of this file. The pinned names
+(docs/TZ-SIM-DEEPENING.md §21, the formulas-before-code contract):
+
+  - Ship field          `stranded_tick: int | None = None`      (3-R lazy)
+  - module constant     `STRAND_GRACE_TICKS = int(5.0 * TICKS_PER_YEAR)`
+  - SimState predicate  `_orbit_strand_state(ship, *, fuel_kg=None,
+                        bus_fuel_kg=None) -> dict` with EXACTLY the keys
+                        {can_land, landing_kg, can_hop, hop_min_kg,
+                        can_refine, refine_ready_kg, can_skim, stranded}
+  - recall() gate       `_fail(ship, "ascent_would_strand")` AFTER the fuel
+                        sufficiency checks, BEFORE any draw; the depot loads
+                        that already happened stay
+  - the mortality scan  SHIP_STRANDED (once per episode) -> SHIP_LOST
+                        (cause="stranded_in_orbit") -> the deaths registry
+                        entry with the SAME keys as the bus_wear entry
+  - observability       `_bot_observation["ship"]["launch_plan"]` (LANDED),
+                        `"stranded"` block (a stranded episode) in
+                        `_bot_observation["ship"]` AND `Ship.to_view`;
+                        byte-identical legacy shapes otherwise
+  - my_bot mirrors      FAILURES + "ascent_would_strand" (fuel
+                        mobilization), `_recall_ready` reading
+                        launch_plan (return_fuel_kg leg floor, not the
+                        MIN_FUEL_KG fallback), `_validate` eating the
+                        doomed recall, `_when_orbiting` silent in a true
+                        strand
+
+Scene discipline (the battery's conventions): every test builds its own sim
+(deterministic seeds, no RNG in the kernel paths exercised), prices every
+ticket with the kernel's OWN pure functions (no re-derived algebra), and
+white-boxes only state the tests own (tank levels, hold contents, tick,
+planet density never touched here). The universe split follows the battery
+default: the pins that need the MEASURED solar system (giants, the dry
+Earth crust, the Mars window) use the `real_env` fixture of
+tests/test_first_departure.py; the pure strand mechanics run on the legacy
+generation the conftest battery default selects.
+"""
+
+from __future__ import annotations
+
+import math
+import pickle
+
+import pytest
+
+import vnp_sim.universe.minor as minor
+import vnp_sim.universe.sim as simmod
+from vnp_sim.core.si import DECIDE_EVERY_TICKS
+from vnp_sim.engineering.production import (
+    PROP_SYNTH_J_PER_KG,
+    chain_budget_kg,
+    synth_plan,
+)
+from vnp_sim.units.my_bot import MIN_FUEL_KG, Bot
+from vnp_sim.universe.genome import Genome
+from vnp_sim.universe.propulsion import (
+    fuel_for_dv,
+    surface_burn_ticket,
+    surface_burn_ticket_seq,
+)
+from vnp_sim.universe.sim import (
+    TICKS_PER_YEAR,
+    SimState,
+    low_orbit_speed_ms,
+    surface_gravity_ms2,
+)
+
+# NOTE (RED discipline): `STRAND_GRACE_TICKS` and `_orbit_strand_state` are
+# NEW kernel names -- they are touched ONLY through `simmod.` / instance
+# calls inside the tests so the file imports cleanly against the pre-slice
+# kernel and every pin fails for its expected AttributeError, never an
+# ImportError of this file.
+
+LEGACY_SEED = 42
+TRAITS = {"boldness": 0.5, "drive": 0.5, "patience": 0.5, "curiosity": 0.5}
+# The canonical strand staging: a pool below the return ticket, below every
+# menu hop, below the belt-skimming pass and with an empty hold -- no
+# program exists. 5 t is below all of them on every scene world here.
+STRAND_FUEL_KG = 5_000.0
+
+
+@pytest.fixture()
+def real_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tests/test_first_departure.py contract: these sims see the REAL
+    measured universe (the battery default is the legacy generation)."""
+    monkeypatch.delenv("VON_SOLAR_LEGACY", raising=False)
+    monkeypatch.delenv("VON_SOLAR_LEGACY_FROM_CONFTEST", raising=False)
+
+
+# ---------------- scene helpers (the kernel's own pricing, no algebra) ------
+
+
+def _legacy_sim() -> SimState:
+    """A fresh legacy-generation sim (the conftest battery default)."""
+    return SimState.create(LEGACY_SEED)
+
+
+def _spawn(sim: SimState, ship_id: str, planet_id: str) -> simmod.Ship:
+    """A non-bot probe at `planet_id` with a drained event log."""
+    ship = sim.spawn_ship(ship_id, "sol", planet_id, is_bot=False)
+    sim.drain_events()
+    return ship
+
+
+def _tickets(sim: SimState, ship: simmod.Ship) -> tuple[tuple[float, float], tuple[float, float]]:
+    """(ascent, landing): the EXACT uniform recall()/deploy() standard
+    tickets on the craft's current dry+hold -- the same pure calls both
+    gates price by (fleet.py), so the test never re-derives physics."""
+    planet = sim._ship_planet(ship)
+    ue, thrust, stages = ship.surface_burn_params()
+    m = ship.dry_kg + ship.hold_kg
+    v = low_orbit_speed_ms(planet)
+    g = surface_gravity_ms2(planet)
+    asc = surface_burn_ticket(m, v, thrust, g, ue, stages, phase="ascent")
+    land = surface_burn_ticket(m, v, thrust, g, ue, stages, phase="landing")
+    assert asc is not None, "scene guard: the anchor world must admit the ascent"
+    assert land is not None, "scene guard: the anchor world must admit the landing"
+    return asc, land
+
+
+def _landing_kg(ship: simmod.Ship, land: tuple[float, float]) -> float:
+    """The return ticket WITH its PHYS-stage-12 leak surcharge -- the
+    predicate's `landing_kg` (deploy() prices ticket + leak the same way)."""
+    return land[1] * (1.0 + ship.tank_leak_frac)
+
+
+def _ascent_kg(ship: simmod.Ship, asc: tuple[float, float]) -> float:
+    """The ascent ticket with its leak surcharge (recall()'s own terms)."""
+    return asc[1] * (1.0 + ship.tank_leak_frac)
+
+
+def _hop_min(sim: SimState, ship: simmod.Ship) -> float | None:
+    """The cheapest land_ok menu price (the predicate's `hop_min_kg`; the
+    menu prices do not depend on the current tank)."""
+    prices = [r["fuel_kg"] for r in sim.reachable_targets(ship) if r["land_ok"]]
+    return min(prices) if prices else None
+
+
+def _of(events: list[dict], kind: str) -> list[dict]:
+    return [e for e in events if e.get("event") == kind]
+
+
+# ---------------- (a) the ascent_would_strand refusal -----------------------
+
+
+def test_pin_a_ascent_would_strand_refusal_and_honest_loads(real_env) -> None:
+    """(a) §21.5: post-fuel < the return ticket AND no hop affordable ->
+    recall refuses `ascent_would_strand`, the craft stays LANDED, and the
+    depot loads that already happened stay honestly done."""
+    sim = SimState.create(LEGACY_SEED)
+    ship = _spawn(sim, "P-1", "sol-earth")
+    ship.state = "LANDED"
+    assert sum(sim.get_surface("sol-earth").stored_kg.values()) == 0.0
+    asc, land = _tickets(sim, ship)
+    hop = _hop_min(sim, ship)
+    # the stranded staging: the post-ascent pool covers NOTHING
+    post_pool = 10_000.0
+    assert _landing_kg(ship, land) > post_pool, "scene guard: no return program"
+    assert hop is None or hop > post_pool, "scene guard: no affordable mission"
+    staged = _ascent_kg(ship, asc) + post_pool
+    ship.set_tanks(staged)
+    sim.drain_events()
+
+    ok = sim.recall(ship.id)
+    assert ok is False, (
+        "the ascent must refuse: the post-ascent pool covers neither the "
+        "return ticket nor any menu hop (the flight-director program)"
+    )
+    assert ship.last_result == "ascent_would_strand"
+    assert ship.state == "LANDED"
+    assert ship.fuel_kg == staged, "a refused ascent debits nothing"
+    ev = sim.drain_events()
+    assert [e["event"] for e in ev] == ["ACTION_FAILED"], (
+        "no burn may fire on a refused ascent"
+    )
+    assert ev[0]["reason"] == "ascent_would_strand"
+
+    # the loads-stay-honest half: BOTH depot loads happen BEFORE the gate
+    # (the same semantics as the not_enough_fuel refusal) and STAY -- mass
+    # already in the hold AND in the tank. The depot keeps ore PAST the hold
+    # request, so the ISRU fuel line tops the tank with ONE window's worth
+    # and SPENDS the chain window: the post-ascent craft has neither a
+    # landing program, nor a hop, nor a refine program (the spent window) --
+    # the stranded verdict is the SAME whatever the predicate's state
+    # mirror reads, and the craft honestly keeps filling on the surface.
+    surface = sim.get_surface("sol-earth")
+    surface.stored_kg["metal_ore"] = 12_000.0
+    hold = 5_000.0
+    budget = chain_budget_kg(
+        ship, sim.tick, PROP_SYNTH_J_PER_KG, sim._chain_flux(ship)
+    )
+    assert budget > 0.0, "scene guard: the launch line has an open window"
+    # the heavier ticket the loaded craft will price (dry + the planned hold):
+    planet = sim._ship_planet(ship)
+    ue, thrust, stages = ship.surface_burn_params()
+    m5 = ship.dry_kg + hold
+    v = low_orbit_speed_ms(planet)
+    g = surface_gravity_ms2(planet)
+    asc5 = surface_burn_ticket(m5, v, thrust, g, ue, stages, phase="ascent")
+    land5 = surface_burn_ticket(m5, v, thrust, g, ue, stages, phase="landing")
+    assert asc5 is not None and land5 is not None
+    assert staged >= _ascent_kg(ship, asc5), "scene guard: the loaded ascent still prices"
+    assert staged - _ascent_kg(ship, asc5) < land5[1] * (1.0 + ship.tank_leak_frac)
+    ok2 = sim.recall(ship.id, hold_kg=hold)
+    assert ok2 is False
+    assert ship.last_result == "ascent_would_strand"
+    assert ship.state == "LANDED"
+    assert ship.hold_kg == pytest.approx(hold), "the depot load STAYED (honest loads)"
+    assert ship.fuel_kg == pytest.approx(staged + budget), (
+        "the ISRU window batch the fuel line placed STAYED -- and no debit"
+    )
+    assert sum(surface.stored_kg.values()) == pytest.approx(
+        12_000.0 - hold - budget
+    ), "the depot paid exactly the two loads, nothing else"
+    ev2 = sim.drain_events()
+    assert [e["event"] for e in ev2] == ["DEPOT_LOADED", "ACTION_FAILED"]
+    assert ev2[-1]["reason"] == "ascent_would_strand"
+
+
+# ---------------- (b) the return program makes the ascent legal -------------
+
+
+def test_pin_b_return_program_makes_the_ascent_legal(real_env) -> None:
+    """(b) §21.5: post-fuel >= the return ticket (no hop needed) -> the
+    ascent is LEGAL (the return program exists) and the path stays legacy."""
+    sim = SimState.create(LEGACY_SEED)
+    ship = _spawn(sim, "B-1", "sol-earth")
+    ship.state = "LANDED"
+    asc, land = _tickets(sim, ship)
+    post = _landing_kg(ship, land) * 1.08
+    staged = _ascent_kg(ship, asc) + post
+    ship.set_tanks(staged)
+    sim.drain_events()
+
+    assert sim.recall(ship.id) is True
+    assert ship.state == "ORBITING"
+    assert ship.fuel_kg == pytest.approx(post)
+    sim._check_fleet_mortality()
+    ev = sim.drain_events()
+    assert not _of(ev, "SHIP_STRANDED"), "a covered return program is no strand"
+    assert not _of(ev, "SHIP_LOST")
+    assert ship.id in sim.ships
+    assert ship.stranded_tick is None  # (RED pre-slice: AttributeError)
+
+
+# ---------------- (c) the hop mission makes the ascent legal ----------------
+
+
+def test_pin_c_hop_mission_makes_the_ascent_legal(real_env) -> None:
+    """(c) §21.5: post-fuel < the return ticket BUT an affordable hop exists
+    -> the ascent is LEGAL (the mission exists). The real solar system gives
+    the honest window: the Earth return ticket (176 t) costs more than the
+    cheapest menu hop (Mars, 155 t)."""
+    sim = SimState.create(LEGACY_SEED)
+    ship = _spawn(sim, "C-1", "sol-earth")
+    ship.state = "LANDED"
+    asc, land = _tickets(sim, ship)
+    hop = _hop_min(sim, ship)
+    assert hop is not None and hop < _landing_kg(ship, land), (
+        "scene guard: the measured system must admit the (c) window"
+    )
+    post = hop * 1.03
+    assert post < _landing_kg(ship, land)
+    ship.set_tanks(_ascent_kg(ship, asc) + post)
+    sim.drain_events()
+
+    assert sim.recall(ship.id) is True
+    assert ship.state == "ORBITING"
+    sim._check_fleet_mortality()
+    assert not _of(sim.drain_events(), "SHIP_STRANDED")
+    # one truth: the verdict the scan used is the predicate's own
+    v = sim._orbit_strand_state(ship)  # (RED pre-slice: AttributeError)
+    assert v["can_hop"] is True
+    assert v["can_land"] is False
+    assert v["stranded"] is False
+
+
+# ---------------- (d) the Q1 bus-tank branch on a designed stack ------------
+
+
+def test_pin_d_designed_pool_covers_but_bus_tank_does_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """(d) §21.5 (Q1): a DESIGNED stack whose post-ascent POOL covers the
+    return ticket while its BUS TANK cannot -> the refusal. The landing
+    burns the bus tank alone (B-2: no cross-feed exists) -- a rich ion
+    cruise stage must not mask a poor bus."""
+    # belt mining is a foreign owner gate (VON_SMALL_BODIES); this pin
+    # isolates the Q1 branch -- the gate is pinned closed at call time the
+    # same way economy.skim_belt reads it.
+    monkeypatch.setattr(minor, "SMALL_BODIES", False)
+    sim = _legacy_sim()
+    genome = Genome(
+        engine_name="electric-ion",
+        stages=2,
+        dry_kg=300_000.0,
+        rover_count=2,
+        fuel_frac=2.0,
+        hold_frac=1.7,
+        engines=2,
+        stage_engines=("electric-ion", "nuclear-thermal"),
+        stage_fuel_frac=(0.25, 0.75),
+        traits=dict(TRAITS),
+    )
+    ship = sim.spawn_ship("D-1", "sol", "sol-p1", is_bot=False, genome=genome)
+    ship.state = "LANDED"
+    sim.drain_events()
+    planet = sim._ship_planet(ship)
+    g = surface_gravity_ms2(planet)
+    v = low_orbit_speed_ms(planet)
+    basis = ship.ascent_burn_basis()
+    assert basis is not None, "scene guard: a designed stack prices bottom-up"
+    thrust_lift, _j_lift, ue_seq, fracs = basis
+    ticket = surface_burn_ticket_seq(
+        ship.dry_kg + ship.hold_kg, v, thrust_lift, g, ue_seq, fracs, phase="ascent"
+    )
+    assert ticket is not None
+    fuel_req = ticket[1]
+    # recall()'s own phase walk: bus ignites first, the shares are the
+    # ticket's fracs over the reversed firing set
+    phase_tanks = tuple(reversed(ship.burn_set_stages(None)))
+    n = len(phase_tanks)
+    shares = fracs if fracs is not None and len(fracs) == n else (1.0 / n,) * n
+    bus = ship.bus_stage_index
+    bus_share = shares[phase_tanks.index(bus)]
+    ue_l, thrust_l, stages_l = ship.surface_burn_params()
+    land = surface_burn_ticket(
+        ship.dry_kg + ship.hold_kg, v, thrust_l, g, ue_l, stages_l, phase="landing"
+    )
+    assert land is not None
+    return_kg = land[1] * (1.0 + ship.tank_leak_frac)
+    # the Q1 staging: every phase tank covers its share (the ascent prices),
+    # the post POOL covers the return, the post BUS TANK cannot. The cruise
+    # tank rides at its full 225 t design cap (25%), the bus at 300 t of its
+    # 675 t cap (75%) -- enough for its own ascent phase, nothing for the
+    # return the POOL can still cover.
+    bus_pre, cruise_pre = 300_000.0, 225_000.0
+    ship.set_tanks(bus_pre + cruise_pre, per_stage=(cruise_pre, bus_pre))
+    assert bus_pre >= fuel_req * bus_share + 1e-9, "scene guard: the bus phase prices"
+    assert cruise_pre >= fuel_req * (1.0 - bus_share) + 1e-9
+    bus_post = bus_pre - fuel_req * bus_share
+    pool_post = bus_pre + cruise_pre - fuel_req
+    assert pool_post >= return_kg, "scene guard: the POOL covers the return"
+    assert bus_post < return_kg, "scene guard: the BUS TANK does not (Q1)"
+    stocks0 = [ship.stage_fuel_kg(j) for j in range(len(ship.stage_structs))]
+
+    ok = sim.recall(ship.id)
+    assert ok is False, (
+        "the designed ascent must refuse: only the pool covers the return -- "
+        "the landing burns the bus tank alone (Q1)"
+    )
+    assert ship.last_result == "ascent_would_strand"
+    assert ship.state == "LANDED"
+    assert [ship.stage_fuel_kg(j) for j in range(len(ship.stage_structs))] == stocks0, (
+        "a refused ascent debits no phase tank"
+    )
+
+
+# ---------------- (e) giants in the menu do not break the return gate -------
+
+
+def test_pin_e_giant_menu_rows_do_not_break_the_return_gate(real_env) -> None:
+    """(e) §21.5: a gas giant in the target system keeps the menu honest
+    (land_ok=False rows, no inf leaking into hop_min) and the return gate
+    on one's own landable body still works; a craft AT the giant is judged
+    by its honest exit hop."""
+    sim = SimState.create(LEGACY_SEED)
+    ship = _spawn(sim, "E-1", "sol-earth")
+    ship.state = "ORBITING"
+    menu = sim.reachable_targets(ship)
+    giants = {
+        r["planet_id"]
+        for r in menu
+        if not sim.planet(r["planet_id"]).landable
+    }
+    assert "sol-jupiter" in giants, "scene guard: the measured Sol carries a giant"
+    for row in menu:
+        if row["planet_id"] in giants:
+            # the honest menu row: no solid surface, no landing promise
+            assert row["land_ok"] is False
+            assert math.isinf(row["fuel_kg"])
+            assert row["affordable"] is False
+
+    # the return gate on the OWN landable body is untouched by the giants
+    ship.state = "LANDED"
+    asc, land = _tickets(sim, ship)
+    hop = _hop_min(sim, ship)
+    assert hop is not None and hop < _landing_kg(ship, land)
+    ship.set_tanks(_ascent_kg(ship, asc) + _landing_kg(ship, land) * 1.08)
+    sim.drain_events()
+    assert sim.recall(ship.id) is True
+    assert ship.state == "ORBITING"
+    v = sim._orbit_strand_state(ship)  # (RED pre-slice: AttributeError)
+    assert v["landing_kg"] == pytest.approx(_landing_kg(ship, land), rel=1e-9)
+    assert v["hop_min_kg"] is not None and math.isfinite(v["hop_min_kg"]), (
+        "the giant rows' inf must never leak into the hop minimum"
+    )
+    # the menu row is ROUNDED to 0.1 kg at publication; the predicate's
+    # hop_min is the same raw price (rounded only where blocks publish).
+    assert v["hop_min_kg"] == pytest.approx(hop, abs=0.05)
+    assert v["stranded"] is False
+
+    # a craft parked at the giant: the honest exit-hop verdicts
+    j = _spawn(sim, "J-1", "sol-jupiter")
+    j.state = "ORBITING"
+    vj = sim._orbit_strand_state(j)
+    assert vj["can_land"] is False and vj["landing_kg"] is None, (
+        "no solid surface: no landing ticket, no promise"
+    )
+    hj = _hop_min(sim, j)
+    assert hj is not None
+    j.set_tanks(hj * 1.2)  # the exit hop affordable
+    vj2 = sim._orbit_strand_state(j)
+    assert vj2["can_hop"] is True and vj2["stranded"] is False, (
+        "a giant with an affordable exit hop is not a death trap"
+    )
+    j.set_tanks(STRAND_FUEL_KG * 2.0)  # below the exit hop AND the skim pass
+    assert j.fuel_kg < hj
+    vj3 = sim._orbit_strand_state(j)
+    assert vj3["stranded"] is True, "the honest derelict at the giant"
+
+
+# ---------------- (f) the predicate's four program verdicts -----------------
+
+
+def test_pin_f1_refine_program_prevents_strand() -> None:
+    """(f) §21.5: ore + an open chain window -> can_refine=True, the craft
+    is NOT stranded; refine_ready_kg is the same min-chain quantity the
+    ISRU block will publish."""
+    sim = _legacy_sim()
+    ship = _spawn(sim, "C-1", "sol-p1")
+    ship.state = "ORBITING"
+    ship.hold_kg = 50_000.0
+    ship.set_tanks(20_000.0)
+    v = sim._orbit_strand_state(ship)  # (RED pre-slice: AttributeError)
+    assert v["can_refine"] is True
+    budget = chain_budget_kg(ship, sim.tick, PROP_SYNTH_J_PER_KG, sim._chain_flux(ship))
+    assert budget > 0.0
+    expected = min(ship.hold_kg, ship.fuel_cap_kg - ship.fuel_kg, budget)
+    assert v["refine_ready_kg"] == pytest.approx(expected, rel=1e-6)
+    assert v["stranded"] is False
+
+
+def test_pin_f2_unmineable_substances_strand_honestly(
+    real_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """(f) §21.5: a xenon bus (0.1 ppm crustal: not mineable) and an LH2
+    bus over the MEASURED DRY Earth crust (no water: no hydrogen) strand
+    honestly even with ore in the hold; the storable twin at the same dry
+    crust still refines (the class-C 1:1 line) and does not strand."""
+    # the belt gate is foreign to this pin; the real Sol carries belts, so
+    # pin it closed to isolate the SUBSTANCE branch
+    monkeypatch.setattr(minor, "SMALL_BODIES", False)
+    sim = SimState.create(LEGACY_SEED)
+    water = sim.crust_water_wt("sol-earth")
+    assert water == 0.0, "scene guard: the measured Earth crust is dry"
+    # the xenon-bus twin: an NTP cruise stage over an ION bus declaring xenon
+    gx = Genome(
+        engine_name="nuclear-thermal",
+        stages=2,
+        dry_kg=300_000.0,
+        rover_count=2,
+        fuel_frac=2.0,
+        hold_frac=1.7,
+        engines=2,
+        stage_engines=("nuclear-thermal", "electric-ion"),
+        stage_fuel_frac=(0.25, 0.30),
+        stage_tank_kinds=("storable", "xenon"),
+        traits=dict(TRAITS),
+    )
+    x = sim.spawn_ship("X-1", "sol", "sol-earth", is_bot=False, genome=gx)
+    x.state = "ORBITING"
+    assert x.synth_product_kind() == "xenon", "scene guard: the declared bus kind"
+    assert synth_plan("xenon", water) is None, "xenon is recycling/transfers only"
+    x.hold_kg = 50_000.0
+    x.set_tanks(10_000.0)
+    v = sim._orbit_strand_state(x)  # (RED pre-slice: AttributeError)
+    assert v["can_refine"] is False
+    assert v["can_land"] is False and v["landing_kg"] is None, (
+        "the 6.6 N ion bus cannot arrest the fall at Earth g"
+    )
+    assert v["can_hop"] is False
+    assert v["hop_min_kg"] is None, "no land_ok row exists for this stack"
+    assert v["stranded"] is True
+
+    # the LH2 twin over the dry crust: hydrogen cannot be mined from rock
+    # that carries none (the honest ISRU geography)
+    gh = Genome(
+        engine_name="electric-ion",
+        stages=2,
+        dry_kg=300_000.0,
+        rover_count=2,
+        fuel_frac=2.0,
+        hold_frac=1.7,
+        engines=2,
+        stage_engines=("electric-ion", "nuclear-thermal"),
+        stage_fuel_frac=(0.25, 0.30),
+        stage_tank_kinds=("storable", "LH2"),
+        traits=dict(TRAITS),
+    )
+    h = sim.spawn_ship("H-1", "sol", "sol-earth", is_bot=False, genome=gh)
+    h.state = "ORBITING"
+    assert h.synth_product_kind() == "LH2"
+    assert synth_plan("LH2", water) is None
+    h.hold_kg = 50_000.0
+    h.set_tanks(10_000.0)
+    vh = sim._orbit_strand_state(h)
+    assert vh["can_refine"] is False and vh["stranded"] is True
+
+    # the storable twin: the same dry crust, the class-C 1:1 line -- no strand
+    s = _spawn(sim, "S-1", "sol-earth")
+    s.state = "ORBITING"
+    s.hold_kg = 50_000.0
+    s.set_tanks(10_000.0)
+    vs = sim._orbit_strand_state(s)
+    assert vs["can_refine"] is True and vs["stranded"] is False
+
+
+def test_pin_f3_the_skim_gate_is_the_owner_controlled_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """(f) §21.5: can_skim is true ONLY under the open owner gate
+    (VON_SMALL_BODIES): with the rubble pass affordable but the return
+    ticket not, the gate decides between a program and a strand."""
+    sim = _legacy_sim()
+    ship = _spawn(sim, "K-1", "sol-p1")
+    ship.state = "ORBITING"
+    assert sim.minor_bodies.get("sol"), "scene guard: the legacy Sol carries a belt"
+    skim_kg = fuel_for_dv(
+        ship.dry_kg + ship.hold_kg, minor.SKIM_DV_KMS * 1000.0, ship.ue_ms
+    )
+    ship.set_tanks(skim_kg * 1.3)  # the belt pass is affordable...
+    _asc, land = _tickets(sim, ship)
+    assert ship.fuel_kg < _landing_kg(ship, land), "...but the landing is not"
+    assert (_hop_min(sim, ship) or math.inf) > ship.fuel_kg
+
+    monkeypatch.setattr(minor, "SMALL_BODIES", False)
+    v = sim._orbit_strand_state(ship)  # (RED pre-slice: AttributeError)
+    assert v["can_skim"] is False
+    assert v["stranded"] is True, "the closed gate leaves no program"
+
+    monkeypatch.setattr(minor, "SMALL_BODIES", True)
+    v2 = sim._orbit_strand_state(ship)
+    assert v2["can_skim"] is True
+    assert v2["stranded"] is False, "the open gate IS the program"
+
+
+# ---------------- (g) the episode: once, deadline, recovery -----------------
+
+
+def test_pin_g_ship_stranded_emits_once_deadline_and_recovers() -> None:
+    """(g) §21.5: the scan opens the episode with SHIP_STRANDED exactly
+    ONCE (deadline = stranded_tick + STRAND_GRACE_TICKS), the recovery
+    (refine) resets the counter honestly, and a re-strand opens a NEW
+    episode with a shifted deadline."""
+    sim = _legacy_sim()
+    ship = _spawn(sim, "G-1", "sol-p1")
+    ship.state = "ORBITING"
+    ship.set_tanks(STRAND_FUEL_KG)
+    sim.tick = 2_000
+    sim.drain_events()
+
+    sim._check_fleet_mortality()
+    ev = _of(sim.drain_events(), "SHIP_STRANDED")
+    assert ev, "the mortality scan must open the stranded episode"  # RED: no event
+    assert len(ev) == 1, "the episode event fires exactly once"
+    e = ev[0]
+    assert set(e) == {
+        "event", "tick", "ship_id", "planet_id", "fuel_kg",
+        "hop_min_kg", "landing_kg", "refine_ready_kg", "deadline_tick",
+    }
+    assert e["ship_id"] == ship.id and e["planet_id"] == "sol-p1"
+    grace = int(5.0 * TICKS_PER_YEAR)
+    assert ship.stranded_tick == 2_000
+    assert e["deadline_tick"] == 2_000 + grace
+    assert e["fuel_kg"] == pytest.approx(STRAND_FUEL_KG, abs=1.0)
+
+    # once-only: further scans stay silent while the episode continues
+    for _ in range(3):
+        sim.tick += DECIDE_EVERY_TICKS
+        sim._check_fleet_mortality()
+    assert not _of(sim.drain_events(), "SHIP_STRANDED")
+
+    # the viewer sees the deadline (§21.4: to_view gains the block)
+    view = ship.to_view(sim.tick, sim)
+    assert set(view["stranded"]) == {
+        "since_tick", "deadline_tick", "years_left",
+        "landing_kg", "hop_min_kg", "refine_ready_kg",
+    }
+    assert view["stranded"]["since_tick"] == 2_000
+    assert view["stranded"]["deadline_tick"] == 2_000 + grace
+    assert view["stranded"]["years_left"] == pytest.approx(5.0, abs=0.05)
+
+    # the recovery: ISRU closes the return program -> the scan RESETS
+    ship.hold_kg = 200_000.0
+    for _ in range(60):
+        planet = sim._ship_planet(ship)
+        ue, thrust, stages = ship.surface_burn_params()
+        m = ship.dry_kg + ship.hold_kg
+        land_now = surface_burn_ticket(
+            m, low_orbit_speed_ms(planet), thrust,
+            surface_gravity_ms2(planet), ue, stages, phase="landing",
+        )
+        assert land_now is not None
+        if ship.fuel_kg + 1e-9 >= land_now[1] * (1.0 + ship.tank_leak_frac):
+            break
+        sim.tick += TICKS_PER_YEAR  # one open window of bus time
+        assert sim.refine(ship.id) is True
+    else:
+        pytest.fail("the recovery never closed the return program")
+    sim._check_fleet_mortality()
+    assert ship.stranded_tick is None, "the honest reset (refine recovered the craft)"
+    assert not _of(sim.drain_events(), "SHIP_STRANDED")
+
+    # the re-strand: a NEW episode, a fresh event, a shifted deadline
+    ship.hold_kg = 0.0
+    ship.set_tanks(STRAND_FUEL_KG)
+    sim.tick += 100_000
+    sim._check_fleet_mortality()
+    ev2 = _of(sim.drain_events(), "SHIP_STRANDED")
+    assert len(ev2) == 1, "the second episode emits exactly once more"
+    assert ship.stranded_tick == sim.tick
+    assert ev2[0]["deadline_tick"] == sim.tick + grace
+
+
+# ---------------- (h) the terminal death after the grace -------------------
+
+
+def test_pin_h_five_years_of_continuous_strand_lose_the_ship() -> None:
+    """(h) §21.5: 5 years of continuous strand -> SHIP_LOST
+    cause="stranded_in_orbit", the deaths registry entry with the SAME keys
+    as the bus_wear entry, and the removal is irreversible (I-2)."""
+    # the registered class-B boundary: one owner number, derived not typed
+    assert simmod.STRAND_GRACE_TICKS == int(5.0 * TICKS_PER_YEAR)  # RED: AttributeError
+    grace = simmod.STRAND_GRACE_TICKS
+
+    sim = _legacy_sim()
+    ship = _spawn(sim, "T-1", "sol-p1")
+    ship.state = "ORBITING"
+    ship.set_tanks(STRAND_FUEL_KG)
+    sim.tick = 1_000
+    sim.drain_events()
+    sim._check_fleet_mortality()
+    assert ship.stranded_tick == 1_000  # the episode is open
+
+    # a co-resident bus_wear ship keeps its OWN death in the same scan
+    w = sim.spawn_ship("W-1", "sol", "sol-p1", is_bot=False)
+    w.bus_wear = 1.0
+    sim.drain_events()
+
+    # one tick short of the deadline: alive, episode intact
+    sim.tick = 1_000 + grace - 1
+    sim._check_fleet_mortality()
+    ev = sim.drain_events()
+    assert not [e for e in _of(ev, "SHIP_LOST") if e.get("ship_id") == ship.id]
+    assert ship.id in sim.ships and ship.stranded_tick == 1_000
+    assert _of(ev, "SHIP_LOST") and _of(ev, "SHIP_LOST")[0]["ship_id"] == w.id
+
+    # the boundary itself: the grace elapsed -> the terminal death
+    sim.tick = 1_000 + grace
+    sim._check_fleet_mortality()
+    lost = [e for e in _of(sim.drain_events(), "SHIP_LOST") if e.get("ship_id") == ship.id]
+    assert lost, "the grace elapsed: the derelict must die"  # RED: no event
+    e = lost[0]
+    assert e["cause"] == "stranded_in_orbit"
+    assert set(e) == {
+        "event", "tick", "ship_id", "cause", "state", "gen", "hops",
+        "stars", "children", "engine_hours", "stranded_for_years",
+    }, "the bus_wear fields plus the additive stranded_for_years"
+    assert e["state"] == "ORBITING"
+    assert e["stranded_for_years"] == pytest.approx(5.0, abs=0.05)
+    d = sim.deaths[ship.id]
+    assert set(d) == {"tick", "cause", "state", "star_id", "planet_id", "gen"}, (
+        "the SAME keys as the bus_wear entry -- nothing new"
+    )
+    assert d["cause"] == "stranded_in_orbit"
+    assert d["planet_id"] == "sol-p1" and d["state"] == "ORBITING"
+    assert d["tick"] == 1_000 + grace
+    # irreversible (I-2): no resurrection, no second death
+    assert ship.id not in sim.ships
+    sim._check_fleet_mortality()
+    sim._check_fleet_mortality()
+    assert not [
+        e for e in _of(sim.drain_events(), "SHIP_LOST") if e.get("ship_id") == ship.id
+    ]
+
+
+# ---------------- (i) uniform byte-identity on the legal path --------------
+
+
+def test_pin_i_legal_recall_is_byte_identical_legacy() -> None:
+    """(i) §21.5: a legally covered recall (post fuel >= the return ticket)
+    produces the EXACT legacy event sequence and telemetry -- the gate is
+    silent, no new observation/to_view keys appear."""
+    sim = _legacy_sim()
+    ship = _spawn(sim, "I-1", "sol-p1")
+    ship.state = "LANDED"
+    asc, land = _tickets(sim, ship)
+    post = 120_000.0
+    assert post >= _landing_kg(ship, land), "scene guard: the return is covered"
+    ship.set_tanks(_ascent_kg(ship, asc) + post)
+    sim.drain_events()
+
+    assert sim.recall(ship.id) is True
+    ev = sim.drain_events()
+    assert [e["event"] for e in ev] == ["ASCENT_BURN", "SHIP_ORBITING"], (
+        "the exact legacy event sequence -- nothing added on the legal path"
+    )
+    leak = ship.tank_leak_frac * asc[1]
+    assert ev[0] == {
+        "event": "ASCENT_BURN",
+        "tick": sim.tick,
+        "ship_id": "I-1",
+        "dv_kms": round(asc[0] / 1000.0, 2),
+        "fuel_spent_kg": round(asc[1], 1),
+        "leaked_kg": round(leak, 1),
+    }
+    assert ev[1] == {
+        "event": "SHIP_ORBITING",
+        "tick": sim.tick,
+        "ship_id": "I-1",
+        "planet_id": "sol-p1",
+    }
+    assert ship.fuel_kg == pytest.approx(post)
+    # the additive keys are ABSENT outside their episodes (byte-identity)
+    obs = sim._bot_observation(ship)
+    assert "launch_plan" not in obs["ship"], "launch_plan is LANDED-only"
+    assert "stranded" not in obs["ship"]
+    view = ship.to_view(sim.tick, sim)
+    assert "stranded" not in view
+    # the gate stays silent on the healthy craft
+    sim._check_fleet_mortality()
+    assert sim.drain_events() == []
+    assert ship.stranded_tick is None
+    v = sim._orbit_strand_state(ship)  # (RED pre-slice: AttributeError)
+    assert v["stranded"] is False and v["can_land"] is True
+
+
+# ---------------- (j) 3-R: the episode marker rides the pickle ---------------
+
+
+def test_pin_j_stranded_tick_survives_pickle_and_pre_slice_reads_none() -> None:
+    """(j) §21.5: `stranded_tick` survives the pickle round trip, and a
+    PRE-SLICE pickle (no instance key -- no craft was ever in a strand)
+    reads the class default None: no migration, no invented date."""
+    sim = _legacy_sim()
+    ship = _spawn(sim, "J-1", "sol-p1")
+    assert ship.stranded_tick is None  # the fresh default (RED: AttributeError)
+
+    ship.stranded_tick = 123_456
+    restored = pickle.loads(pickle.dumps(sim))
+    assert restored.ships["J-1"].stranded_tick == 123_456, (
+        "the open-episode marker rides the save"
+    )
+    # the pre-slice byte shape: an old archive carries NO instance key
+    ship.__dict__.pop("stranded_tick", None)
+    again = pickle.loads(pickle.dumps(sim))
+    assert again.ships["J-1"].stranded_tick is None, (
+        "the lazy class default answers -- no invented episode"
+    )
+
+
+# ---------------- (k) launch_plan: the gate's own verdict -------------------
+
+
+def test_pin_k_launch_plan_is_the_gates_own_verdict(real_env) -> None:
+    """(k) §21.5: the LANDED observation's launch_plan block carries the
+    (a)-(c) stagings with would_strand EXACTLY agreeing with the predicate
+    on the same hypothetical post-ascent tank (one truth)."""
+    sim = SimState.create(LEGACY_SEED)
+    ship = _spawn(sim, "K-1", "sol-earth")
+    ship.state = "LANDED"
+    asc, land = _tickets(sim, ship)
+    hop = _hop_min(sim, ship)
+    assert hop is not None
+
+    def _launch_plan(fuel: float) -> dict:
+        ship.set_tanks(fuel)
+        obs = sim._bot_observation(ship)
+        return obs["ship"]["launch_plan"]  # (RED pre-slice: KeyError)
+
+    # the (a) staging: no return program, no mission
+    lp_a = _launch_plan(_ascent_kg(ship, asc) + 10_000.0)
+    assert set(lp_a) == {
+        "ascent_fuel_kg", "return_fuel_kg", "hop_min_fuel_kg",
+        "would_strand", "note",
+    }
+    assert lp_a["ascent_fuel_kg"] == pytest.approx(_ascent_kg(ship, asc), abs=0.5)
+    assert lp_a["return_fuel_kg"] == pytest.approx(_landing_kg(ship, land), abs=0.5)
+    assert lp_a["hop_min_fuel_kg"] == pytest.approx(hop, abs=0.5)
+    assert lp_a["would_strand"] is True
+    assert isinstance(lp_a["note"], str) and lp_a["note"]
+    # one truth: the predicate on the post-ascent tank agrees
+    post_a = ship.fuel_kg - _ascent_kg(ship, asc)
+    v_a = sim._orbit_strand_state(ship, fuel_kg=post_a, bus_fuel_kg=post_a)
+    assert v_a["stranded"] is True
+    assert lp_a["would_strand"] is v_a["stranded"]
+
+    # the (b) staging: the return program covers
+    lp_b = _launch_plan(_ascent_kg(ship, asc) + _landing_kg(ship, land) * 1.08)
+    post_b = ship.fuel_kg - _ascent_kg(ship, asc)
+    v_b = sim._orbit_strand_state(ship, fuel_kg=post_b, bus_fuel_kg=post_b)
+    assert lp_b["would_strand"] is False
+    assert v_b["stranded"] is False
+
+    # the (c) staging: the hop mission covers
+    lp_c = _launch_plan(_ascent_kg(ship, asc) + hop * 1.03)
+    post_c = ship.fuel_kg - _ascent_kg(ship, asc)
+    v_c = sim._orbit_strand_state(ship, fuel_kg=post_c, bus_fuel_kg=post_c)
+    assert lp_c["would_strand"] is False
+    assert v_c["stranded"] is False
+
+
+# ---------------- (l) the my_bot mirrors -----------------------------------
+
+
+def test_pin_l1_recall_ready_refuses_the_doomed_ascent(real_env) -> None:
+    """(l) §21.5: `_recall_ready` must not propose a would-strand recall --
+    the launch_plan's return_fuel_kg is the honest leg floor, closing the
+    MIN_FUEL_KG hole of night 33 (a fresh bot with no cached menu quotes
+    falls back to the 70 t constant and would lift into the dead orbit)."""
+    sim = SimState.create(LEGACY_SEED)
+    ship = _spawn(sim, "L-1", "sol-earth")
+    ship.state = "LANDED"
+    bot = Bot(ship_id=ship.id, intel=sim._intel, rng=None, genome=None)
+    assert not bot.targets, "scene guard: no cached quotes -> the fallback leg"
+    o0 = bot._norm(sim._bot_observation(ship))
+    mirror_asc = bot._ascent_with_cargo_kg(o0, 0.0)
+    assert mirror_asc is not None
+    # the night-33 hole staging: the tank covers the mirror ascent + the
+    # MIN_FUEL_KG fallback -- but no honest program exists
+    ship.set_tanks(mirror_asc + MIN_FUEL_KG + 1_000.0)
+    asc, land = _tickets(sim, ship)
+    hop = _hop_min(sim, ship)
+    assert ship.fuel_kg - asc[1] < _landing_kg(ship, land), "no return program"
+    assert hop is not None and ship.fuel_kg - asc[1] < hop, "no mission either"
+    o = bot._norm(sim._bot_observation(ship))
+    assert bot._recall_ready(o) is None, (  # RED: the pre-slice gate proposes
+        "the mission gate must refuse the ascent the kernel would strand"
+    )
+    assert bot._validate({"type": "recall"}, o) is None, (  # RED: pre-slice passes
+        "the validator must eat the doomed recall silently"
+    )
+
+
+def test_pin_l2_when_orbiting_stays_silent_in_a_true_strand() -> None:
+    """(l) §21.5: in a TRUE strand (nothing legal) `_when_orbiting` returns
+    None -- no spam; the observation's `stranded` block is what it reads.
+    The rescue branches still run FIRST when they are real: a hold that
+    CAN close the gap still gets the refine rescue."""
+    sim = _legacy_sim()
+    ship = _spawn(sim, "O-1", "sol-p1")
+    ship.state = "ORBITING"
+    ship.set_tanks(STRAND_FUEL_KG)
+    sim.tick = 4_000
+    sim.drain_events()
+    sim._check_fleet_mortality()
+    raw = sim._bot_observation(ship)
+    block = raw["ship"]["stranded"]  # (RED pre-slice: KeyError)
+    # the house style (the clock/isru precedent): the block carries a
+    # self-descriptive note for promptless pilots (the AI prompt is NOT
+    # touched this cycle, per the owner's directive).
+    assert set(block) == {
+        "since_tick", "deadline_tick", "years_left",
+        "landing_kg", "hop_min_kg", "refine_ready_kg", "note",
+    }
+    assert block["since_tick"] == ship.stranded_tick == 4_000
+    assert block["deadline_tick"] == 4_000 + int(5.0 * TICKS_PER_YEAR)
+    bot = Bot(ship_id=ship.id, intel=sim._intel, rng=None, genome=None)
+    o = bot._norm(raw)
+    assert bot._when_orbiting(o) is None, (  # nothing is legal: no proposals
+        "a truly stranded craft must not spam doomed proposals"
+    )
+    # the rescue branch runs FIRST when it is real: the hold can close the gap
+    ship.hold_kg = 200_000.0
+    o2 = bot._norm(sim._bot_observation(ship))
+    act = bot._when_orbiting(o2)
+    assert isinstance(act, dict) and act["type"] == "refine" and act["kg"] > 0.0, (
+        "the ISRU rescue must keep running before any strand silence"
+    )
+
+
+def test_pin_l3_ascent_would_strand_registers_as_fuel_mobilization(real_env) -> None:
+    """(l) §21.5: `ascent_would_strand` joins FAILURES and registers as a
+    FUEL mobilization (fuel_blocked + the margin bump like not_enough_fuel):
+    the pilot digs/synthesizes its way out, it does not retry the doomed
+    ascent."""
+    sim = SimState.create(LEGACY_SEED)
+    ship = _spawn(sim, "F-1", "sol-earth")
+    ship.state = "LANDED"
+    bot = Bot(ship_id=ship.id, intel=sim._intel, rng=None, genome=None)
+    # the bot-side mechanics, staged through the one-shot feedback channel
+    ship.last_result = "ascent_would_strand"
+    bot.last_action = {"type": "recall"}
+    raw = sim._bot_observation(ship)  # consumes last_result into the payload
+    assert raw["last_result"] == "ascent_would_strand"
+    fail = bot._failure(raw)
+    assert fail == "ascent_would_strand", (  # RED: not in FAILURES pre-slice
+        "the mirror must recognize the kernel's new refusal code"
+    )
+    margin0 = bot.margin
+    bot._register_failure(fail, raw)
+    assert bot.fuel_blocked is True, "the fuel-mobilization class, like not_enough_fuel"
+    assert bot.margin == pytest.approx(min(1.6, margin0 + 0.1))
+    # end-to-end: the kernel's own refusal delivers the same code
+    asc, _land = _tickets(sim, ship)
+    ship.set_tanks(_ascent_kg(ship, asc) + 10_000.0)
+    assert sim.recall(ship.id) is False
+    raw2 = sim._bot_observation(ship)
+    assert raw2["last_result"] == "ascent_would_strand"
+    assert bot._failure(raw2) == "ascent_would_strand"
+
+
+# ---------------- (m) purity and determinism --------------------------------
+
+
+def test_pin_m_predicate_is_pure_and_the_episode_is_deterministic() -> None:
+    """(m) §21.5: the predicate is pure (no events, no debits, idempotent)
+    and two identical scenes produce identical verdicts and identical
+    one-shot emissions."""
+    def _scene() -> tuple[SimState, simmod.Ship]:
+        s = _legacy_sim()
+        sh = _spawn(s, "M-1", "sol-p1")
+        sh.state = "ORBITING"
+        sh.set_tanks(STRAND_FUEL_KG)
+        s.tick = 3_000
+        return s, sh
+
+    sim1, ship1 = _scene()
+    sim2, ship2 = _scene()
+    fuel0 = ship1.fuel_kg
+    v1 = sim1._orbit_strand_state(ship1)  # (RED pre-slice: AttributeError)
+    assert sim1.drain_events() == [], "a pure predicate emits nothing"
+    assert ship1.fuel_kg == fuel0, "...and debits nothing"
+    assert sim1._orbit_strand_state(ship1) == v1, "idempotent on the same state"
+    v2 = sim2._orbit_strand_state(ship2)
+    assert v1 == v2, "two identical scenes, one verdict"
+
+    sim1._check_fleet_mortality()
+    sim2._check_fleet_mortality()
+    ev1 = sim1.drain_events()
+    ev2 = sim2.drain_events()
+    assert ev1 == ev2, "the emission stream is deterministic"
+    assert len(_of(ev1, "SHIP_STRANDED")) == 1, "exactly one episode event"
+
+
+# ---------------- (n) the anchors: legacy scenes never strand ---------------
+
+
+def test_pin_n_legacy_anchor_scenes_never_strand() -> None:
+    """(n) §21.5 (witness/golden guard): the battery's canonical scenes are
+    NEVER in a strand, the gate stays silent, the additive keys stay
+    absent -- and the scan's non-ORBITING branch resets the marker."""
+    sim = _legacy_sim()
+    ship = _spawn(sim, "N-1", "sol-p1")  # the fresh anchor: ORBITING, full tank
+    v = sim._orbit_strand_state(ship)  # (RED pre-slice: AttributeError)
+    assert v["stranded"] is False and v["can_land"] is True
+    sim._check_fleet_mortality()
+    assert sim.drain_events() == []
+    obs = sim._bot_observation(ship)
+    assert "stranded" not in obs["ship"] and "launch_plan" not in obs["ship"]
+    assert "stranded" not in ship.to_view(sim.tick, sim)
+
+    # the rich-tank anchor: a topped-off craft has every program
+    ship.set_tanks(ship.fuel_cap_kg)
+    v2 = sim._orbit_strand_state(ship)
+    assert v2["stranded"] is False
+    sim._check_fleet_mortality()
+    assert not [
+        e for e in sim.drain_events() if e["event"] in ("SHIP_STRANDED", "SHIP_LOST")
+    ]
+    assert ship.id in sim.ships and ship.stranded_tick is None
+
+    # the scan's state branch: leaving orbit (a landing/departure) resets
+    # the episode marker honestly; a return to the strand opens a NEW one
+    ship.set_tanks(STRAND_FUEL_KG)
+    sim.tick = 5_000
+    sim._check_fleet_mortality()
+    assert ship.stranded_tick == 5_000
+    assert _of(sim.drain_events(), "SHIP_STRANDED"), "the episode opened"
+    ship.state = "LANDED"  # the craft works the surface: not in a strand
+    sim.tick += DECIDE_EVERY_TICKS
+    sim._check_fleet_mortality()
+    assert ship.stranded_tick is None, "the non-ORBITING branch resets"
+    assert not _of(sim.drain_events(), "SHIP_STRANDED")
+    ship.state = "ORBITING"  # back in the dead orbit: a NEW episode opens
+    sim.tick += DECIDE_EVERY_TICKS
+    sim._check_fleet_mortality()
+    ev = _of(sim.drain_events(), "SHIP_STRANDED")
+    assert len(ev) == 1 and ship.stranded_tick == sim.tick
+    assert ev[0]["deadline_tick"] == sim.tick + int(5.0 * TICKS_PER_YEAR)

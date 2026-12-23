@@ -45,6 +45,12 @@ known-first-party = ["vnp_sim"]
 # measured composition/note strings render for the owner in the client
 # card (same precedent as the AI layer above).
 "vnp_sim/universe/solar.py" = ["RUF001", "RUF002", "RUF003"]
+# N40 (TZ-SIM-DEEPENING §21): the ship-block NOTE strings speak Russian
+# ON PURPOSE -- the launch_plan/stranded notes render for the owner and the
+# LLM pilots exactly like the isru/clock notes of the AI layer (the prompt
+# is NOT touched this cycle, per the owner's directive; the fields are
+# self-descriptive in the run's language).
+"vnp_sim/universe/sim.py" = ["RUF001"]
 "vnp_sim/universe/catalog.py" = ["RUF001", "RUF002", "RUF003"]
 "tests/test_universe_real.py" = ["RUF001", "RUF002", "RUF003"]
 # Legacy capture/visual sweep tools (owner 2026-12-05): Russian strings and

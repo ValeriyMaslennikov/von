@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING, Any
 
 from vnp_sim.core.rng import generator, stream_seed
 from vnp_sim.universe import navigation
+from vnp_sim.universe.catalog import TICKS_PER_YEAR
 from vnp_sim.universe.genome import tech_level
 from vnp_sim.universe.navigation import correction_dv_ms
 from vnp_sim.universe.orbits import low_orbit_speed_ms, surface_gravity_ms2
@@ -53,9 +54,11 @@ from vnp_sim.universe.propulsion import (
     bench_acceptance,
     bench_defect_p,
     family_defect_factor,
+    fuel_for_dv,
     reactor_alive_blocks,
     reactor_supply_w,
     safe_fill_cap_kg,
+    staged_fuel_for_dv,
     surface_burn_ticket,
     surface_burn_ticket_seq,
 )
@@ -638,6 +641,27 @@ class FleetMixin:
             for k, jj in enumerate(phase_tanks):
                 if ship.stage_fuel_kg(jj) + 1e-9 < fuel_req * phase_shares[k]:
                     return self._fail(ship, "not_enough_fuel")
+        # TZ-SIM-DEEPENING §21 p.2 (night 40, the owner's live complaint
+        # "the probe ascends, then hangs in orbit waiting"): the RETURN-
+        # PROGRAM gate. The hop has carried an anti-strand reserve since
+        # PHYS stage 10 (the landing ticket at the target must ride the
+        # tank); the ascent had NO symmetric rule -- a craft could burn
+        # its way to a parking orbit it can neither leave nor come home
+        # from, and hang there forever. The gate prices the POST-ASCENT
+        # state (pool and bus tank after the priced climb + leak) through
+        # the SAME honest predicate the mortality scan uses and refuses
+        # the launch when that state is stranded: the craft stays LANDED
+        # with its loads (the same semantics as the not_enough_fuel
+        # refusal above) and keeps mining/refining -- the honest mission
+        # review, not a rescue. The pilot sees the verdict BEFORE
+        # proposing (the launch_plan block), and the loads it just made
+        # are real (the next attempt is cheaper to close).
+        fuel_post, bus_post = self._post_ascent_levels(ship, fuel_req, leak)
+        if self._orbit_strand_state(
+            ship, fuel_kg=fuel_post, bus_fuel_kg=bus_post
+        )["stranded"]:
+            return self._fail(ship, "ascent_would_strand")
+        if ship.stage_families and basis is not None:
             for k, jj in enumerate(phase_tanks):
                 ship.draw_stage_fuel(jj, fuel_req * phase_shares[k])
         else:
@@ -1722,6 +1746,255 @@ class FleetMixin:
         )
         return True
 
+    def _post_ascent_levels(
+        self, ship: Ship, fuel_req: float, leak: float
+    ) -> tuple[float, float]:
+        """TZ-SIM-DEEPENING §21 p.2 (night 40): the pool and BUS tank levels
+        AFTER the priced ascent climb (fuel_req + leak paid, nothing drawn
+        yet) -- the recall gate and the launch_plan block judge the
+        POST-ASCENT state through the same honest predicate without
+        mutating anything.
+
+        The draw split mirrors the recall gate's own (the phase walk):
+        designed stacks pay (fuel_req + leak) x share per phase tank (the
+        firing suffix read REVERSED, bus first -- the same phase_tanks /
+        phase_shares pair recall debits by); a uniform craft's pool IS its
+        one implicit bus tank, so both levels coincide bit-exactly.
+        """
+        fuel_post = ship.fuel_kg - fuel_req - leak
+        if ship.stage_families and getattr(ship, "stage_structs", ()):
+            basis = ship.ascent_burn_basis()
+            if basis is not None:
+                _t_lift, _j_lift, _ue_seq, fracs = basis
+                phase_tanks = tuple(reversed(ship.burn_set_stages(None)))
+                n_ph = len(phase_tanks)
+                shares = (
+                    fracs
+                    if fracs is not None and len(fracs) == n_ph
+                    else (1.0 / n_ph,) * n_ph
+                )
+                share_bus = 0.0
+                if ship.bus_stage_index in phase_tanks:
+                    share_bus = shares[phase_tanks.index(ship.bus_stage_index)]
+                bus_post = (
+                    ship.stage_fuel_kg(ship.bus_stage_index)
+                    - (fuel_req + leak) * share_bus
+                )
+                return fuel_post, bus_post
+        # uniform (and a designed stack without the seq basis): the whole
+        # climb debits the one bus tank -- the pool for a uniform craft.
+        return fuel_post, ship.stage_fuel_kg(ship.bus_stage_index) - fuel_req - leak
+
+    def _orbit_strand_state(
+        self,
+        ship: Ship,
+        *,
+        fuel_kg: float | None = None,
+        bus_fuel_kg: float | None = None,
+    ) -> dict[str, Any]:
+        """TZ-SIM-DEEPENING §21 p.1 (night 40): the honest capability
+        verdict of an ORBITING craft -- ONE truth shared by the recall
+        return-program gate, the fleet-mortality strand scan and the
+        observability blocks (no mirror drift).
+
+        The verdict answers the owner's live question -- "CAN this probe go
+        anywhere after reaching orbit?" -- from the craft's own telemetry
+        with the environment's own gate expressions, each mirrored VERBATIM:
+
+        - can_land: deploy()'s gates -- the planet is landable, the bus
+          throttle at the LOCAL flux is positive, the honest landing ticket
+          exists (TWR can arrest the fall), and the pool AND the BUS TANK
+          cover ticket + leak surcharge (B-2: the landing fires the bus
+          alone, no cross-feed exists);
+        - can_hop: travel_to_planet()'s gates per menu candidate -- land_ok
+          at the target, the deficit-filtered booking is not None, the pool
+          covers departure + leak + the target's landing reserve + its
+          leak, and the bus tank carries its own flow share plus the riding
+          reserve (bus_reserve_shortage_at <= 0);
+        - can_refine: economy.refine()'s gates -- ore in the hold, tank
+          space, an open chain-energy window and a legal substance plan
+          (the same min-chain refine would convert THIS period);
+        - can_skim: skim_belt()'s gates under the owner's SMALL_BODIES gate.
+
+        stranded = not (can_land or can_hop or can_refine or can_skim): the
+        craft has no executable program left in orbit. fuel_kg /
+        bus_fuel_kg override the CURRENT reads so the recall gate can price
+        the post-climb state; None reads the live tank.
+
+        Pure: no mutation, no RNG draws, no wall clock (I-3/I-5); the
+        tickets/bookings are the kernel's own planning functions (never
+        draw -- the callers do). NOT a rescue: this is the physics of a
+        dead-stick orbit, not help for the probes (§2 p.1).
+        """
+        fuel = ship.fuel_kg if fuel_kg is None else float(fuel_kg)
+        bus = (
+            ship.stage_fuel_kg(ship.bus_stage_index)
+            if bus_fuel_kg is None
+            else float(bus_fuel_kg)
+        )
+        verdict: dict[str, Any] = {
+            "can_land": False,
+            "landing_kg": None,
+            "can_hop": False,
+            "hop_min_kg": None,
+            "can_refine": False,
+            "refine_ready_kg": 0.0,
+            "can_skim": False,
+            "stranded": False,
+        }
+        planet = self._ship_planet(ship)
+        worn = bool(ship.engine_worn_out)
+        # (1) can_land -- deploy()'s own gates, verbatim order.
+        if planet.landable and not worn:
+            theta_land = self._burn_throttle(ship, ship.bus_stage_index)
+            if theta_land > 0.0:
+                ue_sur, thrust_sur, stages_sur = ship.surface_burn_params()
+                if theta_land < 1.0 and ship.stage_family_electric(
+                    ship.bus_stage_index
+                ):
+                    thrust_sur *= theta_land
+                ticket = surface_burn_ticket(
+                    ship.dry_kg + ship.hold_kg,
+                    low_orbit_speed_ms(planet),
+                    thrust_sur,
+                    surface_gravity_ms2(planet),
+                    ue_sur,
+                    stages_sur,
+                    phase="landing",
+                )
+                if ticket is not None:
+                    land_need = ticket[1] + self._leak_kg(ship, ticket[1])
+                    verdict["landing_kg"] = land_need
+                    verdict["can_land"] = (
+                        fuel + 1e-9 >= land_need and bus + 1e-9 >= land_need
+                    )
+        # (2) can_hop -- travel_to_planet()'s gates on the shared walk.
+        # NO early break: hop_min_kg is the honest floor over EVERY priced
+        # candidate (the menu's own row set), and the walk that finds an
+        # affordable hop still completes it (the same work the menu does
+        # every observation; the tickets are memoized pure functions).
+        if not worn:
+            theta = self._burn_throttle(ship, None)
+            if theta > 0.0:
+                for parts in self._hop_candidates(ship):
+                    tgt = self.planet(parts["planet_id"])
+                    m_star = self.stars.get(tgt.star_id)
+                    from vnp_sim.engineering.fleet_design import local_flux_w_m2
+
+                    m_theta = self._burn_throttle_at(
+                        ship,
+                        ship.bus_stage_index,
+                        local_flux_w_m2(
+                            m_star.luminosity_solar if m_star else 1.0,
+                            tgt.a_au,
+                        ),
+                    )
+                    m_ue, m_thrust, m_stages = ship.surface_burn_params()
+                    if m_theta < 1.0 and ship.stage_family_electric(
+                        ship.bus_stage_index
+                    ):
+                        m_thrust *= m_theta
+                    landing_ticket = surface_burn_ticket(
+                        ship.dry_kg + ship.hold_kg,
+                        low_orbit_speed_ms(tgt),
+                        m_thrust,
+                        surface_gravity_ms2(tgt),
+                        m_ue,
+                        m_stages,
+                        phase="landing",
+                    )
+                    if landing_ticket is None:
+                        continue  # land_ok=False: the gate refuses this row
+                    landing_fuel = landing_ticket[1]
+                    leak_land = self._leak_kg(ship, landing_fuel)
+                    # hop_min_kg: the menu row's full price (dep + reserve,
+                    # leak-scaled) over ALL priced candidates -- the honest
+                    # observability floor (None when nothing prices at all).
+                    fuel_dep_menu = staged_fuel_for_dv(
+                        ship.dry_kg + ship.hold_kg,
+                        parts["dv_ms"],
+                        ship.burn_ue_eff_ms(None, theta),
+                        ship._firing_stages_n(),
+                    )
+                    row_price = (
+                        fuel_dep_menu + landing_fuel
+                    ) * (1.0 + ship.tank_leak_frac)
+                    if (
+                        verdict["hop_min_kg"] is None
+                        or row_price < verdict["hop_min_kg"]
+                    ):
+                        verdict["hop_min_kg"] = row_price
+                    booking = ship.book_cluster_burn(
+                        ship.dry_kg + ship.hold_kg, parts["dv_ms"], theta
+                    )
+                    if booking is None:
+                        continue
+                    fire, fuel_req_dep, _ue, _th, _dm = booking
+                    leak_dep = self._leak_kg(ship, fuel_req_dep)
+                    if (
+                        fuel + 1e-9
+                        < fuel_req_dep + leak_dep + landing_fuel + leak_land
+                    ):
+                        continue
+                    if ship._bus_reserve_shortage_at(
+                        bus, fire, theta, fuel_req_dep, leak_dep,
+                        landing_fuel, leak_land,
+                    ) > 0.0:
+                        continue
+                    verdict["can_hop"] = True
+        # (3) can_refine -- economy.refine()'s own gates, verbatim.
+        from vnp_sim.engineering.production import (
+            PROP_SYNTH_J_PER_KG,
+            chain_budget_kg,
+            synth_plan,
+        )
+        space = ship.fuel_cap_kg - fuel
+        want = ship.hold_kg
+        budget = chain_budget_kg(
+            ship, self.tick, PROP_SYNTH_J_PER_KG, self._chain_flux(ship)
+        )
+        kind = ship.synth_product_kind()
+        water = self.crust_water_wt(ship.planet_id) if ship.planet_id else None
+        plan = synth_plan(kind, water)
+        ready = 0.0
+        if want > 1e-9 and space > 1e-9 and budget > 1e-9 and plan is not None:
+            if kind in ("", "storable") or water is None:
+                conv = max(0.0, min(want, space, budget))
+                if ship.stage_families:
+                    conv = min(conv, ship.stage_fill_room_kg())
+                ready = conv
+            else:
+                room_kg = ship.stage_kind_room_kg(kind)
+                ready = max(0.0, min(want * plan[0], space, budget, room_kg))
+        verdict["refine_ready_kg"] = ready
+        verdict["can_refine"] = ready > 1e-9
+        # (4) can_skim -- skim_belt()'s own gates under the owner gate.
+        from vnp_sim.universe.minor import SKIM_DV_KMS, SMALL_BODIES
+
+        if SMALL_BODIES and not worn:
+            belt = next(
+                (
+                    b
+                    for b in self.minor_bodies.get(ship.star_id, ())
+                    if self.belt_mass_left.get(b.id, 0.0) > 1.0
+                ),
+                None,
+            )
+            if belt is not None and ship.hold_cap_kg - ship.hold_kg > 1e-9:
+                burn_kg = fuel_for_dv(
+                    ship.dry_kg + ship.hold_kg,
+                    SKIM_DV_KMS * 1000.0,
+                    ship.ue_ms,
+                )
+                verdict["can_skim"] = fuel + 1e-9 >= burn_kg
+        verdict["stranded"] = not (
+            verdict["can_land"]
+            or verdict["can_hop"]
+            or verdict["can_refine"]
+            or verdict["can_skim"]
+        )
+        return verdict
+
     def _check_fleet_mortality(self) -> None:
         """PHYS stage 7 (spec §10.3 level 4, PLAN 4.8): bus death is terminal.
 
@@ -1731,6 +2004,15 @@ class FleetMixin:
         running under MAX_SHIPS). A derelict in deep space is unrecoverable
         (class-C); rovers already on a surface keep working under their own
         wear system and die their own deaths.
+
+        TZ-SIM-DEEPENING §21 p.3 (night 40): the STRANDED ORBIT joins bus
+        wear as a terminal state -- the owner's live directive: a probe that
+        reached orbit with no program left (no hop, no landing, no refine)
+        must DIE after a bounded vigil, not hang "waiting" forever. The
+        episode is observable (SHIP_STRANDED once + the stranded telemetry
+        block with its deadline); any recovery (the pilot refines, a hop
+        becomes affordable) resets the vigil honestly; at STRAND_GRACE_TICKS
+        of CONTINUOUS stranding the probe is LOST, irreversibly (I-2).
         """
         for ship in list(self.ships.values()):
             if ship.bus_wear >= 1.0:
@@ -1750,6 +2032,67 @@ class FleetMixin:
                 self.deaths[ship.id] = {
                     "tick": self.tick,
                     "cause": "bus_wear_exhausted",
+                    "state": ship.state,
+                    "star_id": ship.star_id,
+                    "planet_id": ship.planet_id,
+                    "gen": ship.gen,
+                }
+                del self.ships[ship.id]
+        # --- §21: the stranded-orbit vigil (the scan runs on the SAME decide
+        # grid that polls the bots and maintains the rovers, so a pilot has
+        # a full decision period to act between the announcement and any
+        # later re-check; recovery paths refine the tank or open a hop).
+        for ship in list(self.ships.values()):
+            if ship.state != "ORBITING":
+                if ship.stranded_tick is not None:
+                    # Departure/landing/reset: the craft is not in the
+                    # stranded state -- the vigil is over (honest reset).
+                    ship.stranded_tick = None
+                continue
+            verdict = self._orbit_strand_state(ship)
+            if not verdict["stranded"]:
+                if ship.stranded_tick is not None:
+                    # The pilot acted (a refine closed the gap) or a window
+                    # opened: the episode ends without a loss.
+                    ship.stranded_tick = None
+                continue
+            if ship.stranded_tick is None:
+                ship.stranded_tick = self.tick
+                self._emit(
+                    "SHIP_STRANDED",
+                    ship_id=ship.id,
+                    planet_id=ship.planet_id,
+                    fuel_kg=round(ship.fuel_kg, 1),
+                    hop_min_kg=(
+                        None
+                        if verdict["hop_min_kg"] is None
+                        else round(verdict["hop_min_kg"], 1)
+                    ),
+                    landing_kg=(
+                        None
+                        if verdict["landing_kg"] is None
+                        else round(verdict["landing_kg"], 1)
+                    ),
+                    refine_ready_kg=round(verdict["refine_ready_kg"], 1),
+                    deadline_tick=self.tick + _sim.STRAND_GRACE_TICKS,
+                )
+            elif self.tick - ship.stranded_tick >= _sim.STRAND_GRACE_TICKS:
+                years = (self.tick - ship.stranded_tick) / TICKS_PER_YEAR
+                self._emit(
+                    "SHIP_LOST",
+                    ship_id=ship.id,
+                    cause="stranded_in_orbit",
+                    state=ship.state,
+                    gen=ship.gen,
+                    hops=ship.hops,
+                    stars=len(ship.visited_stars),
+                    children=ship.children,
+                    engine_hours=round(ship.engine_hours, 2),
+                    stranded_for_years=round(years, 2),
+                )
+                self.deaths[ship.id] = {
+                    "tick": self.tick,
+                    "cause": "stranded_in_orbit",
                     "state": ship.state,
                     "star_id": ship.star_id,
                     "planet_id": ship.planet_id,

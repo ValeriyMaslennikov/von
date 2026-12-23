@@ -217,7 +217,9 @@ FAILURES = ("not_in_orbit", "not_landed", "already_there", "invalid_target",
             "drone_refused", "rover_not_deployed", "nothing_to_jettison",
             "engine_worn_out", "drive_serviceable", "nothing_to_load",
             # PHYS stage 10: honest surface burns + the birth guarantee.
-            "too_heavy_to_lift", "landing_impossible", "child_stranded")
+            "too_heavy_to_lift", "landing_impossible", "child_stranded",
+            # TZ-SIM-DEEPENING §21 (N40): the ascent return-program gate.
+            "ascent_would_strand")
 
 RULE_UNKNOWN, RULE_FUEL_FIRST, RULE_HOLD_FIRST, RULE_INDEPENDENT = 0, 1, 2, 3
 
@@ -485,6 +487,21 @@ class Bot:
             # трюмом и растущим баком не рефайнил и замерзал на поверхности.
             "ascent_fuel_now": _num(s.get("ascent_fuel_partial_kg"), -1.0),
             "can_ascend_now": s.get("can_ascend_partial"),
+            # N40 (TZ-SIM-DEEPENING §21): вердикты анти-странда от САМОГО ядра —
+            # план взлёта (LANDED: would_strand/return_fuel_kg/hop_min) и блок
+            # живого эпизода (ORBITING в странде). Бот читает ТОЛЬКО
+            # опубликованные числа (зеркальная дисциплина одного источника);
+            # отсутствующий блок (легаси-снимок) = None — прежнее поведение.
+            "launch_plan": (
+                s.get("launch_plan")
+                if isinstance(s.get("launch_plan"), dict)
+                else None
+            ),
+            "stranded": (
+                s.get("stranded")
+                if isinstance(s.get("stranded"), dict)
+                else None
+            ),
             # PHYS stage 7: состояние привода и цена его переборки.
             "engine_worn": bool(s.get("engine_worn", False)),
             "bus_wear": max(0.0, _num(s.get("bus_wear"))),
@@ -840,6 +857,16 @@ class Bot:
             self.margin = min(1.6, self.margin + 0.1)     # и в следующий раз просим больше
             if isinstance(target, str):
                 self.bad_targets[target] = self.bad_targets.get(target, 0) + 1
+        elif fail == "ascent_would_strand":
+            # TZ-SIM-DEEPENING §21 (N40): ядро отказало взлёту, после которого
+            # нечем ни вернуться, ни улететь. Это ТОПЛИВНАЯ мобилизация (даже
+            # не взлетевший полный бак может не покрывать обратный билет —
+            # тогда нужен балласт/дизайн), но копать/синтезировать —
+            # единственное, что закрывает гейт изнутри; landing_fuel/launch_plan
+            # в наблюдении дают точные числа. Заливка recall (окно цепи) —
+            # уже учтена гейтом ДО отказа, значит дело в массе/баке: копим.
+            self.fuel_blocked = True
+            self.margin = min(1.6, self.margin + 0.1)
         elif fail == "drone_refused":
             # Среда отклонила drone_send (окно/топливо ровера). Цель помечаем,
             # запас тоже растим: переспам невыполнимых отправок хуже ожидания.
@@ -2927,8 +2954,23 @@ class Bot:
             return None
         leg = self._hop_leg_fuel_kg(o)
         if leg is None:
-            leg = MIN_FUEL_KG
+            # N40 (§21): дыра ночи N33 закрыта — лега-фолбэк теперь ЧЕСТНЫЙ
+            # обратный билет ядра (launch_plan.return_fuel_kg), а не константа
+            # MIN_FUEL_KG, занижавшая резерв на порядки.
+            leg = self._launch_plan_return_fuel_kg(o)
         return max(0.0, asc + leg - ship["fuel"])
+
+    def _launch_plan_return_fuel_kg(self, o):
+        """N40 (TZ-SIM-DEEPENING §21): честный ПОЛ резерва взлёта из блока
+        launch_plan самого ядра (билет возврата + суффикс утечки); None
+        когда среда не публикует план (старый снимок) — фолбэк MIN_FUEL_KG
+        сохраняет легаси-поведение байт-в-байт."""
+        plan = o["ship"].get("launch_plan")
+        if isinstance(plan, dict):
+            ret = plan.get("return_fuel_kg")
+            if isinstance(ret, (int, float)) and ret > 0.0:
+                return float(ret)
+        return MIN_FUEL_KG
 
     def _recall_ready(self, o):
         """N33: врата МИССИОННОГО взлёта — план recall или None.
@@ -2942,11 +2984,23 @@ class Bot:
         остаётся общему складу планеты, её подберёт другой корабль).
         Существующий трюм едет наверх всегда (сброс — отдельное
         осознанное решение ветки too-heavy, не тихий хвост).
+
+        N40 (TZ-SIM-DEEPENING §21): первым делом — вердикт САМОЙ СРЕДЫ
+        (launch_plan.would_strand): ядро теперь имеет гейт программы
+        возврата, и бот не должен предлагать взлёт, который среда
+        отвергнет (зеркальная дисциплина: план опубликован — читаем ЕГО,
+        а не вторую копию формул).
         """
         ship = o["ship"]
+        plan = ship.get("launch_plan")
+        if isinstance(plan, dict) and plan.get("would_strand"):
+            # Среда уже посчитала: после взлёта ни вернуться, ни улететь.
+            # сидим и мобилизуем (руда -> топливо), пока вердикт не
+            # станет False; врата ниже не открываются.
+            return None
         leg = self._hop_leg_fuel_kg(o)
         if leg is None:
-            leg = MIN_FUEL_KG
+            leg = self._launch_plan_return_fuel_kg(o)
         try:
             planned = max(0.0, float(self._planned_hold_kg(o)))
         except Exception:
@@ -3074,10 +3128,19 @@ class Bot:
                 return None                         # посадка не по карману: не предлагаем
             return {"type": "deploy"}
         if kind == "recall":
-            # Взлёт проверяет симулятор по ФАКТИЧЕСКОМУ грузу (ascent_fuel_kg —
-            # худший случай с полным трюмом, им нельзя блокировать частичный
-            # взлёт: это мёртвая блокировка на бедной планете).
-            return {"type": "recall"} if state == "LANDED" else None
+            # Взлёт проверяет симулятор по ФАКТУ (ascent_fuel_kg — худший
+            # случай с полным трюмом, им нельзя блокировать частичный
+            # взлёт). N40 (§21): НОВОЕ — ядро имеет гейт программы
+            # возврата (ascent_would_strand); зеркалим ЕГО опубликованный
+            # вердикт (launch_plan.would_strand), чтобы не тратить опрос
+            # на предложение, которое среда отвергнет (дисциплина зеркал:
+            # тот же предикат, один источник — блок наблюдения).
+            if state == "LANDED":
+                lp = ship.get("launch_plan")
+                if isinstance(lp, dict) and lp.get("would_strand"):
+                    return None
+                return {"type": "recall"}
+            return None
         if kind == "drone_send":
             # DRONE-F: отправка ровера. Симулятор проверит окно и бак ровера;
             # отказ придёт feedback'ом (drone_refused) и цель будет помечена.

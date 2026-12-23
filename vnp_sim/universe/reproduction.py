@@ -307,6 +307,23 @@ class ReproductionMixin:
                     "bus_wear": round(ship.bus_wear, 4),
                     "panel_health": round(ship.panel_health, 4),
                     "engine_hours": round(ship.engine_hours, 2),
+                    # TZ-SIM-DEEPENING §21 p.4 (night 40): the LIVE stranded
+                    # vigil -- additive keys ONLY while the episode lasts
+                    # (the legacy lineage rows stay byte-identical). The
+                    # deadline is the SIM's own constant (the client formats
+                    # it, never recomputes -- I-8); the lazy import breaks
+                    # the sim cycle the same way fleet.py's _sim seam does.
+                    **(
+                        {
+                            "stranded_since_tick": ship.stranded_tick,
+                            "stranded_deadline_tick": (
+                                ship.stranded_tick
+                                + _sim.STRAND_GRACE_TICKS
+                            ),
+                        }
+                        if getattr(ship, "stranded_tick", None) is not None
+                        else {}
+                    ),
                 }
             else:
                 live = {
