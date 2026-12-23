@@ -1093,18 +1093,24 @@ class FleetMixin:
 
         The hardware is a DESIGN claim (Genome.cross_feed, apply_design
         only): without it the tanks are sealed from each other and the
-        verb refuses `no_cross_feed`. Geometry: bottom->up only (k > j),
-        the WHOLE span [j..k] must be attached -- a carried stage breaks
-        the coaxial run (§4: no teleportation through passive mass).
-        Substances: the two slot kinds must match (the B-5 discipline;
-        slot=1 primary, slot=2 the LOX pair half); a mismatch refuses
-        BEFORE any book moves. Pacing: the pump is the THIRD chain
-        customer -- `chain_budget_kg(ship, tick, E_kg, flux)` with
-        E_kg = p_recv/(rho*eta_pump) pays out of the SAME bus window
-        (V-8b/V-13: one bus, one book), and the call stamps chain_tick
-        exactly like refine_propellant. Loss: 2% of the moved mass vents
-        overboard into `leaked_kg` (§4, class-B registered). Uniform
-        ships never carry the flag -- their paths stay byte-identical.
+        verb refuses `no_cross_feed`. Geometry: bottom->up only (k > j).
+        B-12 (§16, night 41): the DONOR may be carried -- the demounted
+        stage rides aboard as dead iron and an umbilical feed line (the
+        Shuttle-ET class, the same pipe -- no length surcharge, no new
+        constants) reaches the one severed joint below it; the RECEIVER
+        and every INTERIOR stage of (j..k] must stay attached (D-14: a
+        passive tank takes no fill; §4: no teleportation through
+        passive mass). Substances: the two slot kinds must match (the
+        B-5 discipline; slot=1 primary, slot=2 the LOX pair half); a
+        mismatch refuses BEFORE any book moves. Pacing: the pump is the
+        THIRD chain customer -- `chain_budget_kg(ship, tick, E_kg, flux)`
+        with E_kg = p_recv/(rho*eta_pump) pays out of the SAME bus
+        window (V-8b/V-13: one bus, one book), and the call stamps
+        chain_tick exactly like refine_propellant. Loss: 2% of the moved
+        mass vents overboard into `leaked_kg` (§4, class-B registered).
+        The STAGE_PUMPED event carries the additive `from_carried: True`
+        key ONLY on the umbilical path (§16.3). Uniform ships never
+        carry the flag -- their paths stay byte-identical.
         """
         ship = self.ships[ship_id]
         if ship.state not in ("ORBITING", "LANDED"):
@@ -1133,7 +1139,14 @@ class FleetMixin:
             return self._fail(ship, "bad_stage")
         if k <= j:
             return self._fail(ship, "wrong_direction")  # bottom->up only (§4)
-        for idx in range(j, k + 1):
+        # B-12 (§16.1, night 41): the DONOR may be carried -- the umbilical
+        # case. Every stage ABOVE the donor inside the span -- the interiors
+        # (j+1..k-1) and the receiver k -- must stay ATTACHED: a passive
+        # tank takes no fill (D-14) and no mass teleports through passive
+        # iron (§4). The rule reads the STATE, not the carried-prefix
+        # invariant (a staged interior still refuses even though the
+        # public detach alone could never stage it there).
+        for idx in range(j + 1, k + 1):
             if getattr(structs[idx], "state", "attached") != "attached":
                 return self._fail(ship, "stage_carried")  # coax run broken
         if int(slot) not in (1, 2):
@@ -1203,6 +1216,13 @@ class FleetMixin:
         ship.leaked_kg += loss  # the 2% vents overboard (mass conserved)
         ship.chain_tick = self.tick  # the window is spent (the refine stamp)
         ship._sync_fuel_from_stocks()  # pool == sum invariant (B-2)
+        # B-12 (§16.3, night 41): the additive carried key rides the event
+        # ONLY on the umbilical path (the donor IS carried); every legacy
+        # path -- all-attached spans, uniform hulls that never own the
+        # manifold -- keeps the exact B-7 event, byte-identical.
+        _umbilical = {"from_carried": True} if (
+            getattr(st_d, "state", "attached") == "carried"
+        ) else {}
         self._emit(
             "STAGE_PUMPED",
             ship_id=ship_id,
@@ -1211,6 +1231,7 @@ class FleetMixin:
             slot=slot_i,
             moved_kg=round(moved, 3),
             lost_kg=round(loss, 3),
+            **_umbilical,
         )
         return True
 

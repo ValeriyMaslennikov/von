@@ -459,11 +459,12 @@ def test_the_verb_refuses_without_hardware_or_a_legal_span() -> None:
 
 
 def test_a_carried_stage_breaks_the_coaxial_span() -> None:
-    """Both endpoints AND every interior stage of [from, to] must be
-    attached (carried breaks the coaxial line -- no teleportation), while
-    a carried stage OUTSIDE the span does not: the public detach_stage
-    path stages the carried bottom, the white-box break stages the
-    unreachable carried middle."""
+    """B-12 (§16.2, night 41): the DONOR may be carried (the umbilical --
+    the demounted stage rides aboard and one feed line reaches the severed
+    joint), while the RECEIVER and every INTERIOR stage of (j..k] must be
+    attached (a passive tank takes no fill, no teleportation through
+    passive mass). The carried stage BELOW or AT the donor end no longer
+    breaks the run; a carried stage strictly INSIDE still does."""
     sim = _sim()
     fams = (ION, NTP, NTP)
     fracs = (0.2, 0.3, 0.5)
@@ -471,13 +472,37 @@ def test_a_carried_stage_breaks_the_coaxial_span() -> None:
     ship.set_tanks(0.0, per_stage=(50_000.0, 50_000.0, 50_000.0))
     assert sim.detach_stage("S-C") is True
     assert ship.stage_structs[0].state == "carried"
-    assert sim.pump_stage("S-C", from_stage=0, to_stage=2) is False
-    assert ship.last_result == "stage_carried"
-    # the span [1, 2] above the carried stage is still coaxial and pumps
+    # §16.2 row 1: donor carried, interiors + receiver attached -> the
+    # umbilical path is LEGAL; the books move and the event gains the
+    # additive from_carried key (absent on every legacy path).
     assert sim.pump_stage(
-        "S-C", from_stage=1, to_stage=2, kg=1_000.0
+        "S-C", from_stage=0, to_stage=2, kg=10_000.0
     ) is True
-    assert ship.stage_structs[1].propellant_kg == pytest.approx(48_980.0)
+    assert ship.stage_structs[0].propellant_kg == pytest.approx(
+        50_000.0 - 10_200.0
+    )
+    assert ship.stage_structs[2].propellant_kg == pytest.approx(60_000.0)
+    assert ship.stage_structs[1].propellant_kg == pytest.approx(50_000.0)
+    (ev,) = [
+        e for e in sim.drain_events() if e["event"] == "STAGE_PUMPED"
+    ]
+    assert ev["from_carried"] is True
+    # the span [1, 2] above the carried stage is still coaxial and pumps
+    # (no from_carried key: the key tracks the DONOR's state). A FRESH
+    # scene: the umbilical pump above already spent THIS decision window
+    # (one pump per period -- the §11.4 p.3 discipline), so the coaxial
+    # half gets its own window.
+    ship1b = _xfeed(sim, "S-C2", fams, fracs)
+    ship1b.set_tanks(0.0, per_stage=(50_000.0, 50_000.0, 50_000.0))
+    assert sim.detach_stage("S-C2") is True
+    assert sim.pump_stage(
+        "S-C2", from_stage=1, to_stage=2, kg=1_000.0
+    ) is True
+    assert ship1b.stage_structs[1].propellant_kg == pytest.approx(48_980.0)
+    (ev2,) = [
+        e for e in sim.drain_events() if e["event"] == "STAGE_PUMPED"
+    ]
+    assert "from_carried" not in ev2
     # the interior break: a carried stage strictly inside the span refuses
     ship2 = _xfeed(sim, "S-D", fams, fracs)
     ship2.set_tanks(0.0, per_stage=(50_000.0, 50_000.0, 50_000.0))
