@@ -1232,8 +1232,14 @@ func _build_hud() -> void:
         blueprint_layer.layer = 25
         add_child(blueprint_layer)
         blueprint_panel = PanelContainer.new()
-        blueprint_panel.anchor_left = 0.30
-        blueprint_panel.anchor_right = 0.70
+        # N39-A: 0.30..0.70 (40% of the window) cannot host the card's
+        # honest minima any more (the 3D pane floor 320 + the menu lane
+        # 268 + separation): the content minimum grew the panel past its
+        # anchor rect (the measured 808-1027 px). The card takes the
+        # CENTER 52% now -- the 3D model keeps a real render width, the
+        # stage menu keeps its column, and the panel respects its rect.
+        blueprint_panel.anchor_left = 0.24
+        blueprint_panel.anchor_right = 0.76
         blueprint_panel.anchor_top = 0.05
         blueprint_panel.anchor_bottom = 0.92
         blueprint_panel.add_theme_stylebox_override("panel", _chat_style(
@@ -1277,7 +1283,14 @@ func _build_hud() -> void:
         bp_v.add_child(bp_3d_h)
         var bp_3d_holder := PanelContainer.new()
         bp_3d_holder.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-        bp_3d_holder.custom_minimum_size = Vector2(0, 250)
+        # N39-A (owner bug: «перестал отображаться 3D-чертёж ступени»):
+        # the stage-menu labels (long Russian telemetry lines) used to
+        # push the ScrollContainer's minimum width to ~770-990 px, the
+        # HBox then gave this holder 8 px and the 3D SubViewport
+        # collapsed to 2x242 -- the model "stopped displaying" while
+        # every child count stayed green. FLOORS on both levels now:
+        # the 3D pane can never be squeezed below 320 px again.
+        bp_3d_holder.custom_minimum_size = Vector2(320, 250)
         bp_3d_holder.add_theme_stylebox_override("panel", _chat_style(
                 Color(0.02, 0.025, 0.045, 1.0),
                 Color(0.26, 0.32, 0.48, 0.4), 10, 4))
@@ -1286,6 +1299,8 @@ func _build_hud() -> void:
         blueprint_3d_c.stretch = true
         blueprint_3d_c.size_flags_horizontal = Control.SIZE_EXPAND_FILL
         blueprint_3d_c.size_flags_vertical = Control.SIZE_EXPAND_FILL
+        # N39-A: the container's own floor (the pin asserts >= 300).
+        blueprint_3d_c.custom_minimum_size = Vector2(300, 240)
         bp_3d_holder.add_child(blueprint_3d_c)
         blueprint_3d_vp = SubViewport.new()
         # N26-A (owner bug: «чертёж посреди солнца»): OWN World3D. With
@@ -1315,11 +1330,16 @@ func _build_hud() -> void:
         # стала полупрозрачной») — replaces the old plain callout column. ---
         var bp_menu_col := VBoxContainer.new()
         bp_menu_col.add_theme_constant_override("separation", 3)
+        # N39-A: the menu column is a COLUMN -- it may never stretch past
+        # its own 268-300 px lane (the rows autowrap inside, see
+        # _render_bp_stage_menu); without the bound the long telemetry
+        # lines re-inflate it and eat the 3D pane again.
+        bp_menu_col.custom_minimum_size = Vector2(268, 0)
         bp_3d_h.add_child(bp_menu_col)
         # N27-A: the toggle glyph is a DRAWN eye icon now (see _eye_icon),
         # so the header names it in words, not in glyphs a fallback font
         # may not carry.
-        _mk_label(bp_menu_col, "МЕНЮ СТУПЕНЕЙ · глазик = скрыть ступень",
+        _mk_wrap_label(bp_menu_col, "МЕНЮ СТУПЕНЕЙ · глазик = скрыть ступень",
                 11, COL_SEC)
         var bp_menu_scroll := ScrollContainer.new()
         bp_menu_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -1382,6 +1402,23 @@ func _mk_label(parent: Control, text: String, size_px: int, col: Color) -> Label
         l.add_theme_font_size_override("font_size", size_px)
         l.add_theme_color_override("font_color", col)
         parent.add_child(l)
+        return l
+
+
+## N39-A: the stage-menu line label -- AUTOWRAP + horizontal EXPAND. The
+## menu column's ScrollContainer runs with horizontal_scroll_mode
+## DISABLED, so its minimum width is the CONTENT's minimum width: a
+## plain Label reports its whole single-line width and the long Russian
+## telemetry lines pushed the column to ~770-990 px, collapsing the 3D
+## SubViewport to 2 px (the owner's «перестал отображаться 3D-чертёж»).
+## AUTOWRAP_WORD_SMART makes the label's minimum width the longest
+## unbreakable WORD instead of the whole line, so the column keeps its
+## 268-300 px lane and the rows wrap inside it.
+func _mk_wrap_label(parent: Control, text: String, size_px: int,
+                col: Color) -> Label:
+        var l := _mk_label(parent, text, size_px, col)
+        l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+        l.size_flags_horizontal = Control.SIZE_EXPAND_FILL
         return l
 
 
@@ -3322,6 +3359,19 @@ func _fmt_kg(v) -> String:
         return "%.0f кг" % f
 
 
+## N39-A: a mass that MEANS "not present" (a uniform model row's empty
+## engine cluster / undecomposed tank shell, a family without reactors)
+## reads as an em dash, not as a mysterious «0 кг» — the owner's
+## «нулей полно, не пойми откуда». Display convention only (I-8):
+## zero is indistinguishable from absent in this card's semantics.
+func _fmt_mass_or_dash(v) -> String:
+        if not (v is float or v is int):
+                return "—"
+        if float(v) <= 0.0:
+                return "—"
+        return _fmt_kg(v)
+
+
 ## N36: большие тики/с с разрядом-пробелом (меню процесса: «1 234 567»
 ## читается лучше, чем «1.234567e6»; отображение, без физики).
 func _fmt_big_ticks(v: float) -> String:
@@ -3449,11 +3499,16 @@ func _render_blueprint() -> void:
                         role_ru += " (в перевозке — не жжёт)"
                 var hdr := HBoxContainer.new()
                 sv.add_child(hdr)
+                var role2 := str(st.get("role", "booster"))
+                var eng2 := int(_bp_f(st.get("engines_n", 1)))
+                # N39-A: a model row without a cluster no longer reads
+                # «×0» — the honest «—» carries the same fact.
+                var eng2_txt := "" if eng2 <= 0 else " ×%d" % eng2
                 var title := _mk_label(hdr,
-                        "%d · %s · %s ×%d" % [
+                        "%d · %s · %s%s" % [
                                 int(st.get("index", i)), role_ru,
                                 str(st.get("family", "")),
-                                int(st.get("engines_n", 1)),
+                                eng2_txt,
                         ], 13, Color(0.35, 0.62, 0.95))
                 title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
                 var glyphs := Label.new()
@@ -3467,9 +3522,9 @@ func _render_blueprint() -> void:
                 _bp_kv(sv, "Сухая масса ступени",
                         _fmt_kg(st.get("dry_kg", null)))
                 _bp_kv(sv, "Кластер двигателей",
-                        _fmt_kg(st.get("cluster_mass_kg", null)))
+                        _fmt_mass_or_dash(st.get("cluster_mass_kg", null)))
                 _bp_kv(sv, "Бак (конструкция)",
-                        _fmt_kg(st.get("tank_shell_kg", null)))
+                        _fmt_mass_or_dash(st.get("tank_shell_kg", null)))
                 var pk := str(st.get("propellant_kind", ""))
                 var cap_s := _fmt_kg(st.get("propellant_cap_kg", null))
                 if pk != "":
@@ -3504,35 +3559,57 @@ func _render_blueprint() -> void:
                                 _bp_f(st.get("module_hours_max")),
                                 int(st.get("modules_failed", 0)),
                         ])
-                # N36: спецификация семьи из каталога (ue/тяга).
+                # N39-A: «Часы двигателей (средн.)» дублирует книгу часов
+                # выше на кластерных строках и печатала «0.0 ч» на
+                # модельных — печатаем только когда есть модули И часы.
+                if int(st.get("engines_n", 0)) > 0 \
+                                and _bp_f(st.get("engine_hours_avg")) > 0.0:
+                        _bp_kv(sv, "Часы двигателей (средн.)",
+                                "%.1f ч" % _bp_f(st.get("engine_hours_avg")))
+                # N39-A: спецификация семьи из каталога (ue/тяга) — на
+                # строках без кластера ue не публикуется (None), строка и
+                # так скрыта; защита от «0.0» остаётся для честных нулей.
                 if st.get("engine_ue_kms", null) != null:
                         _bp_kv(sv, "Двигатель (каталог)",
                                 "ue %.1f км/с · тяга %s кН" % [
                                         _bp_f(st.get("engine_ue_kms")),
                                         _fmt_thousand(_bp_f(st.get("engine_thrust_n")) / 1000.0),
                                 ])
-                _bp_kv(sv, "Часы двигателей (средн.)",
-                        "%.1f ч" % _bp_f(st.get("engine_hours_avg")))
-                if st.has("attribution"):
-                        _mk_label(sv, str(st["attribution"]), 11, COL_SEC)
+                if st.has("attribution") \
+                                and int(_bp_f(st.get("engines_n", 1))) > 0:
+                        # N39-A: длинная приписка uniform-модели печатается
+                        # ОДИН раз — на нижней (зажигательной) строке,
+                        # где она и говорит про кластер; модельные строки
+                        # без кластера больше не повторяют её ( owner:
+                        # «информация разрозненная, нулей полно»).
+                        # АВТОПЕРЕНОС: длинная строка больше не раздувает
+                        # минимальную ширину схемы (та же причина, что
+                        # убила 3D-вьюпорт).
+                        _mk_wrap_label(sv, str(st["attribution"]), 11, COL_SEC)
         # --- the bus budget ---
         var bus: Dictionary = bp.get("bus", {})
         var pm := _bp_f(bus.get("panels_m2"))
+        # N39-A: нулевая ферма легаси-геномa не печатает «0.0 м²» —
+        # словами и референсной площадью (конвенция отображения, I-8).
         var pm_s := "%s м²" % str(pm)
         if pm <= 0.0:
-                pm_s += " (референсная)"
+                pm_s = "референсная, 100 м²"
         _bp_kv(blueprint_bus_v, "Солнечная ферма", pm_s)
         var bw := _bp_f(bus.get("bus_kw"))
         var bw_s := "%s кВт" % str(bw)
         if bw <= 0.0:
-                bw_s += " (без лимита)"
+                bw_s = "без лимита"
         _bp_kv(blueprint_bus_v, "Шина PMAD", bw_s)
         _bp_kv(blueprint_bus_v, "Материал бака", str(
                 bus.get("tank_material", "—")))
-        _bp_kv(blueprint_bus_v, "Реакторные блоки", "%d шт." % int(
-                _bp_f(bus.get("reactor_blocks"))))
-        _bp_kv(blueprint_bus_v, "Роверы (проект)", "%d шт." % int(
-                _bp_f(bus.get("rover_count"))))
+        # N39-A: нулевые счётчики читаются как «—» (нет блоков — нет
+        # блоков, «0 шт.» выглядело как сломанное поле).
+        var n_reactors := int(_bp_f(bus.get("reactor_blocks")))
+        _bp_kv(blueprint_bus_v, "Реакторные блоки",
+                "%d шт." % n_reactors if n_reactors > 0 else "—")
+        var n_rovers := int(_bp_f(bus.get("rover_count")))
+        _bp_kv(blueprint_bus_v, "Роверы (проект)",
+                "%d шт." % n_rovers if n_rovers > 0 else "—")
         var comms: Dictionary = bus.get("comms", {})
         if not comms.is_empty():
                 _bp_kv(blueprint_bus_v, "Телем/антенна",
@@ -3707,35 +3784,48 @@ func _render_bp_stage_menu(stages: Array, bus: Dictionary,
                 var state_txt := ""
                 if str(st.get("state", "attached")) == "carried":
                         state_txt = " (в перевозке)"
+                # N39-A: «×0» на модельных строках — честное умолчание;
+                # автоперенос ВСЕХ строк меню держит колонку в её
+                # 268-300 px полосе (корень «пропавшего» 3D-чертежа).
+                var ttl_eng := int(_bp_f(st.get("engines_n", 1)))
+                var ttl_eng_txt := "" if ttl_eng <= 0 \
+                                else " ×%d" % ttl_eng
                 var ttl := _mk_label(hdr,
-                        "%s · %s ×%d%s" % [role_ru,
+                        "%s · %s%s%s" % [role_ru,
                                 str(st.get("family", "")),
-                                int(_bp_f(st.get("engines_n", 1))),
-                                state_txt], 11, role_col)
+                                ttl_eng_txt, state_txt], 11, role_col)
                 ttl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-                _mk_label(sv,
+                ttl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+                _mk_wrap_label(sv,
                         "кластер %s · конструкция %s · бак %s" % [
-                                _fmt_kg(st.get("cluster_mass_kg", null)),
+                                _fmt_mass_or_dash(st.get("cluster_mass_kg", null)),
                                 _fmt_kg(st.get("structure_kg", null)),
-                                _fmt_kg(st.get("tank_shell_kg", null))],
+                                _fmt_mass_or_dash(st.get("tank_shell_kg", null))],
                         10, COL_SEC)
                 var mech_txt := ""
                 if _bp_f(st.get("mechanism_kg")) > 0.0:
                         mech_txt = " · механизм %s" % _fmt_kg(
                                 st.get("mechanism_kg", null))
-                _mk_label(sv,
-                        "рабочее тело %s · часы %.1f ч%s" % [
-                                _fmt_kg(st.get("propellant_cap_kg", null)),
-                                _bp_f(st.get("engine_hours_avg")),
-                                mech_txt],
-                        10, COL_SEC)
+                var hrs_avg := _bp_f(st.get("engine_hours_avg"))
+                if hrs_avg > 0.0:
+                        _mk_wrap_label(sv,
+                                "рабочее тело %s · часы %.1f ч%s" % [
+                                        _fmt_kg(st.get("propellant_cap_kg", null)),
+                                        hrs_avg, mech_txt],
+                                10, COL_SEC)
+                else:
+                        _mk_wrap_label(sv,
+                                "рабочее тело %s%s" % [
+                                        _fmt_kg(st.get("propellant_cap_kg", null)),
+                                        mech_txt],
+                                10, COL_SEC)
                 var n_b := int(_bp_f(st.get("engines_n", 1)))
                 var n_drawn := n_b
                 if blueprint_viewer != null \
                                 and i < blueprint_viewer.bells_drawn.size():
                         n_drawn = int(blueprint_viewer.bells_drawn[i])
                 if n_b > n_drawn:
-                        _mk_label(sv, "сопел: %d (показаны %d)" % [
+                        _mk_wrap_label(sv, "сопел: %d (показаны %d)" % [
                                 n_b, n_drawn], 10, COL_SEC)
                 if is_bus:
                         var pm2 := _bp_f(bus.get("panels_m2"))
@@ -3744,10 +3834,13 @@ func _render_bp_stage_menu(stages: Array, bus: Dictionary,
                                 pm_txt = "референс %s м²" % str(
                                         blueprint_viewer.BP3D_PANELS_REF_M2)
                         var bw := _bp_f(bus.get("bus_kw"))
+                        # N39-A: нулевая шина легаси-геномa печатается
+                        # словами, без сырого «0.0 кВт» (VLM-проход ночи:
+                        # нули читались как сломанное поле).
                         var bw_txt := "%s кВт" % str(bw)
                         if bw <= 0.0:
-                                bw_txt += " (без лимита)"
-                        _mk_label(sv, "ферма панелей %s · шина %s" % [
+                                bw_txt = "без лимита"
+                        _mk_wrap_label(sv, "ферма панелей %s · шина %s" % [
                                 pm_txt, bw_txt], 10, COL_SEC)
                         var comms: Dictionary = bus.get("comms", {})
                         var dish_d := _bp_f(comms.get("dish_m"))
@@ -3760,7 +3853,7 @@ func _render_bp_stage_menu(stages: Array, bus: Dictionary,
                                 # над опубликованным dish_m (I-8: арифметика
                                 # отображения, не сим-логика).
                                 var dish_eff := PI * pow(dish_d * 0.5, 2) * 0.63
-                                _mk_label(sv,
+                                _mk_wrap_label(sv,
                                         "телем-блюдо D %.2f м · эфф. %.1f м² (%s)" % [
                                                 dish_d, dish_eff,
                                                 str(comms.get("band", ""))],
@@ -3773,16 +3866,23 @@ func _render_bp_stage_menu(stages: Array, bus: Dictionary,
                                 rv_txt = "%d (показаны %d)" % [n_rv,
                                         blueprint_viewer.rovers_drawn]
                         var n_rb := int(_bp_f(bus.get("reactor_blocks")))
-                        var rb_txt := "%d шт." % n_rb
-                        if blueprint_viewer != null and n_rb \
+                        var rb_txt := "%d шт." % n_rb if n_rb > 0 else "—"
+                        if n_rb > 0 and blueprint_viewer != null and n_rb \
                                         > blueprint_viewer.reactors_drawn \
                                         and blueprint_viewer.reactors_drawn >= 0:
                                 rb_txt = "%d шт. (показаны %d)" % [n_rb,
                                         blueprint_viewer.reactors_drawn]
-                        _mk_label(sv, "реакторы %s · роверы %s" % [
+                        _mk_wrap_label(sv, "реакторы %s · роверы %s" % [
                                 rb_txt, rv_txt], 10, COL_SEC)
-                if str(st.get("attribution", "")) != "":
-                        _mk_label(sv, str(st.get("attribution", "")), 10, COL_SEC)
+                # N39-A: приписка uniform-модели — один раз, на строке с
+                # кластером (нижняя); модельные строки без кластера её не
+                # повторяют (убрано «разрозненное» повторение).
+                if str(st.get("attribution", "")) != "" \
+                                and ttl_eng > 0:
+                        var attr_l := _mk_label(sv,
+                                str(st.get("attribution", "")), 10, COL_SEC)
+                        attr_l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+                        attr_l.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 
 ## N27-A: the stage-menu hide-toggle ICON — a drawn 32x32 RGBA8 eye
 ## (pure Image pixel arithmetic, headless-safe: no font, no glyph, no

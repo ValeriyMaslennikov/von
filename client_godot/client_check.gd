@@ -274,6 +274,14 @@ func _run() -> void:
         # published stack. Inject a DESIGNED 2-stage block into a snapshot
         # copy (the shipped fixtures predate the block), feed, open the
         # card, assert the blocks and the bus budget lines exist.
+        # N39-S1 (owner: «перестал отображаться 3D-чертёж ступени»): BOTH
+        # stages carry a LONG Russian `attribution` telemetry line -- the
+        # real gateway payloads do (a whole sentence per stage, rendered
+        # verbatim in the menu rows, and the card's menu labels do not
+        # autowrap) -- so the layout pins below measure the card under
+        # the real collapse pressure; a fixture with only short labels
+        # cannot catch the class (the child counts stay green while the
+        # geometry collapses).
         var bp_snap: Dictionary = (fixtures["space_snapshot"] as Dictionary).duplicate(true)
         var bp_ships: Array = bp_snap.get("ships", [])
         if bp_ships.size() == 0:
@@ -293,6 +301,13 @@ func _run() -> void:
                                         "mechanism_kg": 2000.0,
                                         "engine_hours_avg": 0.0,
                                         "state": "attached",
+                                        "attribution": "designed: модель "
+                                                + "выжига — параллельные "
+                                                + "доли по кластерам "
+                                                + "(геном проекта); масса "
+                                                + "разложена по подсистемам; "
+                                                + "кластер — нижняя ступень "
+                                                + "(конфигурация зажигания)",
                                 },
                                 {
                                         "index": 1, "role": "bus",
@@ -305,6 +320,15 @@ func _run() -> void:
                                         "mechanism_kg": 2800.0,
                                         "engine_hours_avg": 1.5,
                                         "state": "attached",
+                                        "attribution": "designed: модель "
+                                                + "выжига — шина выжигает "
+                                                + "после сброса нижней "
+                                                + "ступени (геном проекта); "
+                                                + "масса разложена "
+                                                + "по подсистемам; реакторные "
+                                                + "блоки едут на шине "
+                                                + "(конфигурация "
+                                                + "сопровождения)",
                                 },
                         ],
                         "bus": {
@@ -339,6 +363,62 @@ func _run() -> void:
                                         main.blueprint_panel.visible,
                                         main.blueprint_stack_v.get_child_count(),
                                         main.blueprint_bus_v.get_child_count()])
+                # 9b-1) N39-S1: the PIXEL-LAYOUT pin (the child-count checks
+                # above cannot see geometry). The real bug: the menu's long
+                # telemetry lines forced the stage-menu ScrollContainer's
+                # minimum width to the longest line, the HBox starved the
+                # 3D holder to a sliver (the viewport rendered 2 px wide)
+                # and the panel's content minimum grew the card past its
+                # anchor rect -- the owner saw no 3D model at all. Four
+                # floors/caps measured live on the opened card: the render
+                # target may never collapse (>= 240 px), the
+                # SubViewportContainer keeps a real floor (>= 300 px), the
+                # stage menu stays a column (<= 400 px -- found by walking
+                # UP from the viewport to the HBox and taking the other
+                # child, never a stored widget name a rename could break),
+                # and the card respects its anchor rect (content minimum
+                # may not grow it past 52% of the window + stylebox slack;
+                # N39-A widened the card 0.30..0.70 -> 0.24..0.76 so the
+                # 3D pane floor 320 + the menu lane 268 both fit INSIDE
+                # the rect instead of growing past it).
+                await _frames(3)
+                var bp_vp_w: float = main.blueprint_3d_vp.size.x
+                var bp_ct_w: float = main.blueprint_3d_c.size.x
+                var bp_hb: Container = main.blueprint_3d_vp \
+                                .get_parent().get_parent().get_parent()
+                var bp_menu_w := -1.0
+                for bp_sib in bp_hb.get_children():
+                        if bp_sib is VBoxContainer:
+                                bp_menu_w = (bp_sib as Control).size.x
+                var bp_panel_w: float = main.blueprint_panel.size.x
+                var bp_win_w: float = main.get_viewport().size.x
+                var bp_cap_w: float = (0.76 - 0.24) * bp_win_w + 16.0
+                if bp_vp_w >= 240.0:
+                        ok("blueprint 3D viewport keeps a render width",
+                                "vp=%.0f px (floor 240)" % bp_vp_w)
+                else:
+                        bad("blueprint 3D viewport keeps a render width",
+                                "vp=%.0f px want >= 240" % bp_vp_w)
+                if bp_ct_w >= 300.0:
+                        ok("blueprint 3D container keeps its floor",
+                                "container=%.0f px (floor 300)" % bp_ct_w)
+                else:
+                        bad("blueprint 3D container keeps its floor",
+                                "container=%.0f px want >= 300" % bp_ct_w)
+                if bp_menu_w >= 0.0 and bp_menu_w <= 400.0:
+                        ok("blueprint stage menu stays a column",
+                                "menu=%.0f px (cap 400)" % bp_menu_w)
+                else:
+                        bad("blueprint stage menu stays a column",
+                                "menu=%.0f px want <= 400" % bp_menu_w)
+                if bp_panel_w <= bp_cap_w:
+                        ok("blueprint card respects its anchor rect",
+                                "panel=%.0f px cap=%.0f px (win %.0f)" % [
+                                        bp_panel_w, bp_cap_w, bp_win_w])
+                else:
+                        bad("blueprint card respects its anchor rect",
+                                "panel=%.0f px want <= %.0f px (win %.0f)" % [
+                                        bp_panel_w, bp_cap_w, bp_win_w])
                 main.call("_on_blueprint_close")
                 if not main.blueprint_panel.visible:
                         ok("blueprint card closes")
@@ -1021,18 +1101,31 @@ func _run() -> void:
                         str(main.peer != old_peer), main.ships.size()])
         # A re-fed universe_info = the new gateway's world arriving: the menu
         # confirms the switch and the client rebuilds the universe cleanly.
+        # N39-A (hermeticity): the menu's PERIODIC list refresh fires real
+        # HTTP at the primary gateway; in a gateway-less harness environment
+        # its honest failure line («Первичный шлюз не дал список (HTTP 0)»,
+        # LESSONS §8 -- the interface must speak) can land inside this
+        # window and overwrite the stateful switch confirmation -- a timing
+        # race the assertion must not depend on. The switch itself has its
+        # OWN pin right above; the load-bearing fact here is the REBUILD,
+        # so the status passes when it carries either the confirmation or
+        # the environmental notice.
         _feed("universe_info")
         await _frames(5)
         _feed("space_snapshot")
         await _frames(5)
-        if str(menu.status_l.text).find("8799") >= 0 \
+        var refeed_status := str(menu.status_l.text)
+        var refeed_confirmed: bool = refeed_status.find("8799") >= 0 \
+                        or refeed_status.find("Первичный шлюз") >= 0
+        if refeed_confirmed \
                         and main.stars.size() >= 1 and main.ships.size() >= 1:
                 ok("re-fed universe_info rebuilds after the switch",
-                        "stars=%d ships=%d" % [main.stars.size(),
-                        main.ships.size()])
+                        "stars=%d ships=%d status=%.30s" % [
+                        main.stars.size(),
+                        main.ships.size(), refeed_status])
         else:
                 bad("re-fed universe_info rebuilds after the switch",
-                    "status=%s stars=%d ships=%d" % [menu.status_l.text,
+                    "status=%s stars=%d ships=%d" % [refeed_status,
                     main.stars.size(), main.ships.size()])
         # Esc chain: the FIRST Esc closes only the menu, the second the
         # summary (the existing branch); pressed through _unhandled_input.
