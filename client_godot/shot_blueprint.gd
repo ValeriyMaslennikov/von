@@ -160,6 +160,11 @@ func _fx_designed3() -> Dictionary:
                         "propellant_cap_kg": 200000.0,
                         "structure_kg": 90000.0, "mechanism_kg": 1900.0,
                         "engine_hours_avg": 12.5, "state": "attached",
+                        # N39-C: the B-10 local fission books on the mid
+                        # stage -- the 3D power section draws on its skirt.
+                        "local_reactor_blocks": 3,
+                        "local_reactor_hours": 210.5,
+                        "local_reactor_failed": 0,
                 },
                 {
                         "index": 2, "role": "bus", "family": "electric-ion",

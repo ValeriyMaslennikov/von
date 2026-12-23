@@ -135,6 +135,10 @@ var built_top_y := 0.0         # N27: the drawn stack's top (post fit-scale),
                                # the shot harness's detail framing reads it
 var bells_drawn: Array = []    # per-stage drawn module count (cap-honest;
                                # 0 for the sail -- no bells exist there)
+var stage_reactors_drawn: Array = []
+                               # N39-C: per-stage drawn LOCAL reactor
+                               # blocks (B-10 telemetry; the menu adds
+                               # the cap-honest «показаны N»)
 var rovers_drawn := -1         # the bus's drawn rovers (-1 = no bus extras)
 var reactors_drawn := -1       # the bus's drawn reactor blocks
 var _cell_tex: ImageTexture    # the procedural solar-cell texture (1 build)
@@ -479,6 +483,7 @@ func clear_stack() -> void:
                 c.queue_free()
         stage_nodes.clear()
         bells_drawn.clear()
+        stage_reactors_drawn.clear()
         rovers_drawn = -1
         reactors_drawn = -1
         if stack_root != null:
@@ -678,6 +683,16 @@ func build_stack(stages: Array, bus: Dictionary,
                         bells_drawn.append(n_drawn)
                         _build_engines(node, family, n_drawn, r, skirt_top,
                                 i > 0, prev_r, prev_dome, dome, frac)
+                # --- N39-C: the stage's OWN local fission blocks (B-10
+                # telemetry local_reactor_blocks; a designed boost stage
+                # with its own SP-100-class power reads as real hardware
+                # on the skirt, not as a bare cylinder). Display only
+                # (I-8): count from the published field, capped at
+                # BP3D_REACTOR_CAP; the menu prints the honest pair.
+                if not is_bus:
+                        stage_reactors_drawn.append(
+                                _build_stage_reactors(node, st, r, h,
+                                        skirt_top, is_pulse))
                 # --- N28-A externals: honest plumbing/communication runs
                 # (display conventions tied to published fields; see
                 # _build_plumbing) ---
@@ -1892,6 +1907,80 @@ func _build_rovers(node: Node3D, bus: Dictionary, r: float,
                         var wx := -0.036 + 0.036 * float(w6 % 3)
                         wheel.position = Vector3(wx, 0.016, wz)
                         rv.add_child(wheel)
+
+
+## N39-C: the STAGE's OWN local fission blocks (the B-10 telemetry key
+## local_reactor_blocks -- the same SP-100-class hardware the bus skirt
+## carries, drawn at 0.8 display scale so a boost stage's flank reads as
+## its own power section, not a copy of the bus ring). Returns the DRAWN
+## count (capped at BP3D_REACTOR_CAP; the menu prints «показаны N» when
+## the design books more). No invented geometry: nothing is drawn when
+## the stage publishes no blocks (every uniform row).
+func _build_stage_reactors(node: Node3D, st: Dictionary, r: float,
+                h: float, skirt_top: float, is_pulse: bool) -> int:
+        var n_booked := int(_bp_f(st.get("local_reactor_blocks", 0)))
+        var n_drawn := mini(maxi(n_booked, 0), BP3D_REACTOR_CAP)
+        if n_drawn <= 0:
+                return 0
+        var holder := Node3D.new()
+        holder.name = "StageReactors"
+        node.add_child(holder)
+        # The ring sits on the thrust skirt's flare (the bus pulse mount
+        # class): a real stage carries its power section OUTSIDE the tank
+        # pressure walls, on the thrust structure.
+        var y_re := skirt_top * 0.55
+        if is_pulse:
+                y_re = maxf(h * 0.35, skirt_top + 0.05)
+        var boom_mat := _bp_mat(COL_INTERSTAGE, 0.4, 0.5)
+        var body_mat := _bp_mat(Color(0.20, 0.22, 0.24), 0.6, 0.4)
+        var fin_mat := _bp_mat(COL_REACTOR, 0.7, 0.45)
+        for k3 in n_drawn:
+                var ang3 := TAU * (float(k3) + 0.5) / float(n_drawn)
+                var re := Node3D.new()
+                re.name = "StgReactor%d" % k3
+                re.position = Vector3(cos(ang3) * (r + 0.022), y_re,
+                        sin(ang3) * (r + 0.022))
+                re.rotation.y = -ang3
+                holder.add_child(re)
+                var boom := MeshInstance3D.new()
+                boom.name = "ReactorBoom"
+                var bmesh := CylinderMesh.new()
+                bmesh.top_radius = 0.006
+                bmesh.bottom_radius = 0.006
+                bmesh.height = 0.044
+                bmesh.radial_segments = 8
+                boom.mesh = bmesh
+                boom.material_override = boom_mat
+                boom.set_meta("a0", 1.0)
+                boom.rotation.z = -PI * 0.5
+                re.add_child(boom)
+                var body := MeshInstance3D.new()
+                body.name = "ReactorBody"
+                var rbm := CylinderMesh.new()
+                rbm.top_radius = 0.034
+                rbm.bottom_radius = 0.034
+                rbm.height = 0.080
+                rbm.radial_segments = 14
+                body.mesh = rbm
+                body.material_override = body_mat
+                body.set_meta("a0", 1.0)
+                body.position = Vector3(0.046, 0.0, 0.0)
+                re.add_child(body)
+                for f5 in 4:
+                        var fin := MeshInstance3D.new()
+                        fin.name = "ReactorFin%d" % f5
+                        var fm := BoxMesh.new()
+                        fm.size = Vector3(0.024, 0.068, 0.004)
+                        fin.mesh = fm
+                        fin.material_override = fin_mat
+                        fin.set_meta("a0", 1.0)
+                        var fang := PI * 0.5 * float(f5)
+                        fin.position = Vector3(
+                                0.046 + cos(fang) * 0.046, 0.0,
+                                sin(fang) * 0.046)
+                        fin.rotation.y = -fang
+                        re.add_child(fin)
+        return n_drawn
 
 
 ## Reactor blocks on the skirt ring: cylinder + 4 radiator fins (thin

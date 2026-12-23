@@ -171,6 +171,18 @@ func _set_status(text: String, warn := false) -> void:
                 "font_color", COL_WARN if warn else COL_SEC)
 
 
+## N39 (hermeticity + UX): whether an OPERATION owns the status line —
+## a spawn POST is in flight, a gateway switch awaits its snapshot, a
+## restart awaits the rebuild. The PERIODIC list refresh (an ambient
+## health probe of the primary gateway) must NOT overwrite those stateful
+## notices with its own environmental complaint: while the owner is
+## mid-operation the line belongs to the operation (LESSONS §8: the
+## interface speaks RELEVANTLY; the ambient probe repeats every period
+## and gets its turn the moment the operation resolves).
+func _op_pending() -> bool:
+        return _http_spawn_busy or _switch_pending_port > 0 or _restart_pending
+
+
 # ===================== сборка UI =====================
 
 func _build_menu() -> void:
@@ -461,6 +473,12 @@ func _on_list_completed(_result: int, code: int, _headers: PackedStringArray,
         if not is_open():
                 return
         if code != 200 or body.size() == 0:
+                # N39: the ambient probe stays silent while an operation
+                # owns the line (the busy/switch/spawn notices are
+                # STATEFUL; the list failure is a repeating environmental
+                # fact that gets its turn right after).
+                if _op_pending():
+                        return
                 _set_status("Первичный шлюз не дал список (HTTP %d)." % code, true)
                 return
         var data = JSON.parse_string(body.get_string_from_utf8())

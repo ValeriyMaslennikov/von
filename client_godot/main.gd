@@ -3885,9 +3885,17 @@ func _render_bp_stage_menu(stages: Array, bus: Dictionary,
                         _mk_wrap_label(sv, "реакторы %s · роверы %s" % [
                                 rb_txt, rv_txt], 10, COL_SEC)
                 if int(_bp_f(st.get("local_reactor_blocks", 0))) > 0:
+                        var n_lrb := int(_bp_f(st.get("local_reactor_blocks")))
+                        var lrb_txt := "%d шт." % n_lrb
+                        if blueprint_viewer != null and i \
+                                        < blueprint_viewer.stage_reactors_drawn.size() \
+                                        and n_lrb \
+                                        > int(blueprint_viewer.stage_reactors_drawn[i]):
+                                lrb_txt += " (показаны %d)" % int(
+                                        blueprint_viewer.stage_reactors_drawn[i])
                         _mk_wrap_label(sv,
-                                "локальные реакторы %d шт. · часы %.1f ч · отказов %d" % [
-                                        int(_bp_f(st.get("local_reactor_blocks"))),
+                                "локальные реакторы %s · часы %.1f ч · отказов %d" % [
+                                        lrb_txt,
                                         _bp_f(st.get("local_reactor_hours")),
                                         int(_bp_f(st.get("local_reactor_failed"))),
                                 ], 10, COL_SEC)
