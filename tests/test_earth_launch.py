@@ -97,12 +97,19 @@ def test_designed_launch_ticket_on_earth_prices_the_surface_stage(real_env):
 
     Derived numbers (printed from the honest fixed point): g = 9.82
     m/s2, v_orb = 7616.8 m/s; the 2-module NTP bus (8.88 MN) over a
-    320 t stack prices dv = 8.37 km/s for 145.6 t of propellant -- a
-    liftoff T of 2.24, comfortably inside the Meshchersky program class
+    320 t stack prices dv = 8.36 km/s for 81.9 t of propellant -- a
+    liftoff T of 2.25, comfortably inside the Meshchersky program class
     (mult 1.098 <= the 2.6 ceiling).  The pre-N25 Q1 non-staged bus
     ticket on the SAME stack priced the whole climb on the bus's OWN
     ue/share alone; the reversed walk lets the whole stack's tank serve
     the climb the way a real launch vehicle stages.
+
+    N42 (V-18, F-2) re-pin 2026-12-24: the fuel side is now the KEEP-ALL
+    walk -- no stage sheds its structure mid-climb (the designed probe
+    keeps every stage for the mission: Q1's bus must stay to land at the
+    target). The old shed credit priced this climb at 41.2 t for a launch
+    vehicle the executor never flew; the honest ticket costs 81.9 t
+    (dv 8.36 km/s, the liftoff T falls to 2.25).
     """
     sim = SimState.create(seed=42)
     earth = _earth(sim)
@@ -124,13 +131,13 @@ def test_designed_launch_ticket_on_earth_prices_the_surface_stage(real_env):
     )
     assert ticket is not None
     dv_ms, pool = ticket
-    # Printed from the honest fixed point: dv 8278.1 m/s, pool 41.2 t
-    # (the ion share's huge ue keeps the propellant side small), the
-    # liftoff T 2.51.
-    assert dv_ms == pytest.approx(8_278.1, abs=5.0)
-    assert pool == pytest.approx(41_160.0, rel=0.01)
+    # Printed from the honest KEEP-ALL fixed point (N42/V-18 re-pin
+    # 2026-12-24): dv 8359.9 m/s, pool 81.9 t (the ion share's huge ue
+    # keeps the propellant side small), the liftoff T 2.25.
+    assert dv_ms == pytest.approx(8_359.9, abs=5.0)
+    assert pool == pytest.approx(81_890.6, rel=0.01)
     t_liftoff = thrust / ((dry + pool) * g)
-    assert t_liftoff == pytest.approx(2.51, abs=0.05)
+    assert t_liftoff == pytest.approx(2.25, abs=0.05)
 
     # A refusals class that must STAY refused: an ion SURFACE stage
     # (the bus) with milli-newtons of thrust can never lift -- the honest

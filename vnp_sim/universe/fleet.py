@@ -59,7 +59,6 @@ from vnp_sim.universe.propulsion import (
     reactor_alive_blocks,
     reactor_supply_w,
     safe_fill_cap_kg,
-    staged_fuel_for_dv,
     surface_burn_ticket,
     surface_burn_ticket_seq,
 )
@@ -1985,26 +1984,25 @@ class FleetMixin:
                     # hop_min_kg: the menu row's full price (dep + reserve,
                     # leak-scaled) over ALL priced candidates -- the honest
                     # observability floor (None when nothing prices at all).
-                    fuel_dep_menu = staged_fuel_for_dv(
-                        ship.dry_kg + ship.hold_kg,
-                        parts["dv_ms"],
-                        ship.burn_ue_eff_ms(None, theta),
-                        ship._firing_stages_n(),
+                    # N42 (V-18, canon 12.4): the floor reads THE ONE BOOK --
+                    # the same booking can_hop judges by (uniform craft: the
+                    # booking IS the legacy staged_fuel_for_dv expression
+                    # bit-identically; an unbookable row has no honest
+                    # price and leaves the floor to the survivors).
+                    booking = ship.book_cluster_burn(
+                        ship.dry_kg + ship.hold_kg, parts["dv_ms"], theta
                     )
+                    if booking is None:
+                        continue
+                    fire, fuel_req_dep, _ue_m, _th_m, _dm_m = booking
                     row_price = (
-                        fuel_dep_menu + landing_fuel
+                        fuel_req_dep + landing_fuel
                     ) * (1.0 + ship.tank_leak_frac)
                     if (
                         verdict["hop_min_kg"] is None
                         or row_price < verdict["hop_min_kg"]
                     ):
                         verdict["hop_min_kg"] = row_price
-                    booking = ship.book_cluster_burn(
-                        ship.dry_kg + ship.hold_kg, parts["dv_ms"], theta
-                    )
-                    if booking is None:
-                        continue
-                    fire, fuel_req_dep, _ue, _th, _dm = booking
                     leak_dep = self._leak_kg(ship, fuel_req_dep)
                     if (
                         fuel + 1e-9
@@ -2067,11 +2065,26 @@ class FleetMixin:
                 None,
             )
             if belt is not None and ship.hold_cap_kg - ship.hold_kg > 1e-9:
-                burn_kg = fuel_for_dv(
-                    ship.dry_kg + ship.hold_kg,
-                    SKIM_DV_KMS * 1000.0,
-                    ship.ue_ms,
-                )
+                # N42 (V-18, canon 12.4): the skim gate mirrors the ACTION's
+                # book -- designed craft price the atomic cluster burn
+                # (booking, deficit fixed point included); uniform craft
+                # keep the legacy single-stage expression bit-identically.
+                if ship.stage_families:
+                    skim_booking = ship.book_cluster_burn(
+                        ship.dry_kg + ship.hold_kg,
+                        SKIM_DV_KMS * 1000.0,
+                        1.0,
+                    )
+                    burn_kg = (
+                        skim_booking[1] if skim_booking is not None
+                        else float("inf")
+                    )
+                else:
+                    burn_kg = fuel_for_dv(
+                        ship.dry_kg + ship.hold_kg,
+                        SKIM_DV_KMS * 1000.0,
+                        ship.ue_ms,
+                    )
                 verdict["can_skim"] = fuel + 1e-9 >= burn_kg
         verdict["stranded"] = not (
             verdict["can_land"]
@@ -2360,61 +2373,83 @@ class FleetMixin:
             ship.nav_dv_ms = 0.0
             return
         corr_dv = correction_dv_ms(ship.nav_dv_ms, ship.nav_eps)
-        corr_fuel = ship.staged_fuel(ship.dry_kg + ship.hold_kg, corr_dv)
-        leak = self._leak_kg(ship, corr_fuel) if corr_fuel > 0.0 else 0.0
-        # B-2: the correction's debit follows the SAME cruise walk that
-        # priced it (the firing suffix with its renormalized shares) -- a
-        # stage whose own tank cannot cover its share leaves the correction
-        # UNPAID (the honest per-stage deficit branch, the same event and
-        # the same semantics as no fuel). Uniform: the single-pool
-        # subtraction bit-identically (the walk is empty).
-        nav_fire, nav_fracs = ship.cruise_walk_shares()
-        if nav_fire:
-            n_nav = len(nav_fire)
-            shares_nav = (
-                nav_fracs
-                if nav_fracs is not None and len(nav_fracs) == n_nav
-                else (1.0 / n_nav,) * n_nav
-            )
-            nav_covered = all(
-                ship.stage_fuel_kg(j) + 1e-9 >= corr_fuel * shares_nav[k]
-                for k, j in enumerate(nav_fire)
-            )
-        else:
-            shares_nav = None
-            nav_covered = True
-        # Э8 -> PHASE 3-T: the correction is a real burn of the cruise stage
+        # Э8 -> PHASE 3-T: the correction is a real burn of the cruise set
         # -- a zero supply leaves it UNPAID (the honest deficit branch below,
         # the same answer as no fuel); a partial supply throttles it: the
-        # correction banks 1/theta cruise-stage hours on the throttled
-        # thrust and the event publishes the drawn kW + `throttle`.
+        # correction banks 1/theta hours on the throttled thrust and the
+        # event publishes the drawn kW + `throttle`.
         theta_corr = self._burn_throttle(ship, 0)
+        # N42 (V-18, canon 12.3 F-3): the DESIGNED correction is ONE ATOMIC
+        # CLUSTER BURN through the booking book -- the price the parallel
+        # flow-share debit delivers EXACTLY, the deficit fixed point (a
+        # stage whose tank cannot cover its share drops out, the ticket
+        # re-prices on the survivors), the whole-set hours and the set
+        # demand (the same numbers every cruise burn books). The unbookable
+        # correction stays UNPAID and the deficit event quotes the honest
+        # full-set atomic price (what the tanks WOULD need to cover their
+        # flow shares -- the same F-1 formula, no fixed point). Uniform
+        # craft: the legacy single-pool walk bit-identically (the
+        # staged_fuel facade price, the pool subtraction, stage-0 hours).
+        nav_fire: tuple[int, ...] = ()
+        shares_nav: tuple[float, ...] | None = None
+        thrust_nav: float | None = None
+        demand_nav: float | None = None
+        if ship.stage_families:
+            booking = ship.book_cluster_burn(
+                ship.dry_kg + ship.hold_kg, corr_dv, theta_corr
+            )
+            if booking is not None:
+                nav_fire, corr_fuel, _ue_nav, thrust_nav, demand_nav = booking
+                shares_nav = ship.cluster_flow_shares(nav_fire, theta_corr)
+            else:
+                fire_all = ship.burn_set_stages(None)
+                ue_all = (
+                    ship.set_ue_eff_ms(fire_all, theta_corr)
+                    if fire_all
+                    else ship.ue_ms
+                )
+                try:
+                    corr_fuel = fuel_for_dv(
+                        ship.dry_kg + ship.hold_kg, corr_dv, ue_all
+                    )
+                except OverflowError:
+                    corr_fuel = float("inf")
+        else:
+            corr_fuel = ship.staged_fuel(ship.dry_kg + ship.hold_kg, corr_dv)
+        leak = self._leak_kg(ship, corr_fuel) if corr_fuel > 0.0 else 0.0
+        # B-2: the debit follows the book that priced it -- the designed
+        # correction draws the FIRING tanks by their flow shares (inside
+        # draw_cluster_fuel), the uniform ship draws the single pool
+        # bit-identically.
         if (
             ship.fuel_kg + 1e-9 >= corr_fuel + leak
             and theta_corr > 0.0
-            and nav_covered
+            and (not ship.stage_families or nav_fire)
         ):
             if nav_fire:
-                for k, j in enumerate(nav_fire):
-                    ship.draw_stage_fuel(j, corr_fuel * shares_nav[k])
+                ship.draw_cluster_fuel(nav_fire, theta_corr, corr_fuel)
+                t_corr = ship.burn_time_s(
+                    corr_dv, corr_fuel, thrust_nav, fire=nav_fire
+                )
+                draw_demand_w = demand_nav
             else:
                 ship.fuel_kg = max(0.0, ship.fuel_kg - corr_fuel)
-            corr_thrust = ship.cruise_thrust_n
-            # V-8b (§18): the correction draws the CRUISE stage's demand at
-            # ignition (stage 0); both branches book theta_corr x demand x t
-            # (the unthrottled branch's theta_corr is exactly 1.0 -- or the
-            # stage is non-electric and the demand is 0.0 anyway).
-            draw_demand_w = ship.electric_burn_demand_w(0)
-            if (
-                theta_corr < 1.0
-                and ship.stage_family_electric(0)
-            ):
-                corr_thrust *= theta_corr
-                t_corr = ship.burn_time_s(corr_dv, corr_fuel, corr_thrust, stage=0)
-            else:
-                t_corr = ship.burn_time_s(
-                    corr_dv, corr_fuel, ship.cruise_thrust_n, stage=0
-                )
+                corr_thrust = ship.cruise_thrust_n
+                # V-8b (§18): the correction draws the CRUISE stage's demand
+                # at ignition (stage 0); both branches book theta_corr x
+                # demand x t (the unthrottled branch's theta_corr is
+                # exactly 1.0 -- or the stage is non-electric and the
+                # demand is 0.0 anyway).
+                draw_demand_w = ship.electric_burn_demand_w(0)
+                if theta_corr < 1.0 and ship.stage_family_electric(0):
+                    corr_thrust *= theta_corr
+                    t_corr = ship.burn_time_s(
+                        corr_dv, corr_fuel, corr_thrust, stage=0
+                    )
+                else:
+                    t_corr = ship.burn_time_s(
+                        corr_dv, corr_fuel, ship.cruise_thrust_n, stage=0
+                    )
             ship.book_burn_draw(theta_corr, draw_demand_w, t_corr)
             self._note_engine_service(ship, 0)  # Э6: the correction flew
             leak = self._charge_leak(

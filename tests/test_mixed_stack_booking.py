@@ -46,7 +46,7 @@ from vnp_sim.engineering.production import add_ore, chain_power_w
 from vnp_sim.universe.genome import Genome
 from vnp_sim.universe.orbits import hohmann, star_mu
 from vnp_sim.universe.propulsion import (
-    staged_fuel_for_dv,
+    fuel_for_dv,
     surface_burn_ticket,
 )
 from vnp_sim.universe.sim import SimState, low_orbit_speed_ms, surface_gravity_ms2
@@ -290,9 +290,13 @@ def test_hop_books_the_set_thrust_and_the_honest_hours():
     )
     ue_eff = ship.burn_ue_eff_ms(None, theta)
     f_eff = ship.burn_eff_thrust_n(None, theta)
-    fuel_req = staged_fuel_for_dv(
-        ship.dry_kg + ship.hold_kg, dv_ms, ue_eff, ship.stages
-    )
+    # N42 (V-18, canon 12.1) re-pin 2026-12-24: the ticket is the HONEST
+    # ATOMIC price -- the single-stage equation on the flow mixture
+    # (fuel_for_dv), no virtual-staging credit; the debit by flow shares
+    # delivers exactly this dv (the closed-loop pin (b) of the unification
+    # matrix). The old staged_fuel_for_dv(mix, stages) form priced a shed
+    # the executor never flew.
+    fuel_req = fuel_for_dv(ship.dry_kg + ship.hold_kg, dv_ms, ue_eff)
     assert sim.travel_to_planet(ship.id, planets[0].id) is True
     # every alive module banked the SAME real seconds: t = dv*m0/F_eff
     # (slice 3: the books live in the stage objects).
@@ -312,9 +316,12 @@ def test_hop_ticket_is_the_flow_mixture_price():
         sim.planet("eps-eri-p1").a_au, planets[0].a_au,
         star_mu(sim.stars["eps-eri"]),
     )
-    fuel_req = staged_fuel_for_dv(
+    # N42 (V-18) re-pin 2026-12-24: the honest ATOMIC price on the flow
+    # mixture (fuel_for_dv, no virtual-staging credit) -- the deficit rule
+    # keeps the full set bookable on this scene.
+    fuel_req = fuel_for_dv(
         ship.dry_kg + ship.hold_kg, dv_ms,
-        ship.burn_ue_eff_ms(None, theta), ship.stages,
+        ship.burn_ue_eff_ms(None, theta),
     )
     assert sim.travel_to_planet(ship.id, planets[0].id) is True
     events = [
@@ -341,8 +348,8 @@ def test_menu_prices_the_same_mixture():
     dv_ms, _ = hohmann(
         sim.planet("eps-eri-p1").a_au, tgt.a_au, star_mu(sim.stars["eps-eri"])
     )
-    hop_fuel = staged_fuel_for_dv(
-        ship.dry_kg + ship.hold_kg, dv_ms, ue_eff, ship.stages
+    hop_fuel = fuel_for_dv(
+        ship.dry_kg + ship.hold_kg, dv_ms, ue_eff
     )
     menu = sim.reachable_targets(ship)
     entry = next(e for e in menu if e["planet_id"] == tgt.id)
@@ -390,9 +397,9 @@ def test_reactor_banks_the_set_seconds_once():
     )
     supply = chain_power_w(ship, sim._chain_flux(ship))
     theta = ship.burn_throttle_factor(None, supply)
-    fuel_req = staged_fuel_for_dv(
+    fuel_req = fuel_for_dv(
         ship.dry_kg + ship.hold_kg, dv_ms,
-        ship.burn_ue_eff_ms(None, theta), ship.stages,
+        ship.burn_ue_eff_ms(None, theta),
     )
     assert sim.travel_to_planet(ship.id, planets[0].id) is True
     t_expected = dv_ms * (ship.dry_kg + ship.hold_kg + fuel_req) / (

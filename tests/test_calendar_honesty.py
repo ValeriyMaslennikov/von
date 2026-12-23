@@ -136,17 +136,19 @@ def test_hop_reserve_is_priced_by_the_landing_stage_not_the_cruise_ue() -> None:
     dep = sim.planet(ship.planet_id)
 
     # The honest legs, re-derived from the same primitives the gate uses.
-    from vnp_sim.universe.propulsion import staged_fuel_for_dv
+    from vnp_sim.universe.propulsion import fuel_for_dv
 
     v = hop_cruise_ms(dep.star_id, tgt_p.star_id, ship.engine_name)  # 0.5 km/s
     final_mass = ship.dry_kg + ship.hold_kg
     # The gate's own hop call: the firing set's FLOW MIXTURE ue (the sail
     # thrust contributes zero flow; the chemical bus burns real propellant
     # in the boost set -- the sail alone would price the hop at 0).
-    hop_fuel = staged_fuel_for_dv(
+    # N42 (V-18, canon 12.1) re-pin 2026-12-24: the honest ATOMIC price is
+    # the single-stage equation on the mixture (fuel_for_dv) -- no
+    # virtual-staging credit; the flow-share debit delivers exactly this.
+    hop_fuel = fuel_for_dv(
         final_mass, 2.0 * v,
         ship.burn_ue_eff_ms(None, sim._burn_throttle(ship, None)),
-        ship._firing_stages_n(),
     )
     ue_bus, thrust_bus, st_bus = ship.surface_burn_params()
     assert ue_bus == pytest.approx(

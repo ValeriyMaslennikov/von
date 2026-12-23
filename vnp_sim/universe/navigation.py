@@ -44,7 +44,6 @@ from __future__ import annotations
 import os
 
 from vnp_sim.core.rng import generator, stream_seed
-from vnp_sim.universe.propulsion import staged_fuel_for_dv
 
 
 # Owner gates (PHASE 4). Both default OFF so the shipped physics and the
@@ -96,12 +95,10 @@ def correction_dv_ms(executed_dv_ms: float, eps: float) -> float:
     return abs(float(executed_dv_ms) * float(eps))
 
 
-def correction_fuel_kg(
-    mass_kg: float, corr_dv_ms: float, ue_ms: float, stages: int
-) -> float:
-    """Fuel for the arrival correction burn, priced like every other burn."""
-    if corr_dv_ms <= 0.0:
-        return 0.0
-    fuel = staged_fuel_for_dv(float(mass_kg), float(corr_dv_ms),
-                              float(ue_ms), int(stages))
-    return 0.0 if fuel is None else float(fuel)
+# N42 (V-18, canon 12.7 / honest leftovers): the legacy
+# `correction_fuel_kg(mass, corr_dv, ue, stages)` helper was RETIRED --
+# it had no live callers since B-2 (the correction books through the
+# ship's own book_cluster_burn / staged_fuel facade) and it carried the
+# shared-pool virtual-staging convention the unification removed from
+# the designed paths. Registered in CHANGELOG (night 42); the pin that
+# tested it was retired with it (a dead convention's pin, not coverage).

@@ -11,7 +11,6 @@ from __future__ import annotations
 import pytest
 
 from vnp_sim.universe import navigation
-from vnp_sim.universe.propulsion import staged_fuel_for_dv
 
 # ---------------------------------------------------------------- flag OFF --
 
@@ -60,15 +59,11 @@ def test_correction_dv_is_linearized() -> None:
     assert navigation.correction_dv_ms(5000.0, -0.002) == pytest.approx(10.0)
 
 
-def test_correction_fuel_matches_staged_pricing() -> None:
-    mass, ue, stages = 200_000.0, 8000.0, 2
-    assert navigation.correction_fuel_kg(mass, 0.0, ue, stages) == 0.0
-    want = staged_fuel_for_dv(mass, 10.0, ue, stages)
-    assert navigation.correction_fuel_kg(mass, 10.0, ue, stages) == pytest.approx(want)
-    # monotone in the residual dv
-    f1 = navigation.correction_fuel_kg(mass, 5.0, ue, stages)
-    f2 = navigation.correction_fuel_kg(mass, 50.0, ue, stages)
-    assert 0.0 < f1 < f2
+# N42 (V-18): `test_correction_fuel_matches_staged_pricing` retired with
+# the dead `navigation.correction_fuel_kg` helper (no live callers since
+# B-2; the shared-pool convention pin was a dead convention's pin, not
+# coverage -- the live correction book is pinned by the designed/uniform
+# rows of tests/test_cluster_burn_unification.py and test_burn_power.py).
 
 
 # ------------------------------------------------------- gate-on integration --

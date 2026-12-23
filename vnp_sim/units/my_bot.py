@@ -2166,11 +2166,18 @@ class Bot:
         if hit is not _MISS:
             return hit
         k_base = ASCENT_K if phase == "ascent" else LANDING_K
+        result = None
         pool = self._staged_fuel_seq(
             final_mass_kg, v_orb_ms / 1000.0, ue_kms_seq, fracs
         )
-        result = None
         if pool != float("inf"):
+            # N42 (V-18, канон 12.6): зеркало следует фикспойнту среды ДОСЛОВНО
+            # -- сходимость обрывает цикл, билет считается ПОСЛЕ него; 80
+            # несходящихся раундов = отказ. Прежний инвертированный for/else
+            # возвращал None на каждом СХОДЯЩЕМСЯ билетe (бот читал свои
+            # жизнеспособные чертежи как "не взлетит" -- латентная причина
+            # инертности designed-флота ночей 37-41, SHIP_BUILT=0).
+            settled = False
             for _ in range(80):
                 dv = self._dv_surface(
                     v_orb_ms, final_mass_kg + pool, thrust_n, g_ms2, k_base
@@ -2184,9 +2191,10 @@ class Bot:
                     break
                 if abs(new_pool - pool) < 1.0:
                     pool = new_pool
+                    settled = True
                     break
                 pool = new_pool
-            else:
+            if settled:
                 dv = self._dv_surface(
                     v_orb_ms, final_mass_kg + pool, thrust_n, g_ms2, k_base
                 )
@@ -2199,9 +2207,11 @@ class Bot:
 
     def _staged_fuel_seq(self, final_mass_kg, dv_kms, ue_kms_seq, fracs):
         """Ступенчатая цена по ПОСЛЕДОВАТЕЛЬНОСТИ семей (зеркало
-        staged_fuel_for_dv_seq среды): доля топлива и ue — свои у каждой
-        ступени, конструкция сбрасывается после каждой не-стоковой.
-        Мемо: чистая функция аргументов (байт-в-байт с прямой моделью)."""
+        staged_fuel_for_dv_seq среды, НОЩЬ 42: KEEP-ALL — доля топлива и ue
+        свои у каждой ступени, конструкция НЕ сбрасывается между фазами,
+        как и исполняет взлёт; прежний shed-кредит оценивал ракету-носитель,
+        которой не летали — V-18). Мемо: чистая функция аргументов
+        (байт-в-байт с прямой моделью)."""
         key = ("seq", final_mass_kg, dv_kms, tuple(ue_kms_seq),
                tuple(fracs) if fracs else None)
         cache = self._staged_fuel_cache
@@ -2233,7 +2243,9 @@ class Bot:
         """Бисекция по монотонной прямой seq-модели (как у среды)."""
 
         def forward(fuel_kg):
-            per_struct = final_mass_kg / len(ue_seq)
+            # N42 (V-18, F-2): keep-all — структура остаётся в стеке всех
+            # последующих фаз (зеркало staged_delta_v_seq_kms(keep=True));
+            # per_struct-сброс убран вместе с shed-кредитом.
             mass = final_mass_kg + fuel_kg
             dv = 0.0
             for j, ue in enumerate(ue_seq):
@@ -2244,8 +2256,6 @@ class Bot:
                     break
                 dv += ue * math.log(mass / (mass - burn))
                 mass -= burn
-                if j < len(ue_seq) - 1:
-                    mass -= min(per_struct, mass)
             return dv
 
         hi = max(1.0, final_mass_kg)

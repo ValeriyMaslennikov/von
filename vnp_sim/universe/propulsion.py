@@ -875,12 +875,19 @@ def staged_fuel_for_dv_seq(
     dv_ms: float,
     ue_ms_seq: tuple[float, ...],
     fracs: tuple[float, ...] | None = None,
+    keep: tuple[bool, ...] | None = None,
 ) -> float:
     """Propellant needed to BUY dv_ms with a per-stage stack (inverse).
 
     Bisection over the monotone forward `staged_delta_v_seq_kms`, the same
     discipline as `staged_fuel_for_dv`. `math.inf` when no finite tank of
     this stack reaches the requested dv.
+
+    N42 (V-18, direction A / F-2): the `keep` policy rides through to the
+    forward model. `keep=None` is the historical shed semantics (the
+    staging POTENTIAL under the serial-jettison doctrine); the ascent
+    path prices `keep=(True,)*n` (KEEP-ALL: no stage sheds mid-climb --
+    exactly what the ascent executes, canon 12.2).
 
     Performance (N37, instructions #35 -- the surface_burn_ticket
     precedent): a bounded memo on the COMPLETE argument tuple (the
@@ -891,11 +898,13 @@ def staged_fuel_for_dv_seq(
     every decide round. The result (a float, including the math.inf
     refusal) is the identical object the bisection would return.
     """
-    key = (final_mass_kg, dv_ms, ue_ms_seq, fracs)
+    key = (final_mass_kg, dv_ms, ue_ms_seq, fracs, keep)
     hit = _FUEL_DV_SEQ_CACHE.get(key, _FUEL_DV_SEQ_MISS)
     if hit is not _FUEL_DV_SEQ_MISS:
         return hit
-    result = _staged_fuel_for_dv_seq_compute(final_mass_kg, dv_ms, ue_ms_seq, fracs)
+    result = _staged_fuel_for_dv_seq_compute(
+        final_mass_kg, dv_ms, ue_ms_seq, fracs, keep
+    )
     if len(_FUEL_DV_SEQ_CACHE) >= _FUEL_DV_SEQ_CACHE_MAX:
         _FUEL_DV_SEQ_CACHE.clear()
     _FUEL_DV_SEQ_CACHE[key] = result
@@ -912,6 +921,7 @@ def _staged_fuel_for_dv_seq_compute(
     dv_ms: float,
     ue_ms_seq: tuple[float, ...],
     fracs: tuple[float, ...] | None,
+    keep: tuple[bool, ...] | None = None,
 ) -> float:
     """The original bisection (the math untouched, called on a miss)."""
     n = len(ue_ms_seq)
@@ -921,7 +931,7 @@ def _staged_fuel_for_dv_seq_compute(
     dv_kms = dv_ms / 1_000.0
     hi = max(1.0, final_mass_kg)
     for _ in range(200):
-        if staged_delta_v_seq_kms(final_mass_kg, hi, ue_seq, fracs) >= dv_kms:
+        if staged_delta_v_seq_kms(final_mass_kg, hi, ue_seq, fracs, keep) >= dv_kms:
             break
         hi *= 2.0
     else:
@@ -929,7 +939,7 @@ def _staged_fuel_for_dv_seq_compute(
     lo = 0.0
     for _ in range(80):
         mid = 0.5 * (lo + hi)
-        if staged_delta_v_seq_kms(final_mass_kg, mid, ue_seq, fracs) < dv_kms:
+        if staged_delta_v_seq_kms(final_mass_kg, mid, ue_seq, fracs, keep) < dv_kms:
             lo = mid
         else:
             hi = mid
@@ -1207,11 +1217,13 @@ def surface_burn_ticket_seq(
     program cannot climb) or the sequential stack cannot buy the dv at
     any finite pool (math.inf from staged_fuel_for_dv_seq).
 
-    The fuel side is the EXISTING per-stage sequential walk
-    (staged_fuel_for_dv_seq: each stage burns its share on the current
-    stack, sheds its structural share -- the same book the cruise burns
-    walk, Ship.staged_fuel). Uniform ships never take this path (their
-    legacy surface_burn_ticket stays bit-identical).
+    The fuel side is the per-stage sequential walk with the N42 KEEP-ALL
+    policy (staged_fuel_for_dv_seq(keep=(True,)*n): each stage burns its
+    share on the CURRENT stack and KEEPS its structure -- the honest
+    price of a probe that lands its bus at the destination; the old shed
+    credit priced a launch vehicle the executor never flew, V-18).
+    Uniform ships never take this path (their legacy surface_burn_ticket
+    stays bit-identical).
 
     Performance (N37, instructions #35 -- the surface_burn_ticket
     precedent): a bounded memo on the COMPLETE argument tuple -- the
@@ -1255,14 +1267,25 @@ def _surface_burn_ticket_seq_compute(
     dv_of = ascent_dv_ms if phase == "ascent" else landing_dv_ms
     if final_mass_kg <= 0.0 or not ue_ms_seq or v_orb_ms <= 0.0:
         return None
-    pool = staged_fuel_for_dv_seq(final_mass_kg, v_orb_ms, ue_ms_seq, fracs)
+    # N42 (V-18 / F-2, canon 12.2): the fuel side prices KEEP-ALL -- no
+    # stage sheds its structure mid-climb. The designed probe keeps every
+    # stage for the mission (Q1: the bus must stay to land at the target);
+    # the execution debits each phase from its own tank and dry_kg never
+    # changes, so keep-all makes price == debit == execution. The old shed
+    # credit priced a launch vehicle the executor never flew (V-18).
+    keep_all = (True,) * len(ue_ms_seq)
+    pool = staged_fuel_for_dv_seq(
+        final_mass_kg, v_orb_ms, ue_ms_seq, fracs, keep_all
+    )
     if math.isinf(pool):
         return None
     for _ in range(80):
         dv = dv_of(v_orb_ms, final_mass_kg + pool, thrust_n, g_ms2)
         if math.isinf(dv):
             return None
-        new_pool = staged_fuel_for_dv_seq(final_mass_kg, dv, ue_ms_seq, fracs)
+        new_pool = staged_fuel_for_dv_seq(
+            final_mass_kg, dv, ue_ms_seq, fracs, keep_all
+        )
         if math.isinf(new_pool):
             return None  # the dv is beyond any finite sequential stack
         if abs(new_pool - pool) < 1e-6:

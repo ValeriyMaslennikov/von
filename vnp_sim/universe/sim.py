@@ -150,7 +150,6 @@ from vnp_sim.universe.propulsion import (
     staged_delta_v_kms,
     staged_delta_v_seq_kms,
     staged_fuel_for_dv,
-    staged_fuel_for_dv_seq,
     surface_burn_ticket,
     surface_burn_ticket_seq,
     ue_degradation_factor,
@@ -2131,18 +2130,21 @@ class Ship:
     def book_cluster_burn(
         self, final_mass_kg: float, dv_ms: float, theta: float
     ) -> tuple[tuple[int, ...], float, float, float, float] | None:
-        """B-2: the whole-cluster booking with LIVE tanks -- the booked-set
-        fixed point (the deficit rule, TZ §2: "дефицит вещества ступени =
-        её theta_j = 0").
+        """B-2 + N42/V-18: the whole-cluster booking with LIVE tanks -- the
+        booked-set fixed point (the deficit rule, TZ §2: "дефицит вещества
+        ступени = её theta_j = 0") on the HONEST ATOMIC PARALLEL price.
 
-        Iterate: price the ticket on the current set's flow mixture
-        (staged_fuel_for_dv with the set's stage count -- the registered
-        pricing convention), split it by the flow shares, DROP every stage
-        whose own tank cannot cover its share, re-price on the smaller
-        set. Terminates in <= |set| rounds (every round drops at least one
-        stage, ascending-index order is preserved -- deterministic). None
-        when no subset can book the dv (the uniform caller never reaches
-        that: it keeps the legacy pool arithmetic).
+        Iterate: price the ticket on the current set's flow mixture -- N42
+        (V-18, canon 12.1 F-1): fuel_for_dv(m_final, dv, ue_mix), the
+        single-stage equation on the mixture, NO virtual-staging credit
+        (the configuration is FIXED during the maneuver; the debit below
+        burns the stages in PARALLEL from their own tanks, so the priced
+        kg deliver the sold dv EXACTLY) -- split it by the flow shares,
+        DROP every stage whose own tank cannot cover its share, re-price
+        on the smaller set. Terminates in <= |set| rounds (every round
+        drops at least one stage, ascending-index order is preserved --
+        deterministic). None when no subset can book the dv (the uniform
+        caller never reaches that: it keeps the legacy pool arithmetic).
 
         Returns (fire, fuel_req, ue_eff_ms, thrust_eff_n, demand_w) -- the
         SAME numbers every downstream booking line uses (thrust, hours,
@@ -2183,7 +2185,7 @@ class Ship:
                 # -- this guard lives only on the designed live-tank path).
                 return None
             ue = self.set_ue_eff_ms(tuple(fire), theta)
-            fuel_req = staged_fuel_for_dv(final_mass_kg, dv_ms, ue, len(fire))
+            fuel_req = fuel_for_dv(final_mass_kg, dv_ms, ue)
             if math.isinf(fuel_req):
                 return None
             short = [
@@ -2364,27 +2366,39 @@ class Ship:
         return firing, fracs
 
     def staged_fuel(self, final_mass_kg: float, dv_ms: float) -> float:
-        """The staged inverse ticket for a cruise burn (hop/travel/assist).
+        """The cruise ticket facade for the reservations (uniform) and the
+        honest atomic book (designed).
 
-        Uniform ships: `staged_fuel_for_dv` with the legacy arguments (the
-        exact pre-Э3 number). Designed ships: the per-stage sequential
-        inverse over each stage's EFFECTIVE ue and the genome's fuel shares
-        (the same walk cruise_walk_shares exposes).
+        N42 (V-18, canon 12.1): a designed cruise burn is ONE ATOMIC
+        PARALLEL event -- the flow mixture at full throttle over the firing
+        set, the single-stage equation, no virtual-staging credit
+        (fuel_for_dv(m, dv, ue_mix)). The old seq walk priced a shed the
+        executor never flew. Uniform ships: `staged_fuel_for_dv` with the
+        legacy arguments (the exact pre-Э3 number -- the virtual-staging
+        doctrine of the anchor fleets, byte-identical).
         """
         if self.stage_families:
-            # Slices 5+6 (§6.5 p.6): the firing sequence is the ATTACHED
-            # suffix; the genome shares of the FIRING stages renormalize to
-            # their sum (the pricing walk -- the DEBIT now reads the live
-            # tanks, B-2; the ticket stays the pool-based convention).
-            firing, fracs = self.cruise_walk_shares()
-            ue_seq = tuple(self.stage_ue_ms(j) for j in firing)
-            return staged_fuel_for_dv_seq(final_mass_kg, dv_ms, ue_seq, fracs)
+            firing, _fracs = self.cruise_walk_shares()
+            if firing:
+                ue = self.set_ue_eff_ms(firing, 1.0)
+                return fuel_for_dv(final_mass_kg, dv_ms, ue)
+            return fuel_for_dv(final_mass_kg, dv_ms, self.ue_ms)
         return staged_fuel_for_dv(
             final_mass_kg, dv_ms, self.ue_ms, self.attached_stages
         )
 
     def dv_budget_kms(self) -> float:
-        """Staged Δv the ship could spend with everything it carries now."""
+        """Staged Δv POTENTIAL of everything the ship carries now.
+
+        N42 self-description (canon 12.5): this is the ceiling of the
+        serial-jettison doctrine -- the pilot burns each firing stage's
+        tank in turn and SHEDS the spent structure between the maneuvers
+        (keep=False, the historical default of staged_delta_v_seq_kms).
+        It is NOT the price of one maneuver: a single atomic cluster burn
+        delivers less (no mass leaves mid-burn) -- that honest number is
+        the booking book (book_cluster_burn) and the published
+        dv_burn_kms. Uniform ships: the legacy virtual-staging budget.
+        """
         if self.stage_families:
             # Slices 5+6: the dv budget prices the FIRING suffix only
             # (renormalized shares, the same renormalization as staged_fuel).
@@ -2406,6 +2420,37 @@ class Ship:
             self.dry_kg + self.hold_kg, self.fuel_kg, self.attached_stages,
             self.ue_ms / 1_000.0,
         )
+
+    def dv_burn_kms(self) -> float:
+        """N42 (V-18, canon 12.5): the ATOMIC cluster burn dv the stack can
+        buy RIGHT NOW -- one parallel maneuver of the firing set at the
+        live tank stocks, no stage shedding mid-burn:
+
+            dv = ue_mix * ln((dry + hold + fuel_firing) / (dry + hold))
+
+        ue_mix is the flow mixture at FULL THROTTLE (the reservations'
+        convention: the booking re-prices at the live theta). This is the
+        self-describing companion of dv_budget_kms (the serial-jettison
+        POTENTIAL): the budget assumes the pilot sheds spent stages
+        between maneuvers, the burn does not. Designed ships only -- the
+        uniform fleets keep their published surface byte-identical (the
+        anchors' fleets). A sail-only set books no rocket burn: 0.0.
+        """
+        if not self.stage_families:
+            return 0.0
+        firing = self.burn_set_stages(None)
+        if not firing:
+            return 0.0
+        ue = self.set_ue_eff_ms(firing, 1.0)
+        if not math.isfinite(ue) or ue <= 0.0:
+            return 0.0
+        m = self.dry_kg + self.hold_kg
+        if m <= 0.0:
+            return 0.0
+        fuel = sum(self.stage_fuel_kg(j) for j in firing)
+        if fuel <= 0.0:
+            return 0.0
+        return ue * math.log((m + fuel) / m) / 1_000.0
 
     def blueprint_view(self, sim: SimState | None = None) -> dict[str, Any]:
         """The ENGINEERING blueprint card (TZ-PROBE-BLUEPRINT, night 24).
@@ -2622,6 +2667,14 @@ class Ship:
                 # whole view must survive a strict JSON round trip).
                 "dv_budget_kms": self._blueprint_dv_rounded(True, False),
                 "dv_remaining_kms": self._blueprint_dv_rounded(False, True),
+                # N42 (V-18, canon 12.5): the atomic cluster burn dv at the
+                # live tanks -- additive, DESIGNED ONLY (the uniform totals
+                # stay byte-identical, the anchors' fleets).
+                **(
+                    {"dv_burn_kms": round(self.dv_burn_kms(), 3)}
+                    if self.stage_families
+                    else {}
+                ),
                 "twr_surface": self._blueprint_twr(sim),
             },
         }
@@ -3534,12 +3587,15 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         best: float | None = None
         for q in candidates:
             dv_ms, _t = hohmann(giant.a_au, q.a_au, mu)
-            fuel = staged_fuel_for_dv(
-                final_mass,
-                dv_ms,
-                ship.burn_ue_eff_ms(None, theta_exit),
-                ship._firing_stages_n(),
-            )
+            # N42 (V-18, canon 12.4): the giant-exit reserve reads THE ONE
+            # BOOK (book_cluster_burn -- the deficit fixed point included);
+            # uniform craft: the booking IS the legacy staged_fuel_for_dv
+            # expression bit-identically. A candidate no subset can book
+            # has no honest price and leaves the floor to the survivors.
+            booking = ship.book_cluster_burn(final_mass, dv_ms, theta_exit)
+            if booking is None:
+                continue
+            fuel = booking[1]
             if best is None or fuel < best:
                 best = fuel
         return best
@@ -3774,24 +3830,27 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 fuel_spent_kg=round(fuel_req, 1),
                 leaked_kg=round(leak, 1),
                 transfer="hohmann",
-                # Э8 -> 3-T: the departure publishes the kW it DREW (theta x
-                # demand when throttled, plus the additive `throttle` field;
-                # only for electric burns -- absent for power_kw=0 families).
+                # Э8 -> 3-T -> N42 (V-18, canon 12.1): the departure publishes
+                # the kW the BOOKING drew at ignition -- the firing set's own
+                # demand (a deficit-dropped stage drew nothing; a module that
+                # failed MID-BURN still drew its power for the hours it
+                # lived -- re-reading post-burn aliveness would hide the
+                # draw). Uniform craft: draw_demand_w IS
+                # electric_burn_demand_w(None) bit-identically (the booking's
+                # uniform branch) -- the anchors keep their telemetry.
                 **(
                     {
                         "burn_power_kw": round(
-                            ship.electric_burn_demand_w(None) * theta / 1000.0, 1
+                            draw_demand_w * theta / 1000.0, 1
                         ),
                         "throttle": round(theta, 3),
                     }
-                    if ship.electric_burn_demand_w(None) > 0.0 and theta < 1.0
+                    if draw_demand_w > 0.0 and theta < 1.0
                     else (
                         {
-                            "burn_power_kw": round(
-                                ship.electric_burn_demand_w(None) / 1000.0, 1
-                            )
+                            "burn_power_kw": round(draw_demand_w / 1000.0, 1)
                         }
-                        if ship.electric_burn_demand_w(None) > 0.0
+                        if draw_demand_w > 0.0
                         else {}
                     )
                 ),
@@ -4565,6 +4624,18 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             dv_ms = parts["dv_ms"]
             wait = parts["wait_ticks"]
             try:
+                # N42 (V-18, canon 12.4): every menu price reads THE ONE BOOK
+                # -- the same booking travel_to_planet will charge,
+                # book_cluster_burn, the deficit fixed point included. A
+                # row no subset can book has nothing honest to quote: it is
+                # not published (the strand block explains the state).
+                # Uniform craft: the booking IS the legacy staged_fuel_for_dv
+                # expression bit-identically (burn_ue_eff_ms is ue_ms
+                # IEEE-exactly; _firing_stages_n is the legacy count).
+                booking_menu = ship.book_cluster_burn(dry, dv_ms, theta_menu)
+                if booking_menu is None:
+                    continue
+                fuel_dep = booking_menu[1]
                 if inter:
                     v = hop_cruise_ms(
                         parts["dep_star_id"], tgt.star_id, ship.engine_name
@@ -4575,25 +4646,12 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     # trip fuel (the gate's own accel denominator). The old
                     # menu priced designed stacks' interstellar legs on the
                     # BUS stage's thrust -- the landing engines.
-                    menu_fuel = staged_fuel_for_dv(
-                        dry, dv_ms,
-                        ship.burn_ue_eff_ms(None, theta_menu),
-                        ship._firing_stages_n(),
-                    )
                     menu_accel = ship.burn_eff_thrust_n(None, theta_menu) / (
-                        dry + menu_fuel
+                        dry + fuel_dep
                     )
                     years = hop_duration_s(dist_m, v, menu_accel) / YEAR_S
                 else:
                     years = parts["total_s"] / YEAR_S
-                # PHYS stage 4: menu prices match what travel_to_planet
-                # charges (staged inverse for the hop) -- a menu the wallet
-                # cannot disagree with. CORE-1 variant A (§16 п.7): the same
-                # flow mixture at the same station's theta (computed once --
-                # the station, not the target, sets the supply).
-                fuel_dep = staged_fuel_for_dv(
-                    dry, dv_ms, ship.burn_ue_eff_ms(None, theta_menu), ship._firing_stages_n()
-                )
                 # Reserve the deorbit burn at the target: a hop must leave the
                 # ship able to land, not merely to arrive in orbit. PHYS
                 # stage 10: the honest descent ticket at the TARGET world
@@ -5070,6 +5128,16 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 "hops": ship.hops,
                 "visited_stars": list(ship.visited_stars),
                 "dv_budget_kms": _json_kms(ship.dv_budget_kms(), 2),
+                # N42 (V-18, canon 12.5): the atomic cluster burn dv at the
+                # live tanks (the budget's self-describing companion: the
+                # budget assumes pilot jettisons between maneuvers, the
+                # burn does not shed) -- additive, DESIGNED ONLY (uniform
+                # observations stay byte-identical, the anchors' fleets).
+                **(
+                    {"dv_burn_kms": _json_kms(ship.dv_burn_kms(), 2)}
+                    if ship.stage_families
+                    else {}
+                ),
                 "landing_fuel_kg": None if landing_fuel is None else round(landing_fuel, 1),
                 "ascent_fuel_kg": None if ascent_fuel is None else round(ascent_fuel, 1),
                 "can_land": can_land,

@@ -203,11 +203,19 @@ def test_departure_event_carries_power_only_for_electric_burns():
     # ion cruise's electric demand still publishes burn_power_kw.
     sim = _sim()
     ship = _ion_ship(sim, "I-8", "alpha-cen", "alpha-cen-p1", bus="nuclear-thermal")
+    # N42 (V-18) re-pin 2026-12-24: the departure publishes the kW the
+    # BOOKING drew AT IGNITION; on this scene the honest book makes the
+    # hop a decades-long throttled ion burn and the ion modules honestly
+    # fail MID-BURN (their 1.5x passport is far shorter than the burn) --
+    # post-burn aliveness would read 0 and hide the draw (the Э8 doctrine
+    # publishes what was drawn, so the aliveness is captured HERE).
+    alive_at_ignition = ship.stage_alive_modules(0)
+    assert alive_at_ignition > 0
     sim.travel_to_planet("I-8", "alpha-cen-p3")
     events = [e for e in sim.drain_events() if e.get("event") == "SHIP_DEPARTED"]
     assert events and "burn_power_kw" in events[-1]
     assert events[-1]["burn_power_kw"] == round(
-        ship.engine.power_kw * ship.stage_alive_modules(0), 1
+        ship.engine.power_kw * alive_at_ignition, 1
     )
     # the NTR (power_kw=0) path publishes NO power field
     sim.spawn_ship("C-2", "alpha-cen", "alpha-cen-p1", is_bot=False)
@@ -275,22 +283,22 @@ def test_throttled_departure_spends_the_exact_ue_ticket():
     assert ev["throttle"] == round(theta, 3)
     demand_kw = ship.electric_burn_demand_w(None) / 1000.0
     assert ev["burn_power_kw"] == round(demand_kw * theta, 1)
-    # the FUEL is the exact staged ticket priced by the FLOW MIXTURE of the
-    # firing set (CORE-1 variant A re-pin 2026-12-16: the legacy
-    # stage-0-only ue drew the propellant TWO families burn -- the ion+chem
-    # hop paid 4.1 t where the honest mixture costs 41.5 t; the
-    # Tsiolkovsky-with-mixture-ue shape is exact for the constant-thrust-
-    # ratio simultaneous burn). Thrust-independent (theta enters only
-    # through the mixture's flow weights).
+    # the FUEL is the exact HONEST ATOMIC ticket priced by the FLOW MIXTURE
+    # of the firing set (CORE-1 variant A re-pin 2026-12-16; N42/V-18 re-pin
+    # 2026-12-24: the virtual-staging credit is gone -- fuel_for_dv on the
+    # mixture, the form the parallel flow-share debit delivers exactly;
+    # closed-loop pinned by the unification matrix (b)).
+    # Thrust-independent (theta enters only through the mixture's flow
+    # weights).
     from vnp_sim.universe.orbits import hohmann, star_mu
-    from vnp_sim.universe.propulsion import staged_fuel_for_dv
+    from vnp_sim.universe.propulsion import fuel_for_dv
 
     dep = sim.planet("eps-eri-p1")
     mu = star_mu(sim.stars[dep.star_id])
     dv_ms, _ = hohmann(dep.a_au, planets[0].a_au, mu)
-    ticket = staged_fuel_for_dv(
+    ticket = fuel_for_dv(
         ship.dry_kg + ship.hold_kg, dv_ms,
-        ship.burn_ue_eff_ms(None, theta), ship.stages,
+        ship.burn_ue_eff_ms(None, theta),
     )
     assert ev["fuel_spent_kg"] == round(ticket, 1)
 
@@ -300,6 +308,7 @@ def test_throttled_correction_banks_one_over_theta_hours():
     sim = _sim()
     import vnp_sim.universe.navigation as navigation
     from vnp_sim.universe.navigation import correction_dv_ms
+    from vnp_sim.universe.propulsion import fuel_for_dv
 
     navigation.NAV_UNCERTAINTY = True
     try:
@@ -312,20 +321,30 @@ def test_throttled_correction_banks_one_over_theta_hours():
             0, chain_power_w(ship, sim._chain_flux(ship))
         )
         assert 0.0 < theta < 1.0
-        hours_before = list(ship.stage_structs[0].module_s)
+        hours_before = [list(st.module_s) for st in ship.stage_structs]
         fuel_before = ship.fuel_kg
         sim._nav_correction_burn(ship)
-        # the fuel is the unchanged ue-priced correction
+        # N42 (V-18, canon 12.3) re-pin 2026-12-24: the DESIGNED correction is
+        # ONE ATOMIC CLUSTER BURN through the booking book -- the honest
+        # parallel price on the firing set's mixture (fuel_for_dv), the
+        # debit by FLOW shares, and the SET's real duration banked into
+        # every alive firing module (the old walk priced a shed it never
+        # flew and banked only stage 0's hours).
+        fire = tuple(ship.burn_set_stages(None))
+        ue_c = ship.set_ue_eff_ms(fire, theta)
         corr_dv = correction_dv_ms(5000.0, 0.002)
-        corr_fuel = ship.staged_fuel(ship.dry_kg + ship.hold_kg, corr_dv)
+        corr_fuel = fuel_for_dv(ship.dry_kg + ship.hold_kg, corr_dv, ue_c)
         assert fuel_before - ship.fuel_kg == pytest.approx(corr_fuel)
-        # the cruise-stage hours banked the REAL (throttled) duration
-        # (slice 3: stage 0's own book)
-        booked = ship.stage_structs[0].module_s[0] - hours_before[0]
-        t_expected = corr_dv * (ship.dry_kg + ship.hold_kg + corr_fuel) / (
-            ship.stage_thrust_n(0) * theta
+        thrust_c = ship.set_thrust_eff_n(fire, theta)
+        booked = (
+            ship.stage_structs[0].module_s[0] - hours_before[0][0]
         )
+        t_expected = corr_dv * (ship.dry_kg + ship.hold_kg + corr_fuel) / thrust_c
         assert booked == pytest.approx(t_expected, rel=1e-9)
+        # the CHEMICAL bus fired too -- its modules bank the SAME seconds
+        # (the whole-set hours, the B-2 doctrine every cruise burn uses)
+        bus_booked = ship.stage_structs[1].module_s[0] - hours_before[1][0]
+        assert bus_booked == pytest.approx(t_expected, rel=1e-9)
         # the correction event carries the drawn kW and the throttle
         evs = [
             e for e in sim.drain_events()
