@@ -393,6 +393,31 @@ func _run() -> void:
                 var bp_panel_w: float = main.blueprint_panel.size.x
                 var bp_win_w: float = main.get_viewport().size.x
                 var bp_cap_w: float = (0.76 - 0.24) * bp_win_w + 16.0
+                # N39-A (hermeticity): under --headless Godot runs with a
+                # 64x64 window (no real display); a real-window anchor
+                # contract is meaningless there. TWO contracts: on a real
+                # window the card fits INSIDE its anchor rect (content
+                # minimum may not balloon it); in a tiny headless window
+                # the same minima GROW the panel instead -- the floors
+                # (holder 320 + menu 268) must still hold.
+                if bp_win_w >= 800.0:
+                        if bp_panel_w <= bp_cap_w:
+                                ok("blueprint card respects its anchor rect",
+                                        "panel=%.0f px cap=%.0f px (win %.0f)" % [
+                                                bp_panel_w, bp_cap_w, bp_win_w])
+                        else:
+                                bad("blueprint card respects its anchor rect",
+                                        "panel=%.0f px want <= %.0f px (win %.0f)" % [
+                                                bp_panel_w, bp_cap_w, bp_win_w])
+                else:
+                        if bp_panel_w >= 588.0:
+                                ok("blueprint card keeps its floors in a tiny window",
+                                        "panel=%.0f px (floors 320+268; win %.0f)" % [
+                                                bp_panel_w, bp_win_w])
+                        else:
+                                bad("blueprint card keeps its floors in a tiny window",
+                                        "panel=%.0f px want >= 588 px (win %.0f)" % [
+                                                bp_panel_w, bp_win_w])
                 if bp_vp_w >= 240.0:
                         ok("blueprint 3D viewport keeps a render width",
                                 "vp=%.0f px (floor 240)" % bp_vp_w)
@@ -411,14 +436,6 @@ func _run() -> void:
                 else:
                         bad("blueprint stage menu stays a column",
                                 "menu=%.0f px want <= 400" % bp_menu_w)
-                if bp_panel_w <= bp_cap_w:
-                        ok("blueprint card respects its anchor rect",
-                                "panel=%.0f px cap=%.0f px (win %.0f)" % [
-                                        bp_panel_w, bp_cap_w, bp_win_w])
-                else:
-                        bad("blueprint card respects its anchor rect",
-                                "panel=%.0f px want <= %.0f px (win %.0f)" % [
-                                        bp_panel_w, bp_cap_w, bp_win_w])
                 main.call("_on_blueprint_close")
                 if not main.blueprint_panel.visible:
                         ok("blueprint card closes")
