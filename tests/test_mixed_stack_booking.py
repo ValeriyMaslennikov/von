@@ -401,12 +401,47 @@ def test_reactor_banks_the_set_seconds_once():
         ship.dry_kg + ship.hold_kg, dv_ms,
         ship.burn_ue_eff_ms(None, theta),
     )
+    sim.drain_events()
     assert sim.travel_to_planet(ship.id, planets[0].id) is True
     t_expected = dv_ms * (ship.dry_kg + ship.hold_kg + fuel_req) / (
         ship.burn_eff_thrust_n(None, theta)
     )
-    # the SAME real seconds the engines bank, exactly once (3-R)
-    assert ship.reactor_s[0] == pytest.approx(t_expected, rel=1e-9)
+    # The burn banks the SAME real seconds the engines bank, exactly once
+    # (3-R) -- and N46-II (canon 18.3/18.4, the dated re-pin) adds the
+    # CRUISE: a blocked STORABLE stack ages through its transit too (the
+    # blocks run the bus either way -- the night-45 node's own finding),
+    # capped at the block's exact death. The eps-eri p1 -> p2 window
+    # (decades) outruns a fresh block's 15-year hard-fail, so the ledger
+    # reads EXACTLY thr and the crossing announces once.
+    from vnp_sim.universe.propulsion import (
+        REACTOR_FAIL_FRACTION,
+        REACTOR_RATED_S,
+    )
+
+    thr = REACTOR_FAIL_FRACTION * REACTOR_RATED_S
+    assert ship.reactor_s[0] == pytest.approx(
+        min(thr, t_expected + _hop_window_s(sim, ship, planets[0].id)),
+        rel=1e-9,
+    ), "the burn seconds plus the cruise, capped at the exact death"
+    assert ship.reactor_s[0] == thr, (
+        "the window outruns the block: the death cap binds (the cascade)"
+    )
+    failed = [
+        e for e in sim.drain_events()
+        if e.get("event") == "REACTOR_BLOCK_FAILED"
+    ]
+    assert len(failed) == 1 and failed[0]["block_idx"] == 0, (
+        "the in-cruise death announces exactly once through the existing "
+        "point (the atomic departure stream, canon 18.4)"
+    )
+
+
+def _hop_window_s(sim, ship, planet_id: str) -> float:
+    """The booked hop's own window (the menu's candidate walk, one source)."""
+    parts = next(
+        p for p in sim._hop_candidates(ship) if p["planet_id"] == planet_id
+    )
+    return float(parts["total_s"])
 
 
 # --- the kept refusal branch + the V-8 contention probe ---------------------------
