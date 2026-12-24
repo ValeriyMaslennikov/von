@@ -74,6 +74,7 @@ class ScriptedBrain:
         failed_targets: tuple[tuple[int, int], ...] = (),
         refuel_dry: bool = False,
         home_blocked: bool = False,
+        refuel_mark: float | None = None,
     ) -> None:
         self.known_deposits = set(known_deposits)
         self.explore_index = explore_index
@@ -89,6 +90,19 @@ class ScriptedBrain:
         # `unreachable` refusals (~400k per long run). The flag survives until
         # on_relocate (a new planet may connect anything).
         self.home_blocked = home_blocked
+        # N44 (canon §15.3, the refuel hysteresis): the tank level the LAST
+        # Refuel proposal started from. Under the honest cryo gate a live
+        # tank never reads full (the boil always leaves ullage) and the
+        # plant's shift may end partial (the counter bound + the 60 kWh/kg
+        # synthesis honest energy: keeping 24 t of LH2 topped EXCEEDS the
+        # craft's whole solar income on a temperate world) -- without a mark
+        # the top-up rule would re-fire every poll and eat the mining duty
+        # (the bench-tolerance trace caught exactly that). The mark makes the
+        # top-up a bounded sawtooth: re-fire only after the tank fell ANOTHER
+        # band below the last pre-shift level. Gate-off (no published drift)
+        # keeps the historical epsilon band: the mark degenerates to the
+        # legacy `tank not full` semantics bit-identically.
+        self.refuel_mark = refuel_mark
         # The movement target of the LAST proposed action ("move" | "home" |
         # None): the unreachable feedback one shot later must blacklist THAT
         # proposal, not whatever self.target holds by then.
@@ -207,8 +221,33 @@ class ScriptedBrain:
         #     plant. The world decides how much ore actually converts (it may
         #     answer no_ore — then we go mining instead of spinning wheels).
         #     A full tank is the prerequisite for any interplanetary hop.
-        if at_home and not self.refuel_dry and obs.unit.fuel_kg < obs.unit.fuel_cap_kg - 1e-6:
+        #     N44 (canon §15.3): under the honest cryo gate the tank NEVER
+        #     reads full -- the boil leaves ullage every tick -- so "tank
+        #     room" must mean a HOP-RELEVANT band, not any epsilon, and the
+        #     re-fire waits for another band's fall below the last proposal's
+        #     starting level (the hysteresis: one bounded plant shift per
+        #     band-crossing, never a per-poll treadmill -- the bench trace
+        #     proved the treadmill eats the whole mining duty). The band =
+        #     30 sols of the PUBLISHED drift (≈2.5% of a 24 t tank: the tank
+        #     stays ≥97% full for any dispatch; gate-off publishes no drift
+        #     and the epsilon band keeps the legacy semantics exactly).
+        _ullage = 1e-6
+        _drift_day = getattr(obs.unit, "drift_kg_day", None)
+        if _drift_day:
+            _ullage = max(_ullage, 30.0 * float(_drift_day))
+        _fuel_now = obs.unit.fuel_kg
+        _fire_refuel = _fuel_now < obs.unit.fuel_cap_kg - _ullage
+        if _fire_refuel and self.refuel_mark is not None:
+            _fire_refuel = _fuel_now < self.refuel_mark - _ullage
+        if at_home and not self.refuel_dry and _fire_refuel:
+            self.refuel_mark = _fuel_now
             return (Refuel(),)
+        # N44: only a REALLY full tank clears the mark (>= cap - epsilon --
+        # the legacy "topped" state a hopping rover reaches on an affordable
+        # world). Clearing at the band edge would re-arm the treadmill at a
+        # 1-sol cadence; the mark's own band IS the sawtooth's tooth.
+        if self.refuel_mark is not None and _fuel_now >= obs.unit.fuel_cap_kg - 1e-6:
+            self.refuel_mark = None
 
         # 2.6 PHYS stage 6: the workshop. A worn part is repaired at the base
         # for depot stock + energy (the world prices and performs the job).
@@ -349,10 +388,15 @@ class ScriptedBrain:
             "failed_targets": sorted(self.failed_targets),
             "refuel_dry": self.refuel_dry,
             "home_blocked": self.home_blocked,
+            # N44: the refuel hysteresis mark rides the save (a pre-slice
+            # pickle resumes without it -- the None default re-arms on the
+            # first proposal, no invented state).
+            "refuel_mark": self.refuel_mark,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ScriptedBrain:
+        _mark = data.get("refuel_mark")
         return cls(
             known_deposits=tuple(tuple(c) for c in data["known_deposits"]),
             explore_index=data["explore_index"],
@@ -360,4 +404,5 @@ class ScriptedBrain:
             failed_targets=tuple(tuple(c) for c in data["failed_targets"]),
             refuel_dry=bool(data.get("refuel_dry", False)),
             home_blocked=bool(data.get("home_blocked", False)),
+            refuel_mark=(float(_mark) if _mark is not None else None),
         )

@@ -83,6 +83,15 @@ def test_mass_is_conserved_while_refueling() -> None:
 
     Depot ore 1:1 becomes tank propellant and leaves the planet's books via
     the export ledger (the tank is fleet-level, like a ship's tank).
+
+    N44 (canon §15.3, the dated integration note): under the honest cryo
+    gate the tank's NET can read zero on a venting world even though the
+    plant ran its shift -- the battery-paced trickle (<=1.6 kg per charge
+    at the sourced 60 kWh/kg) is honest prey for the boil over a long
+    window. The plant's RUN is proven by the PRODUCT's book: the drawn ore
+    left the depot and the tank + the vent counter hold the net between
+    them; the conservation asserts are unchanged (the export ledger closes
+    whatever was taken).
     """
     w = _world(42)
     w.spawn_unit()
@@ -91,15 +100,21 @@ def test_mass_is_conserved_while_refueling() -> None:
     unit = next(iter(w.units.values()))
     unit.energy_kwh = BATTERY_KWH
     _advance(w, 2000)
-    assert unit.fuel_kg > 0.0, "ISRU plant never ran"
+    assert unit.fuel_kg + float(getattr(unit, "boiled_kg", 0.0)) > 0.0, (
+        "ISRU plant never ran"
+    )
     # Every converted kg left the books; the residual must still cancel
     # (the seeded 1000 kg are an outside gift, hence the tolerance).
     seeded = 1000.0
     assert abs(w.mass_balance_error - seeded) < 1e-6
     # Nothing from nothing: the tank may hold the seed PLUS the ore the
     # rover itself mined during the advance (deposits are industrial-scale
-    # now, so the scripted brain digs while it refuels).
-    assert unit.fuel_kg <= seeded + unit.mined_total_kg + 1e-6
+    # now, so the scripted brain digs while it refuels). The vented share
+    # sits in the counter -- the books close between the two.
+    assert (
+        unit.fuel_kg + float(getattr(unit, "boiled_kg", 0.0))
+        <= seeded + unit.mined_total_kg + 1e-6
+    )
 
 
 # ---------------- Scripted G0 ladder (VIS-T03, Gate-2 preview) ----------------
