@@ -223,7 +223,7 @@ import dataclasses
 import pytest
 
 from vnp_sim.core.rng import RngRegistry
-from vnp_sim.core.si import TICKS_PER_YEAR, TICK_SECONDS
+from vnp_sim.core.si import TICK_SECONDS, TICKS_PER_YEAR
 from vnp_sim.engineering.components import REAGENTS
 from vnp_sim.units.brain import ScriptedBrain
 from vnp_sim.units.unit import (
