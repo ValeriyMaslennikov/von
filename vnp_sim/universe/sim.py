@@ -3539,15 +3539,16 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             total_s = parts["total_s"]
             s_dep = self.stars.get(dep.star_id)
             l_dep = s_dep.luminosity_solar if s_dep else 1.0
-            # Canon §14.7: the intra-system leg rides THE SAME chord form
-            # with d = |a2 - a1| -- the endpoint floors make its window
-            # degenerate, so the honest closed answer is the max endpoint
-            # flux over the whole leg (the conservative bound; the linear
-            # radius sweep is the registered C-№5 refinement, never the
-            # batch's own shortcut against the committed contract).
-            mean_flux = cryo.route_mean_flux_w_m2(
-                l_dep, l_dep, abs(tgt.a_au - dep.a_au), dep.a_au, tgt.a_au,
-            )
+            # N44 (C-№5, canon §15.1): the intra-system leg rides the CLOSED
+            # linear radius sweep -- <F> = L*S/(a_dep*a_tgt) (the harmonic
+            # mean of the transfer's own bounds; at either endpoint it reads
+            # the endpoint's own flux). The night-43 degenerate chord window
+            # priced the whole leg at the MAX endpoint bound -- the honest
+            # CONSERVATIVE direction, now replaced by the honest MEAN the
+            # contract always named "the registered C-№5 refinement, never
+            # the batch's own shortcut". One point: the menu row, the strand
+            # projection and the booking debit all read THIS quote (V-18).
+            mean_flux = cryo.intra_mean_flux_w_m2(l_dep, dep.a_au, tgt.a_au)
         from vnp_sim.engineering.production import reactor_supply_w
 
         debits, zbo_w_s = cryo.transit_debits_at_flux(
@@ -5111,6 +5112,58 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                         "exploring": rover_unit.brain.explore_index
                         < _explore_points_count(rover_unit.brain),
                     }
+                    # N44 (V-20 leftover, canon §15.3): the rover's own cryo
+                    # drift -- the LIVE passive rate at the craft's CURRENT
+                    # surface climate (the same two-term school, the
+                    # environment being the surface's own climate book, the
+                    # bus term the craft's LIVE temp_c node) and the
+                    # cumulative vented counter. The tank is ALWAYS cryo by
+                    # the one catalog projection (DRONE_TANK_KIND); a
+                    # hypothetical non-cryo row reads no keys. Under the
+                    # VON_CRYO gate -- "0" publishes nothing (legacy-
+                    # identical). Additive keys: scenes with deployed
+                    # rovers rotate their observation by exactly these (the
+                    # registered differential); the anchor fleets are
+                    # rover-less.
+                    if (
+                        _cryo_mod.CRYO
+                        and DRONE_TANK_KIND in _cryo_mod.CRYO_REAGENT
+                    ):
+                        from vnp_sim.engineering.components import (
+                            REAGENTS as _REAGENTS,
+                        )
+                        from vnp_sim.units.unit import (
+                            DRONE_FUEL_CAP_KG as _RV_CORE_CAP_KG,
+                        )
+                        from vnp_sim.units.unit import (
+                            DROP_TANK_CAP_KG as _RV_DROP_CAP_KG,
+                        )
+
+                        _rv_tsat, _rv_hvap = _cryo_mod.CRYO_REAGENT[
+                            DRONE_TANK_KIND
+                        ]
+                        _rv_area = _cryo_mod.pool_tank_area_m2(
+                            _RV_CORE_CAP_KG,
+                            rover_unit.drop_tanks,
+                            _RV_DROP_CAP_KG,
+                            rover_unit.fuel_kg,
+                            _REAGENTS[DRONE_TANK_KIND].density_kg_m3,
+                        )
+                        _rv_heat = _cryo_mod.surface_tank_heat_w(
+                            _rv_area,
+                            _rv_tsat,
+                            rover_surface.temperature_c + 273.15,
+                            rover_unit.temp_c + 273.15,
+                        )
+                        rover_info["drift_kg_day"] = round(
+                            _rv_heat / _rv_hvap * 86400.0, 3
+                        )
+                        rover_info["boiled_kg"] = round(
+                            float(
+                                getattr(rover_unit, "boiled_kg", 0.0)
+                            ),
+                            1,
+                        )
             except KeyError:
                 rover_info = None
         # --- Surface-access budget (bot API, owner directive f) -------------
@@ -5292,6 +5345,54 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                         "вердикт от этого только улучшается"
                     ),
                 }
+                # N44 (E-witness 42-(1), canon §15.4): the BOOKING DURATIONS
+                # -- the plan's own honest clock. DESIGNED stacks only (the
+                # ascent basis the seq ticket flew on; uniform craft keep
+                # the exact legacy block -- the anchor fence); the keys are
+                # UNROUNDED seconds (the closed forms the tickets produced,
+                # published raw so the arithmetic pins exactly). The school
+                # is the impulsive form t = dv*m0/F the EXECUTION banks
+                # (burn_time_s) -- the seq executor's per-phase real time is
+                # SHORTER when stages shed (the plan errs LONG: the honest
+                # conservative direction for the module-death routing it
+                # serves). A burn longer than the firing modules' remaining
+                # rated time retires them mid-burn (the impulsive doctrine
+                # delivers the dv; the drive lands dead) -- the number the
+                # design channel routes on, the witness this key closes.
+                if basis_lp is not None:
+                    _launch_plan_block["ascent_burn_s"] = (
+                        ticket_lp[0]
+                        * (
+                            (ship.dry_kg + ship.hold_kg)
+                            + ticket_lp[1]
+                        )
+                        / thrust_lift_lp
+                    )
+                    if verdict_lp.get("landing_burn_s") is not None:
+                        _launch_plan_block["return_burn_s"] = (
+                            verdict_lp["landing_burn_s"]
+                        )
+                    if verdict_lp.get("hop_transit_s") is not None:
+                        _launch_plan_block["hop_min_transit_s"] = (
+                            verdict_lp["hop_transit_s"]
+                        )
+                        _launch_plan_block["hop_min_burn_s"] = (
+                            verdict_lp["hop_burn_s"]
+                        )
+                    # The note names the new keys the way the N43 drift
+                    # line did -- the observation is self-describing, the
+                    # AI prompt is NOT touched (the owner's one-time
+                    # consolidation directive).
+                    _launch_plan_block["note"] = (
+                        _launch_plan_block["note"]
+                        + "; ascent_burn_s/return_burn_s/hop_min_burn_s — "
+                        "секунды, которые выжиг запишет на модули "
+                        "(значение больше остатка rated_burn_s — модуль "
+                        "умрёт в выжиге, импульсная доктрина доставит "
+                        "дельта-вэ, привод приземлится мёртвым), "
+                        "hop_min_transit_s — календарная длительность "
+                        "того же перелёта"
+                    )
                 # N43 (V-20, canon §14.9): the plan's own hop-min drift -- the
                 # boil-off the cheapest hop's tanks will vent; additive-only
                 # (a cryo craft's key; uniform craft keep the exact legacy
@@ -5349,6 +5450,32 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     "refine_ready_kg > 0 — единственный честный выход "
                     "(руда в трюме -> топливо), иначе действуй чем угодно, "
                     "что изменит вердикт"
+                )
+            # N44 (E-witness 42-(1), canon §15.4): the stranded episode's
+            # own clock -- the cheapest hop's burn seconds (the modules'
+            # price of the escape) and its calendar, from the SAME verdict
+            # the block already reads (one source: the predicate). DESIGNED
+            # stacks only -- the uniform legacy block stays byte-identical;
+            # the unrounded seconds keep the arithmetic pins exact.
+            if (
+                ship.stage_families
+                and verdict_st.get("hop_transit_s") is not None
+            ):
+                _stranded_block["hop_min_transit_s"] = (
+                    verdict_st["hop_transit_s"]
+                )
+                _stranded_block["hop_min_burn_s"] = verdict_st["hop_burn_s"]
+                # The note names the escape's own clock the way the N43
+                # drift line did -- the episode is self-describing, the AI
+                # prompt is NOT touched (the one-time consolidation
+                # directive).
+                _stranded_block["note"] = (
+                    _stranded_block["note"]
+                    + "; hop_min_burn_s — секунды, которые выживный "
+                    "перелёт запишет на модули (больше остатка "
+                    "rated_burn_s — модуль умрёт в выжиге, привод "
+                    "приземлится мёртвым), hop_min_transit_s — календарь "
+                    "того же перелёта"
                 )
         obs: dict[str, Any] = {
             "tick": self.tick,

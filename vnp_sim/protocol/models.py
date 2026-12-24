@@ -223,6 +223,14 @@ class UnitView(_Frozen):
     move_progress: float = 1.0
     move_delay_total: int = 0
 
+    # N44 (V-20 leftover, canon §15.3): the rover-craft cryo drift -- the
+    # LIVE passive boil rate (kg/day) at the craft's current surface
+    # climate and the cumulative vented counter. Optional additive fields:
+    # None = the VON_CRYO gate is off (the legacy JSON stays identical);
+    # old clients ignore them, new ones print the surface telemetry line.
+    drift_kg_day: float | None = None
+    boiled_kg: float | None = None
+
 
 class ObservationSnapshot(_Frozen):
     """What ONE unit's sensors see (spec 9.1) — never full world truth."""

@@ -27,6 +27,9 @@ import numpy as np
 
 from vnp_sim.core.contract import SurfaceReport
 from vnp_sim.core.rng import RngRegistry
+from vnp_sim.core.si import (
+    TICK_SECONDS as WORLD_TICK_S,  # the world's own tick = 60 sim-seconds (the cryo home's dt)
+)
 from vnp_sim.core.si import TICKS_PER_YEAR  # P1-T1 single home; dose priced in sim years (§14)
 from vnp_sim.protocol.models import ObservationSnapshot, UnitView, ViewerSnapshot
 from vnp_sim.units import pathfinding
@@ -708,6 +711,49 @@ class WorldState:
             move_total = int(unit.move_delay_total)
             move_progress = min(1.0, max(
                 0.0, 1.0 - unit.move_delay_left / max(1, unit.move_delay_total)))
+        # N44 (canon §15.3): the rover's LIVE cryo drift -- the passive rate
+        # at the craft's CURRENT surface climate (the same two-term home the
+        # boil debit and the ship-side rover_info read; an empty tank reads
+        # the honest 0.0 -- no liquid to boil) and the cumulative vented
+        # counter. Optional additive fields: an old client ignores them; a
+        # gate-off run publishes None (the legacy JSON stays identical).
+        drift_kg_day = None
+        boiled_kg = None
+        if unit.alive:
+            from vnp_sim.engineering import cryo as _cryo_view_n44
+
+            if (
+                _cryo_view_n44.CRYO
+                and DRONE_TANK_KIND in _cryo_view_n44.CRYO_REAGENT
+            ):
+                from vnp_sim.engineering.components import (
+                    REAGENTS as _REAGENTS_V_N44,
+                )
+                from vnp_sim.units.unit import (
+                    DRONE_FUEL_CAP_KG as _RV_CORE_V_N44,
+                )
+                from vnp_sim.units.unit import (
+                    DROP_TANK_CAP_KG as _RV_DROP_V_N44,
+                )
+
+                _ts_v, _hv_v = _cryo_view_n44.CRYO_REAGENT[DRONE_TANK_KIND]
+                _a_v = _cryo_view_n44.pool_tank_area_m2(
+                    _RV_CORE_V_N44,
+                    unit.drop_tanks,
+                    _RV_DROP_V_N44,
+                    unit.fuel_kg,
+                    _REAGENTS_V_N44[DRONE_TANK_KIND].density_kg_m3,
+                )
+                _q_v = _cryo_view_n44.surface_tank_heat_w(
+                    _a_v,
+                    _ts_v,
+                    self.temperature_c + 273.15,
+                    unit.temp_c + 273.15,
+                )
+                drift_kg_day = round(_q_v / _hv_v * 86400.0, 3)
+                boiled_kg = round(
+                    float(getattr(unit, "boiled_kg", 0.0)), 1
+                )
         return UnitView(
             id=unit.id,
             x=unit.x,
@@ -736,6 +782,10 @@ class WorldState:
             move_to=move_to,
             move_progress=round(move_progress, 4),
             move_delay_total=move_total,
+            # N44 (canon §15.3): the rover's cryo drift lines (the client
+            # prints them in the surface telemetry; None = gate off).
+            drift_kg_day=drift_kg_day,
+            boiled_kg=boiled_kg,
         )
 
     def snapshot_for(self, unit: Unit) -> ObservationSnapshot:
@@ -852,6 +902,45 @@ class WorldState:
         cool_k_tick = DRONE_COOL_K_PER_TICK
         hot_clamp_c = DRONE_HOT_CLAMP_C
         cold_c = THERMAL_COLD_C
+        # N44 (V-20 leftover, canon §15.3): the rover-craft cryo tank rides
+        # the surface's own climate. The config is built ONCE per advance:
+        # the lazy import keeps the module graph cycle-free (the cryo home
+        # imports the universe kernel), the gate read is the home's own
+        # module constant (VON_CRYO, default ON), and the constants come from
+        # the ONE catalog row (DRONE_TANK_KIND -> CRYO_REAGENT/REAGENTS). A
+        # gate-off run (or a hypothetical non-cryo tank row) reads None and
+        # the per-unit block below adds ZERO statements on the legacy path --
+        # every historical surface replay stays byte-identical.
+        cryo_cfg_n44 = None
+        from vnp_sim.engineering import cryo as _cryo_mod_n44
+        if (
+            _cryo_mod_n44.CRYO
+            and DRONE_TANK_KIND in _cryo_mod_n44.CRYO_REAGENT
+        ):
+            from vnp_sim.engineering.components import REAGENTS as _REAGENTS_N44
+            from vnp_sim.units.unit import (
+                DRONE_FUEL_CAP_KG as _RV_CORE_CAP_N44,
+            )
+            from vnp_sim.units.unit import (
+                DROP_TANK_CAP_KG as _RV_DROP_CAP_N44,
+            )
+
+            _rv_tsat_n44, _rv_hvap_n44 = _cryo_mod_n44.CRYO_REAGENT[
+                DRONE_TANK_KIND
+            ]
+            # NB: the rover's boil is PASSIVE-ONLY (the dated integration
+            # amendment below) -- no zbo_watts/zbo_cop ride this config; the
+            # ship-side ZBO keeps its own reactor-fed interception (canon
+            # §14.6) and the rover books no cooler component to feed.
+            cryo_cfg_n44 = (
+                _rv_tsat_n44,
+                _rv_hvap_n44,
+                _REAGENTS_N44[DRONE_TANK_KIND].density_kg_m3,
+                _RV_CORE_CAP_N44,
+                _RV_DROP_CAP_N44,
+                _cryo_mod_n44.pool_tank_area_m2,
+                _cryo_mod_n44.surface_tank_heat_w,
+            )
         for unit in self.units.values():
             if not unit.alive:
                 continue
@@ -927,6 +1016,54 @@ class WorldState:
                 for part in DRONE_HOT_WEAR_PARTS:
                     apply_wear(
                         unit, part, DRONE_HOT_WEAR_PER_TICK, events
+                    )
+            # N44 (V-20 leftover, canon §15.3, amended in integration): the
+            # rover's OWN cryo tank boils PASSIVELY on the surface's own
+            # climate -- the two-term school of the cryo home (canon §14.4),
+            # the environment being THIS loop's own climate value (the sol
+            # curve + weather already folded sky/sun/ground into temp_c;
+            # re-deriving the shell's radiative balance here would
+            # double-count), the bus term fed by the LIVE thermal node
+            # updated one statement above (the §14.11 unification: "its
+            # temp_c physics already exists").
+            # NO ZBO on this craft -- the honest hardware discipline the
+            # whole design channel obeys (PROPULSION_REALISM §1: "a design
+            # that wants X BOOKS an explicit component with its full mass"):
+            # build_research_drone books NO cryo-cooler, so there is no
+            # cooler to feed. The first draft of the contract let the
+            # battery power an unbooked cooler -- the integration trace
+            # (test_world's mining quota) caught it draining the work
+            # cycle for a 4-9 kW demand the 120 kWh pack can never hold;
+            # the dated amendment: PASSIVE-ONLY until a cooler component
+            # exists in the build (the registered future hardware slice).
+            # The vent is modest (13-80 kg/sol against the 24 t tank) and
+            # the depot refuel plant compensates -- long surface stays on
+            # LH2 are a REAL logistics problem, modeled honestly. The
+            # counter books the CLAMPED stock (a tank vents what it
+            # HOLDS, never a negative fuel); an empty tank never boils
+            # (no liquid); the battery is NEVER touched by the boil.
+            if cryo_cfg_n44 is not None and unit.fuel_kg > 0.0:
+                (
+                    cryo_tsat, cryo_hvap, cryo_rho, cryo_core_cap,
+                    cryo_drop_cap, cryo_area_fn, cryo_heat_fn,
+                ) = cryo_cfg_n44
+                cryo_area = cryo_area_fn(
+                    cryo_core_cap, unit.drop_tanks, cryo_drop_cap,
+                    unit.fuel_kg, cryo_rho,
+                )
+                cryo_heat = cryo_heat_fn(
+                    cryo_area, cryo_tsat,
+                    temp_c + 273.15, unit.temp_c + 273.15,
+                )
+                cryo_boil = 0.0
+                if cryo_heat > 1e-9:
+                    cryo_boil = cryo_heat / cryo_hvap * WORLD_TICK_S
+                if cryo_boil > 0.0:
+                    if cryo_boil > unit.fuel_kg:
+                        cryo_boil = unit.fuel_kg
+                    unit.fuel_kg = unit.fuel_kg - cryo_boil
+                    unit.boiled_kg = (
+                        float(getattr(unit, "boiled_kg", 0.0)) + cryo_boil
                     )
 
         # Part failures may kill critical parts (spec 10.3: D_power or D_compute).

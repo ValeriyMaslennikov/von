@@ -138,6 +138,64 @@ def tank_heat_w(area_m2: float, t_sat_k: float, flux_w_m2: float) -> float:
     return area_m2 * (mli + par)
 
 
+def surface_tank_heat_w(
+    area_m2: float, t_sat_k: float, ambient_k: float, bus_k: float
+) -> float:
+    """The two-term heat ingress of a tank RIDING A SURFACE (canon §15.3).
+
+    The SAME two-term school as ``tank_heat_w`` -- but the environment is
+    given DIRECTLY in kelvin (the surface's own climate book: the sol-curve
+    + weather already folded the sky/sun/ground into ``temperature_c``;
+    re-deriving the shell's radiative balance here would double-count),
+    and the parasitic bus term reads the craft's LIVE thermal node (the
+    rover's ``temp_c`` -- the unification canon §14.11 registered: "its
+    temp_c physics already exists"), not the ship-side design constant.
+    A cold night (ambient below T_sat) nulls the MLI term -- a cold
+    environment does not heat; the deep-space MLI clamp, one school.
+    """
+    if area_m2 <= 0.0:
+        return 0.0
+    amb4 = max(0.0, float(ambient_k)) ** 4
+    denom = T_REF_K ** 4 - t_sat_k ** 4
+    mli = 0.0
+    if denom > 0.0 and amb4 > t_sat_k ** 4:
+        mli = Q_MLI_W_M2 * (amb4 - t_sat_k ** 4) / denom
+    par = Q_PAR_W_M2 * max(0.0, float(bus_k) - t_sat_k) / DT_PAR_K
+    return area_m2 * (mli + par)
+
+
+def pool_tank_area_m2(
+    core_cap_kg: float,
+    drop_n: int,
+    drop_cap_kg: float,
+    fuel_kg: float,
+    density_kg_m3: float,
+) -> float:
+    """The LIQUID-CARRYING shell area of a single-pool tank book (§15.3).
+
+    The rover's fuel is ONE number across the core tank and its attached
+    drop modules; the honest geometry is PER TANK with liquid in it: the
+    core tank always (any fuel > 0), plus the drop tanks the pool actually
+    overflows into -- ``min(drop_n, ceil((fuel - core_cap)/drop_cap))``
+    when the pool exceeds the core (the drops burn first in flight, so the
+    mass beyond the core cap rides there). An empty tank never boils (no
+    liquid); a half-full tank takes the FULL ingress of its own shell
+    (a tank does not shrink as it empties). Two 12 t spheres carry
+    2**(1/3) more area than one 24 t sphere -- separate shells honestly.
+    """
+    fuel = max(0.0, float(fuel_kg))
+    if fuel <= 0.0 or density_kg_m3 <= 0.0 or core_cap_kg <= 0.0:
+        return 0.0
+    area = tank_area_m2(core_cap_kg, density_kg_m3)
+    if fuel > core_cap_kg and drop_n > 0 and drop_cap_kg > 0.0:
+        over = fuel - core_cap_kg
+        drops_live = int(over / drop_cap_kg) + (1 if over % drop_cap_kg else 0)
+        drops_live = min(int(drop_n), drops_live)
+        if drops_live > 0:
+            area += drops_live * tank_area_m2(drop_cap_kg, density_kg_m3)
+    return area
+
+
 def zbo_cop(t_sat_k: float) -> float:
     """The zero-boil-off cooler's COP: 23% of Carnot (canon §14.6, [22])."""
     if t_sat_k >= T_HOT_K:
@@ -438,9 +496,11 @@ __all__ = [
     "drift_debits_after_zbo",
     "drift_rate_after_zbo",
     "intra_mean_flux_w_m2",
+    "pool_tank_area_m2",
     "route_mean_flux_w_m2",
     "ship_cryo_slots",
     "ship_drift_state",
+    "surface_tank_heat_w",
     "tank_area_m2",
     "tank_env_k",
     "tank_heat_w",

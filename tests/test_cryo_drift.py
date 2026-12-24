@@ -257,6 +257,23 @@ def _cryo():
     return cryo
 
 
+def _intra_drift_quote(cryo, ship, total_s: float, lum: float, dep, tgt):
+    """N44 (C-№5, canon 15.1): the intra quote's NEW one-source basis -- the
+    closed linear radius sweep <F> = L*S/(a_dep*a_tgt) replaces the night-43
+    degenerate chord window (the REGISTERED ROTATION with its dated
+    differential: the honest MEAN of the transfer's own bounds instead of
+    the conservative max-endpoint bound; every consumer -- the menu row, the
+    strand predicate, the booking debit -- reads the same `_hop_transit_drift`
+    point, so this hand form mirrors the kernel's own new basis)."""
+    debits, zbo_w_s = cryo.transit_debits_at_flux(
+        ship,
+        total_s,
+        cryo.intra_mean_flux_w_m2(lum, dep.a_au, tgt.a_au),
+        _reactor_supply_w(ship),
+    )
+    return (sum(kg for _j, _w, _k, kg in debits), zbo_w_s)
+
+
 def _of(events: list[dict], kind: str) -> list[dict]:
     return [e for e in events if e.get("event") == kind]
 
@@ -1139,9 +1156,8 @@ def test_i_intra_menu_row_and_atomic_booking(real_env) -> None:
     dep = sim._ship_planet(ship)
     tgt = sim.planet(DRIFT_BOOK_TARGET)
     lum = sim.stars[dep.star_id].luminosity_solar
-    drift_exp, _draw_exp = cryo.transit_drift_kg(
-        ship, parts["total_s"], lum, lum, abs(tgt.a_au - dep.a_au),
-        dep.a_au, tgt.a_au, _reactor_supply_w(ship),
+    drift_exp, _draw_exp = _intra_drift_quote(
+        cryo, ship, parts["total_s"], lum, dep, tgt
     )
     assert drift_exp > 0.0, (
         "scene guard: the far leg boils -- the farm-dead transit is the drift"
@@ -1191,9 +1207,8 @@ def test_i_intra_menu_row_and_atomic_booking(real_env) -> None:
     )
     assert booking2 is not None and booking2[0] == (0, 1)
     leak_dep = sim2._leak_kg(ship2, booking2[1])
-    drift2, _draw2 = cryo.transit_drift_kg(
-        ship2, parts["total_s"], lum, lum, abs(tgt.a_au - dep.a_au),
-        dep.a_au, tgt.a_au, _reactor_supply_w(ship2),
+    drift2, _draw2 = _intra_drift_quote(
+        cryo, ship2, parts["total_s"], lum, dep, tgt
     )
     assert drift2 == pytest.approx(drift_exp, rel=1e-12), (
         "scene guard: the twin ships share the quote"
@@ -1391,9 +1406,8 @@ def test_j_strand_predicate_prices_the_drift(real_env) -> None:
     land = _menu_landing_ticket(sim, ship, tgt)
     assert booking is not None and land is not None
     ticket = (booking[1] + land[1]) * (1.0 + ship.tank_leak_frac)
-    drift_exp, _draw = cryo.transit_drift_kg(
-        ship, parts["total_s"], lum, lum, abs(tgt.a_au - dep.a_au),
-        dep.a_au, tgt.a_au, _reactor_supply_w(ship),
+    drift_exp, _draw = _intra_drift_quote(
+        cryo, ship, parts["total_s"], lum, dep, tgt
     )
     # the knife edge: the pool covers the ticket ALONE (+ a hair), every
     # tank still covers its own flow share (no deficit re-price). The bus

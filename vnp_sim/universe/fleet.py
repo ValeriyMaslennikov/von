@@ -56,6 +56,7 @@ from vnp_sim.universe.propulsion import (
     bench_defect_p,
     family_defect_factor,
     fuel_for_dv,
+    hop_duration_s,
     reactor_alive_blocks,
     reactor_supply_w,
     safe_fill_cap_kg,
@@ -1917,6 +1918,18 @@ class FleetMixin:
             "refine_ready_kg": 0.0,
             "can_skim": False,
             "stranded": False,
+            # N44 (E-witness 42-(1), canon §15.4): the min-candidate's OWN
+            # clock -- the seconds the booking will bank on the firing
+            # modules (hop_burn_s: the impulsive t = dv*m0/F_eff over the
+            # deficit-filtered set -- the decades-killer of an ion cruise,
+            # dv counts out AND back on the interstellar legs) and the
+            # transit calendar (hop_transit_s: the menu row's own basis).
+            # Pure arithmetic of the walk that already ran -- published by
+            # the launch plan and the stranded block on the DESIGNED path
+            # (uniform craft keep the exact legacy verdict keys).
+            "landing_burn_s": None,
+            "hop_transit_s": None,
+            "hop_burn_s": None,
         }
         planet = self._ship_planet(ship)
         worn = bool(ship.engine_worn_out)
@@ -1941,6 +1954,15 @@ class FleetMixin:
                 if ticket is not None:
                     land_need = ticket[1] + self._leak_kg(ship, ticket[1])
                     verdict["landing_kg"] = land_need
+                    # N44 (canon §15.4): the return ticket's own impulsive
+                    # duration at the ticket's ignition mass on the SAME
+                    # (theta-scaled) thrust the ticket was priced with --
+                    # the plan publishes it as return_burn_s.
+                    verdict["landing_burn_s"] = (
+                        ticket[0]
+                        * ((ship.dry_kg + ship.hold_kg) + ticket[1])
+                        / thrust_sur
+                    )
                     verdict["can_land"] = (
                         fuel + 1e-9 >= land_need and bus + 1e-9 >= land_need
                     )
@@ -1996,7 +2018,7 @@ class FleetMixin:
                     )
                     if booking is None:
                         continue
-                    fire, fuel_req_dep, _ue_m, _th_m, _dm_m = booking
+                    fire, fuel_req_dep, _ue_m, th_m, _dm_m = booking
                     # N43 (V-20, canon §14.8): the drift rides the SAME walk --
                     # the atomic quote the menu published for this candidate
                     # is the projection the predicate subtracts (one book:
@@ -2017,6 +2039,35 @@ class FleetMixin:
                     ):
                         verdict["hop_min_kg"] = row_price
                         verdict["hop_drift_kg"] = drift_p_kg
+                        # N44 (canon §15.4): the CHEAPEST candidate's clock
+                        # rides the same min row -- the burn seconds the
+                        # booking will bank on the firing modules (both
+                        # travel branches bank exactly t = dv*m0/F_eff with
+                        # F_eff = th_m, the booking's own thrust basis) and
+                        # the transit seconds of the row's own calendar
+                        # (intra: the Hohmann window; interstellar: the menu
+                        # basis -- cruise cap over the eff-thrust accel).
+                        verdict["hop_burn_s"] = parts["dv_ms"] * (
+                            (ship.dry_kg + ship.hold_kg) + fuel_req_dep
+                        ) / th_m
+                        if parts["interstellar"]:
+                            # The cruise cap lives in the sim module (the
+                            # staged Tsiolkovsky budget) -- a runtime import
+                            # keeps the module graph acyclic (the same lazy
+                            # idiom as local_flux_w_m2 above).
+                            from vnp_sim.universe.sim import hop_cruise_ms
+
+                            _v_hop = hop_cruise_ms(
+                                planet.star_id, tgt.star_id, ship.engine_name
+                            )
+                            _accel_hop = ship.burn_eff_thrust_n(
+                                None, theta
+                            ) / ((ship.dry_kg + ship.hold_kg) + fuel_req_dep)
+                            verdict["hop_transit_s"] = hop_duration_s(
+                                parts["dist_m"], _v_hop, _accel_hop
+                            )
+                        else:
+                            verdict["hop_transit_s"] = parts["total_s"]
                     leak_dep = self._leak_kg(ship, fuel_req_dep)
                     if (
                         fuel + 1e-9
@@ -2344,6 +2395,23 @@ class FleetMixin:
             rates, draw_w = cryo.drift_debits_after_zbo(ship, flux, surplus)
             if not rates and draw_w <= 0.0:
                 continue
+            # N44 (C-№4, canon §15.2): the powered window's REACTOR-HOURS.
+            # The station ZBO feeds from the ONE chain book (farm + the
+            # craft's BOOKED blocks + PMAD); the booked blocks that ran the
+            # coolers age on the window's wall-clock -- the same class-B
+            # simplification the burns make (a burn at theta < 1 banks the
+            # full t: load-fraction aging is not modeled). A window whose
+            # coolers drew nothing (draw_w == 0: no demand, or no surplus)
+            # banks nothing; a craft without booked blocks no-ops inside
+            # bank_reactor_s (the empty ledger) and the stages' LOCAL blocks
+            # stay untouched (B-4: the chain feeds from the SHIP bus, a
+            # local section feeds only its own burns). The transit's
+            # millennia-ZBO stays unbanked -- the registered class-B
+            # leftover of §14.11. A block crossing its threshold on this
+            # bank announces through the ONE existing idempotent emitter.
+            if draw_w > 0.0:
+                ship.bank_reactor_s(dt_s)
+                self._announce_module_failures(ship)
             debits = tuple(
                 (j, which, kind, rate * dt_s)
                 for j, which, kind, rate in rates

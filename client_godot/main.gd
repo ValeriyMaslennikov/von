@@ -5856,8 +5856,18 @@ func _on_snapshot(d: Dictionary) -> void:
         for u in d["units"]:
                 var epct := int(round(100.0 * float(u["energy_kwh"]) / float(u["battery_kwh"])))
                 var fpct := int(round(100.0 * float(u.get("fuel_kg", 0.0)) / maxf(1.0, float(u.get("fuel_cap_kg", 1.0)))))
-                txt += "%s · %-9s · E %d%% · топл %d%% · груз %.0f/%.0f кг · добыто %.0f кг\n" % [
-                        str(u["id"]), str(u["state"]), epct, fpct, float(u["cargo_kg"]),
+                # N44 (canon §15.3): the rover's cryo drift lines — the sim
+                # publishes the live passive rate and the vented counter on
+                # every unit with a cryo tank (None = the VON_CRYO gate is
+                # off; the line prints nothing — I-8: published data only).
+                var drift_s := ""
+                var drift_v = u.get("drift_kg_day")
+                if drift_v != null:
+                        drift_s = " · дрейф %.1f кг/сут (выкип. %.0f кг)" % [
+                                float(drift_v), float(u.get("boiled_kg", 0.0)),
+                        ]
+                txt += "%s · %-9s · E %d%% · топл %d%%%s · груз %.0f/%.0f кг · добыто %.0f кг\n" % [
+                        str(u["id"]), str(u["state"]), epct, fpct, drift_s, float(u["cargo_kg"]),
                         float(u["cargo_cap_kg"]), float(u["mined_total_kg"]),
                 ]
         # The owner's dimension question (2026-12-05): show the real speed.

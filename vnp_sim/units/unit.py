@@ -292,6 +292,14 @@ class Unit:
         self.energy_in_kwh = 0.0
         self.energy_out_kwh = 0.0
 
+        # N44 (V-20 leftover, canon §15.3): the cryo boil-off counter -- the
+        # vented-propellant book of the craft's own LH2 tank (the
+        # `leaked_kg`/`boiled_kg` ship-side prototype: the mass books close
+        # visibly). 3-R lazy: pre-slice pickles/serialized saves resume
+        # WITHOUT the attribute and every reader is getattr-guarded (the
+        # honest zero -- "no invented age", never a retroactive debit).
+        self.boiled_kg = 0.0
+
     @property
     def cargo_kg(self) -> float:
         return sum(self.cargo.values())
@@ -376,6 +384,7 @@ class Unit:
             "last_result": self.last_result,
             "fuel_kg": self.fuel_kg,
             "fuel_cap_kg": self.fuel_cap_kg,
+            "drop_tanks": self.drop_tanks,
             "engine_name": self.engine_name,
             "hops": self.hops,
             "body_mass_kg": round(self.body_mass_kg, 3),
@@ -386,6 +395,8 @@ class Unit:
             "repair_kwh": self.repair_kwh,
             "energy_in_kwh": self.energy_in_kwh,
             "energy_out_kwh": self.energy_out_kwh,
+            # N44 (canon §15.3): the boil-off counter rides the save.
+            "boiled_kg": self.boiled_kg,
         }
 
     @classmethod
@@ -416,6 +427,14 @@ class Unit:
         unit.last_result = data["last_result"]
         unit.fuel_kg = float(data.get("fuel_kg", 0.0))
         unit.fuel_cap_kg = float(data.get("fuel_cap_kg", DRONE_FUEL_CAP_KG))
+        # N44: the attached drop-tank MODULES were never serialized -- the
+        # restored fuel_cap_kg silently encoded them while drop_tanks read
+        # 0, so a reloaded craft under-priced its hop capacity and (with the
+        # N44 boil geometry) its liquid-carrying shell area. The honest
+        # repair: serialize and restore the module count; a pre-slice save
+        # (no key) keeps the historical 0 -- the fuel_cap it already carries
+        # is what it flew with.
+        unit.drop_tanks = max(0, int(data.get("drop_tanks", 0)))
         unit.engine_name = str(data.get("engine_name", DRONE_ENGINE_NAME))
         unit.hops = int(data.get("hops", 0))
         unit.body_mass_kg = float(data.get("body_mass_kg", BODY_MASS_KG))
@@ -426,4 +445,7 @@ class Unit:
         unit.repair_kwh = float(data.get("repair_kwh", 0.0))
         unit.energy_in_kwh = data["energy_in_kwh"]
         unit.energy_out_kwh = data["energy_out_kwh"]
+        # N44 (canon §15.3): the boil-off counter resumes without an
+        # invented age (a pre-slice save reads the honest 0.0).
+        unit.boiled_kg = float(data.get("boiled_kg", 0.0))
         return unit
