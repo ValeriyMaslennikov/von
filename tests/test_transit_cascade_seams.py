@@ -202,8 +202,10 @@ from vnp_sim.universe.propulsion import (
 from vnp_sim.universe.sim import (
     SimState,
     low_orbit_speed_ms,
-    reactor_supply_w as _reactor_supply_w,
     surface_gravity_ms2,
+)
+from vnp_sim.universe.sim import (
+    reactor_supply_w as _reactor_supply_w,
 )
 
 # NOTE (RED discipline): the new names this batch pins -- the 5-tuple
@@ -508,7 +510,7 @@ def test_a_one_quote_four_consumers_and_the_deaths_key() -> None:
     )
 
     # --- THE ONE QUOTE (RED pre-core: the 4-tuple return) ----------------
-    debits, total_kg, bus_kg, zbo_w_s, cascade = sim._hop_transit_drift(
+    debits, total_kg, _bus_kg, _zbo_w_s, cascade = sim._hop_transit_drift(
         ship, parts, tgt, fuel_dep, theta
     )
     deaths_n, zbo_alive_s = cascade
@@ -815,7 +817,7 @@ def test_b_repeated_booking_is_silent_for_the_dead(real_env) -> None:
     s1_after = ship.reactor_s[1]
     # --- the second booking: the dead block is silent -------------------
     _whitebox_arrive(sim, ship, MARS)
-    theta2 = sim._burn_throttle(ship, None)
+    _theta2 = sim._burn_throttle(ship, None)
     best2 = _min_hop(sim, ship)
     assert best2 is not None, "scene guard: a row still prices at mars"
     pid2 = best2[1]
@@ -912,7 +914,7 @@ def test_c_wallet_cannot_disagree_with_the_cascade() -> None:
     assert not _of(evs, "REACTOR_BLOCK_FAILED"), "no block died at the gate"
 
     # --- the cascade quote behind the refusal ---------------------------
-    debits, total_kg, _bus, _zbo, cascade = sim._hop_transit_drift(
+    _debits, total_kg, _bus, _zbo, cascade = sim._hop_transit_drift(
         ship, parts, tgt, fuel_dep, theta
     )
     deaths_n, _zbo_alive = cascade
@@ -961,7 +963,7 @@ def test_d_menu_and_plan_carry_the_deaths_keys() -> None:
         sim, "D-1", ("LH2", "storable"), star=EPS, planet=EPS_P3,
         blocks=2,
     )
-    theta = sim._burn_throttle(ship, None)
+    _theta = sim._burn_throttle(ship, None)
     parts_p4 = next(
         p for p in sim._hop_candidates(ship) if p["planet_id"] == EPS_P4
     )
@@ -1054,7 +1056,7 @@ def test_d_stranded_block_carries_the_deaths_key(real_env) -> None:
     assert best is not None and best[1] == CERES, (
         "scene guard: the ceres row is the min hop from the giant"
     )
-    price, _pid, parts, tgt, booking, land = best
+    price, _pid, parts, _tgt, booking, land = best
     window_s = parts["total_s"]
     assert window_s < _THR, (
         "scene guard: the ceres window is short -- the SEEDED ledger wear "

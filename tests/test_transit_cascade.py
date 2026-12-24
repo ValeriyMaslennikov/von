@@ -230,8 +230,10 @@ import math
 import pytest
 
 from vnp_sim.core.si import SIGMA
-from vnp_sim.engineering import bus_thermal
-from vnp_sim.engineering import cryo  # the night-43/45 home: the drift machine
+from vnp_sim.engineering import (
+    bus_thermal,
+    cryo,  # the night-43/45 home: the drift machine
+)
 from vnp_sim.engineering.components import RAD_EMISSIVITY, REAGENTS
 from vnp_sim.universe import propulsion  # exists; reactor_bank_transit is lazy
 from vnp_sim.universe.genome import Genome
@@ -363,7 +365,7 @@ def _hand_cascade(ship, transit_s: float, flux: float, bus_k: float,
     ledger = [float(s) for s in getattr(ship, "reactor_s", ())]
     deaths = sorted({THR - s for s in ledger if s < THR})
     deaths = [d for d in deaths if 0.0 < d < float(transit_s)]
-    bounds = [0.0] + deaths + [float(transit_s)]
+    bounds = [0.0, *deaths, float(transit_s)]
     kg: dict[tuple[int, str, str], float] = {}
     zbo = 0.0
     for k in range(len(bounds) - 1):
