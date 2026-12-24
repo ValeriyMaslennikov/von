@@ -343,15 +343,127 @@ class Bot:
     def _hop_cost(self, hold_kg):
         return (self.dry + max(0.0, hold_kg)) * self._k_sys()
 
+    def _cluster_thrust_n(self, o=None):
+        """F-2 (канон §19.3, ночь 47): тяга СВОЕГО кластера, Н.
+
+        Источники — только опубликованные факты: сперва наблюдение
+        (имя семьи × смонтированные модули — самая свежая книга), затем
+        геном (thrust_kn, иначе таблица × engines). Никаких новых
+        физических чисел: все три источника — поля протокола/каталога.
+        """
+        if isinstance(o, dict):
+            ship = o.get("ship")
+            if isinstance(ship, dict):
+                eng = str(ship.get("engine", ""))
+                mods = max(1, int(_num(ship.get("modules_mounted"), 1.0) or 1))
+                if eng in ENGINE_THRUST_KN and ENGINE_THRUST_KN[eng] > 0.0:
+                    return ENGINE_THRUST_KN[eng] * 1000.0 * mods
+        g = self.genome0 if isinstance(self.genome0, dict) else {}
+        thr = _num(g.get("thrust_kn"), 0.0) * 1000.0
+        if thr > 0.0:
+            return thr
+        return (
+            ENGINE_THRUST_KN.get(str(g.get("engine", "")), 0.0)
+            * 1000.0
+            * max(1, int(_num(g.get("engines"), 1) or 1))
+        )
+
+    def _worlds_land_fuel(self, star_id, final_mass_kg, thrust_n, ue_kms, stages):
+        """F-2 (канон §19.3): САМЫЙ ДЕШЁВЫЙ посадочный билет ПО МИРАМ
+        звезды для данной конечной массы — базис ВОЗМОЖНОСТЕЙ (F-2:
+        «может ли чертёж в принципе прибыть»). inf — НИ один мир не
+        принимает стек (честный вердикт alpha-cen из §19.2). Зеркало
+        kernel-land_ok по открытым фактам intel g/v_orb через существующее
+        зеркало _surface_ticket; чистая функция аргументов; мемоизация —
+        внутри _surface_ticket (ограниченная, N36).
+        """
+        best = float("inf")
+        if thrust_n <= 0.0 or final_mass_kg <= 0.0 or ue_kms <= 0.0:
+            return best
+        for w in self.by_star.get(star_id, []):
+            v_orb = _num(w.get("v_orb"), 0.0)
+            g = _num(w.get("g"), 0.0)
+            if v_orb <= 0.0 or g <= 0.0:
+                continue
+            tk = self._surface_ticket(
+                final_mass_kg, v_orb, thrust_n, g, ue_kms, stages, "landing"
+            )
+            if tk is not None and tk[1] < best:
+                best = tk[1]
+        return best
+
+    def _worlds_land_ticket(self, star_id, final_mass_kg, thrust_n, ue_kms, stages):
+        """F-3 (канон §19.3): посадочный билет МИССИИ — богатейший
+        ПРИЗЕМЛЯЕМЫЙ мир звезды (тот же приоритет «богатейший сначала»,
+        что и _launch_planet — ребёнок целиться будет именно туда) с
+        данным грузом. None — приземляемых миров нет (V7-отказ семьи).
+        Ф-бронирование бронирует этот мир; F-2-базис возможностей
+        (min-билет) остаётся отдельным шовом — бронирование не ниже
+        возможностей по построению.
+        """
+        if thrust_n <= 0.0 or final_mass_kg <= 0.0 or ue_kms <= 0.0:
+            return None
+        best_key = None
+        best = None
+        for w in self.by_star.get(star_id, []):
+            v_orb = _num(w.get("v_orb"), 0.0)
+            g = _num(w.get("g"), 0.0)
+            if v_orb <= 0.0 or g <= 0.0:
+                continue
+            tk = self._surface_ticket(
+                final_mass_kg, v_orb, thrust_n, g, ue_kms, stages, "landing"
+            )
+            if tk is None:
+                continue
+            key = (-_num(w.get("rich"), 0.0), str(w.get("id", "")))
+            if best_key is None or key < best_key:
+                best_key, best = key, (w, tk)
+        return best
+
     def _star_cost(self, hold_kg):
-        return (self.dry + max(0.0, hold_kg)) * self._k_star()
+        """F-1 (канон §19.3, ночь 47): честный межзвёздный ВЫЕЗДНОЙ билет —
+        СТУПЕНЧАТАЯ цена зеркала _staged_fuel (то же, что миссионный билет
+        дизайн-канала) на СВОИХ фактах: dry+max(0,hold), 2·cruise_star, ue,
+        stages. Заменяет одноступенчатый множитель дефектной эпохи
+        ((dry+hold)·(e^(dv/ue)−1) — отравленный фолбэк 3.4–6.8× из §19.2,
+        из-за которого пионеры с ОПЛАЧИВАЕМОЙ миссией демотировались
+        вечно). Посадочный член композиции НЕ здесь: его складывают
+        владельцы миссионного базиса (_star_ticket-фолбэк, F-2, V7) — это
+        шов цены выезда, зеркало staged_fuel_for_dv по аргументам.
+        """
+        return self._staged_fuel(
+            self.dry + max(0.0, hold_kg),
+            2.0 * self.cruise_star,
+            self.ue,
+            self.stages,
+        )
 
     def _max_cargo(self, margin):
-        """Груз, с которым межзвёздный перелёт влезает в полный бак."""
-        k = self._k_star()
-        if k <= 0.0 or k == float("inf"):
+        """F-1 (канон §19.3): ОБРАТНАЯ задача честного билета — максимум
+        груза h, с которым ticket(dry+h)·margin ≤ cap. Бисекция по
+        монотонной ступенчатой цене (свойство запинено матрицей N47-S1);
+        одноступенчатая обратная формула эпохи дефекта была ОТРИЦАТЕЛЬНОЙ
+        на геометрии ночи 46 (−57 992 кг «не везёт ничего»), хотя
+        честная книга поднимает ~136 т.
+        """
+        cap = self.genome0.get("fuel_cap_kg", FUEL_CAP_KG)
+        if cap is None or cap <= 0.0:
             return 0.0
-        return self.genome0.get("fuel_cap_kg", FUEL_CAP_KG) / (margin * k) - self.dry
+        if self._star_cost(0.0) * margin > cap:
+            return 0.0            # даже пустым не влезает
+        hi = 1.0
+        while self._star_cost(hi) * margin <= cap:
+            hi *= 2.0
+            if hi > 1e12:
+                return float(cap)  # never reachable: the honest cap
+        lo = 0.0                  # lo always fits
+        for _ in range(60):
+            mid = 0.5 * (lo + hi)
+            if self._star_cost(mid) * margin <= cap:
+                lo = mid
+            else:
+                hi = mid
+        return lo
 
     def _cost_of(self, pid, hold_kg, inter):
         """Топливо на перелёт: сначала вердикт среды (меню целей), потом оценка.
@@ -598,6 +710,13 @@ class Bot:
                         "years": _num(t.get("years"), 0.0),
                         "inter": bool(t.get("interstellar")),
                         "ok": bool(t.get("affordable")),
+                        # F-3 (канон §19.3, ночь 47): вердикт посадки
+                        # строки меню — МАРШРУТИЗАЦИЯ (меню публиковал его
+                        # всегда; раньше кэш просто ронял поле — ход решений
+                        # не мог отличить «не по карману» от «физически не
+                        # сяду никогда»). По умолчанию True = легаси-согласие
+                        # со строками без ключа.
+                        "land_ok": bool(t.get("land_ok", True)),
                         "star": str(t.get("star_id", "")),
                     }
         # --- EVO-V2 (night 23): телеметрия флота доходит до ранжирования ----
@@ -2468,7 +2587,17 @@ class Bot:
             fuel = fuel_lo
             n_eng = int(max(cl_lo, min(cl_hi, _num(g.get("engines"), 2) or 2)))
             mission_fuel = 0.0
-            for fam in engine_ladder:
+            # F-3 (канон §19.3, ночь 47): мission-pass — если МИССИЯ на
+            # назначенную звезду не закрывается НИ одной семьёй (билет или
+            # V7-посадка), ЧЕСТНЫЙ резерв протокола — локальный потомок
+            # (inter_mission=None, «резервный вариант без перелёта»), а не
+            # мусорное состояние последней опробованной семьи: цена потомка
+            # читается вратами колодца/целями добычи, и мёртвый межзвёздный
+            # чертёж искажал бы весь локальный ход (находка примирения N47:
+            # пин N33 well-closure читал цену мусора). Ребёнок при рождении
+            # сам переоценит цель по фактическому ходу (_assign_role).
+            for _mission_pass in range(2):
+              for fam in engine_ladder:
                 ue_fam = _ue_of(fam)
                 thrust_fam = ENGINE_THRUST_KN.get(fam, 3000.0) * 1000.0
                 if inter_mission is True:
@@ -2578,20 +2707,66 @@ class Bot:
                                         / (REACTOR_BLOCK_KW * 1000.0)
                                     ),
                                 )
-                    if tgt is not None and g_birth > 0.0:
+                    # F-3 (канон §19.3, ночь 47): V7 «ARRIVAL CLOSURE» —
+                    # межзвёздный ребёнок обязан СЕСТЬ на назначенную
+                    # звезду (хотя бы один мир, С МИССИОННЫМ трюмом
+                    # dry+hold·HOLD_CAP) и провезти посадочный билет в
+                    # СВОЁМ баке: design, который только долетает до звезды
+                    # — мертворождённый миссионер (слепота H-6 §19.2: дети
+                    # alpha-cen рождались с inf-строками меню и замораживали
+                    # родословную). Отказ семейства — тот же механизм, что
+                    # и need_frac>fuel_hi: break внутреннего цикла —
+                    # лестница семей спускается дальше, среда всё равно
+                    # реферирует рождение по полной алгебре (I-1).
+                    _v7_land = None
+                    if inter_mission is True and target_star:
+                        # F-3 (финальная редакция, ночь 47 — по полной цепочке
+                        # живых прогонов): V7 = ТОЛЬКО БРОНИРОВАНИЕ. Бронируем
+                        # посадочный билет богатейшего ПРИЗЕМЛЯЕМОГО мира цели
+                        # на сухой массе (новорождённый пионер прибывает пустым;
+                        # грузо-цикл колонии защищён СВОИМИ вратами: N33
+                        # многотрипный doctrine + F-2 пустой-трюм базис + врата
+                        # колодца). МИССИЮ РЕАЛЬНОГО ребёнка судит F-2 в
+                        # runtime по его фактическому состоянию (двойное
+                        # гейтование на уровне дизайна убирало рождения: гейт с
+                        # полным трюмом — 0 рождений за 51 640 лет; break на
+                        # None-посадке в середине итерации — вечный decide=None,
+                        # 0 рождений за 15 065 лет). Отличие от эпохи HEAD ровно
+                        # одно и в честную сторону: если богатейший мир цели
+                        # отказывает посадку, но ПРИЗЕМЛЯЕМЫЙ мир существует —
+                        # бронируем ЕГО билет (HEAD молча терял прибытие).
+                        _v7_pick = self._worlds_land_ticket(
+                            target_star,
+                            dry,
+                            n_eng * thrust_fam,
+                            ue_fam,
+                            stages,
+                        )
+                        if _v7_pick is not None:
+                            _v7_w, _v7_tk = _v7_pick
+                            _v7_land = _v7_tk
+                            mission_fuel += _v7_tk[1]
+                    if _v7_land is None and tgt is not None:
+                        # легаси-ветка локальной миссии (внутри-системный
+                        # хоп): посадка на планету-цель — без изменений
                         land = self._surface_ticket(
                             dry, _num(tgt.get("v_orb"), 0.0), n_eng * thrust_fam,
                             _num(tgt.get("g"), 0.0), ue_fam, stages, "landing",
                         )
                         if land is not None:
                             mission_fuel += land[1]
-                        if v_orb_birth > 0.0:
-                            asc = self._surface_ticket(
-                                dry, v_orb_birth, n_eng * thrust_fam,
-                                g_birth, ue_fam, stages, "ascent",
-                            )
-                            if asc is not None:
-                                mission_fuel += asc[1]
+                    # F-3 (примирение pass-2, ночь 47): ВЗЛЁТНЫЙ билет рождения
+                    # обязателен для ЛЮБОЙ миссии — он не зависит от tgt
+                    # (прежде ехал внутри `tgt is not None` и резерв без tgt
+                    # рождал неспособного подняться ребёнка — живая проба
+                    # Земли: fuel_frac 0.9 при g=9.82).
+                    if g_birth > 0.0 and v_orb_birth > 0.0:
+                        asc = self._surface_ticket(
+                            dry, v_orb_birth, n_eng * thrust_fam,
+                            g_birth, ue_fam, stages, "ascent",
+                        )
+                        if asc is not None:
+                            mission_fuel += asc[1]
                     need_frac = (
                         1.15 * mission_fuel / FUEL_CAP_KG if mission_fuel > 0.0 else fuel_lo
                     )
@@ -2638,6 +2813,31 @@ class Bot:
                     feasible = True
                 if feasible:
                     break
+              if feasible or inter_mission is not True:
+                  break
+              # F-3 (примирение с классом валидатора): межзвёздная миссия
+              # не закрыта НИ одной семьёй (билет или V7-посадка) — честный
+              # резерв НЕ «без перелёта» (dv_m=0 роняет способность чертежа
+              # ниже КЛАСС-минимума валидатора 20 км/с — живой прогон ночи 47:
+              # 42 306 delta_v_short за 51 640 лет, ноль рождений), а
+              # ВНУТРИ-СИСТЕМНАЯ миссия (inter_mission=False, dv=16 км/с) с
+              # честной целью — богатейший ДРУГОЙ мир СВОЕЙ системы
+              # (посадка+взлёт бронируются как у любого локального ребёнка):
+              # ребёнок рождается способным жить и работать дома; его
+              # собственный ход (_assign_role → F-2-базис) сам решит судьбу
+              # назначенной звезды — родословная лечится поколениями, а не
+              # мёртвыми миссионерами.
+              inter_mission = False
+              _local_worlds = [
+                  p for p in self.by_star.get(ship_o["star"], [])
+                  if p["id"] != ship_o["planet"]
+              ]
+              _local_worlds.sort(
+                  key=lambda p: (-_num(p.get("rich"), 0.0), p["id"])
+              )
+              tgt = _local_worlds[0] if _local_worlds else None
+              # второй проход пересчитает dv_m=2·CRUISE_SYS (внутри-системный
+              # резерв) и пустит ту же лестницу — без межзвёздного V7
         traits = dict(g.get("traits", {}))
         # Первопроходец выбирает межзвёздную цель — ему нужны смелость и напор.
         if self.role == "pioneer":
@@ -2732,22 +2932,53 @@ class Bot:
             if empty and ship["hold"] > 0.0:
                 price *= self.dry / max(self.dry, self.dry + ship["hold"])
             return price
-        return self._star_cost(0.0 if empty else ship["hold"])
+        # F-1/F-2 (канон §19.3, ночь 47): честный МИССИОННЫЙ фолбэк —
+        # ступенчатый выезд (F-1, _star_cost) ПЛЮС самый дешёвый посадочный
+        # билет на мирах цели при ЗАПРОШЕННОМ трюме (F-2-зеркало по открытым
+        # g/v_orb). inf-семантика повторяет меню: «посадка с этим грузом
+        # невозможна» — не «бесплатно». Дефектная эпоха возвращала сюда
+        # одноступенчатый отравленный множитель (§19.2: 1.5 Мт против
+        # честных 451/377 т) — источник вечной демоции ночи 46.
+        _hold = 0.0 if empty else ship["hold"]
+        return self._star_cost(_hold) + self._worlds_land_fuel(
+            self.target_star or "",
+            self.dry + max(0.0, _hold),
+            self._cluster_thrust_n(o),
+            self.ue,
+            self.stages,
+        )
 
     def _star_flight_possible(self, o):
-        """Влезает ли межзвёздный перелёт в бак при текущем грузе.
+        """F-2 (канон §19.3, ночь 47): базис возможностей ПУСТОГО ТРЮМА.
 
-        Цена — из меню среды (ступенчатый Циолковский, PHYS stage 4); своя
-        консервативная оценка остаётся запасным вариантом. Балласт больше не
-        делает перелёт «невозможным»: лишнюю руду можно сбросить (jettison,
-        фикс замка груза 2026-12-03) — невозможность означает только, что
-        даже пустому кораблю не хватает бака.
+        Вопрос предиката — «может ли ЭТОТ чертёж ВООБЩЕ слетать на
+        назначенную звезду»: (ступенчатый выезд пустым + самый дешёвый
+        посадочный билет на мирах цели пустым)·margin ≤ cap. Демоция и
+        промоция обязаны читать только этот базис (§19.3: демоция — лишь
+        когда миссия невозможна даже пустым; заморозка local ночи 46 была
+        следствием отравленного одноступенчатого фолбэка, который называл
+        невозможной ОПЛАЧИВАЕМУЮ миссию 377 097 ≤ 435 960). Посадочный
+        член — зеркало kernel-land_ok по открытым фактам; сама бронь
+        всегда остаётся за меню/гейтами среды (I-1).
         """
         ship = o["ship"]
         if self.rule in (RULE_HOLD_FIRST, RULE_INDEPENDENT):
             if self.build_costs_fuel is True:
                 return False       # стройка заберёт 40% бака — билет не накопить
-        return self._star_ticket(o) * self.margin + EPS_KG <= ship["fuel_cap"]
+        if not self.target_star:
+            return False            # без назначенной звезды миссии нет
+        departure = self._staged_fuel(
+            self.dry, 2.0 * self.cruise_star, self.ue, self.stages
+        )
+        if departure <= 0.0 or math.isinf(departure):
+            return False
+        landing = self._worlds_land_fuel(
+            self.target_star, self.dry, self._cluster_thrust_n(o), self.ue,
+            self.stages,
+        )
+        if math.isinf(landing):
+            return False            # ни один мир цели не примет даже пустой стек
+        return (departure + landing) * self.margin + EPS_KG <= ship["fuel_cap"]
 
     # --- План: сколько копать и куда лететь ---
 
@@ -2770,7 +3001,14 @@ class Bot:
             prices = []
             for p in self.by_star.get(self.target_star, []):
                 t = self.targets.get(p["id"])
-                if t is not None and t["inter"]:
+                # F-1 (канон §19.3, ночь 47): inf-строки (посадка с этим
+                # грузом невозможна) не ценят добычу — фильтр зеркалит
+                # _star_ticket; дефектная эпоха брала min с inf и цель
+                # склада становилась недостижимой вечно.
+                if (
+                    t is not None and t["inter"]
+                    and t["fuel"] != float("inf")
+                ):
                     prices.append(t["fuel"])
             if prices:
                 f_target = min(prices) * self.margin + EPS_KG
