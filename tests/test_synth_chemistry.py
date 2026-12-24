@@ -559,8 +559,13 @@ def test_the_rover_plant_pays_the_water_stoichiometry() -> None:
     gained = unit.fuel_kg
     drawn = 900_000.0 - surface.stored_kg.get("ore", 0.0)
     assert gained > 0.0
-    # yield = water/9 = 50/9 per kg ore -> drawn = gained * 9 / 0.5
-    assert drawn == pytest.approx(gained * 9.0 / 0.5, rel=1e-6)
+    # N44 (canon §15.3, the dated integration note): the honest boil rides
+    # the tank between synthesis and measurement -- the plant's PRODUCT is
+    # the gained kg PLUS what the surface climate vented through the tank
+    # on the way (the same mass book test_world pins: produced = tank + vent).
+    # yield = water/9 = 50/9 per kg ore -> drawn = product * 9 / 0.5
+    produced = gained + float(getattr(unit, "boiled_kg", 0.0))
+    assert drawn == pytest.approx(produced * 9.0 / 0.5, rel=1e-6)
     # the planet's books: only the seed sits outside the export ledger
     assert surface.mass_balance_error == pytest.approx(900_000.0, abs=1.0)
 
@@ -618,7 +623,13 @@ def test_the_rover_plant_keeps_1_1_on_a_legacy_crust() -> None:
     gained = unit.fuel_kg
     drawn = 400_000.0 - surface.stored_kg.get("ore", 0.0)
     assert gained > 0.0
-    assert drawn == pytest.approx(gained, rel=1e-9)  # the 1:1 degenerate
+    # N44 (canon §15.3, the dated note): the 1:1 degenerate still holds on
+    # the PRODUCT side -- the drawn ore equals what the tank gained PLUS
+    # what the honest boil vented through it on the way (the vent is part
+    # of the product's mass path, not a chemistry change).
+    assert drawn == pytest.approx(
+        gained + float(getattr(unit, "boiled_kg", 0.0)), rel=1e-9
+    )  # the 1:1 degenerate on the product book
 
 
 # ---------------- the ISRU product placement ------------------------------------
