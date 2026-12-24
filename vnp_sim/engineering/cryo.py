@@ -415,9 +415,70 @@ def intra_mean_flux_w_m2(l_star: float, a_dep_au: float, a_tgt_au: float) -> flo
     return SOLAR_CONSTANT_W_M2 * max(0.0, float(l_star)) / (a_dep_au * a_tgt_au)
 
 
+def _block_death_book(ship, transit_s: float) -> tuple[list[float], int]:
+    """(death times, dying-block count) of the window -- the ONE source both
+    the cascade quote and the seam's cascade info read (canon §18.2/§18.4).
+
+    The TIMES collapse duplicates (blocks of one generation die together --
+    the segments price ONE breakpoint per time); the COUNT does not (the
+    contract's ``deaths_n`` is the number of BLOCKS dying in the window,
+    canon §18.4's own wording -- five fresh blocks on a millennia cruise
+    read one death time and five dying blocks).
+    """
+    if transit_s <= 0.0:
+        return [], 0
+    from vnp_sim.universe.propulsion import (
+        REACTOR_FAIL_FRACTION,
+        REACTOR_RATED_S,
+    )
+
+    ledger = getattr(ship, "reactor_s", None) or ()
+    if not ledger:
+        return [], 0
+    thr = REACTOR_FAIL_FRACTION * REACTOR_RATED_S
+    times = {
+        thr - float(s)
+        for s in ledger
+        if 0.0 < thr - float(s) < float(transit_s)
+    }
+    count = sum(
+        1
+        for s in ledger
+        if 0.0 < thr - float(s) < float(transit_s)
+    )
+    return sorted(times), count
+
+
+def transit_block_deaths(ship, transit_s: float) -> list[float]:
+    """The sorted times inside the transit window when a reactor block dies
+    (canon §18.2, the ONE source for the quote's segment bounds).
+
+    A block with ``s_i`` accrued seconds dies at ``thr - s_i`` of CONTINUOUS
+    cruise operation (the same real seconds the burns and the chain work
+    bank -- one clock). Already-dead entries (``s_i >= thr``) contribute
+    nothing: they do not operate. Duplicate wear collapses (blocks of one
+    generation die together). The window is OPEN: a death AT the departure
+    instant was dead at departure, at the arrival instant it never boiled
+    a dead-man's tank. Ships without a block ledger read [] -- the legacy
+    quote's single pass. Purity: a read-only derivation, no mutation.
+    """
+    return _block_death_book(ship, transit_s)[0]
+
+
+def transit_block_death_n(ship, transit_s: float) -> int:
+    """The number of BLOCKS dying inside the window (canon §18.4's
+    ``deaths_n`` -- the count, not the collapsed death-time set; the twin
+    of ``transit_block_deaths`` over the same one book)."""
+    return _block_death_book(ship, transit_s)[1]
+
+
 def transit_debits_at_flux(
-    ship, transit_s: float, mean_flux_w_m2: float, reactor_w: float,
+    ship,
+    transit_s: float,
+    mean_flux_w_m2: float,
+    reactor_w: float,
     bus_k: float = T_BUS_K,
+    dead_bus_k: float | None = None,
 ) -> tuple[tuple[tuple[int, str, str, float], ...], float]:
     """Per-slot ATOMIC transit debits at a known mean flux (canon §14.8).
 
@@ -428,16 +489,75 @@ def transit_debits_at_flux(
     N45 (canon §16.4): ``bus_k`` is the transit node's temperature (the
     caller prices it with ``bus_thermal.bus_k_for`` at the SAME mean
     flux -- one book: menu row == strand projection == booking debit).
+
+    N46-II (canon §18.2): the MILLENNIA CASCADE. ``dead_bus_k`` (the same
+    node's ``t_natural``) arms it: reactor blocks do not outlive their
+    15-year hard-fail inside a multi-decade cruise, so the window is
+    SEGMENTED at each block's death time -- the alive segments keep the
+    caller's bus and the derived block supply (the factor frozen at the
+    segment start, the class-B resolution note in the canon), the dead
+    tail rides ``dead_bus_k`` with zero supply and the CHEAPER cold-bus
+    parasitic (§16.6). Without ``dead_bus_k`` -- or when nothing dies
+    inside the window -- the function is EXACTLY the pre-slice single
+    pass (every legacy scene is byte-identical; the deaths source is
+    ``transit_block_deaths``, one home).
     """
     if transit_s <= 0.0:
         return ((), 0.0)
-    rates, draw_w = drift_debits_after_zbo(
-        ship, mean_flux_w_m2, reactor_w, bus_k
+    deaths: list[float] = []
+    if dead_bus_k is not None:
+        deaths = transit_block_deaths(ship, transit_s)
+    if not deaths:
+        rates, draw_w = drift_debits_after_zbo(
+            ship, mean_flux_w_m2, reactor_w, bus_k
+        )
+        debits = tuple(
+            (j, which, kind, rate * transit_s)
+            for j, which, kind, rate in rates
+        )
+        return (debits, draw_w * transit_s)
+    # The cascade: segments [0, ..., each death, ..., transit_s]; the
+    # per-slot machinery is the EXISTING school, per segment (nothing
+    # new is invented -- the segments only re-price the supply and the
+    # bus as the blocks die and the heaters with them).
+    from vnp_sim.universe.genome import REACTOR_BLOCK_KW
+    from vnp_sim.universe.propulsion import (
+        REACTOR_FAIL_FRACTION,
+        REACTOR_RATED_S,
+        reactor_power_factor,
     )
+
+    thr = REACTOR_FAIL_FRACTION * REACTOR_RATED_S
+    ledger = [float(s) for s in (getattr(ship, "reactor_s", None) or ())]
+    bounds = [0.0, *deaths, float(transit_s)]
+    kg: dict[tuple[int, str, str], float] = {}
+    zbo_w_s = 0.0
+    for k in range(len(bounds) - 1):
+        t0 = bounds[k]
+        dt = bounds[k + 1] - t0
+        if dt <= 0.0:
+            continue
+        alive = [s + t0 for s in ledger if s + t0 < thr]
+        if alive:
+            supply = sum(
+                REACTOR_BLOCK_KW * 1000.0 * reactor_power_factor(x)
+                for x in alive
+            )
+            seg_bus = bus_k
+        else:
+            supply = 0.0
+            seg_bus = dead_bus_k
+        seg_rates, seg_draw = drift_debits_after_zbo(
+            ship, mean_flux_w_m2, supply, seg_bus
+        )
+        for j, which, kind, rate in seg_rates:
+            key = (j, which, kind)
+            kg[key] = kg.get(key, 0.0) + rate * dt
+        zbo_w_s += seg_draw * dt
     debits = tuple(
-        (j, which, kind, rate * transit_s) for j, which, kind, rate in rates
+        (key[0], key[1], key[2], m) for key, m in kg.items()
     )
-    return (debits, draw_w * transit_s)
+    return (debits, zbo_w_s)
 
 
 def design_transit_drift_kg(cap_kg: float, kind: str, transit_s: float) -> float:
@@ -592,6 +712,8 @@ __all__ = [
     "tank_area_m2",
     "tank_env_k",
     "tank_heat_w",
+    "transit_block_death_n",
+    "transit_block_deaths",
     "transit_debits_at_flux",
     "transit_drift_kg",
     "zbo_cop",

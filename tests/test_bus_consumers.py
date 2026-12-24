@@ -1481,7 +1481,12 @@ def test_s2_h_farm_only_transit_is_cheaper_than_the_constant(real_env) -> None:
     cryo = _cryo()
     sim = SimState.create(SEED)
     ship = _lh2_farm_stack(sim, "H-1", planet=DRIFT_LIGHT)
-    (_debits, total, bus_kg, zbo_w_s), parts, _theta = _jupiter_quote(sim, ship)
+    # N46-II re-pin (dated): the quote grew its FIFTH element -- the cascade
+    # (deaths_n, zbo_alive_s); this farm-only scene reads (0, window) (no
+    # blocks to die), the four legacy elements keep their exact values.
+    (_debits, total, bus_kg, zbo_w_s, _casc_n46), parts, _theta = _jupiter_quote(
+        sim, ship
+    )
     assert parts["interstellar"] is False
     dep = sim._ship_planet(ship)
     tgt = sim.planet(DRIFT_FAR_TGT)
@@ -1528,7 +1533,13 @@ def test_s2_h_block_ship_transit_quote_is_zero(real_env) -> None:
     cryo = _cryo()
     sim = SimState.create(SEED)
     ship = _lh2_farm_stack(sim, "H-2", planet=DRIFT_LIGHT, blocks=2)
-    (debits, total, _bus, _zbo), _parts, _theta = _jupiter_quote(sim, ship)
+    # N46-II re-pin (dated): the fifth cascade element rides; the ceres ->
+    # jupiter window (a few years) never outlives a fresh block, the
+    # cascade reads (0, window) and the zero-quote anchor keeps its exact
+    # arithmetic.
+    (debits, total, _bus, _zbo, _casc_n46), _parts, _theta = _jupiter_quote(
+        sim, ship
+    )
     assert total == 0.0 and debits == ()
     dep = sim._ship_planet(ship)
     tgt = sim.planet(DRIFT_FAR_TGT)
@@ -1554,7 +1565,9 @@ def test_s2_h_new_signature_reconciles_the_kernel_quote(real_env) -> None:
     cryo = _cryo()
     sim = SimState.create(SEED)
     ship = _lh2_farm_stack(sim, "H-3", planet=DRIFT_LIGHT)
-    (_d, total, _b, _z), parts, _theta = _jupiter_quote(sim, ship)
+    # N46-II re-pin (dated): the fifth cascade element rides -- (0, window)
+    # on this block-less scene, the four legacy elements identical.
+    (_d, total, _b, _z, _casc_n46), parts, _theta = _jupiter_quote(sim, ship)
     bus = _bus()  # RED: ModuleNotFoundError pre-core
     dep = sim._ship_planet(ship)
     tgt = sim.planet(DRIFT_FAR_TGT)

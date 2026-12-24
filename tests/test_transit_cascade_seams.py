@@ -561,7 +561,11 @@ def test_a_one_quote_four_consumers_and_the_deaths_key() -> None:
     assert verdict["hop_drift_kg"] == pytest.approx(total_kg, rel=1e-9), (
         "the predicate's hop floor carries the ONE number"
     )
-    assert verdict["hop_min_kg"] == pytest.approx(price + total_kg, rel=1e-9)
+    # Dated reconciliation (post-core): _min_hop's price ALREADY carries
+    # the drift (its own definition: (fuel + land) x (1+leak) + q[1]), so the
+    # predicate's floor equals THE price, not price + total_kg again -- the
+    # V-18 pin is exact: the same ONE number in every consumer.
+    assert verdict["hop_min_kg"] == pytest.approx(price, rel=1e-9)
     # --- (iii) the launch_plan: the same number --------------------------
     plan = sim._bot_observation(ship)["ship"]["launch_plan"]
     assert isinstance(plan, dict) and plan["hop_min_fuel_kg"] is not None, (
@@ -629,13 +633,28 @@ def test_a_one_quote_four_consumers_and_the_deaths_key() -> None:
         "reserve alone fits the bus tank, so the twin is robust at any "
         "honest drift)"
     )
+    # Dated reconciliation (post-core): the departure burn takes its OWN
+    # flow share out of the LH2 tank BEFORE the vent hits -- the clamp is
+    # min(quote, stock-after-burn), so the expected clamped vent is the
+    # placed stock minus the burn's share of THIS tank (the booking's own
+    # books, one source).
+    theta3 = sim3._burn_throttle(ship3, None)
+    parts3 = next(
+        p for p in sim3._hop_candidates(ship3) if p["planet_id"] == EPS_P3
+    )
+    booking3 = ship3.book_cluster_burn(
+        ship3.dry_kg + ship3.hold_kg, parts3["dv_ms"], theta3
+    )
+    shares3 = ship3.cluster_flow_shares(booking3[0], theta3)
+    expected_clamp_n46 = (kg0 - 1.0) - shares3[1 - bus3] * booking3[1]
     sim3.drain_events()
     assert sim3.travel_to_planet(ship3.id, EPS_P3) is True
     assert structs3[1 - bus3].propellant_kg == 0.0, (
         "the debit clamps at the stock (the vent is bounded by the liquid)"
     )
-    assert ship3.boiled_kg == pytest.approx(kg0 - 1.0, rel=1e-9), (
-        "the counter books the CLAMPED mass, never the demand"
+    assert ship3.boiled_kg == pytest.approx(expected_clamp_n46, rel=1e-9), (
+        "the counter books the CLAMPED mass (the post-burn stock), never "
+        "the demand"
     )
 
 
@@ -726,7 +745,8 @@ def test_b_booking_banks_the_exact_death_cap() -> None:
         f"(min(window, thr - s_i) == {_THR})"
     )
     assert expected == _THR, "the window outruns the block: the cap binds"
-    events = _of(sim.drain_events(), "REACTOR_BLOCK_FAILED")
+    booked_n46 = sim.drain_events()
+    events = _of(booked_n46, "REACTOR_BLOCK_FAILED")
     assert len(events) == 2, (
         "REACTOR_BLOCK_FAILED fires exactly once per crossed block"
     )
@@ -737,7 +757,10 @@ def test_b_booking_banks_the_exact_death_cap() -> None:
         )
         assert e["alive_left"] == 0
         assert e["supply_kw"] == 0.0
-    assert _of(sim.drain_events(), "SHIP_DEPARTED"), (
+    # Dated reconciliation (post-core): drain_events() CLEARS the stream --
+    # the departure receipt must be read from the SAME drained list, not a
+    # second drain (the first drain consumed it).
+    assert _of(booked_n46, "SHIP_DEPARTED"), (
         "scene guard: the departure receipt"
     )
     # the pure function reproduces the booked ledger (one bank, two paths)
@@ -839,13 +862,17 @@ def test_b_repeated_booking_is_silent_for_the_dead(real_env) -> None:
     assert ship.reactor_s[1] == pytest.approx(
         s1_after + min(window2, _THR - s1_after), rel=1e-12
     ), "the survivor banks the second window, capped at its own death"
-    events2 = _of(sim.drain_events(), "REACTOR_BLOCK_FAILED")
+    # Dated reconciliation (post-core): drain_events() CLEARS the stream
+    # (the first test_b's own lesson) -- the silence check and the second
+    # departure's receipt read ONE drained list.
+    booked2_n46 = sim.drain_events()
+    events2 = _of(booked2_n46, "REACTOR_BLOCK_FAILED")
     assert not events2, (
         "no duplicates across repeated bookings: the announced block "
         "stays silent forever"
     )
     assert getattr(ship, "reactor_announced", set()) == {0}
-    assert _of(sim.drain_events(), "SHIP_DEPARTED"), (
+    assert _of(booked2_n46, "SHIP_DEPARTED"), (
         "scene guard: the second departure receipt"
     )
 

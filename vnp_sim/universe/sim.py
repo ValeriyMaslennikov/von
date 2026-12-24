@@ -3547,10 +3547,10 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
 
     def _hop_transit_drift(self, ship: Ship, parts: dict, tgt: Planet,
                            fuel_dep: float, theta: float) -> tuple:
-        """(debits, total_kg, bus_kg, zbo_w_s): the ATOMIC transit drift of
-        one hop candidate -- the ONE quote every consumer reads (the V-18
-        doctrine extended to the drift: menu row == strand projection ==
-        booking debit).
+        """(debits, total_kg, bus_kg, zbo_w_s, cascade): the ATOMIC transit
+        drift of one hop candidate -- the ONE quote every consumer reads
+        (the V-18 doctrine extended to the drift: menu row == strand
+        projection == booking debit).
 
         The transit seconds are the MENU's own basis (interstellar: the
         booked-set accel over dry+fuel_dep at the family's cruise cap;
@@ -3560,13 +3560,21 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         per-slot debits split over the craft's own cryo tanks. Uniform
         ships and storable stacks read the empty tuple with exact zeros --
         the early exit that keeps every legacy row bit-identical.
+
+        N46-II (canon §18.4): ``cascade = (deaths_n, zbo_alive_s)`` -- the
+        block-death count inside the priced window and the seconds the
+        ZBO had live block supply. Legacy scenes read (0, total_s): the
+        same one-source helper (``transit_block_deaths``) the cascade
+        quote prices with. The dead-tail bus node rides
+        ``transit_debits_at_flux(dead_bus_k=...)`` from the SAME
+        ``bus_node`` that priced ``bus_k`` -- one node, one book.
         """
         from vnp_sim.engineering import cryo
 
         if not cryo.CRYO:
-            return ((), 0.0, 0.0, 0.0)
+            return ((), 0.0, 0.0, 0.0, (0, 0.0))
         if not cryo.ship_cryo_slots(ship):
-            return ((), 0.0, 0.0, 0.0)
+            return ((), 0.0, 0.0, 0.0, (0, 0.0))
         dep = self._ship_planet(ship)
         if parts["interstellar"]:
             v = hop_cruise_ms(
@@ -3606,18 +3614,46 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # through the whole cruise (the reactor feeds the heaters); a
         # farm-only craft rides its cold natural in deep space -- the
         # honest CHEAPER cruise (canon 16.6).
+        # N46-II (canon 18.4): the SAME node's t_natural arms the
+        # millennia cascade -- the dead tail's bus (after the last block
+        # dies the heaters die with it, the bus soaks to its own
+        # equilibrium; the deaths themselves come from the one-source
+        # helper the quote prices with).
         from vnp_sim.engineering import bus_thermal
         from vnp_sim.engineering.production import reactor_supply_w
 
         bus_k = bus_thermal.bus_k_for(ship, mean_flux)
+        deaths_n46 = cryo.transit_block_deaths(ship, total_s)
+        deaths_count_n46 = cryo.transit_block_death_n(ship, total_s)
+        if bus_thermal.BUS_THERM:
+            dead_bus_k_n46 = bus_thermal.bus_node(
+                ship, mean_flux
+            ).t_natural_k
+        else:
+            dead_bus_k_n46 = None
+        if not deaths_n46:
+            dead_bus_k_n46 = None
         debits, zbo_w_s = cryo.transit_debits_at_flux(
-            ship, total_s, mean_flux, reactor_supply_w(ship), bus_k
+            ship, total_s, mean_flux, reactor_supply_w(ship), bus_k,
+            dead_bus_k=dead_bus_k_n46,
         )
         total = sum(kg for _j, _w, _k, kg in debits)
         bus = sum(
             kg for j, _w, _k, kg in debits if j == ship.bus_stage_index
         )
-        return (debits, total, bus, zbo_w_s)
+        # N46-II: the cascade info rides the same quote -- the DYING BLOCK
+        # COUNT (canon §18.4: "the number of blocks", not the collapsed
+        # death-time set -- five fresh blocks read one time and five
+        # blocks) and the alive-window seconds (the ZBO had live supply up
+        # to the LAST death; no deaths == the whole window).
+        if deaths_n46:
+            cascade_n46 = (
+                deaths_count_n46,
+                max(deaths_n46) if deaths_n46 else total_s,
+            )
+        else:
+            cascade_n46 = (0, total_s)
+        return (debits, total, bus, zbo_w_s, cascade_n46)
 
     # ---------------- ships ----------------
     # spawn_ship / spawn_bot_ship / lineage_view moved to universe/
@@ -3959,7 +3995,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             # published for this candidate (price == debit == execution).
             # Uniform craft and storable stacks read exact zeros: the early
             # exit keeps every legacy check bit-identical.
-            _dr_debits, drift_kg, bus_drift_kg, zbo_w_s = self._hop_transit_drift(
+            _dr_debits, drift_kg, bus_drift_kg, zbo_w_s, _casc_n46 = self._hop_transit_drift(
                 ship,
                 {
                     "interstellar": False,
@@ -4057,8 +4093,12 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             # N43 (V-20, canon §14.8): the tanks vent the transit's boil-off
             # ATOMICALLY at departure -- the impulsive doctrine of the burn
             # class, one book with the menu's own quote. Uniform: the empty
-            # debits tuple no-ops exactly.
-            self._debit_cryo_drift(ship, _dr_debits, zbo_w_s)
+            # debits tuple no-ops exactly. N46-II: the SAME window ages the
+            # reactor blocks (the cascade's own bank, canon §18.4).
+            self._debit_cryo_drift(
+                ship, _dr_debits, zbo_w_s,
+                transit_s=wait_ticks * TICK_SECONDS + t_h_s,
+            )
             self._announce_module_failures(ship)
             ship.state = "TRANSIT"
             ship.depart_planet_id = dep.id
@@ -4161,7 +4201,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # booking's own calendar -- the same closed form the menu row and
         # the strand projection published (price == debit == execution).
         # Uniform craft and storable stacks read exact zeros.
-        _dr_debits, drift_kg, bus_drift_kg, zbo_w_s = self._hop_transit_drift(
+        _dr_debits, drift_kg, bus_drift_kg, zbo_w_s, _casc_n46 = self._hop_transit_drift(
             ship,
             {
                 "interstellar": True,
@@ -4208,8 +4248,11 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         )
         # N43 (V-20, canon §14.8): the tanks vent the cruise's boil-off
         # ATOMICALLY at departure -- one book with the menu's own quote.
-        # Uniform: the empty debits tuple no-ops exactly.
-        self._debit_cryo_drift(ship, _dr_debits, zbo_w_s)
+        # Uniform: the empty debits tuple no-ops exactly. N46-II: the SAME
+        # window ages the reactor blocks (the cascade's own bank).
+        self._debit_cryo_drift(
+            ship, _dr_debits, zbo_w_s, transit_s=total_s
+        )
         self._announce_module_failures(ship)
         ship.state = "TRANSIT"
         ship.depart_planet_id = dep.id
@@ -4306,7 +4349,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # cheap pre-check is drift-blind by design; THIS booking's own gate
         # carries the honest price (the wallet cannot disagree with the
         # booking that actually debits). Uniform: exact zeros.
-        _dr_debits, drift_kg, bus_drift_kg, zbo_w_s = self._hop_transit_drift(
+        _dr_debits, drift_kg, bus_drift_kg, zbo_w_s, _casc_n46 = self._hop_transit_drift(
             ship,
             {
                 "interstellar": False,
@@ -4360,8 +4403,11 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             ship, fuel_req, fire, ship.cluster_flow_shares(fire, theta_a)
         )
         # N43 (V-20): the assist legs' boil-off vents atomically here --
-        # the same one book as the direct tickets (canon §14.8).
-        self._debit_cryo_drift(ship, _dr_debits, zbo_w_s)
+        # the same one book as the direct tickets (canon §14.8). N46-II:
+        # the SAME window ages the reactor blocks (the cascade's bank).
+        self._debit_cryo_drift(
+            ship, _dr_debits, zbo_w_s, transit_s=total_s
+        )
         self._announce_module_failures(ship)
         ship.state = "TRANSIT"
         ship.depart_planet_id = dep.id
@@ -4989,7 +5035,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 # departure and the strand predicate projects (one quote:
                 # price == debit == execution). Uniform/storable rows read
                 # the exact 0.0 and every legacy verdict stays bit-identical.
-                _dr_m, drift_row_kg, bus_drift_row_kg, _zbo_m = (
+                _dr_m, drift_row_kg, bus_drift_row_kg, _zbo_m, _casc_row_n46 = (
                     self._hop_transit_drift(
                         ship, parts, tgt, fuel_dep, theta_menu
                     )
@@ -5087,6 +5133,15 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     # its own number); affordable requires the stock to cover
                     # BOTH. 0.0 for every storable row.
                     "transit_drift_kg": round(drift_row_kg, 1),
+                    # N46-II (canon 18.4): the additive cascade line --
+                    # reactor blocks dying inside THIS row's window (the
+                    # menu the wallet cannot disagree with includes their
+                    # price; the key exists only when it happens).
+                    **(
+                        {"block_deaths_n": int(_casc_row_n46[0])}
+                        if _casc_row_n46[0]
+                        else {}
+                    ),
                     "years": round(years, 2),
                     "window_wait_days": round(wait * TICK_SECONDS / 86400.0, 1),
                     # PHYS stage 10: whether this craft can physically land
@@ -5567,6 +5622,23 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     _launch_plan_block["transit_drift_kg"] = round(
                         _hop_drift_lp, 1
                     )
+                # N46-II (canon §18.4): the plan's cascade line -- blocks of
+                # the cheapest hop dying inside its window; additive-only,
+                # with the self-describing phrase (the §15.4 idiom).
+                _deaths_lp_n46 = int(
+                    verdict_lp.get("hop_block_deaths_n", 0) or 0
+                )
+                if _deaths_lp_n46 > 0:
+                    _launch_plan_block["transit_block_deaths_n"] = (
+                        _deaths_lp_n46
+                    )
+                    _launch_plan_block["note"] = (
+                        _launch_plan_block["note"]
+                        + "; transit_block_deaths_n — реакторные блоки, "
+                        "которые умрут внутри окна того же перелёта "
+                        "(после их смерти ZBO мёртв и шина остывает — "
+                        "каскад уже в цене transit_drift_kg)"
+                    )
         elif ship.state == "ORBITING" and ship.stranded_tick is not None:
             verdict_st = self._orbit_strand_state(ship)
             _stranded_block = {
@@ -5616,6 +5688,15 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     "(руда в трюме -> топливо), иначе действуй чем угодно, "
                     "что изменит вердикт"
                 )
+            # N46-II (canon §18.4): the stranded episode's cascade line --
+            # additive-only, the SAME verdict the block already reads; the
+            # key follows the block's own transit_* family (the matrix's
+            # dated reconciliation: transit_drift_kg's twin).
+            _deaths_st_n46 = int(
+                verdict_st.get("hop_block_deaths_n", 0) or 0
+            )
+            if _deaths_st_n46 > 0:
+                _stranded_block["transit_block_deaths_n"] = _deaths_st_n46
             # N44 (E-witness 42-(1), canon §15.4): the stranded episode's
             # own clock -- the cheapest hop's burn seconds (the modules'
             # price of the escape) and its calendar, from the SAME verdict

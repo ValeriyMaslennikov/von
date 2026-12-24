@@ -1388,28 +1388,67 @@ def test_i_interstellar_refusal_and_zbo_twin() -> None:
     ), "the transit ZBO draw is the demand over the transit"
     menu2 = sim2.reachable_targets(zbo)
     row_z = next(r for r in menu2 if r["planet_id"] == INTER_TARGET)
-    assert row_z["transit_drift_kg"] == 0.0
-    assert row_z["affordable"] is True
+    # N46-II re-pin (dated differential, canon 18.6): the reactor twin's
+    # CONSTANT-supply zero was the pre-cascade truth -- the cascade kills
+    # it honestly: 5 fresh blocks die at year 15 of the multi-millennium
+    # interstellar cruise, the ZBO dies with them and the dead bus rides
+    # its own natural temperature for the remaining millennia. The row
+    # carries the cascade price (one death time -- the five blocks die
+    # together; the alive segment [0, thr) intercepts cleanly, the dead
+    # tail boils at the node's t_natural), the additive deaths key shows
+    # all five, and the row its fuel once covered is not bookable any
+    # more -- the SAME honest lesson the unpowered twin above teaches,
+    # now on the reactor side of the ledger. The row's own window is the
+    # MENU's basis (the accel over dry+fuel, not the booking's dry+hold+
+    # fuel) -- the two-segment hand arithmetic is pinned exactly by the
+    # N46-II matrices (test_transit_cascade.py (c), test_a's natural
+    # scene); here the row reconciles against the kernel's own ONE quote.
+    from vnp_sim.universe.propulsion import (
+        REACTOR_FAIL_FRACTION as _REACTOR_FAIL,
+    )
+    from vnp_sim.universe.propulsion import (
+        REACTOR_RATED_S as _REACTOR_RATED_S,
+    )
+
+    _thr_n46 = _REACTOR_FAIL * _REACTOR_RATED_S
+    assert transit_z > _thr_n46, "scene guard: the cruise outruns the blocks"
+    _parts_z_n46 = next(
+        p for p in sim2._hop_candidates(zbo) if p["planet_id"] == INTER_TARGET
+    )
+    _theta_z_n46 = sim2._burn_throttle(zbo, None)
+    _booking_z_n46 = zbo.book_cluster_burn(
+        zbo.dry_kg + zbo.hold_kg, _parts_z_n46["dv_ms"], _theta_z_n46
+    )
+    _q_n46 = sim2._hop_transit_drift(
+        zbo, _parts_z_n46, tgt, _booking_z_n46[1], _theta_z_n46
+    )
+    assert _q_n46[4][0] == 5, "the kernel's own cascade: all five die"
+    assert row_z["transit_drift_kg"] == pytest.approx(
+        round(_q_n46[1], 1), abs=0.05 + 1e-6
+    ), "the row carries the kernel's ONE cascade quote (V-18)"
+    assert row_z["transit_drift_kg"] > 0.0
+    assert row_z.get("block_deaths_n") == 5, (
+        "the additive deaths key: all five blocks die in the window"
+    )
+    assert row_z["affordable"] is False, (
+        "the drift is inside the verdict: the reactor row its fuel once "
+        "covered is not bookable under the cascade (the honest physics "
+        "this slice exists to teach)"
+    )
     pre_z = [st.propellant_kg for st in zbo.stage_structs]
     sim2.drain_events()
-    assert sim2.travel_to_planet(zbo.id, INTER_TARGET) is True
-    shares_z = zbo.cluster_flow_shares(booking_z[0], theta)
-    after_z = [st.propellant_kg for st in zbo.stage_structs]
-    # the debit iterates the BOOKING'S own firing set (this stack's small
-    # bus tank is deficit-dropped from the interstellar ticket -- the
-    # survivors' re-price is the honest kernel book; the first draft
-    # assumed both stages fire and indexed past the shares tuple)
-    assert len(shares_z) == len(booking_z[0])
-    for jj, j in enumerate(booking_z[0]):
-        expected = pre_z[j] - shares_z[jj] * booking_z[1] - drift_z
-        assert after_z[j] == pytest.approx(expected, abs=1e-6), (
-            f"stage {j}: the ZBO twin pays its flow share, drift 0.0"
-        )
-    for j in range(len(after_z)):
-        if j not in booking_z[0]:
-            assert after_z[j] == pytest.approx(pre_z[j], abs=1e-9), (
-                f"stage {j}: a dropped stage keeps its stock"
-            )
+    assert sim2.travel_to_planet(zbo.id, INTER_TARGET) is False
+    assert zbo.last_result == "not_enough_fuel"
+    assert [st.propellant_kg for st in zbo.stage_structs] == pre_z, (
+        "a refused booking debits nothing"
+    )
+    assert list(zbo.reactor_s) == [0.0] * 5, (
+        "a refused booking ages NOTHING (the cruise is a booking book; "
+        "the blocks never departed)"
+    )
+    assert not _of(sim2.drain_events(), "REACTOR_BLOCK_FAILED"), (
+        "no crossing announces from a refusal"
+    )
 
 
 # ---------------- (j) the strand predicate prices the drift -----------------

@@ -2065,7 +2065,7 @@ class FleetMixin:
                     # menu row == strand projection == booking debit). The
                     # hop-min floor carries it so the pilot sees the price the
                     # booking pays; uniform craft add the exact 0.0.
-                    _dr_p, drift_p_kg, bus_drift_p_kg, _zbo_p = (
+                    _dr_p, drift_p_kg, bus_drift_p_kg, _zbo_p, _casc_p_n46 = (
                         self._hop_transit_drift(
                             ship, parts, tgt, fuel_req_dep, theta
                         )
@@ -2079,6 +2079,15 @@ class FleetMixin:
                     ):
                         verdict["hop_min_kg"] = row_price
                         verdict["hop_drift_kg"] = drift_p_kg
+                        # N46-II (canon 18.4): the CHEAPEST row's cascade
+                        # count rides the same min row -- additive, only
+                        # when blocks die inside the row's window.
+                        if _casc_p_n46[0]:
+                            verdict["hop_block_deaths_n"] = int(
+                                _casc_p_n46[0]
+                            )
+                        elif "hop_block_deaths_n" in verdict:
+                            del verdict["hop_block_deaths_n"]
                         # N44 (canon §15.4): the CHEAPEST candidate's clock
                         # rides the same min row -- the burn seconds the
                         # booking will bank on the firing modules (both
@@ -2328,7 +2337,9 @@ class FleetMixin:
             lox_kg=round(lox_kg, 1),
         )
 
-    def _debit_cryo_drift(self, ship: Ship, debits, zbo_w_s: float) -> None:
+    def _debit_cryo_drift(
+        self, ship: Ship, debits, zbo_w_s: float, transit_s: float = 0.0
+    ) -> None:
         """Apply the per-slot boil-off debits (the scan's station chunk and
         the booking's ATOMIC transit stream share this one writer).
 
@@ -2337,7 +2348,35 @@ class FleetMixin:
         happened -- the vent is bounded by the liquid that exists), the
         ship-level pool mirror resyncs, ``boiled_kg`` grows by the actual
         debited mass and the ZBO window ledger books the coolers' draw.
+
+        N46-II (canon §18.4): ``transit_s`` -- the booking's own window --
+        ALSO banks the cruise into the reactor blocks' ledger (the exact
+        death cap, ``reactor_bank_transit``) and announces the crossed
+        blocks through the EXISTING point (once per block). The aging
+        keys on the LEDGER, not the cryo slots: a blocked STORABLE stack
+        ages through its cruise too (the blocks run the bus either way).
+        Default 0.0 = the station scan's chunk: no aging, today's exact
+        behavior.
         """
+        if not debits and zbo_w_s <= 0.0 and transit_s <= 0.0:
+            return
+        # N46-II (canon §18.4): the cruise ages the blocks FIRST -- the
+        # aging is the cruise's OWN book, independent of the tanks (a
+        # blocked STORABLE stack ages through its cruise too: the blocks
+        # run the bus either way). The exact death cap, the announcement
+        # through the EXISTING point (once per block, idempotent). The
+        # no-ledger read is a pure [] -- the legacy booking's behavior is
+        # unchanged statement-for-statement. UNDER THE VON_CRYO GATE
+        # (§18.7(f), the §14.11 differential hatch): "0" reproduces the
+        # pre-slice tree -- the cascade is a cryo-branch feature, so a
+        # gate-off run never ages (the anchor matrix keeps every gate-off
+        # tree byte-identical to the pre-N43 state).
+        if transit_s > 0.0:
+            from vnp_sim.engineering.cryo import CRYO
+            from vnp_sim.universe.propulsion import reactor_bank_transit
+
+            if CRYO and reactor_bank_transit(ship, transit_s):
+                self._announce_module_failures(ship)
         if not debits and zbo_w_s <= 0.0:
             return
         ship._seed_stage_stocks_once()

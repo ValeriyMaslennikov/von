@@ -639,6 +639,41 @@ def reactor_bank_seconds(ship: Any, seconds: float) -> list[int]:
     return crossed
 
 
+def reactor_bank_transit(ship: Any, seconds: float) -> list[int]:
+    """Bank CRUISE seconds up to each block's exact death (canon §18.3, the
+    N46-II millennia cascade).
+
+    The burn-class ``reactor_bank_seconds`` books REAL seconds and may
+    overshoot the hard-fail threshold mid-bank -- a block that dies during
+    a burn still FINISHES the burn (the supply was priced at ignition and
+    the craft did not fall out of the sky mid-impulse). A CRUISE is the
+    opposite regime: the block runs until it dies and then does not
+    operate posthumously for the remaining millennia -- so this bank caps
+    every entry at exactly the threshold (``min(seconds, thr - s_i)`` with
+    the cap assigned DIRECTLY, no s + (thr - s) rounding knife) and the
+    cascade's own segment pricing books the honest supply before/after
+    each death. Dead-at-departure entries bank nothing. No invented age:
+    the ledger never exceeds the block's real operating life. Pure
+    bookkeeping: NO RNG draws, the caller owns the announcement.
+    """
+    if seconds <= 0.0:
+        return []
+    ledger = _reactor_ledger(ship)
+    if not ledger:
+        return []
+    thr = REACTOR_FAIL_FRACTION * REACTOR_RATED_S
+    crossed: list[int] = []
+    for i, s in enumerate(ledger):
+        if s >= thr:
+            continue
+        if float(seconds) >= thr - s:
+            ledger[i] = thr  # the exact death cap (no overshoot, no ulp)
+            crossed.append(i)
+        else:
+            ledger[i] = s + float(seconds)
+    return crossed
+
+
 def reactor_bank_chain(ship: Any, tick: int) -> list[int]:
     """Bank the chain-work period the craft just produced through (PHASE 3-R).
 
@@ -1502,6 +1537,7 @@ __all__ = [
     "reactor_alive_blocks",
     "reactor_bank_chain",
     "reactor_bank_seconds",
+    "reactor_bank_transit",
     "reactor_power_factor",
     "reactor_supply_w",
     "safe_fill_cap_kg",
