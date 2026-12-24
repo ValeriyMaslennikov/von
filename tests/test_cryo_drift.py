@@ -264,18 +264,36 @@ def _intra_drift_quote(cryo, ship, total_s: float, lum: float, dep, tgt):
     differential: the honest MEAN of the transfer's own bounds instead of
     the conservative max-endpoint bound; every consumer -- the menu row, the
     strand predicate, the booking debit -- reads the same `_hop_transit_drift`
-    point, so this hand form mirrors the kernel's own new basis)."""
+    point, so this hand form mirrors the kernel's own new basis).
+
+    N45 re-pin (canon 16.4, the dated night-45 differential): the quote
+    prices at the LIVE bus node of the SAME mean flux -- the kernel's
+    own one-book basis (bus_thermal.bus_k_for), the 280 K point only
+    under the gate-off hatch."""
+    from vnp_sim.engineering import bus_thermal
+
+    _mean_flux = cryo.intra_mean_flux_w_m2(lum, dep.a_au, tgt.a_au)
     debits, zbo_w_s = cryo.transit_debits_at_flux(
         ship,
         total_s,
-        cryo.intra_mean_flux_w_m2(lum, dep.a_au, tgt.a_au),
+        _mean_flux,
         _reactor_supply_w(ship),
+        bus_k=bus_thermal.bus_k_for(ship, _mean_flux),
     )
     return (sum(kg for _j, _w, _k, kg in debits), zbo_w_s)
 
 
 def _of(events: list[dict], kind: str) -> list[dict]:
     return [e for e in events if e.get("event") == kind]
+
+
+def _bus_node_k(ship, flux_w_m2: float) -> float:
+    """N45 (canon 16.4): the file's one lazy alias of the live bus node --
+    every re-pinned oracle prices with the SAME book the kernel's wiring
+    reads (bus_thermal.bus_k_for)."""
+    from vnp_sim.engineering.bus_thermal import bus_k_for
+
+    return bus_k_for(ship, flux_w_m2)
 
 
 # ---------------- scene helpers (the honest channels only) ------------------
@@ -1122,8 +1140,11 @@ def test_h_three_r_resume_no_invented_age(real_env) -> None:
     # hardware as if it did not exist)
     sim.step(DECIDE_EVERY_TICKS)
     _flux_h = sim._chain_flux(ship)
+    # N45 re-pin (canon 16.4): the window's rate prices at the LIVE bus
+    # node -- the same book the scan debits with.
     _boil_h, _draw_h = _cryo().drift_rate_after_zbo(
-        ship, _flux_h, chain_power_w(ship, _flux_h)
+        ship, _flux_h, chain_power_w(ship, _flux_h),
+        bus_k=_bus_node_k(ship, _flux_h),
     )
     dt = DECIDE_EVERY_TICKS * TICK_SECONDS
     assert getattr(ship, "boiled_kg", 0.0) == pytest.approx(
@@ -1180,8 +1201,18 @@ def test_i_intra_menu_row_and_atomic_booking(real_env) -> None:
     assert ship.fuel_kg >= row["fuel_kg"] + row["transit_drift_kg"]
     assert row["affordable"] is True
     # a pool that covers the fuel ALONE (past the reserve) but not the
-    # drift flips the verdict -- the drift is inside the gate
-    short = row["fuel_kg"] + row["transit_drift_kg"] - 50_000.0
+    # drift flips the verdict -- the drift is inside the gate.
+    # N45 re-pin (the dated cold-bus differential): the old hand-tuned
+    # "-50 t" margin was calibrated on the 280 K drift -- the cold node
+    # moved the knife edge below the stage-0 dep share (the row vanished:
+    # a pool that cannot book has no honest quote). The margin is now
+    # DERIVED from the booking's own per-stage shares (robust to any
+    # future drift repricing): every stage keeps its dep share + 5 t.
+    _shares_i = ship.cluster_flow_shares(booking[0], theta)
+    short = 540_000.0 + _shares_i[0] * booking[1] + 5_000.0
+    assert short < row["fuel_kg"] + row["transit_drift_kg"], (
+        "scene guard: the drift, not the shares, breaks the pool"
+    )
     _set_pool(ship, short, 540_000.0)
     row2 = next(
         r for r in sim.reachable_targets(ship)
@@ -1302,6 +1333,11 @@ def test_i_interstellar_refusal_and_zbo_twin() -> None:
     drift_exp, _draw_exp = cryo.transit_drift_kg(
         ship, transit_s, l_dep, l_tgt, d_au, dep.a_au, tgt.a_au,
         _reactor_supply_w(ship),
+        # N45 re-pin (canon 16.4): the live transit node at the same chord
+        bus_k=_bus_node_k(
+            ship,
+            cryo.route_mean_flux_w_m2(l_dep, l_tgt, d_au, dep.a_au, tgt.a_au),
+        ),
     )
     assert drift_exp > ship.fuel_kg, (
         "scene guard: the unpowered mid-cruise boil dwarfs any tank -- "
@@ -1419,8 +1455,8 @@ def test_j_strand_predicate_prices_the_drift(real_env) -> None:
     share_bus = (
         shares[booking[0].index(bus_j)] if bus_j in booking[0] else 0.0
     )
-    pool = ticket + 300_000.0  # < ticket + drift; > ticket alone
-    assert ticket + 300_000.0 < ticket + drift_exp, (
+    pool = ticket + 0.5 * drift_exp  # < ticket + drift; > ticket alone
+    assert ticket + 0.5 * drift_exp < ticket + drift_exp, (
         "scene guard: the drift, not the ticket, is what the pool misses"
     )
     _set_pool(
@@ -1493,6 +1529,20 @@ def test_j_launch_plan_carries_the_drift() -> None:
             abs(tgt.a_au - dep.a_au) if tgt.star_id == dep.star_id
             else sim.stars[tgt.star_id].distance_ly * cryo.LY_AU,
             dep.a_au, tgt.a_au, _reactor_supply_w(ship),
+            # N45 re-pin (canon 16.4): the plan's floor prices at the live
+            # transit node of the same chord the walk computes
+            bus_k=_bus_node_k(
+                ship,
+                cryo.route_mean_flux_w_m2(
+                    lum,
+                    lum if tgt.star_id == dep.star_id
+                    else sim.stars[tgt.star_id].luminosity_solar,
+                    abs(tgt.a_au - dep.a_au)
+                    if tgt.star_id == dep.star_id
+                    else sim.stars[tgt.star_id].distance_ly * cryo.LY_AU,
+                    dep.a_au, tgt.a_au,
+                ),
+            ),
         )
         if best is None or price < best[0]:
             best = (price, drift)
@@ -1537,14 +1587,29 @@ def test_k_cryo_drift_event_once_with_the_fields(real_env) -> None:
     # SHIP_STRANDED/leak event style); the live counter keeps full precision
     assert ev["boiled_kg"] == round(ship.boiled_kg, 1)
     assert ship.boiled_kg > 0.0
+    # N45 re-pin (canon 16.4, the dated differential of the night-45 batch):
+    # the announced rate prices at the LIVE bus node -- a farm-only craft
+    # in the dark reads its cold natural (~227 K), not the 280 K point
+    # (the same re-pin class the N43 (i)/(j) pins took for C-№5).
+    from vnp_sim.engineering import bus_thermal as _bt_k
+
+    _flux_k = sim._chain_flux(ship)
     _cryo_state = _cryo().ship_drift_state(
-        ship, sim._chain_flux(ship)
+        ship, _flux_k, _bt_k.bus_k_for(ship, _flux_k)
     )
+    # N45 re-pin (cont.): the event PUBLISHES in the house's rounded bands
+    # (rate round 3, zbo round 1, stocks round 1) -- the pin compares
+    # against the ROUNDED oracle (the publish contract), never a rel
+    # tolerance that the rounding band can exceed.
     assert ev["rate_kg_day"] == pytest.approx(
-        _cryo_state["rate_kg_s"] * 86_400.0, rel=1e-6
+        round(_cryo_state["rate_kg_s"] * 86_400.0, 3), abs=1e-9
     )
-    assert ev["zbo_w"] == pytest.approx(_cryo_state["zbo_w"], rel=1e-6)
-    assert ev["lh2_kg"] == pytest.approx(_cryo_state["lh2_kg"], rel=1e-6)
+    assert ev["zbo_w"] == pytest.approx(
+        round(_cryo_state["zbo_w"], 1), abs=1e-9
+    )
+    assert ev["lh2_kg"] == pytest.approx(
+        round(_cryo_state["lh2_kg"], 1), abs=1e-9
+    )
     assert ev["lox_kg"] == 0.0
     assert ship.cryo_announced is True
     _announced_kg = ship.boiled_kg
@@ -1575,20 +1640,32 @@ def test_l_observation_cryo_block_and_stage_lines(real_env) -> None:
     )
     sim.step(2 * DECIDE_EVERY_TICKS)
     cryo = _cryo()
-    state = cryo.ship_drift_state(ship, sim._chain_flux(ship))
+    # N45 re-pin (canon 16.4, the dated differential of the night-45 batch):
+    # the observation's five-key block prices at the LIVE bus node (the
+    # farm-only craft in the dark reads its cold natural, not 280 K).
+    from vnp_sim.engineering import bus_thermal as _bt_l
+
+    _flux_l = sim._chain_flux(ship)
+    state = cryo.ship_drift_state(
+        ship, _flux_l, _bt_l.bus_k_for(ship, _flux_l)
+    )
     obs = sim._bot_observation(ship)
     block = obs["ship"]["cryo"]  # RED pre-core: KeyError
     assert set(block) == {
         "rate_kg_day", "zbo_w", "boiled_kg", "lh2_kg", "lox_kg",
     }
     assert block["rate_kg_day"] == pytest.approx(
-        state["rate_kg_s"] * 86_400.0, rel=1e-6
+        round(state["rate_kg_s"] * 86_400.0, 3), abs=1e-9
     )
-    assert block["zbo_w"] == pytest.approx(state["zbo_w"], rel=1e-6)
+    assert block["zbo_w"] == pytest.approx(
+        round(state["zbo_w"], 1), abs=1e-9
+    )
     # the counter rounds to the house's 0.1 kg telemetry band (leaked_kg
     # style); the live books keep the full precision
     assert block["boiled_kg"] == round(ship.boiled_kg, 1)
-    assert block["lh2_kg"] == pytest.approx(state["lh2_kg"], rel=1e-6)
+    assert block["lh2_kg"] == pytest.approx(
+        round(state["lh2_kg"], 1), abs=1e-9
+    )
     assert block["lox_kg"] == 0.0
     # the per-stage drift line: the cryo stage publishes its own rate, the
     # storable stage and every uniform row publish nothing

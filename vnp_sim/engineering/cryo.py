@@ -118,14 +118,22 @@ def tank_env_k(flux_w_m2: float) -> float:
     return (T_CMB_K ** 4 + ALPHA_COV * f / (4.0 * EPS_COV * SIGMA)) ** 0.25
 
 
-def tank_heat_w(area_m2: float, t_sat_k: float, flux_w_m2: float) -> float:
+def tank_heat_w(
+    area_m2: float, t_sat_k: float, flux_w_m2: float, bus_k: float = T_BUS_K
+) -> float:
     """The two-term heat ingress of one cryo tank (canon §14.4).
 
     MLI term: the reference flux rescaled by the fourth-power ratio against
     the shell's environment (clamped at zero -- a tank colder than its sky
     loses nothing through the blanket: in deep space the Sun is gone and
-    only the bus term remains). Parasitic term: the ship's own 280 K
+    only the bus term remains). Parasitic term: the ship's own bus
     conducted through the pipes/mounts/probes that pierce the insulation.
+    N45 (canon §16.4): ``bus_k`` is the LIVE bus node's temperature when
+    the caller prices a real craft (the station scan, the observations,
+    the transit quotes -- ``bus_thermal.bus_k_for``); the default is the
+    280 K project point (the birth-ladder estimate keeps it -- the
+    safe-side bound, canon §14.10; the gate-closed paths read the exact
+    pre-slice arithmetic).
     """
     if area_m2 <= 0.0:
         return 0.0
@@ -134,7 +142,7 @@ def tank_heat_w(area_m2: float, t_sat_k: float, flux_w_m2: float) -> float:
     mli = 0.0
     if denom > 0.0 and t_env4 > t_sat_k ** 4:
         mli = Q_MLI_W_M2 * (t_env4 - t_sat_k ** 4) / denom
-    par = Q_PAR_W_M2 * max(0.0, T_BUS_K - t_sat_k) / DT_PAR_K
+    par = Q_PAR_W_M2 * max(0.0, float(bus_k) - t_sat_k) / DT_PAR_K
     return area_m2 * (mli + par)
 
 
@@ -245,13 +253,17 @@ def ship_cryo_slots(ship) -> tuple[tuple[int, str, float, float, float, float], 
     return tuple(out)
 
 
-def ship_drift_state(ship, flux_w_m2: float) -> dict:
+def ship_drift_state(
+    ship, flux_w_m2: float, bus_k: float = T_BUS_K
+) -> dict:
     """The passive drift state of the craft at ``flux`` (no ZBO applied).
 
     Keys: ``rate_kg_s`` (the full passive boil rate), ``zbo_w`` (the power
     the coolers would need to hold every tank), ``lh2_kg``/``lox_kg`` (live
     cryo stocks), ``slots`` (how many live slots). An empty-slot ship reads
-    zeros throughout -- the caller's early exit.
+    zeros throughout -- the caller's early exit. N45 (canon §16.4):
+    ``bus_k`` is the live node's temperature (the default keeps the 280 K
+    project point -- the pre-slice paths).
     """
     rate = 0.0
     zbo = 0.0
@@ -267,34 +279,40 @@ def ship_drift_state(ship, flux_w_m2: float) -> dict:
         if stock <= 0.0:
             continue  # an empty tank has no liquid to boil (canon §14.2)
         dens = REAGENTS[kind].density_kg_m3
-        heat = tank_heat_w(tank_area_m2(cap, dens), t_sat, flux_w_m2)
+        heat = tank_heat_w(tank_area_m2(cap, dens), t_sat, flux_w_m2, bus_k)
         rate += heat / h_vap
         zbo += zbo_watts(heat, t_sat)
     return {"rate_kg_s": rate, "zbo_w": zbo, "lh2_kg": lh2, "lox_kg": lox,
             "slots": slots}
 
 
-def drift_rate_after_zbo(ship, flux_w_m2: float, surplus_w: float) -> tuple[float, float]:
+def drift_rate_after_zbo(
+    ship, flux_w_m2: float, surplus_w: float, bus_k: float = T_BUS_K
+) -> tuple[float, float]:
     """(boil_kg_s, zbo_draw_w) after the onboard power intercepts what it can.
 
     The surplus feeds the slots in listing order (stage order, primary then
     oxidizer); each cooler takes ``min(its demand, what is left)``; the
     un-intercepted heat boils its own tank's propellant. One-sided in favor
     of thrust is the V-8b doctrine: THIS call sees only the surplus the
-    caller hands it (the burns read their supply first).
+    caller hands it (the burns read their supply first). N45 (canon
+    §16.4): ``bus_k`` is the live node's temperature (default: the 280 K
+    point).
     """
-    rates, draw = drift_debits_after_zbo(ship, flux_w_m2, surplus_w)
+    rates, draw = drift_debits_after_zbo(ship, flux_w_m2, surplus_w, bus_k)
     return (sum(r for _j, _w, _k, r in rates), draw)
 
 
 def drift_debits_after_zbo(
-    ship, flux_w_m2: float, surplus_w: float
+    ship, flux_w_m2: float, surplus_w: float, bus_k: float = T_BUS_K
 ) -> tuple[tuple[tuple[int, str, str, float], ...], float]:
     """Per-slot boil rates after ZBO: ((stage, which, kind, kg/s)...) + draw W.
 
     ``which`` is ``"primary"`` or ``"oxidizer"`` -- the slot's own stock
     field inside the stage object. Empty slots are listed by the ship-level
     listing (``ship_cryo_slots``) but never boil (no liquid to heat).
+    N45 (canon §16.4): ``bus_k`` is the live node's temperature (default:
+    the 280 K point -- the pre-slice paths).
     """
     structs = getattr(ship, "stage_structs", ())
     out: list[tuple[int, str, str, float]] = []
@@ -304,7 +322,7 @@ def drift_debits_after_zbo(
         if stock <= 0.0:
             continue
         dens = REAGENTS[kind].density_kg_m3
-        heat = tank_heat_w(tank_area_m2(cap, dens), t_sat, flux_w_m2)
+        heat = tank_heat_w(tank_area_m2(cap, dens), t_sat, flux_w_m2, bus_k)
         demand = zbo_watts(heat, t_sat)
         w_int = min(demand, left)
         left -= w_int
@@ -341,7 +359,8 @@ def intra_mean_flux_w_m2(l_star: float, a_dep_au: float, a_tgt_au: float) -> flo
 
 
 def transit_debits_at_flux(
-    ship, transit_s: float, mean_flux_w_m2: float, reactor_w: float
+    ship, transit_s: float, mean_flux_w_m2: float, reactor_w: float,
+    bus_k: float = T_BUS_K,
 ) -> tuple[tuple[tuple[int, str, str, float], ...], float]:
     """Per-slot ATOMIC transit debits at a known mean flux (canon §14.8).
 
@@ -349,10 +368,15 @@ def transit_debits_at_flux(
     dead for the decades that dominate a light-year transit (the station
     scan keeps the full ``chain_power_w`` book, canon §14.6). Returns
     ((stage, which, kind, kg)...) and the window's ZBO draw in W*s.
+    N45 (canon §16.4): ``bus_k`` is the transit node's temperature (the
+    caller prices it with ``bus_thermal.bus_k_for`` at the SAME mean
+    flux -- one book: menu row == strand projection == booking debit).
     """
     if transit_s <= 0.0:
         return ((), 0.0)
-    rates, draw_w = drift_debits_after_zbo(ship, mean_flux_w_m2, reactor_w)
+    rates, draw_w = drift_debits_after_zbo(
+        ship, mean_flux_w_m2, reactor_w, bus_k
+    )
     debits = tuple(
         (j, which, kind, rate * transit_s) for j, which, kind, rate in rates
     )
@@ -378,11 +402,15 @@ def design_transit_drift_kg(cap_kg: float, kind: str, transit_s: float) -> float
     return heat / h_vap * transit_s
 
 
-def stage_drift_kg_day(stage, flux_w_m2: float) -> float:
+def stage_drift_kg_day(
+    stage, flux_w_m2: float, bus_k: float = T_BUS_K
+) -> float:
     """One stage's OWN passive boil rate (kg/day) at ``flux`` -- the per-stage
     telemetry line (canon §14.9). Empty slots do not boil (no liquid); a
     storable-only stage reads exactly 0.0 (the line's early exit -- the
-    observation publishes nothing for it rather than a zero)."""
+    observation publishes nothing for it rather than a zero). N45 (canon
+    §16.4): ``bus_k`` is the live node's temperature of the CRAFT the stage
+    rides (the bus is one node; the default keeps the 280 K point)."""
     rate = 0.0
     primary = (getattr(stage, "propellant_kind", "storable") or "storable")
     kind2 = (getattr(stage, "propellant_kind_2", "") or "")
@@ -401,7 +429,8 @@ def stage_drift_kg_day(stage, flux_w_m2: float) -> float:
             continue
         t_sat, h_vap = CRYO_REAGENT[kind]
         heat = tank_heat_w(
-            tank_area_m2(cap, REAGENTS[kind].density_kg_m3), t_sat, flux_w_m2
+            tank_area_m2(cap, REAGENTS[kind].density_kg_m3), t_sat,
+            flux_w_m2, bus_k,
         )
         rate += heat / h_vap
     return rate * 86400.0
@@ -453,7 +482,8 @@ def route_mean_flux_w_m2(l_dep: float, l_tgt: float, d_au: float,
 
 def transit_drift_kg(ship, transit_s: float, l_dep: float, l_tgt: float,
                      d_au: float, a_dep_au: float, a_tgt_au: float,
-                     reactor_w: float) -> tuple[float, float]:
+                     reactor_w: float, bus_k: float = T_BUS_K,
+                     ) -> tuple[float, float]:
     """The ATOMIC transit drift quote (canon §14.8): price == debit.
 
     The mean chord flux feeds every live cryo slot; the ZBO interception
@@ -470,7 +500,7 @@ def transit_drift_kg(ship, transit_s: float, l_dep: float, l_tgt: float,
     if not slots:
         return (0.0, 0.0)
     flux = route_mean_flux_w_m2(l_dep, l_tgt, d_au, a_dep_au, a_tgt_au)
-    boil_s, draw_w = drift_rate_after_zbo(ship, flux, reactor_w)
+    boil_s, draw_w = drift_rate_after_zbo(ship, flux, reactor_w, bus_k)
     return (boil_s * transit_s, draw_w * transit_s)
 
 

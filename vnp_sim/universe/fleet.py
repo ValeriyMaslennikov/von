@@ -115,6 +115,17 @@ class FleetMixin:
         theta = self._burn_throttle(ship, ship.bus_stage_index)
         if theta <= 0.0:
             return self._fail(ship, "insufficient_power")
+        # N45 (C-No.2, canon 16.3): the burn-window thermal gate -- the
+        # landing fires the BUS stage alone, and a bus past its radiator
+        # rating (333.15 K, the bank's own 60 C temp_max) refuses BEFORE
+        # any pricing. An all-chemical/NTR firing set reads waste exactly
+        # 0.0 and the gate is provably inert (the demand-zero fast path).
+        from vnp_sim.engineering import bus_thermal
+
+        if bus_thermal.burn_overhot(
+            ship, ship.bus_stage_index, theta, self._chain_flux(ship)
+        ):
+            return self._fail(ship, "bus_overtemp")
         if not ship.rover_available:
             return self._fail(ship, "no_rover_aboard")
         surface = self.get_surface(ship.planet_id)
@@ -352,6 +363,17 @@ class FleetMixin:
         theta = self._burn_throttle(ship, ship.bus_stage_index)
         if theta <= 0.0:
             return self._fail(ship, "insufficient_power")
+        # N45 (C-No.2, canon 16.3): the ascent's burn-window thermal gate --
+        # the climb fires the BUS stage alone; a bus past its radiator
+        # rating refuses BEFORE the rover boards or any ore loads. An
+        # all-chemical/NTR bus reads waste exactly 0.0: the gate is inert
+        # (the demand-zero fast path -- the legacy paths bit-identical).
+        from vnp_sim.engineering import bus_thermal
+
+        if bus_thermal.burn_overhot(
+            ship, ship.bus_stage_index, theta, self._chain_flux(ship)
+        ):
+            return self._fail(ship, "bus_overtemp")
         surface = self.get_surface(ship.planet_id)
         rid = _sim.rover_unit_id(ship_id)
         rover = surface.units.get(rid)
@@ -1933,10 +1955,23 @@ class FleetMixin:
         }
         planet = self._ship_planet(ship)
         worn = bool(ship.engine_worn_out)
+        # N45 (C-No.2, canon 16.3): the burn-window thermal gate, mirrored
+        # VERBATIM -- the verdict's doctrine (each gate expression mirrors
+        # the entry points). An overhot firing set denies its burns the
+        # SAME way travel/deploy/recall refuse: the row still prices (the
+        # honest floor publishes), it just does not count as executable.
+        # The craft KEEPS its local program (refine/skim live on) -- the
+        # honest waiting state, never a strand by itself.
+        from vnp_sim.engineering import bus_thermal
+
         # (1) can_land -- deploy()'s own gates, verbatim order.
         if planet.landable and not worn:
             theta_land = self._burn_throttle(ship, ship.bus_stage_index)
             if theta_land > 0.0:
+                land_gated = bus_thermal.burn_overhot(
+                    ship, ship.bus_stage_index, theta_land,
+                    self._chain_flux(ship),
+                )
                 ue_sur, thrust_sur, stages_sur = ship.surface_burn_params()
                 if theta_land < 1.0 and ship.stage_family_electric(
                     ship.bus_stage_index
@@ -1964,7 +1999,9 @@ class FleetMixin:
                         / thrust_sur
                     )
                     verdict["can_land"] = (
-                        fuel + 1e-9 >= land_need and bus + 1e-9 >= land_need
+                        fuel + 1e-9 >= land_need
+                        and bus + 1e-9 >= land_need
+                        and not land_gated
                     )
         # (2) can_hop -- travel_to_planet()'s gates on the shared walk.
         # NO early break: hop_min_kg is the honest floor over EVERY priced
@@ -1974,6 +2011,9 @@ class FleetMixin:
         if not worn:
             theta = self._burn_throttle(ship, None)
             if theta > 0.0:
+                hop_gated = bus_thermal.burn_overhot(
+                    ship, None, theta, self._chain_flux(ship)
+                )
                 for parts in self._hop_candidates(ship):
                     tgt = self.planet(parts["planet_id"])
                     m_star = self.stars.get(tgt.star_id)
@@ -2080,7 +2120,8 @@ class FleetMixin:
                         landing_fuel, leak_land, bus_drift_p_kg,
                     ) > 0.0:
                         continue
-                    verdict["can_hop"] = True
+                    if not hop_gated:
+                        verdict["can_hop"] = True
         # (3) can_refine -- economy.refine()'s own gates, verbatim, with ONE
         # honest generalization: the chain-energy window is evaluated at
         # the NEXT decision boundary (tick + DECIDE_EVERY_TICKS), never at
@@ -2335,10 +2376,14 @@ class FleetMixin:
     def _live_cryo_view(self, ship: Ship, flux_w_m2: float) -> dict:
         """The observation view of the drift state (canon §14.9): the live
         passive rate, the coolers' demand, the cumulative vent and the
-        per-substance stocks -- all from the ONE physics module, no mirrors."""
-        from vnp_sim.engineering import cryo
+        per-substance stocks -- all from the ONE physics module, no mirrors.
+        N45 (canon §16.4): the parasitic term prices at the LIVE bus node
+        (the caller's station flux)."""
+        from vnp_sim.engineering import bus_thermal, cryo
 
-        st = cryo.ship_drift_state(ship, flux_w_m2)
+        st = cryo.ship_drift_state(
+            ship, flux_w_m2, bus_thermal.bus_k_for(ship, flux_w_m2)
+        )
         return {
             "rate_kg_day": st["rate_kg_s"] * 86400.0,
             "zbo_w": st["zbo_w"],
@@ -2392,7 +2437,19 @@ class FleetMixin:
             from vnp_sim.engineering.production import chain_power_w
 
             surplus = chain_power_w(ship, flux)
-            rates, draw_w = cryo.drift_debits_after_zbo(ship, flux, surplus)
+            # N45 (C-No.2, canon 16.4): the window prices its parasitic
+            # term at the LIVE bus node -- the craft's own steady state at
+            # this station (the thermostat holds 280 K wherever the ONE
+            # power book can feed the heaters: a fission craft holds
+            # anywhere, a farm craft only in the light; a cold bus is the
+            # honest CHEAPER drift). The gate-closed path reads the exact
+            # pre-slice constant through bus_k_for's own default.
+            from vnp_sim.engineering import bus_thermal
+
+            bus_k = bus_thermal.bus_k_for(ship, flux)
+            rates, draw_w = cryo.drift_debits_after_zbo(
+                ship, flux, surplus, bus_k
+            )
             if not rates and draw_w <= 0.0:
                 continue
             # N44 (C-№4, canon §15.2): the powered window's REACTOR-HOURS.

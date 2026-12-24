@@ -76,7 +76,9 @@ _SHED_STATES = ("ORBITING", "TRANSIT", "LANDED")
 _PROC_STATES = ("ORBITING", "LANDED")
 
 
-def stage_book_extras(ship, flux_w_m2: float = 0.0) -> list[dict]:
+def stage_book_extras(
+    ship, flux_w_m2: float = 0.0, bus_k: float | None = None
+) -> list[dict]:
     """Per attached stage: dry mass, fuel-share tank, mechanism mass, spent.
 
     N27-C additive keys for each `stage_books` entry of a DESIGNED stack
@@ -196,8 +198,14 @@ def stage_book_extras(ship, flux_w_m2: float = 0.0) -> list[dict]:
         # N43 (V-20, canon §14.9): the stage's OWN boil-off line -- additive
         # ONLY on a live cryo stage under the gate (a storable stage and
         # every uniform stack publish NOTHING, byte-identical).
+        # N45 (canon §16.4): the line prices at the craft's ONE live bus
+        # node when the caller hands it (the sim's observation path always
+        # does -- bus_thermal.bus_k_for; the default None keeps the 280 K
+        # project point of the pre-slice paths).
         if _cryo_mod.CRYO:
-            _stage_rate = _cryo_mod.stage_drift_kg_day(st, flux_w_m2)
+            if bus_k is None:
+                bus_k = _cryo_mod.T_BUS_K
+            _stage_rate = _cryo_mod.stage_drift_kg_day(st, flux_w_m2, bus_k)
             if _stage_rate > 0.0:
                 entry["drift_kg_day"] = round(_stage_rate, 3)
         out.append(entry)

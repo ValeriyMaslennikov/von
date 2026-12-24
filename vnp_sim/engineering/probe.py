@@ -116,6 +116,35 @@ SOLAR_KG_PER_M2 = _REF_BUS_KG["solar"] / ARRAY_AREA_REF_M2
 # 2.2143 kg/m2 / 435.52 W/m2 = 0.005083 kg per WATT = 5.083 kg per kW.
 BUS_KG_PER_KW = SOLAR_KG_PER_M2 / (0.32 * 1361.0) * 1000.0
 
+# --- N45 (canon 16.2, C-No.2): the ladder's own DISSIPATION book ------------
+# The always-on electrical heat the reference probe puts on its bus, W at
+# the reference scale. The avionics computer is its own row below; the
+# machinery constant is the SUM of the five production lines' heat
+# (smelter 40 kW + shop 15 kW + printers 12 kW + assembly 8 kW + qc 2 kW
+# -- the rows below are the per-line homes, this sum is the ONE exported
+# constant the runtime bus node's baseline reads; no second 77 000
+# literal anywhere).
+PROBE_AVIONICS_HEAT_W = 600.0
+PROBE_MACHINERY_HEAT_W = (
+    40_000.0 + 15_000.0 + 12_000.0 + 8_000.0 + 2_000.0
+)
+
+
+def probe_scale(dry_kg: float, rover_count: int) -> float:
+    """The design ladder's scale of a craft (canon 16.2; ONE home).
+
+    The same linear ``(dry - rovers) / (120 t - the reference rovers)``
+    ``build_vn_probe`` divides its component books by: every bus
+    component -- masses, draws, heats, the radiator bank -- scales with
+    it. The runtime bus node (engineering/bus_thermal.py) reads THIS
+    function so its bank and baseline are the craft's own design book,
+    bit-for-bit the assembly the validator checked.
+    """
+    rover_total = max(0, int(rover_count)) * DRONE_TOTAL_DRY_KG
+    return max(0.0, (float(dry_kg) - rover_total)) / (
+        PROBE_TOTAL_DRY_KG - _REF_ROVER_KG
+    )
+
 
 def build_vn_probe(
     dry_kg: float = PROBE_TOTAL_DRY_KG,
@@ -185,7 +214,7 @@ def build_vn_probe(
     the honest all-system electric supply (real NEP hardware class).
     """
     rover_total = rover_count * DRONE_TOTAL_DRY_KG
-    scale = max(0.0, (dry_kg - rover_total)) / (PROBE_TOTAL_DRY_KG - _REF_ROVER_KG)
+    scale = probe_scale(dry_kg, rover_count)
     f = _REF_BUS_KG
 
     # PHASE 10-4: the tank shell material is a DESIGN field (catalog metals
@@ -319,7 +348,8 @@ def build_vn_probe(
         ComponentSpec(
             cid="p-computer", kind="computer", label="avionics + fleet fault mgmt",
             material=material("SiC-ceramic"), mass_kg=f["computer"] * scale,
-            power_draw_w=600.0 * scale, heat_w=600.0 * scale,
+            power_draw_w=PROBE_AVIONICS_HEAT_W * scale,
+            heat_w=PROBE_AVIONICS_HEAT_W * scale,
             temp_min_c=-40.0, temp_max_c=85.0,
         ),
         star_tracker_component("p-nav", f["sensor"] * scale),

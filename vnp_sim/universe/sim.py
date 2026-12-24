@@ -2517,12 +2517,19 @@ class Ship:
         # -- the craft's LOCAL flux when a sim context exists (a TRANSIT
         # craft honestly reads the deep floor: its drift was vented
         # atomically at departure), never computed under a closed gate.
+        from vnp_sim.engineering import bus_thermal as _bus_mod
         from vnp_sim.engineering import cryo as _cryo_mod
 
         _bp_cryo = _cryo_mod.CRYO
         _bp_flux = 0.0
         if _bp_cryo and sim is not None and self.state != "TRANSIT":
             _bp_flux = sim._chain_flux(self)
+        # N45 (canon §16.4): the blueprint's per-stage drift lines price at
+        # the craft's ONE live bus node (the same node the scan and the
+        # observations read; a TRANSIT craft reads the deep context --
+        # the node is honest about "now", the drift was debited at
+        # departure). The gate-closed path keeps the 280 K point.
+        _bp_bus_k = _bus_mod.bus_k_for(self, _bp_flux)
         if attached and self._has_stage_books():
             for j, st in enumerate(attached):
                 spec = ENGINES.get(st.family, None)
@@ -2533,7 +2540,7 @@ class Ship:
                 hours_list = list(st.module_s) if st.module_s else []
                 hours = sum(hours_list)
                 _bp_drift = (
-                    _cryo_mod.stage_drift_kg_day(st, _bp_flux)
+                    _cryo_mod.stage_drift_kg_day(st, _bp_flux, _bp_bus_k)
                     if _bp_cryo
                     else 0.0
                 )
@@ -2866,13 +2873,42 @@ class Ship:
         # drift was debited atomically at departure; its live rate reads the
         # deep-space context (the physically honest "now").
         _cryo_view: dict[str, Any] | None = None
+        # N45 (C-No.2, canon §16.5): the LIVE bus node's observation line --
+        # additive keys on craft with live cryo slots OR an electric family
+        # in the stack (the node's two consumer classes: the cryo parasitic
+        # and the burn gate). The uniform golden fleet is neither: no keys,
+        # the digest fence holds (canon 16.6).
+        _bus_view: dict[str, Any] | None = None
+        from vnp_sim.engineering import bus_thermal as _bus_mod
         from vnp_sim.engineering import cryo as _cryo_mod
 
-        if _cryo_mod.CRYO and _cryo_mod.ship_cryo_slots(self):
-            _cryo_flux = (
-                0.0 if self.state == "TRANSIT" else sim._chain_flux(self)
+        _bus_flux = (
+            0.0 if self.state == "TRANSIT" else sim._chain_flux(self)
+        )
+        _has_cryo_slots = bool(_cryo_mod.ship_cryo_slots(self))
+        _has_electric_family = (
+            self.engine.power_kw > 0.0
+            if not self.stage_families
+            else any(
+                ENGINE_ROSTER.get(fam).power_kw > 0.0
+                for fam in self.stage_families[: self.attached_stages]
+                if fam in ENGINE_ROSTER
             )
-            _st_drift = _cryo_mod.ship_drift_state(self, _cryo_flux)
+        )
+        if _bus_mod.BUS_THERM and (_has_cryo_slots or _has_electric_family):
+            _node = _bus_mod.bus_node(self, _bus_flux)
+            _bus_view = {
+                "bus_temp_c": round(_node.t_bus_k - 273.15, 1),
+                "bus_hot": bool(_node.overhot),
+                "bus_heat_w": round(_node.heat_w, 1),
+            }
+        if _cryo_mod.CRYO and _cryo_mod.ship_cryo_slots(self):
+            _st_drift = _cryo_mod.ship_drift_state(
+                self,
+                _bus_flux,
+                _bus_mod.bus_k_for(self, _bus_flux) if _bus_mod.BUS_THERM
+                else _cryo_mod.T_BUS_K,
+            )
             _cryo_view = {
                 "rate_kg_day": round(_st_drift["rate_kg_s"] * 86400.0, 3),
                 "zbo_w": round(_st_drift["zbo_w"], 1),
@@ -3049,6 +3085,17 @@ class Ship:
             **(
                 {"cryo": _cryo_view}
                 if _cryo_view is not None
+                else {}
+            ),
+            # N45 (C-No.2, canon §16.5): the bus line -- additive ONLY on the
+            # node's consumer classes (live cryo slots or an electric
+            # family in the stack); the uniform golden fleet gains no key.
+            # Three self-describing keys: the live temperature, the overheat
+            # verdict and the node's own dissipation book (the AI prompt is
+            # NOT touched -- the one-time consolidation directive).
+            **(
+                _bus_view
+                if _bus_view is not None
                 else {}
             ),
             # PHYS stage 10: the honest CLUSTER thrust (modules x family).
@@ -3549,10 +3596,19 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             # the batch's own shortcut". One point: the menu row, the strand
             # projection and the booking debit all read THIS quote (V-18).
             mean_flux = cryo.intra_mean_flux_w_m2(l_dep, dep.a_au, tgt.a_au)
+        # N45 (C-No.2, canon 16.4): the transit prices its parasitic term
+        # at the LIVE bus node of the SAME mean flux the MLI term reads
+        # -- one book: the menu row == the strand projection == the
+        # booking debit (V-18). A fission craft holds the 280 K point
+        # through the whole cruise (the reactor feeds the heaters); a
+        # farm-only craft rides its cold natural in deep space -- the
+        # honest CHEAPER cruise (canon 16.6).
+        from vnp_sim.engineering import bus_thermal
         from vnp_sim.engineering.production import reactor_supply_w
 
+        bus_k = bus_thermal.bus_k_for(ship, mean_flux)
         debits, zbo_w_s = cryo.transit_debits_at_flux(
-            ship, total_s, mean_flux, reactor_supply_w(ship)
+            ship, total_s, mean_flux, reactor_supply_w(ship), bus_k
         )
         total = sum(kg for _j, _w, _k, kg in debits)
         bus = sum(
@@ -3786,6 +3842,19 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         theta = self._burn_throttle(ship, None)
         if theta <= 0.0:
             return self._fail(ship, "insufficient_power")
+        # N45 (C-No.2, canon 16.3): the departure's burn-window thermal
+        # gate -- the whole attached cluster fires, and a firing set whose
+        # waste rides the bus past the radiator rating (333.15 K, the
+        # bank's own 60 C temp_max) refuses BEFORE any fuel is priced
+        # (the same class as the TWR refusals below). An all-chemical/NTR
+        # cluster reads waste exactly 0.0: the demand-zero fast path keeps
+        # every legacy departure bit-identical under any gate state.
+        from vnp_sim.engineering import bus_thermal
+
+        if bus_thermal.burn_overhot(
+            ship, None, theta, self._chain_flux(ship)
+        ):
+            return self._fail(ship, "bus_overtemp")
         final_mass = ship.dry_kg + ship.hold_kg
         # A trip must leave the ship able to DEORBIT at the destination, not
         # just to reach it: a probe that arrives in orbit with no landing fuel
@@ -4873,6 +4942,17 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # same flow mixture the ticket will use at THIS station (the station,
         # not the target, sets the supply). Uniform craft: ue_eff == ue_ms.
         theta_menu = self._burn_throttle(ship, None)
+        # N45 (C-No.2, canon §16.3): the departure's burn-window thermal
+        # gate, mirrored VERBATIM into the affordable flag (the menu the
+        # wallet cannot disagree with): a row the gate will refuse still
+        # PRICES (land_ok, the honest floor) but does not count as
+        # executable. Non-electric clusters read waste exactly 0.0 and
+        # every legacy row keeps its verdict bit-identically.
+        from vnp_sim.engineering import bus_thermal
+
+        menu_gated = bus_thermal.burn_overhot(
+            ship, None, theta_menu, self._chain_flux(ship)
+        )
         out: list[dict[str, Any]] = []
         for parts in self._hop_candidates(ship):
             pid = parts["planet_id"]
@@ -5010,6 +5090,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                         land_ok
                         and ship.fuel_kg + 1e-9 >= fuel_req + drift_row_kg
                         and _bus_short_m <= 0.0
+                        and not menu_gated
                     ),
                 }
             )
@@ -5033,15 +5114,46 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # live cryo tanks under the gate (the uniform path computes nothing,
         # publishes nothing new; the observation stays byte-identical).
         _cryo_block: dict[str, Any] | None = None
+        from vnp_sim.engineering import bus_thermal as _bus_mod
         from vnp_sim.engineering import cryo as _cryo_mod
 
+        _obs_flux = (
+            0.0 if ship.state == "TRANSIT" else self._chain_flux(ship)
+        )
         _cryo_live = (
             _cryo_mod.CRYO and bool(_cryo_mod.ship_cryo_slots(ship))
         )
+        # N45 (C-No.2, canon §16.5): the bus node's observation keys -- the
+        # SAME three-key line to_view publishes, on the SAME condition (live
+        # cryo slots OR an electric family in the stack): the pilot SEES the
+        # node that refuses its burns before the refusal lands.
+        _bus_keys: dict[str, Any] = {}
+        _has_electric_family = (
+            ship.engine.power_kw > 0.0
+            if not ship.stage_families
+            else any(
+                ENGINE_ROSTER.get(fam).power_kw > 0.0
+                for fam in ship.stage_families[: ship.attached_stages]
+                if fam in ENGINE_ROSTER
+            )
+        )
+        if (
+            _bus_mod.BUS_THERM
+            and (_cryo_live or _has_electric_family)
+        ):
+            _node = _bus_mod.bus_node(ship, _obs_flux)
+            _bus_keys = {
+                "bus_temp_c": round(_node.t_bus_k - 273.15, 1),
+                "bus_hot": bool(_node.overhot),
+                "bus_heat_w": round(_node.heat_w, 1),
+            }
         if _cryo_live:
+            # N45 (canon §16.4): the observation's drift prices at the LIVE
+            # bus node (the same one-book line to_view reads).
             _cryo_st = _cryo_mod.ship_drift_state(
                 ship,
-                0.0 if ship.state == "TRANSIT" else self._chain_flux(ship),
+                _obs_flux,
+                _bus_mod.bus_k_for(ship, _obs_flux),
             )
             _cryo_block = {
                 "rate_kg_day": round(_cryo_st["rate_kg_s"] * 86400.0, 3),
@@ -5060,9 +5172,10 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
 
             _stage_extras = stage_book_extras(
                 ship,
-                0.0
-                if ship.state == "TRANSIT"
-                else self._chain_flux(ship),
+                _obs_flux,
+                # N45 (canon §16.4): the per-stage drift lines price at the
+                # craft's ONE live bus node (the bus is one node).
+                bus_k=_bus_mod.bus_k_for(ship, _obs_flux),
             )
             _stage_verbs = stage_verb_legality(self, ship)
         # --- DRONE-F: rover telemetry (the pilot's own asset) ---------------
@@ -5625,6 +5738,9 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     if _cryo_block is not None
                     else {}
                 ),
+                # N45 (canon §16.5): the bus line mirrors to_view's three
+                # keys (additive; the uniform fleet gains nothing).
+                **_bus_keys,
                 "landing_fuel_kg": None if landing_fuel is None else round(landing_fuel, 1),
                 "ascent_fuel_kg": None if ascent_fuel is None else round(ascent_fuel, 1),
                 "can_land": can_land,
