@@ -52,6 +52,7 @@ from vnp_sim.units.unit import (
     BATTERY_KWH,
     BODY_MASS_KG,
     CARGO_CAP_KG,
+    DRONE_BUS_CP_J_K,
     DRONE_COOL_FLOOR_C,
     DRONE_COOL_K_PER_TICK,
     DRONE_HOT_CLAMP_C,
@@ -643,6 +644,7 @@ class WorldState:
         *,
         source: str = "spawn",
         drop_tanks: int = 0,
+        zbo_coolers: int = 0,
     ) -> Unit:
         """Spawn a unit at the landing site (death is I-2 final).
 
@@ -656,6 +658,11 @@ class WorldState:
         PHYS stage 9 (spec §7): `drop_tanks` attaches jettisonable
         propellant modules; their shells ride in body_mass_kg (the caller
         books the real mass) and each module extends the tank capacity.
+        N46 (canon §17.3): `zbo_coolers` books the DESIGNED 20-K ZBO block(s)
+        INSIDE the same frame budget (the design's hull closes around
+        them -- body_mass_kg is the caller's book and does not move); the
+        count clamps to DRONE_ZBO_MAX the drop_tanks way. 0 = the legacy
+        craft: the tank vents passively, byte-identical (canon §15.3).
         """
         self._spawn_counter += 1
         uid = unit_id or f"u-{self._spawn_counter:03d}"
@@ -668,6 +675,7 @@ class WorldState:
             ScriptedBrain(),
             body_mass_kg=body_mass_kg,
             drop_tanks=drop_tanks,
+            zbo_coolers=zbo_coolers,
         )
         # PHYS stage 3: the bus starts soaked to the local environment.
         unit.temp_c = self.temperature_c
@@ -719,6 +727,15 @@ class WorldState:
         # gate-off run publishes None (the legacy JSON stays identical).
         drift_kg_day = None
         boiled_kg = None
+        # N46 (canon §17.6): the DESIGNED ZBO block's additive lines --
+        # rated lift/draw and the duty state DERIVED at observation time
+        # by the same one-source helper the tick debits (no stored state,
+        # 3-R: a resumed craft re-derives at its first read). None = no
+        # block or the gate is off; a cooler-less rover keeps the exact N44
+        # JSON (byte-identity fence).
+        zbo_lift_w = None
+        zbo_draw_w = None
+        cooler_on = None
         if unit.alive:
             from vnp_sim.engineering import cryo as _cryo_view_n44
 
@@ -750,6 +767,43 @@ class WorldState:
                     self.temperature_c + 273.15,
                     unit.temp_c + 273.15,
                 )
+                # N46 (canon §17.6): a craft with a booked block publishes
+                # the NET rate (the same cut the tick debits -- V-18) plus
+                # the block's rated pair and the duty state read off the
+                # CURRENT pack. The lift comes from the design home (one
+                # source), the floor from the units home.
+                if getattr(unit, "zbo_coolers", 0) > 0:
+                    from vnp_sim.engineering.drone import (
+                        DRONE_ZBO_LIFT_W as _RV_LIFT_V_N46,
+                    )
+
+                    _rv_n_v = int(unit.zbo_coolers)
+                    _rv_lift_v = _rv_n_v * _RV_LIFT_V_N46
+                    (
+                        _q_v,
+                        _rv_draw_w_v_n46,
+                        _rv_draw_kwh_v_n46,
+                        _rv_on_v_n46,
+                    ) = _cryo_view_n44.rover_cooler_tick(
+                        _q_v,
+                        _rv_lift_v,
+                        _ts_v,
+                        unit.energy_kwh,
+                        HEATER_ENERGY_FLOOR_KWH,
+                        WORLD_TICK_S,
+                    )
+                    # The RATED pair is the design's static fact (the
+                    # machine's appetite), read from the COP school
+                    # directly -- the helper's draw is the booked debit
+                    # and reads 0.0 whenever the machine is paused.
+                    zbo_lift_w = round(_rv_lift_v, 1)
+                    zbo_draw_w = round(
+                        _cryo_view_n44.zbo_watts(
+                            _rv_lift_v, _ts_v
+                        ),
+                        1,
+                    )
+                    cooler_on = bool(_rv_on_v_n46)
                 drift_kg_day = round(_q_v / _hv_v * 86400.0, 3)
                 boiled_kg = round(
                     float(getattr(unit, "boiled_kg", 0.0)), 1
@@ -786,6 +840,11 @@ class WorldState:
             # prints them in the surface telemetry; None = gate off).
             drift_kg_day=drift_kg_day,
             boiled_kg=boiled_kg,
+            # N46 (canon §17.6): the ZBO block's lines (None = no block or
+            # gate off; additive -- old clients ignore them).
+            zbo_lift_w=zbo_lift_w,
+            zbo_draw_w=zbo_draw_w,
+            cooler_on=cooler_on,
         )
 
     def snapshot_for(self, unit: Unit) -> ObservationSnapshot:
@@ -918,6 +977,9 @@ class WorldState:
             and DRONE_TANK_KIND in _cryo_mod_n44.CRYO_REAGENT
         ):
             from vnp_sim.engineering.components import REAGENTS as _REAGENTS_N44
+            from vnp_sim.engineering.drone import (
+                DRONE_ZBO_LIFT_W as _RV_ZBO_LIFT_N46,
+            )
             from vnp_sim.units.unit import (
                 DRONE_FUEL_CAP_KG as _RV_CORE_CAP_N44,
             )
@@ -928,10 +990,13 @@ class WorldState:
             _rv_tsat_n44, _rv_hvap_n44 = _cryo_mod_n44.CRYO_REAGENT[
                 DRONE_TANK_KIND
             ]
-            # NB: the rover's boil is PASSIVE-ONLY (the dated integration
-            # amendment below) -- no zbo_watts/zbo_cop ride this config; the
+            # NB: the rover's boil is PASSIVE-ONLY for a craft that books no
+            # cooler (the dated integration amendment below) -- the
             # ship-side ZBO keeps its own reactor-fed interception (canon
-            # §14.6) and the rover books no cooler component to feed.
+            # §14.6). N46 (canon §17.5) amends the amendment: a craft whose
+            # DESIGN books the 20-K block (Unit.zbo_coolers > 0) cuts its
+            # own ingress from its own pack, the per-block lift riding THIS
+            # config (one import, one source).
             cryo_cfg_n44 = (
                 _rv_tsat_n44,
                 _rv_hvap_n44,
@@ -940,6 +1005,7 @@ class WorldState:
                 _RV_DROP_CAP_N44,
                 _cryo_mod_n44.pool_tank_area_m2,
                 _cryo_mod_n44.surface_tank_heat_w,
+                _RV_ZBO_LIFT_N46,
             )
         for unit in self.units.values():
             if not unit.alive:
@@ -1046,6 +1112,7 @@ class WorldState:
                 (
                     cryo_tsat, cryo_hvap, cryo_rho, cryo_core_cap,
                     cryo_drop_cap, cryo_area_fn, cryo_heat_fn,
+                    rv_zbo_lift_n46,
                 ) = cryo_cfg_n44
                 cryo_area = cryo_area_fn(
                     cryo_core_cap, unit.drop_tanks, cryo_drop_cap,
@@ -1055,6 +1122,42 @@ class WorldState:
                     cryo_area, cryo_tsat,
                     temp_c + 273.15, unit.temp_c + 273.15,
                 )
+                # N46 (D-1, canon §17.5): the DESIGNED ZBO block cuts this
+                # tick's ingress -- the night-45 registered hardware slice,
+                # now real iron: the fixed-speed unit runs ONE FULL priced
+                # turn iff the pack holds the whole draw ABOVE the heater
+                # floor (the same §3.7 survival reserve -- a pack at the
+                # floor freezes the cooler out, so the night-44
+                # phantom-demand failure mode is impossible by
+                # construction), and the intercept is the block's rated
+                # lift (heat <= lift is the full ZBO moment). The warm
+                # side lands in THIS craft's bus node below (draw -> +dT:
+                # the energy conservation is on the books); the one-tick
+                # q_par lag is the documented discretization -- the
+                # passive heat above already read the pre-injection bus
+                # temperature. Legacy craft (no block booked, or the gate
+                # closed above) never enter these statements.
+                rv_coolers_n46 = getattr(unit, "zbo_coolers", 0)
+                if rv_coolers_n46 > 0:
+                    (
+                        cryo_heat,
+                        _rv_draw_w_n46,
+                        _rv_draw_kwh_n46,
+                        _rv_on_n46,
+                    ) = _cryo_mod_n44.rover_cooler_tick(
+                        cryo_heat,
+                        rv_coolers_n46 * rv_zbo_lift_n46,
+                        cryo_tsat,
+                        unit.energy_kwh,
+                        heater_floor,
+                        WORLD_TICK_S,
+                    )
+                    if _rv_on_n46:
+                        unit.energy_kwh = unit.energy_kwh - _rv_draw_kwh_n46
+                        unit.energy_out_kwh += _rv_draw_kwh_n46
+                        unit.temp_c += (
+                            _rv_draw_w_n46 * WORLD_TICK_S / DRONE_BUS_CP_J_K
+                        )
                 cryo_boil = 0.0
                 if cryo_heat > 1e-9:
                     cryo_boil = cryo_heat / cryo_hvap * WORLD_TICK_S

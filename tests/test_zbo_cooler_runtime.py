@@ -309,10 +309,18 @@ def _dt_c(cryo) -> float:
 
 
 def _dim_warm_tick_books(cryo, unit, heat_w: float):
-    """One dim-warm tick's expected (live_pack, on, draw_kwh) for `unit`,
-    mirroring the kernel's own statement order: dose/health -> charge ->
-    idle drain -> (no heaters: the plate is warm) -> the cooler helper on
-    the LIVE pack.  Returns the pack the cooler READS plus its verdict."""
+    """One dim-warm tick's expected (live_pack, on, rated_draw_kwh) for
+    `unit`, mirroring the kernel's own statement order: dose/health ->
+    charge -> idle drain -> (no heaters: the plate is warm) -> the cooler
+    helper on the LIVE pack.  Returns the pack the cooler READS plus its
+    verdict.
+
+    Dated reconciliation (post-core, the (c) pin's semantics adopted by
+    the kernel): the helper's returned draw_kwh is now the BOOKED debit --
+    0.0 whenever the machine pauses -- while this recurrence's margin
+    arithmetic needs the machine's RATED appetite (a constant per tick).
+    The returned third element is therefore the RATED draw (== the booked
+    debit on every ON tick, the twin-difference bank either way)."""
     flux, _angle = environment.sun_state_sol(DIM_WARM_TICK)  # frozen plate
     dose_now = unit.panel_dose + flux / TICKS_PER_YEAR
     health = panel_health_of_dose(dose_now)
@@ -320,11 +328,18 @@ def _dim_warm_tick_books(cryo, unit, heat_w: float):
     energy = unit.energy_kwh + added  # room = 120 - pack >> added: no clamp
     drained = energy - IDLE_DRAIN_PER_TICK
     live = drained if drained > 0.0 else 0.0
-    _net, _w, draw_kwh, on = cryo.rover_cooler_tick(
+    _net, _w, booked_kwh, on = cryo.rover_cooler_tick(
         heat_w, _ZBO_LIFT_W, cryo.LH2_TSAT_K, live,
         HEATER_ENERGY_FLOOR_KWH, TICK_SECONDS,
     )
-    return live, on, draw_kwh
+    rated = _draw_kwh(cryo)
+    if on:
+        assert booked_kwh == pytest.approx(rated, rel=1e-12), (
+            "an ON tick books exactly the rated draw"
+        )
+    else:
+        assert booked_kwh == 0.0, "an OFF tick books nothing (the (c) pin)"
+    return live, on, rated
 
 
 def _spawn_parked(world: WorldState, *, coolers: int = 0, fuel_kg: float,

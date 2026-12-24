@@ -26,6 +26,7 @@ from vnp_sim.engineering.components import (
     ComponentSpec,
     antenna_component,
     battery_component,
+    cryo_cooler_component,
     engine_component,
     heat_shield_component,
     radiator_component,
@@ -72,9 +73,37 @@ DRONE_TANK_KIND = next(
     "storable",
 )
 
+# --- N46 (Direction D-1, canon §17.2): the DESIGNED ZBO cooler block --------
+# Class-B design points: the LIFT is the NASA 20-W-at-20-K reverse
+# turbo-Brayton development unit [25 NTRS 20220009350]; the MASS is the
+# Hill 2007 optimized flight turbo-Brayton [22] -- the canon §14.6 point
+# the ship-side ZBO already cites ("61 W/W, 88 kg, 23% Carnot"). The RATED
+# DRAW carries NO literal anywhere in the project: it derives from the cryo
+# home's own COP school (zbo_watts(lift, LH2_TSAT_K) ~= 1198.1 W). One block
+# per rover: DRONE_ZBO_MAX -- the frame budget and the craft's own power
+# book honestly carry one; a second needs the energy book redone (canon
+# §17.10, a registered leftover).
+DRONE_ZBO_LIFT_W = 20.0  # [25] 20 W of heat lifted at 20 K
+DRONE_ZBO_MASS_KG = 88.0  # [22] the flight turbo-Brayton unit mass
+DRONE_ZBO_MAX = 1  # one block: the frame and the pack carry one honestly
 
-def build_research_drone() -> Assembly:
+
+def build_research_drone(zbo_coolers: int = 0) -> Assembly:
     """The standard industrial rover: mine, refuel, hop between planets.
+
+    N46 (Direction D-1, canon §17.3): `zbo_coolers` opts the build into a
+    DESIGNED cryo-cooler block (the 20-K ZBO unit, canon §17.2) -- the
+    hardware the pre-slice tank could only vent passively without (canon
+    §15.3's dated amendment: the battery never powers boil-off UNTIL a
+    cooler component exists in the build; this is that component). The
+    block rides INSIDE the pinned 6000 kg budget -- the hull frame is the
+    flexible element of the mass-margin allocation practice (module
+    docstring) -- so the ship's rover-complement book (6000/rover), the
+    fabricator's price (DRONE_TOTAL_DRY_KG x loss) and every legacy number
+    stay byte-identical: the default 0 books NO cooler and the reference
+    assembly is bit-for-bit the pre-slice build. The clamp is the
+    drop_tanks idiom: below 0 reads 0, above DRONE_ZBO_MAX reads
+    DRONE_ZBO_MAX, the build never raises on it.
 
     PHYS stage 2 cont.: the mission is declared (`extra_checks`) and the
     validator enforces its component pairings -- landing demands a heat
@@ -123,6 +152,18 @@ def build_research_drone() -> Assembly:
             material=material("Al-6061-T6"), mass_kg=440.0, cargo_cap_kg=12_000.0,
         ),
     ]
+    # N46 (canon §17.3): the opt-in ZBO block joins the fixed list AFTER the
+    # legacy members; the hull pin is bit-exact (the cooler's 88.0 kg is
+    # dyadic -- the frame closes hull(0) - 88.0 to the last ulp).
+    n_coolers_n46 = max(0, min(DRONE_ZBO_MAX, int(zbo_coolers)))
+    for _i_n46 in range(n_coolers_n46):
+        fixed.append(
+            cryo_cooler_component(
+                f"d-zbo-cooler-{_i_n46 + 1}",
+                lift_w=DRONE_ZBO_LIFT_W,
+                mass_kg=DRONE_ZBO_MASS_KG,
+            )
+        )
     # The hull frame closes the mass budget (margin allocation; see module doc).
     hull_mass = DRONE_TOTAL_DRY_KG - sum(c.mass_kg for c in fixed)
     hull = ComponentSpec(

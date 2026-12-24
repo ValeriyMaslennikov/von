@@ -219,6 +219,63 @@ def zbo_watts(heat_w: float, t_sat_k: float) -> float:
     return max(0.0, float(heat_w)) / cop
 
 
+def rover_cooler_tick(
+    heat_w: float,
+    lift_w: float,
+    t_sat_k: float,
+    energy_kwh: float,
+    floor_kwh: float,
+    tick_s: float,
+) -> tuple[float, float, float, bool]:
+    """One fixed-speed ZBO-cooler tick against a surface tank (canon §17.5).
+
+    The ONE source the surface tick and both observation views read (the
+    V-18 doctrine: the published rate IS what the tick debits). Returns
+    ``(net_heat_w, draw_w, draw_kwh, on)``:
+
+    - No ingress to fight (or no lift booked) -> the machine gains nothing
+      and burns nothing: ``(heat_w, 0.0, 0.0, False)``. The same zero
+      books the RESERVE refusal: an OFF tick draws NOTHING (the returned
+      draw is the actual debit, never the machine's appetite -- the
+      rated pair is a static fact the views read from ``zbo_watts``).
+    - The draw is the COP school's own ``zbo_watts(lift_w, t_sat_k)`` -- a
+      FIXED-SPEED machine: real turbo-Braytons barely modulate, so the
+      tick is either a full priced turn or OFF (partial throttling is a
+      registered leftover, canon §17.10).
+    - The reserve discipline of the bus heaters (§3.7): ON iff the pack
+      holds the full draw ABOVE the survival floor -- ``energy_kwh -
+      floor_kwh >= draw_kwh``. The floor is untouchable for the cooler
+      exactly as it is for the heaters (the night-44 school: phantom
+      cooler demand destroying the work cycle is the failure mode this
+      predicate forbids).
+    - ON: the intercept is ``min(heat_w, lift_w)`` and the tank's net
+      ingress ``max(0.0, heat_w - lift_w)`` -- at ``heat <= lift`` the full
+      ZBO moment (zero boil) buys one honest tick of rated power.
+
+    Purity: a closed form over its arguments -- no clocks, no RNG, no
+    mutation (I-3/I-5). The warm-side bus injection and the energy debit
+    are the CALLER's books (the tick knows the craft, the helper does
+    not).
+    """
+    heat = float(heat_w)
+    lift = float(lift_w)
+    if heat <= 1e-9 or lift <= 0.0:
+        return heat, 0.0, 0.0, False
+    draw_w = zbo_watts(lift, float(t_sat_k))
+    draw_kwh = draw_w * float(tick_s) / 3.6e6
+    if float(energy_kwh) - float(floor_kwh) < draw_kwh:
+        # The reserve refusal: the machine stays OFF for the whole tick
+        # (fixed speed, no partial turns), so NOTHING is drawn -- the
+        # returned draw is the ACTUAL booked debit, and an OFF tick books
+        # zero. The RATED pair stays a static design fact the callers
+        # derive from zbo_watts when they publish it (canon §17.6).
+        return heat, 0.0, 0.0, False
+    net = heat - lift
+    if net < 0.0:
+        net = 0.0
+    return net, draw_w, draw_kwh, True
+
+
 def ship_cryo_slots(ship) -> tuple[tuple[int, str, float, float, float, float], ...]:
     """One entry per LIVE cryo slot: (stage_index, kind, cap, stock, T_sat, h_vap).
 
@@ -528,6 +585,7 @@ __all__ = [
     "intra_mean_flux_w_m2",
     "pool_tank_area_m2",
     "route_mean_flux_w_m2",
+    "rover_cooler_tick",
     "ship_cryo_slots",
     "ship_drift_state",
     "surface_tank_heat_w",

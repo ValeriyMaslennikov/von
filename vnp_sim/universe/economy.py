@@ -340,7 +340,23 @@ class EconomyMixin:
                     from_depot_kg=round(from_depot, 1),
                     from_wrecks_kg=round(from_wrecks, 1),
                 )
-        surface.spawn_unit(unit_id=rid, source="fleet")
+        # N46 (Direction D-1, canon §17.4): the rolled-off rover carries the
+        # COMPLEMENT's designed ZBO blocks -- the count comes from the ship's
+        # genome (the design channel's own claim; the blind mutation ladder
+        # can never set it). The block rides INSIDE the pinned 6000 kg frame
+        # budget (canon §17.3), so the mass books above stay byte-identical
+        # for both the spare and the fabricated branches. A legacy genome
+        # (0) books nothing -- the passive-vent path of canon §15.3.
+        surface.spawn_unit(
+            unit_id=rid,
+            source="fleet",
+            zbo_coolers=int(
+                getattr(
+                    getattr(ship, "genome", None), "rover_zbo_coolers", 0
+                )
+                or 0
+            ),
+        )
         self._stamp_fresh_surface_event(surface)
         # The bus tops the rover's tank up from its own before landing ops
         # end (a fuel line, not magic): the rover must never be stranded

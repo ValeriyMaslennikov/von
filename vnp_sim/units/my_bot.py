@@ -278,6 +278,13 @@ class Bot:
             "stages": [1, 5], "dry_kg": [100_000.0, 320_000.0],
             "rover_count": [1, 4],
             "fuel_frac": [0.35, 1.6], "hold_frac": [0.35, 2.0],
+            # N46 (canon §17.4): the complement's ZBO cooler band. The
+            # stdlib-only contract forbids imports, so this is a COPY of the
+            # sim's [0, DRONE_ZBO_MAX] -- the dry_kg mirror rule; the pin
+            # (test_repo_hygiene) catches drift. The bot does not propose
+            # the field yet (E-routing is a later party); the band rides
+            # along so a future design walk sees honest bounds.
+            "rover_zbo_coolers": [0, 1],
         }
         self.tech_unlocked = {"chemical": True, "electric-ion": True,
                               "nuclear-thermal": True,

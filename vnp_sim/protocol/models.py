@@ -230,6 +230,15 @@ class UnitView(_Frozen):
     # old clients ignore them, new ones print the surface telemetry line.
     drift_kg_day: float | None = None
     boiled_kg: float | None = None
+    # N46 (Direction D-1, canon §17.6): the DESIGNED ZBO cooler's lines --
+    # the block's rated lift and draw plus the duty state DERIVED at
+    # observation time (no stored state, 3-R). None = the craft carries no
+    # block or the gate is off; a cooler-less rover keeps the exact N44
+    # JSON. When the keys exist, drift_kg_day above is the NET rate (the
+    # same one-source cut the tick debits -- V-18).
+    zbo_lift_w: float | None = None
+    zbo_draw_w: float | None = None
+    cooler_on: bool | None = None
 
 
 class ObservationSnapshot(_Frozen):

@@ -24,7 +24,7 @@ from vnp_sim.universe.propulsion import ENGINES, Engine
 Kind = Literal[
     "hull", "engine", "tank", "solar", "battery", "radiator", "computer",
     "drill", "manipulator", "cargo", "payload", "antenna", "sensor",
-    "heatshield", "furnace", "machine", "printer",
+    "heatshield", "furnace", "machine", "printer", "cryo-cooler",
 ]
 
 # Design margins (engineering practice, class-B constants).
@@ -402,6 +402,45 @@ def antenna_component(cid: str, mass_kg: float, gain_dbi: float = 6.0) -> Compon
         temp_min_c=-40.0,
         temp_max_c=85.0,
         extra={"gain_dbi": gain_dbi},
+    )
+
+
+def cryo_cooler_component(
+    cid: str, lift_w: float = 20.0, mass_kg: float = 88.0
+) -> ComponentSpec:
+    """The 20-K ZBO cryocooler block (N46, canon §17.2 -- Direction D-1).
+
+    A reverse turbo-Brayton flight-class unit that lifts ``lift_w`` of heat
+    at the LH2 saturation temperature so a cryo tank can hold zero boil-off
+    against its own ingress. Class-B design points: the LIFT is the NASA
+    20-W-at-20-K development unit [25 NTRS 20220009350]; the MASS is the
+    Hill 2007 optimized flight turbo-Brayton [22, canon §14.6's own
+    "61 W/W, 88 kg" point]; the RATED DRAW is NOT a literal here -- it
+    derives from the cryo home's own COP school
+    (``zbo_watts(lift_w, LH2_TSAT_K)`` ~= 1198.1 W at 20.3 K, the canon's
+    59.9 W/W band), so a future T_hot/COP refinement moves the draw with it
+    and no second literal can drift. ``heat_w`` is 0.0 by DESIGN: the
+    cooler's warm side is not a static assembly member -- its ~1.2 kW ends
+    up in the craft's LIVE bus node while the machine runs (the runtime
+    injection, canon §17.5), and booking it statically would double-count.
+    The temp band is the compressor/brake side (class-C), not the 20-K end.
+    """
+    # Lazy import: the cryo home imports THIS module (REAGENTS) at module
+    # level, so the draw derivation must not add a cycle (the same seam the
+    # universe kernel uses).
+    from vnp_sim.engineering.cryo import LH2_TSAT_K, zbo_watts
+
+    return ComponentSpec(
+        cid=cid,
+        kind="cryo-cooler",
+        label="20 K ZBO cryocooler (turbo-Brayton)",
+        material=material("Ti-6Al-4V"),
+        mass_kg=mass_kg,
+        power_draw_w=zbo_watts(float(lift_w), LH2_TSAT_K),
+        heat_w=0.0,
+        temp_min_c=-40.0,
+        temp_max_c=60.0,
+        extra={"lift_w": float(lift_w), "t_sat_k": LH2_TSAT_K},
     )
 
 

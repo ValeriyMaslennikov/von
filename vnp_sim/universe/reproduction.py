@@ -658,6 +658,24 @@ class ReproductionMixin:
         if isinstance(raw_cf, bool):
             cf = raw_cf
 
+        # --- N46 (Direction D-1, canon §17.4): the rover complement's ZBO ---
+        # cooler blocks. A discrete count of designed 20-K units, the same
+        # component discipline as the reactor blocks: omission inherits the
+        # parent's hardware, non-coercible garbage keeps the parent's (the
+        # design channel never invents from trash), a coercible value
+        # clamps to the demonstrated band [0, DRONE_ZBO_MAX] -- the frame
+        # budget and the rover's own power book honestly carry one.
+        parent_rv_zbo = int(getattr(g, "rover_zbo_coolers", 0) or 0)
+        rv_zbo = parent_rv_zbo
+        if "rover_zbo_coolers" in design:
+            try:
+                rv_zbo = int(design.get("rover_zbo_coolers"))
+            except (TypeError, ValueError):
+                rv_zbo = parent_rv_zbo
+            from vnp_sim.engineering.drone import DRONE_ZBO_MAX
+
+            rv_zbo = max(0, min(DRONE_ZBO_MAX, rv_zbo))
+
         return replace(
             g,
             engine_name=name,
@@ -676,6 +694,7 @@ class ReproductionMixin:
             bus_kw=bus,
             tank_material=tank_mat,
             reactor_blocks=reactor,
+            rover_zbo_coolers=rv_zbo,
             traits=traits,
         ).clamp_to_tech(tech)
 

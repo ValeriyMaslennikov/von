@@ -23,6 +23,7 @@ from vnp_sim.engineering.drone import (
     DRONE_TANK_KIND as DRONE_TANK_KIND,
 )
 from vnp_sim.engineering.drone import (
+    DRONE_ZBO_MAX,
     build_research_drone,
 )
 from vnp_sim.engineering.materials import material
@@ -218,6 +219,7 @@ class Unit:
         brain,
         body_mass_kg: float = BODY_MASS_KG,
         drop_tanks: int = 0,
+        zbo_coolers: int = 0,
     ) -> None:
         self.id = unit_id
         # Owner directive 2026-12-04: body mass is PER-UNIT (the craft is
@@ -269,6 +271,16 @@ class Unit:
         self.drop_tanks = max(0, min(DROP_TANK_MAX, int(drop_tanks)))
         if self.drop_tanks:
             self.fuel_cap_kg += self.drop_tanks * DROP_TANK_CAP_KG
+
+        # N46 (Direction D-1, canon §17.3/§17.5): the DESIGNED ZBO cooler
+        # blocks this craft carries -- heritable hardware the way drop
+        # tanks are, booked INSIDE the pinned 6000 kg frame budget (the
+        # design's hull closes around the block, so body_mass_kg is the
+        # same 6000 either way -- the mass-margin allocation practice).
+        # 0 = the pre-slice craft: no cooler, the tank vents passively
+        # (canon §15.3). The runtime readers are getattr-guarded (3-R);
+        # the clamp is the drop_tanks idiom.
+        self.zbo_coolers = max(0, min(DRONE_ZBO_MAX, int(zbo_coolers)))
 
         # PHYS stage 3: bus temperature of the lumped thermal node (deg C).
         # Burn soaks raise it; radiators pull it back (world.advance per tick,
@@ -361,7 +373,7 @@ class Unit:
 
     # --- Save/load ---
     def to_dict(self) -> dict:
-        return {
+        d = {
             "id": self.id,
             "x": self.x,
             "y": self.y,
@@ -398,6 +410,13 @@ class Unit:
             # N44 (canon §15.3): the boil-off counter rides the save.
             "boiled_kg": self.boiled_kg,
         }
+        # N46 (canon §17.4/3-R): the cooler count rides the save ONLY when
+        # the craft carries one -- every pre-slice save and every
+        # cooler-less rover keeps the exact legacy dict (byte-identical
+        # save path, the reactor_blocks/as_dict idiom).
+        if self.zbo_coolers:
+            d["zbo_coolers"] = int(self.zbo_coolers)
+        return d
 
     @classmethod
     def from_dict(cls, data: dict, brain_cls) -> Unit:
@@ -448,4 +467,8 @@ class Unit:
         # N44 (canon §15.3): the boil-off counter resumes without an
         # invented age (a pre-slice save reads the honest 0.0).
         unit.boiled_kg = float(data.get("boiled_kg", 0.0))
+        # N46 (canon §17.4): the cooler blocks resume the same way -- a
+        # pre-slice save (no key) reads the honest 0: the craft it saved
+        # carried none, and no hardware is invented backwards.
+        unit.zbo_coolers = max(0, min(DRONE_ZBO_MAX, int(data.get("zbo_coolers", 0) or 0)))
         return unit

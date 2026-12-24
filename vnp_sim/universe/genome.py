@@ -213,6 +213,16 @@ class Genome:
     # mutation ladder never invents hardware, the Э9/10-4 precedent);
     # pre-3-E pickles read the class default 0.
     reactor_blocks: int = 0
+    # N46 (Direction D-1, canon §17.4): the ZBO cooler blocks the design
+    # books into the ROVER COMPLEMENT -- 0 = the legacy craft (every number
+    # bit-identical, the tank vents passively, canon §15.3); 1..DRONE_ZBO_MAX
+    # books the 20-K turbo-Brayton block inside each rover's pinned frame
+    # budget (canon §17.3). Design-channel ONLY, the Э9/10-4 discipline: the
+    # blind mutation ladder NEVER invents hardware -- mutate() does not
+    # touch the field at all, children inherit via replace() unchanged,
+    # and only apply_design can set it (a design is the only proven way to
+    # certify cryo plumbing). Pre-slice pickles read the class default 0.
+    rover_zbo_coolers: int = 0
 
     # ---------------- derived design ----------------
     @property
@@ -226,17 +236,19 @@ class Genome:
 
     @property
     def is_component_designed(self) -> bool:
-        """True when the genome carries explicit BUS hardware (PHASE 10-4).
+        """True when the genome carries explicit BUS/ROVER hardware (10-4/N46).
 
-        A design carries a farm area, a bus rating, a reactor block count or
-        a non-default tank material. Legacy genomes (and every pickle
-        predating PHASE 10-4 / PHASE 3-E) carry the class defaults, so every
+        A design carries a farm area, a bus rating, a reactor block count,
+        a non-default tank material, or (N46) a ZBO cooler block in the
+        rover complement. Legacy genomes (and every pickle predating
+        PHASE 10-4 / PHASE 3-E / N46) carry the class defaults, so every
         legacy number is bit-identical.
         """
         return (
             bool(self.panels_m2)
             or bool(self.bus_kw)
             or bool(self.reactor_blocks)
+            or bool(self.rover_zbo_coolers)
             or self.tank_material != TANK_MATERIAL_DEFAULT
         )
 
@@ -348,6 +360,11 @@ class Genome:
                 d["tank_material"] = self.tank_material
             if self.reactor_blocks:
                 d["reactor_blocks"] = int(self.reactor_blocks)
+            # N46 (canon §17.4): the complement's ZBO blocks are additive
+            # telemetry the same way -- published ONLY when the design
+            # carries them, so every legacy dict stays byte-identical.
+            if self.rover_zbo_coolers:
+                d["rover_zbo_coolers"] = int(self.rover_zbo_coolers)
         return d
 
     # ---------------- evolution ----------------
@@ -663,6 +680,12 @@ def design_fingerprint(g: Genome) -> str:
             payload["tank_material"] = g.tank_material
         if g.reactor_blocks:
             payload["reactor_blocks"] = int(g.reactor_blocks)
+        # N46 (canon §17.4): the complement's ZBO blocks ARE a hardware
+        # claim -- a rover line that cuts its own boil from its own pack is
+        # a different proven configuration (the fingerprint rotates for the
+        # design that carries it; legacy fingerprints never move).
+        if g.rover_zbo_coolers:
+            payload["rover_zbo_coolers"] = int(g.rover_zbo_coolers)
     return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 

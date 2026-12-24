@@ -41,6 +41,9 @@ from vnp_sim.core.scheduler import (
     adaptive_step,
 )
 from vnp_sim.core.si import DECIDE_EVERY_TICKS
+from vnp_sim.engineering.drone import (
+    DRONE_ZBO_MAX,
+)
 from vnp_sim.engineering.production import PROP_SYNTH_J_PER_KG as _PROP_SYNTH_J
 from vnp_sim.units.unit import (
     BODY_MASS_KG,
@@ -4800,7 +4803,9 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         out.sort(key=lambda t: (not t["affordable"], t["days"], t["planet_id"]))
         return out
 
-    def spawn_drone(self, planet_id: str, drop_tanks: int = 0) -> Any:
+    def spawn_drone(
+        self, planet_id: str, drop_tanks: int = 0, zbo_coolers: int = 0
+    ) -> Any:
         """A standalone research drone with a globally unique id (DRONE-F).
 
         Surface-level `u-NNN` ids can collide across planets; a drone that
@@ -4808,6 +4813,9 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         PHYS stage 9 (spec §7): `drop_tanks` (0..DROP_TANK_MAX) attaches
         jettisonable propellant modules for long hops -- the shells enter the
         craft's bookable dry mass right here (no mass out of nothing).
+        N46 (canon §17.3): `zbo_coolers` books the DESIGNED 20-K ZBO block
+        inside the same pinned frame budget (0 = the legacy passive-vent
+        craft of canon §15.3; the count clamps to DRONE_ZBO_MAX).
         """
         surface = self.get_surface(planet_id)
         self._drone_counter += 1
@@ -4817,6 +4825,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             unit_id=uid,
             body_mass_kg=BODY_MASS_KG + n * DROP_TANK_SHELL_KG,
             drop_tanks=n,
+            zbo_coolers=zbo_coolers,
         )
         self._stamp_fresh_surface_event(surface)
         self._emit(
@@ -5268,6 +5277,49 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                             rover_surface.temperature_c + 273.15,
                             rover_unit.temp_c + 273.15,
                         )
+                        # N46 (canon §17.6): a rover whose DESIGN booked the
+                        # 20-K block publishes the NET rate (the same
+                        # one-source cut the surface tick debits -- V-18)
+                        # plus the block's rated pair and the duty state
+                        # derived from the CURRENT pack. Additive keys: a
+                        # cooler-less rover keeps the exact N44 rover_info.
+                        if getattr(rover_unit, "zbo_coolers", 0) > 0:
+                            from vnp_sim.core.si import (
+                                TICK_SECONDS as _RV_TICK_S_N46,
+                            )
+                            from vnp_sim.engineering.drone import (
+                                DRONE_ZBO_LIFT_W as _RV_LIFT_N46,
+                            )
+                            from vnp_sim.units.unit import (
+                                HEATER_ENERGY_FLOOR_KWH as _RV_HEATER_FLOOR_N46,
+                            )
+
+                            _rv_n_n46 = int(rover_unit.zbo_coolers)
+                            _rv_lift_n46 = _rv_n_n46 * _RV_LIFT_N46
+                            (
+                                _rv_heat,
+                                _rv_draw_w_n46,
+                                _rv_draw_kwh_n46,
+                                _rv_on_n46,
+                            ) = _cryo_mod.rover_cooler_tick(
+                                _rv_heat,
+                                _rv_lift_n46,
+                                _rv_tsat,
+                                rover_unit.energy_kwh,
+                                _RV_HEATER_FLOOR_N46,
+                                _RV_TICK_S_N46,
+                            )
+                            # The RATED pair is the design's static fact --
+                            # the COP school directly (the helper's draw is
+                            # the booked debit and reads 0.0 while paused).
+                            rover_info["zbo_lift_w"] = round(_rv_lift_n46, 1)
+                            rover_info["zbo_draw_w"] = round(
+                                _cryo_mod.zbo_watts(
+                                    _rv_lift_n46, _rv_tsat
+                                ),
+                                1,
+                            )
+                            rover_info["cooler_on"] = bool(_rv_on_n46)
                         rover_info["drift_kg_day"] = round(
                             _rv_heat / _rv_hvap * 86400.0, 3
                         )
@@ -5790,6 +5842,11 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 "rover_count": [1, 4],
                 "fuel_frac": [0.35, 1.6],
                 "hold_frac": [0.35, 2.0],
+                # N46 (canon §17.4): the complement's ZBO cooler band -- the
+                # design channel's discrete hardware count, mirrored by
+                # the bot's own table (the dry_kg mirror rule; dated note
+                # in test_repo_hygiene).
+                "rover_zbo_coolers": [0, int(DRONE_ZBO_MAX)],
                 # PHYS stage 10: the cluster space + the public closure
                 # constants a mother probe needs to design a child that both
                 # fits its dry target (hull budget) and lifts off honestly.

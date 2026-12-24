@@ -163,6 +163,14 @@ def test_bot_default_design_limits_mirror_the_canonical_genome_bounds() -> None:
         "genome bound (DRY_MIN/DRY_MAX) -- the hand-copied 400 t drift class"
     )
     assert (DRY_MIN, DRY_MAX) == (100_000.0, 320_000.0)  # the derivation holds
+    # N46 (canon 17.4, dated 2026-12-46): the rover complement's ZBO cooler
+    # band mirrors the same way -- the stdlib-only bot CARRIES a copy of the
+    # sim's design_limits entry [0, DRONE_ZBO_MAX], so the pin catches drift
+    # in either book (the sim-side band is pinned by the N46-S1 matrix's
+    # design_limits observation pin).
+    from vnp_sim.engineering.drone import DRONE_ZBO_MAX
+
+    assert bot.design_limits["rover_zbo_coolers"] == [0, DRONE_ZBO_MAX] == [0, 1]
 
 
 # ---------------- 7. the bot's engine tables sync with the sim roster -------

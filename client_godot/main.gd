@@ -5866,6 +5866,17 @@ func _on_snapshot(d: Dictionary) -> void:
                         drift_s = " · дрейф %.1f кг/сут (выкип. %.0f кг)" % [
                                 float(drift_v), float(u.get("boiled_kg", 0.0)),
                         ]
+                # N46 (canon §17.6): the designed ZBO block's duty line —
+                # additive keys the sim publishes ONLY for a rover whose
+                # design booked the 20-K unit (None = no block / gate off:
+                # the line prints nothing; I-8 again).
+                var zbo_on = u.get("cooler_on")
+                if zbo_on != null:
+                        drift_s += " · ZBO %s (лифт %.0f Вт, нагр %.0f Вт)" % [
+                                ("вкл" if bool(zbo_on) else "пауза"),
+                                float(u.get("zbo_lift_w", 0.0)),
+                                float(u.get("zbo_draw_w", 0.0)),
+                        ]
                 txt += "%s · %-9s · E %d%% · топл %d%%%s · груз %.0f/%.0f кг · добыто %.0f кг\n" % [
                         str(u["id"]), str(u["state"]), epct, fpct, drift_s, float(u["cargo_kg"]),
                         float(u["cargo_cap_kg"]), float(u["mined_total_kg"]),
