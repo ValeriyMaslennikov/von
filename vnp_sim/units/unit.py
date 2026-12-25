@@ -232,6 +232,16 @@ class Unit:
         self.alive = True
         self.energy_kwh = BATTERY_KWH
         self.cargo: dict[str, float] = {}
+        # B-1 (canon §21.3, 2026-12-49): the PARCEL WATER BOOKS -- the
+        # cart's ore carries ITS OWN water share (the per-cell seeded
+        # draw at the mining op), not the body's mean. (book kg, water
+        # kg) per ore kind; mixing is mass-weighted and conservative
+        # through every container move. Salvage books DRY (structural
+        # scrap is metal, not crust). Empty dicts = the pre-B-1 legacy
+        # (no provenance: the seams fall back to the body's registered
+        # share, byte-identical).
+        self.cargo_book_kg: dict[str, float] = {}
+        self.cargo_water_kg: dict[str, float] = {}
         self.wear = 0.0
         self.mined_total_kg = 0.0
         self.salvaged_total_kg = 0.0
@@ -426,6 +436,16 @@ class Unit:
         # the craft ever vented (the same 3-R additive idiom).
         if self.o2_vented_kg:
             d["o2_vented_kg"] = float(self.o2_vented_kg)
+        # B-1 (canon §21.3): the parcel water books ride the save only
+        # when the cart carries provenance (the 3-R additive idiom; a
+        # pre-slice save keeps the exact legacy dict).
+        if self.cargo_book_kg:
+            d["cargo_book_kg"] = {
+                k: float(v) for k, v in sorted(self.cargo_book_kg.items())
+            }
+            d["cargo_water_kg"] = {
+                k: float(v) for k, v in sorted(self.cargo_water_kg.items())
+            }
         return d
 
     @classmethod
@@ -485,4 +505,12 @@ class Unit:
         # pre-slice save (no key) reads the honest 0.0: the craft it
         # saved never vented oxygen.
         unit.o2_vented_kg = float(data.get("o2_vented_kg", 0.0) or 0.0)
+        # B-1 (canon §21.3): the parcel books resume (a pre-slice save
+        # reads empty dicts -- the honest no-provenance resume).
+        unit.cargo_book_kg = {
+            str(k): float(v) for k, v in (data.get("cargo_book_kg") or {}).items()
+        }
+        unit.cargo_water_kg = {
+            str(k): float(v) for k, v in (data.get("cargo_water_kg") or {}).items()
+        }
         return unit

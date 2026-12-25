@@ -210,6 +210,14 @@ class WorldState:
         self.units: dict[str, Unit] = {}
         self.wrecks: dict[int, Wreck] = {}
         self.stored_kg: dict[str, float] = {k: 0.0 for k in deposits_mod.RESOURCE_KINDS}
+        # B-1 (canon §21.3, 2026-12-49): the DEPOT's parcel water books --
+        # (booked mass, water kg) per ore kind; the mined parcels carry
+        # their OWN water share, mixing is mass-weighted and conservative;
+        # the unbooked mass (legacy ore, test seeds) keeps the body's
+        # registered share (the documented fallback). Empty dicts = the
+        # pre-B-1 legacy (byte-identical).
+        self.stored_book_kg: dict[str, float] = {}
+        self.stored_water_kg: dict[str, float] = {}
         self._spawn_counter = 0
         self._wreck_counter = 0
         self._last_draw: dict[str, float] = {}  # per-kind rollback record
@@ -1472,6 +1480,19 @@ class WorldState:
             return False
         for kind, kg in sorted(unit.cargo.items()):
             self.stored_kg[kind] = self.stored_kg.get(kind, 0.0) + kg
+            # B-1 (canon §21.3): the parcel books move WITH the cargo
+            # (the whole cart unloads; conservative mixing).
+            self.stored_book_kg[kind] = (
+                self.stored_book_kg.get(kind, 0.0)
+                + unit.cargo_book_kg.get(kind, 0.0)
+            )
+            self.stored_water_kg[kind] = (
+                self.stored_water_kg.get(kind, 0.0)
+                + unit.cargo_water_kg.get(kind, 0.0)
+            )
+        # B-1: the cart's books unload in full (the cart is empty).
+        unit.cargo_book_kg.clear()
+        unit.cargo_water_kg.clear()
         events.append(
             {
                 "event": "CARGO_UNLOADED",
@@ -1558,11 +1579,17 @@ class WorldState:
         # the registered DRONE_REFUEL_KWH_PER_KG basis bit-identically.
         from vnp_sim.engineering import prop_stages
 
+        # B-1 (canon §21.3): the DEPOT MIX share -- the mined parcels carry
+        # their OWN water share; the unbooked pile keeps the body's
+        # registered share (the fallback). The plant prices the batch on
+        # the mix, then re-prices on the ACTUAL drawn batch below (the
+        # sequential drain is not the pile's average).
+        _mix = self._crust_water_wt
+        if _mix is not None and _mix > 0.0:
+            _mix = self.depot_water_share(_mix)
         _staged = None
-        if self._crust_water_wt is not None and self._crust_water_wt > 0.0:
-            _staged = prop_stages.staged_plan(
-                self._crust_water_wt, produce_lox=False
-            )
+        if _mix is not None and _mix > 0.0:
+            _staged = prop_stages.staged_plan(_mix, produce_lox=False)
         _kwh_per_kg = (
             _staged.energy_j_per_kg_product / 3.6e6
             if _staged is not None
@@ -1583,7 +1610,7 @@ class WorldState:
         # B-11: the substance itself is the drone row's own kind (one source).
         from vnp_sim.engineering.production import synth_plan
 
-        plan = synth_plan(DRONE_TANK_KIND, self._crust_water_wt)
+        plan = synth_plan(DRONE_TANK_KIND, _mix)
         if plan is None:
             self._fail(unit, "no_water_in_ore", events)
             self._complete_refuel(unit, events)
@@ -1594,12 +1621,41 @@ class WorldState:
         if taken <= 1e-9:
             self._complete_refuel(unit, events)
             return
-        product = taken * yield_per_ore
-        if not unit.consume(product * _kwh_per_kg):
-            # Rounding edge: put the ore back (world is the truth-owner).
-            self.put_depot_exact()
-            unit.action_ticks_left += 1
-            return
+        if _staged is not None:
+            # B-1 (canon §21.3): the batch re-prices on the ACTUAL drawn
+            # mix (kind-heterogeneous sequential drain); the battery
+            # affordability re-caps the product at the ACTUAL stage sum,
+            # the unprocessed ore RETURNS to the depot with its books
+            # (put_depot_part -- never a silent overdraw past the
+            # survival reserve, never a silent mass loss).
+            _actual = self.last_draw_water_share(self._crust_water_wt)
+            if _actual <= 0.0:
+                self.put_depot_exact()
+                self._fail(unit, "no_water_in_ore", events)
+                self._complete_refuel(unit, events)
+                return
+            _staged = prop_stages.staged_plan(_actual, produce_lox=False)
+            product = taken * _staged.product_per_ore
+            _kwh_actual = _staged.energy_j_per_kg_product / 3.6e6
+            _affordable_product = (
+                max(0.0, unit.energy_kwh - REFUEL_RESERVE_KWH) / _kwh_actual
+            )
+            if product > _affordable_product:
+                _processed_ore = _affordable_product / _staged.product_per_ore
+                self.put_depot_part(taken - _processed_ore)
+                taken = _processed_ore
+                product = _affordable_product
+            if not unit.consume(product * _kwh_actual):
+                self.put_depot_exact()
+                unit.action_ticks_left += 1
+                return
+        else:
+            product = taken * yield_per_ore
+            if not unit.consume(product * _kwh_per_kg):
+                # Rounding edge: put the ore back (world is the truth-owner).
+                self.put_depot_exact()
+                unit.action_ticks_left += 1
+                return
         unit.fuel_kg += product
         # B-1 (canon §21.2): the O2 byproduct of the staged line -- the
         # rover has NO oxidizer slot, so the whole SEPARATED O2 stream
@@ -1789,6 +1845,19 @@ class WorldState:
             self.wrecks[wreck.id] = wreck._replace(mass_kg=wreck.mass_kg - take)
             unit.cargo["scrap"] = unit.cargo.get("scrap", 0.0) + take
             unit.salvaged_total_kg += take
+            # B-1 (canon §21.3): salvaged structural mass is BOOKED DRY
+            # (metal, not crust) -- the parcel book prevents the wreck's
+            # steel from claiming the crust's water at the seams. Only a
+            # measured WET body's books are consumed downstream (a dry
+            # body's fallback share is already 0.0 -- the same number);
+            # the other scenes keep the exact legacy books.
+            if self._crust_water_wt is not None and self._crust_water_wt > 0.0:
+                unit.cargo_book_kg["scrap"] = (
+                    unit.cargo_book_kg.get("scrap", 0.0) + take
+                )
+                unit.cargo_water_kg["scrap"] = (
+                    unit.cargo_water_kg.get("scrap", 0.0) + 0.0
+                )
             self._apply_wear(unit, "manipulator", SALVAGE_MANIP_WEAR, events)
             events.append(
                 {
@@ -1843,6 +1912,26 @@ class WorldState:
         self.deposit_abundance[x, y] -= yield_kg
         unit.cargo[field.kind] = unit.cargo.get(field.kind, 0.0) + yield_kg
         unit.mined_total_kg += yield_kg
+        # B-1 (canon §21.3, 2026-12-49): the parcel provenance -- the
+        # mined ore carries ITS OWN water share, a per-cell deterministic
+        # draw from the body's registered band (mean-preserving; NO rng
+        # stream consumed -- the mining stream stays bit-identical). The
+        # books ride the cart and survive every container move below
+        # (unload -> depot -> hold -> the conversion seams). A dry or
+        # unmeasured crust books NOTHING (the legacy fallback keeps the
+        # body's registered share, byte-identical).
+        if self._crust_water_wt is not None and self._crust_water_wt > 0.0:
+            from vnp_sim.world.geochem import parcel_water_wt
+
+            _share = parcel_water_wt(
+                self._rngs.episode_seed, dep_id, x, y, self._crust_water_wt
+            )
+            unit.cargo_book_kg[field.kind] = (
+                unit.cargo_book_kg.get(field.kind, 0.0) + yield_kg
+            )
+            unit.cargo_water_kg[field.kind] = (
+                unit.cargo_water_kg.get(field.kind, 0.0) + yield_kg * _share
+            )
         unit.wear += 0.001
         self._apply_wear(unit, "drill", MINE_DRILL_WEAR, local)
         self._apply_wear(unit, "manipulator", MINE_MANIP_WEAR, local)
@@ -1928,16 +2017,47 @@ class WorldState:
         put back EXACTLY (bug fix 2026-12-05: the old refund wrote into a
         phantom "ore" key that does not exist in stored_kg, quietly leaking
         the mass out of the depot's books on every brownout refund).
+
+        B-1 (canon §21.3): the PARCEL WATER BOOKS drain WITH the mass,
+        proportionally inside each kind (the booked part of the drawn kg
+        carries its own water share; the unbooked part carries none -- the
+        consumer's fallback applies there). The drawn book parts land in
+        `_last_draw_book` for the rollback and for the consumer's
+        effective-share read (last_draw_water_share).
         """
         depot = sum(self.stored_kg.values())
         take = min(max(0.0, want_kg), depot)
         if take <= 0:
             self._last_draw = {}
+            self._last_draw_book = {}
             return 0.0
         remaining = take
         breakdown: dict[str, float] = {}
+        book_draw: dict[str, tuple[float, float]] = {}
         for kind in sorted(self.stored_kg):
             part = min(self.stored_kg[kind], remaining)
+            if part > 0.0:
+                mass_k = float(self.stored_kg[kind])
+                book_k = float(self.stored_book_kg.get(kind, 0.0))
+                water_k = float(self.stored_water_kg.get(kind, 0.0))
+                # proportional inside the kind: the drawn kg splits the
+                # booked/unbooked shares exactly as the pile holds them
+                if mass_k > 0.0 and book_k > 0.0:
+                    frac = min(1.0, part / mass_k)
+                    d_book = book_k * frac
+                    d_water = water_k * frac
+                else:
+                    d_book = 0.0
+                    d_water = 0.0
+                if d_book > 0.0:
+                    self.stored_book_kg[kind] = book_k - d_book
+                    self.stored_water_kg[kind] = water_k - d_water
+                    book_draw[kind] = (d_book, d_water)
+                    if self.stored_book_kg[kind] <= 1e-12:
+                        # the kind's provenance drained fully: clean the
+                        # zero rows (the additive-save rule)
+                        self.stored_book_kg.pop(kind, None)
+                        self.stored_water_kg.pop(kind, None)
             self.stored_kg[kind] -= part
             remaining -= part
             if part > 0.0:
@@ -1945,17 +2065,101 @@ class WorldState:
             if remaining <= 0:
                 break
         self._last_draw = breakdown
+        self._last_draw_book = book_draw
         return take
 
     def put_depot_exact(self) -> None:
         """Roll back the last draw_depot() call, kind by kind.
 
         The paired undo for the ISRU plant's power-gate refund: mass returns
-        to the SAME kinds it came from (the depot is the truth owner).
+        to the SAME kinds it came from (the depot is the truth owner) -- B-1:
+        the PARCEL BOOKS return with it (the same kinds, the same shares).
         """
         for kind, kg in (self._last_draw or {}).items():
             self.stored_kg[kind] = self.stored_kg.get(kind, 0.0) + kg
-        self._last_draw = {}
+        for kind, (b, w) in (getattr(self, "_last_draw_book", None) or {}).items():
+            self.stored_book_kg[kind] = self.stored_book_kg.get(kind, 0.0) + b
+            self.stored_water_kg[kind] = self.stored_water_kg.get(kind, 0.0) + w
+
+    def put_depot_part(self, kg: float) -> float:
+        """B-1 (canon §21.3): return PART of the last draw_depot() batch.
+
+        The parcel seams draw on the pile's MIX share estimate, then
+        re-price the batch on the ACTUAL drawn mix (the sequential drain
+        takes kinds in order -- the drawn batch is not the pile's
+        average). When the window/battery cannot process the whole draw,
+        the unprocessed ORE returns here with its proportional parcel
+        books, kinds in REVERSE drain order (the last-drawn kind returns
+        first -- the pile's composition stays honest). The remaining draw
+        stays in `_last_draw`/`_last_draw_book`, so a later
+        put_depot_exact still returns exactly what is left. Returns the
+        mass actually returned.
+        """
+        draw = self._last_draw or {}
+        left = max(0.0, float(kg))
+        if left <= 0.0 or not draw:
+            return 0.0
+        books = getattr(self, "_last_draw_book", None) or {}
+        returned = 0.0
+        for kind in reversed(list(draw)):
+            kind_drawn = float(draw[kind])
+            if kind_drawn <= 0.0 or left <= 0.0:
+                continue
+            part = min(kind_drawn, left)
+            self.stored_kg[kind] = self.stored_kg.get(kind, 0.0) + part
+            b, w = books.get(kind, (0.0, 0.0))
+            if b > 0.0 and kind_drawn > 0.0:
+                fb = part / kind_drawn
+                self.stored_book_kg[kind] = (
+                    self.stored_book_kg.get(kind, 0.0) + b * fb
+                )
+                self.stored_water_kg[kind] = (
+                    self.stored_water_kg.get(kind, 0.0) + w * fb
+                )
+                books[kind] = (b * (1.0 - fb), w * (1.0 - fb))
+            draw[kind] = kind_drawn - part
+            left -= part
+            returned += part
+        return returned
+
+    def depot_water_share(self, body_share: float | None) -> float:
+        """The whole-depot effective water share (the pre-draw mix read).
+
+        B-1 (canon §21.3): the booked mass carries ITS OWN parcel share;
+        the UNBOOKED mass (legacy ore, test seeds, pre-slice saves) keeps
+        the body's registered share -- the documented fallback. Returns
+        0.0 for an empty pile; the degenerate (None) bodies never call.
+        """
+        total = sum(self.stored_kg.values())
+        if total <= 0.0 or body_share is None:
+            return max(0.0, body_share or 0.0)
+        water = 0.0
+        for kind, mass_k in self.stored_kg.items():
+            if mass_k <= 0.0:
+                continue
+            book_k = float(self.stored_book_kg.get(kind, 0.0))
+            water_k = float(self.stored_water_kg.get(kind, 0.0))
+            unbooked = max(0.0, mass_k - book_k)
+            water += water_k + unbooked * float(body_share)
+        return min(1.0, water / total)
+
+    def last_draw_water_share(self, body_share: float | None) -> float:
+        """The effective water share of the batch the LAST draw_depot
+        returned (the kind-heterogeneous honest read: the sequential
+        drain takes kinds in order, the drawn mix is NOT the pile's
+        average -- the consumer's batch sizes on THIS number)."""
+        draw = self._last_draw or {}
+        if not draw:
+            return 0.0
+        total = sum(draw.values())
+        if total <= 0.0 or body_share is None:
+            return max(0.0, body_share or 0.0)
+        books = getattr(self, "_last_draw_book", None) or {}
+        water = 0.0
+        for kind, part in draw.items():
+            b, w = books.get(kind, (0.0, 0.0))
+            water += w + max(0.0, part - b) * float(body_share)
+        return min(1.0, water / total)
 
     def export_unit(self, unit_id: str) -> float:
         """A LIVING unit leaves this surface (boards a ship) — A-T03.
@@ -2142,6 +2346,16 @@ class WorldState:
                 "composition": self._weather_composition,
                 "pressure_bar": self._weather_pressure_bar,
             }
+        # B-1 (canon §21.3): the depot's parcel water books ride the save
+        # ONLY when the pile carries provenance (the 3-R additive idiom;
+        # a pre-slice save keeps the exact legacy dict).
+        if self.stored_book_kg:
+            d["stored_book_kg"] = {
+                k: float(v) for k, v in sorted(self.stored_book_kg.items())
+            }
+            d["stored_water_kg"] = {
+                k: float(v) for k, v in sorted(self.stored_water_kg.items())
+            }
         return d
 
     @classmethod
@@ -2182,6 +2396,16 @@ class WorldState:
         ]
         world.landing_site = (int(data["landing_site"][0]), int(data["landing_site"][1]))
         world.stored_kg = dict(data["stored_kg"])
+        # B-1 (canon §21.3): the parcel books resume (a pre-slice save
+        # reads empty dicts -- the honest no-provenance resume).
+        world.stored_book_kg = {
+            str(k): float(v)
+            for k, v in (data.get("stored_book_kg") or {}).items()
+        }
+        world.stored_water_kg = {
+            str(k): float(v)
+            for k, v in (data.get("stored_water_kg") or {}).items()
+        }
         world.sun_flux = float(data["sun_flux"])
         world.sun_angle_rad = float(data["sun_angle_rad"])
         world.temperature_c = float(data["temperature_c"])

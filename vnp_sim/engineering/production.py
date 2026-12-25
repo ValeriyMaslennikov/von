@@ -394,11 +394,20 @@ def rebalance_after_take(ship: Any, taken_kg: float) -> None:
         }
         ship.chain_stocks = stocks
     left = max(0.0, float(taken_kg))
+    # B-1 (canon §21.3): capture the ORE part of the take -- the parcel
+    # water book drains with it (proportionally), at this ONE choke point
+    # every typed ore draw goes through (the refine seams, the smelter,
+    # the birth cost, the jettison, the refit, the transfers).
+    _ore_take = 0.0
     for key in ("ore", "feedstock", "scrap"):
         have = float(stocks.get(key, 0.0))
         take = min(have, left)
         stocks[key] = have - take
         left -= take
+        if key == "ore":
+            _ore_take = take
+    if _ore_take > 0.0:
+        drain_ore_book(ship, _ore_take)
     # Slice 7 (TZ-STAGE-OBJECTS §6.6 п.2): the typed alloy scrap drains with
     # the scrap class -- AFTER the untyped share, BEFORE the refined
     # materials (the least-processed-first order; a typed Ti batch is still
@@ -418,13 +427,76 @@ def rebalance_after_take(ship: Any, taken_kg: float) -> None:
     _sanitize(stocks)
 
 
-def add_ore(ship: Any, kg: float) -> None:
+def add_ore(
+    ship: Any,
+    kg: float,
+    book_kg: float = 0.0,
+    water_kg: float = 0.0,
+) -> None:
     """Book NEW hold mass (depot load, belt ore, refunds) as raw ore.
 
     Gate open: the split materializes on the first addition (the pre-add
     hold is declared ore; the new mass joins it). Gate closed: no-op.
+
+    B-1 (canon §21.3, 2026-12-49): the optional PARCEL WATER BOOK parts
+    (the booked mass and ITS water) ride the ship's hold book -- the
+    parcel provenance survives the depot -> hold move. Zero defaults
+    keep every legacy call site byte-identical (unbooked ore: the
+    body-share fallback at the seams).
     """
     _add_bulk(ship, kg, "ore")
+    if book_kg > 0.0 or water_kg > 0.0:
+        ship.hold_ore_book_kg = (
+            float(getattr(ship, "hold_ore_book_kg", 0.0)) + float(book_kg)
+        )
+        ship.hold_ore_water_kg = (
+            float(getattr(ship, "hold_ore_water_kg", 0.0)) + float(water_kg)
+        )
+
+
+def drain_ore_book(ship: Any, ore_kg: float) -> None:
+    """B-1 (canon §21.3): drain the hold's parcel WATER BOOK with an ORE
+    draw (proportional: the drawn kg splits the booked/unbooked shares
+    exactly as the ore partition holds them). A no-op for an empty book
+    -- the pre-B-1 legacy keeps the body-share fallback bit-identically.
+    Called by rebalance_after_take (the ONE choke point of the typed
+    draws) and by refine_ore's direct partition take.
+    """
+    stocks = getattr(ship, "chain_stocks", None)
+    book_m = float(getattr(ship, "hold_ore_book_kg", 0.0) or 0.0)
+    book_w = float(getattr(ship, "hold_ore_water_kg", 0.0) or 0.0)
+    if stocks is None or book_m <= 0.0 or ore_kg <= 0.0:
+        return
+    ore_mass = float(stocks.get("ore", 0.0) or 0.0) + float(ore_kg)
+    if ore_mass <= 0.0:
+        return
+    frac = min(1.0, float(ore_kg) / ore_mass)
+    ship.hold_ore_book_kg = max(0.0, book_m - book_m * frac)
+    ship.hold_ore_water_kg = max(0.0, book_w - book_w * frac)
+
+
+def hold_ore_water_share(ship: Any, body_share: float | None) -> float | None:
+    """B-1 (canon §21.3): the hold's ORE-mix effective water share.
+
+    The booked parcel mass carries ITS OWN per-cell share; the UNBOOKED
+    ore (legacy seeds, pre-slice saves, birth refunds) keeps the body's
+    registered share -- the documented fallback. Returns ``body_share``
+    unchanged for an empty book / no partition (the legacy read, the
+    pre-B-1 seams' exact semantics); None passes through None (the
+    unmeasured degenerate never reads a share at all).
+    """
+    if body_share is None:
+        return None
+    stocks = getattr(ship, "chain_stocks", None)
+    book_m = float(getattr(ship, "hold_ore_book_kg", 0.0) or 0.0)
+    book_w = float(getattr(ship, "hold_ore_water_kg", 0.0) or 0.0)
+    if not stocks or book_m <= 0.0:
+        return body_share
+    ore_mass = float(stocks.get("ore", 0.0) or 0.0)
+    if ore_mass <= 0.0:
+        return body_share
+    unbooked = max(0.0, ore_mass - book_m)
+    return min(1.0, (book_w + unbooked * float(body_share)) / ore_mass)
 
 
 def add_scrap(ship: Any, kg: float) -> None:

@@ -440,6 +440,45 @@ def water_wt(chem: tuple[tuple[str, float], ...] | None) -> float | None:
     return oxide(chem, "H2O") / 100.0
 
 
+def parcel_water_wt(
+    episode_seed: int,
+    dep_id: int,
+    x: int,
+    y: int,
+    crust_water_wt: float,
+) -> float:
+    """The per-cell deterministic PARCEL water share (B-1, canon §21.3,
+    2026-12-49; the ore parcel provenance -- 'water belongs to the PARCEL,
+    not the body').
+
+    A seeded draw from the body's REGISTERED band: the measured crust
+    share x a uniform [0, 2] factor -- MEAN-PRESERVING (the expectation
+    equals the body's own measurement), the honest Class-B band for
+    hydrous fines (local H2O varies from dry patches to double the mean;
+    the registered spread is the band's own ±100%). The draw consumes
+    NO rng stream: a hash-derived one-shot generator keyed by the CELL
+    (deposit + coordinates + episode seed) -- the "mining" stream stays
+    bit-identical (the anchor discipline), and the SAME cell always
+    yields the SAME share: the parcel provenance is a property of the
+    GROUND, deterministic by seed (no per-op state, nothing to save).
+    A dry/unmeasured crust reads 0.0 WITHOUT any draw activity (the
+    dry-body scenes stay bit-identical by construction).
+    """
+    if crust_water_wt is None or crust_water_wt <= 0.0:
+        return 0.0
+    import hashlib
+
+    material = (
+        f"parcel-water:{int(episode_seed)}:{int(dep_id)}:"
+        f"{int(x)}:{int(y)}"
+    )
+    seed_int = int.from_bytes(
+        hashlib.sha256(material.encode()).digest()[:8], "big"
+    )
+    u = float(np.random.default_rng(seed_int).random())
+    return float(crust_water_wt) * 2.0 * u
+
+
 __all__ = [
     "CERES_CHEMISTRY",
     "EARTH_CHEMISTRY",
@@ -462,6 +501,7 @@ __all__ = [
     "metal_scale",
     "oxide",
     "palette_stops",
+    "parcel_water_wt",
     "rgb_to_hex",
     "silicate_scale",
     "water_wt",

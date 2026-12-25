@@ -107,11 +107,11 @@ def test_synth_plan_table() -> None:
     # separation gas loss, the liquefaction flash); the GROSS 9:1 / 8:1
     # stoichiometry is UNCHANGED -- it lives on the CLEAN-water basis
     # inside the module and the closure below pins it.
-    from vnp_sim.engineering.prop_stages import staged_plan
     from vnp_sim.engineering.production import (
         STORAGE_O2_PER_H2_KG,
         STORAGE_WATER_PER_H2_KG,
     )
+    from vnp_sim.engineering.prop_stages import staged_plan
 
     plan = staged_plan(0.27)
     prod, o2, _ = synth_plan("LH2", 0.27)
@@ -213,10 +213,6 @@ def test_refine_lh2_on_icy_ore_closes_the_material_balance() -> None:
     the full loss book (pin N48-B1 (a) at the seam). The vent is
     reported with an event + the additive o2_vented_kg book."""
     from vnp_sim.engineering import prop_stages
-    from vnp_sim.engineering.production import (
-        STORAGE_O2_PER_H2_KG,
-        STORAGE_WATER_PER_H2_KG,
-    )
 
     sim = _sim()
     ship = _designed(sim, "B-1")

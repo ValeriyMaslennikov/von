@@ -1340,6 +1340,13 @@ class EconomyMixin:
         # B-3: the substance plan BEFORE sizing (refuse before books).
         kind = ship.synth_product_kind()
         water = self.crust_water_wt(ship.planet_id) if ship.planet_id else None
+        # B-1 (canon §21.3): the HOLD's ORE-MIX share -- the mined parcels
+        # carry their OWN per-cell water share; the unbooked ore keeps the
+        # body's registered fallback. A booked DRY mix refuses separately
+        # from the body (the honest no_water_in_ore on the PARCEL).
+        from vnp_sim.engineering.production import hold_ore_water_share
+
+        water = hold_ore_water_share(ship, water)
         plan = synth_plan(kind, water)
         if plan is None:
             return self._fail(ship, synth_refusal(kind, water))
@@ -2136,6 +2143,11 @@ class EconomyMixin:
         # PROP_SYNTH_J_PER_KG basis -- byte-identical books.
         kind = ship.synth_product_kind()
         water = self.crust_water_wt(ship.planet_id) if ship.planet_id else None
+        # B-1 (canon §21.3): the HOLD's ORE-MIX share (the parcel books;
+        # the unbooked ore keeps the body's registered fallback).
+        from vnp_sim.engineering.production import hold_ore_water_share
+
+        water = hold_ore_water_share(ship, water)
         if kind == "LH2" and water is not None and water > 0.0:
             from vnp_sim.engineering.prop_stages import stage_energy_j_per_kg
 
@@ -2268,9 +2280,17 @@ class EconomyMixin:
             return self._fail(ship, "nothing_to_load")
         ship.hold_kg += got
         # PHASE 7 deeper: depot mass enters the ONE hold as raw ore.
+        # B-1 (canon §21.3): the PARCEL WATER BOOKS ride the depot -> hold
+        # move (the drawn batch's booked parts).
         from vnp_sim.engineering.production import add_ore
 
-        add_ore(ship, got)
+        _hb = getattr(surface, "_last_draw_book", None) or {}
+        add_ore(
+            ship,
+            got,
+            sum(b for b, _ in _hb.values()),
+            sum(w for _, w in _hb.values()),
+        )
         surface.export_mass(got)
         self._emit(
             "DEPOT_LOADED",

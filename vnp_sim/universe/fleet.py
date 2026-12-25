@@ -471,9 +471,18 @@ class FleetMixin:
         hold_load = self._take_from_depot(surface, want_hold)
         ship.hold_kg += hold_load
         # PHASE 7 deeper: depot mass enters the ONE hold as raw ore.
+        # B-1 (canon §21.3): the PARCEL WATER BOOKS ride the depot -> hold
+        # move (the drawn batch's booked parts; the unbooked share keeps
+        # the body's registered fallback).
         from vnp_sim.engineering.production import add_ore
 
-        add_ore(ship, hold_load)
+        _hb = getattr(surface, "_last_draw_book", None) or {}
+        add_ore(
+            ship,
+            hold_load,
+            sum(b for b, _ in _hb.values()),
+            sum(w for _, w in _hb.values()),
+        )
         # 2) ISRU: depot ore -> propellant, pumped into the tanks BEFORE
         #    ignition (you fill up on the surface, then launch). PHYS stage 10:
         #    the FUEL LINE tops the tank only to the fill the stack can still
@@ -514,6 +523,11 @@ class FleetMixin:
         # bit-identical.
         kind = ship.synth_product_kind()
         water = self.crust_water_wt(ship.planet_id)
+        # B-1 (canon §21.3): the DEPOT MIX share for the projection (the
+        # mined parcels carry their own share; the unbooked pile keeps
+        # the body's registered fallback).
+        if water is not None:
+            water = surface.depot_water_share(water)
         if kind == "LH2" and water is not None and water > 0.0:
             from vnp_sim.engineering.prop_stages import stage_energy_j_per_kg
 
@@ -587,33 +601,67 @@ class FleetMixin:
                     surface, product / chain.product_per_ore
                 )
                 if drawn_ore > 0.0:
-                    # the depot may give less: the batch follows the ORE it
-                    # actually drew, on the SAME staged chain
-                    product = drawn_ore * chain.product_per_ore
-                    lox_kg = drawn_ore * chain.lox_per_ore
-                    reject_kg = drawn_ore * chain.reject_per_ore
-                    o2_kg = drawn_ore * chain.o2_gross_per_ore
-                    chill_f = prop_stages.chilldown_kg(product)
-                    chill_o = prop_stages.chilldown_kg(lox_kg)
-                    o2_room = max(0.0, pool_room - (product - chill_f))
-                    placed_f, placed_o2 = ship.fill_stage_products(
-                        product - chill_f, min(lox_kg - chill_o, o2_room)
+                    # B-1 (canon §21.3): the batch follows the ORE it
+                    # actually drew, re-priced on the ACTUAL drawn mix
+                    # (the sequential drain is not the pile's average);
+                    # the window's energy re-caps the product at the
+                    # ACTUAL stage sum, the unprocessed ore RETURNS to
+                    # the depot with its books (put_depot_part -- never
+                    # a silent overdraw, never a silent mass loss).
+                    _actual = surface.last_draw_water_share(
+                        self.crust_water_wt(ship.planet_id)
                     )
-                    placed_fuel = placed_f + placed_o2
-                    vented_o2 = (lox_kg - chill_o) - placed_o2
-                    if vented_o2 > 0.0:
-                        ship.o2_vented_kg = (
-                            float(getattr(ship, "o2_vented_kg", 0.0)) + vented_o2
+                    if _actual <= 0.0:
+                        surface.put_depot_exact()
+                        drawn_ore = 0.0
+                    else:
+                        chain = prop_stages.staged_plan(_actual)
+                        product = drawn_ore * chain.product_per_ore
+                        _window_j = synth_cap * synth_j_per_kg
+                        _cap_product = (
+                            _window_j / chain.energy_j_per_kg_product
+                            if chain.energy_j_per_kg_product > 0.0
+                            else product
                         )
-                        self._emit(
-                            "O2_VENTED", ship_id=ship_id, kg=round(vented_o2, 3)
+                        if product > _cap_product:
+                            _processed = _cap_product / chain.product_per_ore
+                            surface.put_depot_part(drawn_ore - _processed)
+                            drawn_ore = _processed
+                            product = _cap_product
+                    if drawn_ore > 0.0:
+                        lox_kg = drawn_ore * chain.lox_per_ore
+                        reject_kg = drawn_ore * chain.reject_per_ore
+                        o2_kg = drawn_ore * chain.o2_gross_per_ore
+                        chill_f = prop_stages.chilldown_kg(product)
+                        chill_o = prop_stages.chilldown_kg(lox_kg)
+                        # the pool/TWR terms stay POOL terms: place the
+                        # product FIRST (its slot caps it), then the O2
+                        # by the pool headroom the PLACED product actually
+                        # consumed (a full LH2 slot frees the whole pool
+                        # room for the LOX -- the stack still lifts only
+                        # what entered the tanks)
+                        placed_f, _partial = ship.fill_stage_products(
+                            product - chill_f, 0.0
                         )
-                    staged_books = {
-                        "lox_kg": round(lox_kg, 3),
-                        "o2_gross_kg": round(o2_kg, 3),
-                        "reject_kg": round(reject_kg, 3),
-                        "chilldown_kg": round(chill_f + chill_o, 3),
-                    }
+                        o2_room = max(0.0, pool_room - placed_f)
+                        _, placed_o2 = ship.fill_stage_products(
+                            0.0, min(lox_kg - chill_o, o2_room)
+                        )
+                        placed_fuel = placed_f + placed_o2
+                        vented_o2 = (lox_kg - chill_o) - placed_o2
+                        if vented_o2 > 0.0:
+                            ship.o2_vented_kg = (
+                                float(getattr(ship, "o2_vented_kg", 0.0)) + vented_o2
+                            )
+                            self._emit(
+                                "O2_VENTED", ship_id=ship_id, kg=round(vented_o2, 3)
+                            )
+                        staged_books = {
+                            "lox_kg": round(lox_kg, 3),
+                            "o2_gross_kg": round(o2_kg, 3),
+                            "reject_kg": round(reject_kg, 3),
+                            "chilldown_kg": round(chill_f + chill_o, 3),
+                        }
         else:
             # a refused plan: no conversion on this body (the honest
             # reason reaches the bot through the refine seams; the launch
@@ -2188,13 +2236,16 @@ class FleetMixin:
         )
         space = ship.fuel_cap_kg - fuel
         want = ship.hold_kg
-        # B-1 (canon §21): the can_refine projection pays the SAME stage
-        # book the refine action pays (the V-18 discipline: the verdict's
-        # price IS the execution's price) -- the staged Σ for the
+        # B-1 (canon §21.4/V-18): the can_refine projection pays the SAME
+        # stage book the refine action pays -- the staged Σ for the
         # LH2-measured path, the registered PROP_SYNTH basis for every
-        # legacy degenerate.
+        # legacy degenerate. §21.3: the SAME parcel-mix share (the hold's
+        # ore book; the unbooked fallback keeps the body's share).
         kind = ship.synth_product_kind()
         water = self.crust_water_wt(ship.planet_id) if ship.planet_id else None
+        from vnp_sim.engineering.production import hold_ore_water_share
+
+        water = hold_ore_water_share(ship, water)
         if kind == "LH2" and water is not None and water > 0.0:
             from vnp_sim.engineering.prop_stages import stage_energy_j_per_kg
 

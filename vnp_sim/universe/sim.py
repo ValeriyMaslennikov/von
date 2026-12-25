@@ -748,6 +748,15 @@ class Ship:
     # legacy/storable paths never move it. Pre-B-1 pickles resume
     # without the attribute (0.0 -- the 3-R getattr pattern).
     o2_vented_kg: float = 0.0
+    # B-1 (canon §21.3, 2026-12-49): the HOLD's parcel water books -- the
+    # (booked mass, water kg) of the ORE partition's PARCELLED share (the
+    # mined ore carries its own per-cell water share; the unbooked ore
+    # keeps the body's registered share -- the documented fallback). All
+    # readers getattr-guarded; empty books = the pre-B-1 legacy
+    # (byte-identical). Drained by production.drain_ore_book at the ONE
+    # typed-draw choke point (rebalance_after_take / refine_ore).
+    hold_ore_book_kg: float = 0.0
+    hold_ore_water_kg: float = 0.0
     visited_stars: tuple[str, ...] = ()
     bot: Any = None
     bot_class: Any = None

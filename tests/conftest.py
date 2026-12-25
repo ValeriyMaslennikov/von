@@ -50,6 +50,17 @@ DESIGNED_ION_NTP = {
     # pinned 2-stage ion-cruise/NTP-bus architecture, stage 0 still the
     # ion cruise; only the tank split follows the physics now.
     "stage_fuel_frac": [0.25, 0.75],
+    # B-1 (canon §21.4, 2026-12-49; the dated rotation): NEW DESIGNS
+    # REQUIRE A SUBSTANCE -- the kinds-less designed proposal now refuses
+    # the birth with design_requires_substance (the historical silent
+    # storable auto-substitution was the free-universal-resource the
+    # owner banned). The reference blueprint DECLARES the deliberate
+    # legacy choice explicitly: storable tanks (the EXPLICIT declaration
+    # is honored -- kind_stock('storable') == the pool on a uniform
+    # mother, so the birth keeps the exact pre-B-1 plain-channel books;
+    # the real kinded children have their own _kinds fixtures with
+    # pumped mothers in the substance corpus).
+    "stage_tank_kinds": ["storable", "storable"],
 }
 
 # The parent's feed: always enough ore and a full tank, re-fed every
