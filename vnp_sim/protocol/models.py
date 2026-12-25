@@ -239,6 +239,13 @@ class UnitView(_Frozen):
     zbo_lift_w: float | None = None
     zbo_draw_w: float | None = None
     cooler_on: bool | None = None
+    # B-1 (canon §21.2): the additive O2-VENT book of the ISRU line --
+    # every kg of electrolysis-byproduct oxygen that left this craft's
+    # books without a consumer (the rover vents its whole separated O2
+    # stream as gas: there is no oxidizer tank aboard). None = the craft
+    # never vented (the legacy JSON stays identical); additive -- old
+    # clients ignore the key.
+    o2_vented_kg: float | None = None
 
 
 class ObservationSnapshot(_Frozen):

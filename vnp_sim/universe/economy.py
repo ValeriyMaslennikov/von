@@ -1343,7 +1343,7 @@ class EconomyMixin:
         plan = synth_plan(kind, water)
         if plan is None:
             return self._fail(ship, synth_refusal(kind, water))
-        yield_per_ore = plan[0]
+        staged_books: dict[str, Any] | None = None
         if kind in ("", "storable") or water is None:
             # B-2: the tanks take what the FILL POLICY can place (bus first,
             # then the auxiliaries) -- the conversion clamps at the placeable
@@ -1368,22 +1368,52 @@ class EconomyMixin:
             ship.fill_stage_tanks(conv)
             ore_kg = conv
         else:
-            # the substance-aware batch (product terms; the ORE feed is
-            # product / yield; the O2 byproduct places into the LOX
-            # slots, the excess vents).
+            # B-1 (canon §21): the STAGED chain -- the batch sizes on the
+            # staged NET yields and pays the SUM of the named stage
+            # energies (S1..S6, prop_stages) out of the SAME ONE window
+            # (V-10: the per-kg price never depends on rigs/batch); the
+            # O2 byproduct is the NET LOX after the separation and
+            # liquefaction losses; S8 flashes the transfer line at the
+            # placement (chilldown loss, booked); the LOX slot overflow
+            # VENTS with an event + the additive o2_vented_kg book.
+            from vnp_sim.engineering import prop_stages
+
+            chain = prop_stages.staged_plan(water)
             conv = min(
                 space,
-                ship.hold_kg * yield_per_ore,
+                ship.hold_kg * chain.product_per_ore,
                 chain_budget_kg(
-                    ship, self.tick, PROP_SYNTH_J_PER_KG, self._chain_flux(ship)
+                    ship,
+                    self.tick,
+                    chain.energy_j_per_kg_product,
+                    self._chain_flux(ship),
                 ),
                 ship.stage_kind_room_kg(kind),
             )
             if conv <= 1e-9:
                 return self._fail(ship, "plant_busy")  # window drained/busy
-            ore_kg = conv / yield_per_ore
+            ore_kg = conv / chain.product_per_ore
             ship.hold_kg -= ore_kg
-            ship.fill_stage_products(conv, ore_kg * float(water) - conv)
+            lox_kg = ore_kg * chain.lox_per_ore
+            reject_kg = ore_kg * chain.reject_per_ore
+            chill_f = prop_stages.chilldown_kg(conv)
+            chill_o = prop_stages.chilldown_kg(lox_kg)
+            _placed_f, placed_o2 = ship.fill_stage_products(
+                conv - chill_f, lox_kg - chill_o
+            )
+            vented_o2 = (lox_kg - chill_o) - placed_o2
+            if vented_o2 > 0.0:
+                ship.o2_vented_kg = (
+                    float(getattr(ship, "o2_vented_kg", 0.0)) + vented_o2
+                )
+                self._emit("O2_VENTED", ship_id=ship_id, kg=round(vented_o2, 3))
+            staged_books = {
+                "ore_kg": round(ore_kg, 3),
+                "lox_kg": round(lox_kg, 3),
+                "reject_kg": round(reject_kg, 3),
+                "chilldown_kg": round(chill_f + chill_o, 3),
+                "o2_vented_kg": round(vented_o2, 3),
+            }
         # M3 (night 23): the p-smelter draws the partitions ore-first too --
         # the same rebalance_after_take the chain refine performs (a no-op
         # unless the split exists); the phantom-ore class is closed.
@@ -1404,8 +1434,16 @@ class EconomyMixin:
         from vnp_sim.engineering.quality import SMELTER_WEAR_PER_KG
 
         ship.plant_wear = min(1.0, ship.plant_wear + ore_kg * SMELTER_WEAR_PER_KG)
+        # B-1: the staged batch publishes its honest books (ore feed, net
+        # LOX, the tailings return, the line flash, the vent) -- additive
+        # keys, ONLY on the substance path (the class-C path's payload
+        # stays byte-identical: ore == kg, no byproduct keys).
         self._emit(
-            "SHIP_ISRU", ship_id=ship_id, kg=round(conv, 1), state=ship.state
+            "SHIP_ISRU",
+            ship_id=ship_id,
+            kg=round(conv, 1),
+            state=ship.state,
+            **(staged_books or {}),
         )
         return True
 
@@ -1437,6 +1475,23 @@ class EconomyMixin:
         # A pilot may steer the blueprint; replication noise is applied on top,
         # so even a designed child is not an exact copy (that is the evolution).
         base = self.apply_design(ship, design) if design else ship.genome
+        # B-1 (canon §21.4, 2026-12-49): the SUBSTANCE gate -- a DESIGNED
+        # proposal that never NAMES a tank kind refuses the birth with
+        # `design_requires_substance`: the historical silent "storable"
+        # fallback for new constructions was the auto-substitution the
+        # owner banned (TZ-LOX-LH2 §9 п.1/п.3). An EXPLICIT "storable"
+        # declaration is honored (a deliberate legacy choice), and a real
+        # PARENT substance inherits as before (the designed lineage).
+        if design and base.is_stage_designed:
+            _explicit = design.get("stage_tank_kinds")
+            _parent_kinds = (
+                getattr(ship.genome, "stage_tank_kinds", ()) or ()
+            )
+            if not (isinstance(_explicit, (list, tuple)) and len(_explicit) > 0):
+                if not any(
+                    k and k != "storable" for k in _parent_kinds
+                ):
+                    return self._fail(ship, "design_requires_substance")
         child_genome = base.mutate(mut_rng, tech_level(self))
         # 2026-12-04: the price is the ACTUAL child's component sum (the
         # assembly in engineering/probe.py; dry == sum of its components)
@@ -2073,20 +2128,32 @@ class EconomyMixin:
         # disambiguation the bot contract pins).
         if want <= 1e-9 or space <= 1e-9:
             return self._fail(ship, "nothing_to_refine")
+        # B-1 (canon §21): the KIND and the WATER are read BEFORE the
+        # budget so the LH2-measured window pays the SUM of the named
+        # stage energies (S1..S6) -- the same ONE window, the honest
+        # per-kg price (V-10). Every legacy degenerate (storable,
+        # unmeasured crust, dry refusal) keeps the registered
+        # PROP_SYNTH_J_PER_KG basis -- byte-identical books.
+        kind = ship.synth_product_kind()
+        water = self.crust_water_wt(ship.planet_id) if ship.planet_id else None
+        if kind == "LH2" and water is not None and water > 0.0:
+            from vnp_sim.engineering.prop_stages import stage_energy_j_per_kg
+
+            synth_j_per_kg = stage_energy_j_per_kg(water)
+        else:
+            synth_j_per_kg = PROP_SYNTH_J_PER_KG
         budget = chain_budget_kg(
-            ship, self.tick, PROP_SYNTH_J_PER_KG, self._chain_flux(ship)
+            ship, self.tick, synth_j_per_kg, self._chain_flux(ship)
         )
         if budget <= 1e-9:
             return self._fail(ship, "plant_busy")
         # B-3: the substance plan (the bus kind x the local crust).
-        kind = ship.synth_product_kind()
-        water = self.crust_water_wt(ship.planet_id) if ship.planet_id else None
         plan = synth_plan(kind, water)
         if plan is None:
             # the honest refusal BEFORE any book moves (dry crust / not
             # mineable); refusals never stamp the window (3-R).
             return self._fail(ship, synth_refusal(kind, water))
-        yield_per_ore = plan[0]
+        staged_books: dict[str, Any] | None = None
         if kind in ("", "storable") or water is None:
             # the exact legacy class-C path (1:1) -- byte-identical. An
             # UNMEASURED crust keeps the same 1:1 degenerate for EVERY
@@ -2105,20 +2172,41 @@ class EconomyMixin:
             o2_kg = 0.0
             vented_o2 = 0.0
         else:
-            # the substance-aware batch: the PRODUCT terms size it; the
-            # ore feed is product / yield; the O2 byproduct goes to the
-            # LOX slots (fill_stage_products, bus-first) and the excess
-            # vents honestly (there is no O2 store aboard).
+            # B-1 (canon §21): the STAGED chain -- the batch sizes on the
+            # NET yields (the eta chain NEVER tuned back to the old 9:1);
+            # the O2 book splits honestly: o2_kg is the GROSS
+            # electrolyzer byproduct, lox_kg the NET deliverable after
+            # the separation/liquefaction losses; S8 flashes the line at
+            # the placement (chilldown, booked); the LOX slot overflow
+            # VENTS with an event + the additive o2_vented_kg book.
+            from vnp_sim.engineering import prop_stages
+
+            chain = prop_stages.staged_plan(water)
             room_kg = ship.stage_kind_room_kg(kind)
-            conv = max(0.0, min(want * yield_per_ore, space, budget, room_kg))
+            conv = max(0.0, min(want * chain.product_per_ore, space, budget, room_kg))
             if conv <= 1e-9:
                 return self._fail(ship, "nothing_to_refine")
-            ore_kg = conv / yield_per_ore
-            water_kg = ore_kg * float(water)
-            o2_kg = water_kg - conv
+            ore_kg = conv / chain.product_per_ore
+            lox_kg = ore_kg * chain.lox_per_ore
+            o2_kg = ore_kg * chain.o2_gross_per_ore
+            reject_kg = ore_kg * chain.reject_per_ore
+            chill_f = prop_stages.chilldown_kg(conv)
+            chill_o = prop_stages.chilldown_kg(lox_kg)
             ship.hold_kg -= ore_kg
-            _, placed_o2 = ship.fill_stage_products(conv, o2_kg)
-            vented_o2 = o2_kg - placed_o2
+            _placed_f, placed_o2 = ship.fill_stage_products(
+                conv - chill_f, lox_kg - chill_o
+            )
+            vented_o2 = (lox_kg - chill_o) - placed_o2
+            if vented_o2 > 0.0:
+                ship.o2_vented_kg = (
+                    float(getattr(ship, "o2_vented_kg", 0.0)) + vented_o2
+                )
+                self._emit("O2_VENTED", ship_id=ship_id, kg=round(vented_o2, 3))
+            staged_books = {
+                "lox_kg": round(lox_kg, 3),
+                "reject_kg": round(reject_kg, 3),
+                "chilldown_kg": round(chill_f + chill_o, 3),
+            }
         # PHASE 7 deeper: the p-smelter draws the partitions ore-first too
         # (the honest feed order; a no-op unless the split exists).
         from vnp_sim.engineering.production import rebalance_after_take
@@ -2148,6 +2236,10 @@ class EconomyMixin:
             ore_kg=round(ore_kg, 3),
             o2_kg=round(o2_kg, 3),
             vented_o2_kg=round(vented_o2, 3),
+            # B-1 additive fields, ONLY on the staged path (the class-C
+            # payload is byte-identical): the net LOX deliverable, the
+            # purify reject return, the S8 line flash.
+            **(staged_books or {}),
         )
         return True
 

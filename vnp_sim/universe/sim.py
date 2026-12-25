@@ -740,6 +740,14 @@ class Ship:
     # Pre-N24 pickles resume without the attribute -- every reader is
     # getattr-guarded (the 3-R pattern).
     inbox: list[dict[str, Any]] = field(default_factory=list)
+    # B-1 (canon §21.2): the cumulative additive O2-VENT book -- every kg
+    # of electrolysis-byproduct oxygen that ever left this craft's books
+    # without a consumer (the LOX slot overflow at the placement seams;
+    # the vent-side line flash has its own loss entry). Published only
+    # when > 0 (the additive-key rule -- never a silent default); the
+    # legacy/storable paths never move it. Pre-B-1 pickles resume
+    # without the attribute (0.0 -- the 3-R getattr pattern).
+    o2_vented_kg: float = 0.0
     visited_stars: tuple[str, ...] = ()
     bot: Any = None
     bot_class: Any = None
@@ -5869,6 +5877,15 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 **(
                     {"cryo": _cryo_block}
                     if _cryo_block is not None
+                    else {}
+                ),
+                # B-1 (canon §21.2): the additive O2-VENT book -- published
+                # ONLY when the craft ever vented byproduct oxygen (the
+                # LOX slot overflow at the placement seams); the legacy and
+                # storable fleets keep the exact legacy observation.
+                **(
+                    {"o2_vented_kg": round(float(ship.o2_vented_kg), 1)}
+                    if float(getattr(ship, "o2_vented_kg", 0.0)) > 0.0
                     else {}
                 ),
                 # N45 (canon §16.5): the bus line mirrors to_view's three

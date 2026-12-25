@@ -516,6 +516,15 @@ class ReproductionMixin:
         # landing-end stages; trim: the tail cuts). Kinds ride DESIGNED
         # stacks only: a uniform outcome (empty stage_fams) clamps to () --
         # the substance-blind legacy path, byte-identical.
+        # B-1 (canon §21.4, 2026-12-49): NEW DESIGNS REQUIRE A SUBSTANCE --
+        # the SILENT "storable" resolution for a designed stage whose
+        # proposal declared no kind and whose parent carries none is the
+        # auto-substitution the owner banned (TZ-LOX-LH2 §9 п.1/п.3). The
+        # refusal lives at the BIRTH (economy.build_child's
+        # design_requires_substance gate, reading the proposal vs the
+        # parent's kinds): an explicit "storable" is honored (a deliberate
+        # legacy choice), the uniform outcome and the inherited designed
+        # lineage are untouched.
         stage_kinds: tuple[str, ...] = ()
         parent_kinds = list(getattr(g, "stage_tank_kinds", ()) or ())
         raw_kinds = design.get("stage_tank_kinds")
@@ -540,7 +549,8 @@ class ReproductionMixin:
                 cand = raw if isinstance(raw, str) else None
                 if cand == "LOX" or cand not in REAGENTS:
                     cand = None  # LOX: the pair's second slot only; never primary
-                kinds.append(cand if cand in legal else pk)
+                resolved = cand if cand in legal else pk
+                kinds.append(resolved)
             stage_kinds = tuple(kinds)
 
         # --- B-4 (TZ-CORE-1-VARIANT-B §10 п.2, cycle 7 2026-12-37/38): ---

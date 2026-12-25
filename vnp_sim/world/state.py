@@ -845,6 +845,13 @@ class WorldState:
             zbo_lift_w=zbo_lift_w,
             zbo_draw_w=zbo_draw_w,
             cooler_on=cooler_on,
+            # B-1 (canon §21.2): the additive O2-VENT book (None = never
+            # vented -- the legacy JSON stays identical).
+            o2_vented_kg=(
+                round(float(getattr(unit, "o2_vented_kg", 0.0)), 1)
+                if float(getattr(unit, "o2_vented_kg", 0.0)) > 0.0
+                else None
+            ),
         )
 
     def snapshot_for(self, unit: Unit) -> ObservationSnapshot:
@@ -1523,7 +1530,7 @@ class WorldState:
         """One tick of propellant synthesis: rate-limited and power-limited.
 
         The conversion draws stored ore into the tank (mass conserved via
-        the export ledger) and spends DRONE_REFUEL_KWH_PER_KG per kg. A low
+        the export ledger) and pays the per-kg energy price below. A low
         battery throttles the plant to the solar input instead of failing:
         electrolysis does not spoil because the sun set.
 
@@ -1531,27 +1538,49 @@ class WorldState:
         is the product divided by the local yield (the class-C 1:1 on
         unmeasured crusts; the water 9:1 electrolysis on measured ones,
         the dry rock + the vented O2 leaving with the drawn ore's export).
-        The energy price stays per kg of PRODUCT (V-13's own convention --
-        60 kWh/kg of H2).
+        The energy price stays per kg of PRODUCT -- the STAGED sum of the
+        named stage energies on a measured wet crust (B-1, canon §21);
+        the legacy degenerate keeps V-13's own 60 kWh/kg basis.
         """
         space_kg = unit.fuel_cap_kg - unit.fuel_kg
         want_kg = min(DRONE_REFUEL_KG_PER_TICK, space_kg)
         if want_kg <= 0.0:
             self._complete_refuel(unit, events)
             return
+        # B-1 (canon §21): the rover line runs the STAGED chain on a
+        # measured wet crust -- with produce_lox=False: the rover has NO
+        # oxidizer tank, the O2 byproduct vents as gas after S4 (booked,
+        # the additive o2_vented_kg counter -- the old silent discard of
+        # plan[1] is closed), and the chain never pays the S6 LOX
+        # liquefaction duty for a fluid nobody stores. The battery pays
+        # the SUM of the named stage energies (S1..S5) per kg product.
+        # Every legacy degenerate (unmeasured crust, dry refusal) keeps
+        # the registered DRONE_REFUEL_KWH_PER_KG basis bit-identically.
+        from vnp_sim.engineering import prop_stages
+
+        _staged = None
+        if self._crust_water_wt is not None and self._crust_water_wt > 0.0:
+            _staged = prop_stages.staged_plan(
+                self._crust_water_wt, produce_lox=False
+            )
+        _kwh_per_kg = (
+            _staged.energy_j_per_kg_product / 3.6e6
+            if _staged is not None
+            else DRONE_REFUEL_KWH_PER_KG
+        )
         # Power gate: the plant may draw the battery down to the survival
         # reserve -- never past it. Past the reserve the rover dies of
         # energy_starvation the same night and the fleet loses its miner.
         affordable_kg = (
-            max(0.0, unit.energy_kwh - REFUEL_RESERVE_KWH) / DRONE_REFUEL_KWH_PER_KG
+            max(0.0, unit.energy_kwh - REFUEL_RESERVE_KWH) / _kwh_per_kg
         )
         converted = min(want_kg, max(0.0, affordable_kg))
         if converted <= 1e-9:
             unit.action_ticks_left += 1  # stall: waiting for daylight
             return
         # B-3: the ore feed per kg of product (1:1 class-C when the crust
-        # is unmeasured; the water share 9:1 when it is). B-11: the
-        # substance itself is the drone row's own kind (one source).
+        # is unmeasured; the staged NET water share when it is).
+        # B-11: the substance itself is the drone row's own kind (one source).
         from vnp_sim.engineering.production import synth_plan
 
         plan = synth_plan(DRONE_TANK_KIND, self._crust_water_wt)
@@ -1566,12 +1595,23 @@ class WorldState:
             self._complete_refuel(unit, events)
             return
         product = taken * yield_per_ore
-        if not unit.consume(product * DRONE_REFUEL_KWH_PER_KG):
+        if not unit.consume(product * _kwh_per_kg):
             # Rounding edge: put the ore back (world is the truth-owner).
             self.put_depot_exact()
             unit.action_ticks_left += 1
             return
         unit.fuel_kg += product
+        # B-1 (canon §21.2): the O2 byproduct of the staged line -- the
+        # rover has NO oxidizer slot, so the whole SEPARATED O2 stream
+        # (after S4) vents as gas: booked on the additive counter, never
+        # a silent default. The legacy degenerate books nothing (plan[1]
+        # is 0 there; the counter never publishes).
+        if _staged is not None:
+            _vented_o2 = taken * _staged.o2_gas_per_ore
+            if _vented_o2 > 0.0:
+                unit.o2_vented_kg = (
+                    float(getattr(unit, "o2_vented_kg", 0.0)) + _vented_o2
+                )
         # the drawn ore leaves the planet's books in full: the tank keeps
         # the product, the dry rock and the vented O2 go overboard.
         self.export_mass(taken)
@@ -1585,13 +1625,18 @@ class WorldState:
         unit.current = None
         unit.state_label = "idle"
         unit.action_ticks_left = 0
-        events.append(
-            {
-                "event": "FUEL_SYNTHESIZED",
-                "unit_id": unit.id,
-                "fuel_kg": round(unit.fuel_kg, 3),
-            }
-        )
+        # B-1 (canon §21.2): the additive vent book publishes ONLY when
+        # the craft ever vented (never a silent default; the legacy
+        # degenerate keeps the exact legacy payload).
+        _vent = float(getattr(unit, "o2_vented_kg", 0.0))
+        payload: dict[str, Any] = {
+            "event": "FUEL_SYNTHESIZED",
+            "unit_id": unit.id,
+            "fuel_kg": round(unit.fuel_kg, 3),
+        }
+        if _vent > 0.0:
+            payload["o2_vented_kg"] = round(_vent, 3)
+        events.append(payload)
 
     def _start_repair(
         self, unit: Unit, action: Repair, events: list

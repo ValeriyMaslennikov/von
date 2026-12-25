@@ -265,13 +265,36 @@ def test_a_storable_parent_refuses_the_cryo_child_with_the_cause() -> None:
 
 def test_the_uniform_birth_keeps_the_exact_legacy_path() -> None:
     """kind_stock('storable') == the pool on a uniform ship, so the
-    kinded branch is UNREACHABLE for every storable birth: the reference
-    designed blueprint (no kinds) still builds through the plain
-    channel, and the child carries no kinds (the degenerate storable
-    structs the B-2/B-3 pins replay on)."""
+    kinded branch is UNREACHABLE for every storable birth. Re-pinned
+    2026-12-49 for the B-1 SUBSTANCE gate (canon §21.4): the reference
+    designed blueprint WITHOUT kinds no longer auto-substitutes storable
+    -- the owner banned the free universal resource for new designs
+    (TZ-LOX-LH2 §9 п.1/п.3), so the birth refuses with
+    `design_requires_substance`. The explicit "storable" declaration is
+    honored (a deliberate legacy choice) and the child then carries the
+    plain storable structs exactly as before."""
     sim = _sim()
     parent = _spawn(sim, "S-1")
     assert parent.kind_stock_kg("storable") == parent.fuel_kg
+    # (1) the dated B-1 differential: kinds-less designed blueprint REFUSES
+    for _ in range(3):
+        parent.hold_kg = HOLD_FEED_KG
+        parent.set_tanks(parent.fuel_cap_kg)
+        assert not sim.build_child(
+            "S-1",
+            design={
+                "engine": ION,
+                "stages": 2,
+                "engines": 2,
+                "stage_engines": [ION, NTP],
+                "stage_fuel_frac": [0.25, 0.75],
+            },
+        )
+        assert parent.last_result == "design_requires_substance"
+        assert parent.children == 0
+        assert "S-1-c1" not in sim.ships
+    # (2) the EXPLICIT storable declaration builds through the plain
+    # channel: the child carries the declared storable structs verbatim
     for _ in range(40):
         parent.hold_kg = HOLD_FEED_KG
         parent.set_tanks(parent.fuel_cap_kg)
@@ -283,13 +306,14 @@ def test_the_uniform_birth_keeps_the_exact_legacy_path() -> None:
                 "engines": 2,
                 "stage_engines": [ION, NTP],
                 "stage_fuel_frac": [0.25, 0.75],
+                "stage_tank_kinds": ["storable", "storable"],
             },
         ):
             child = sim.ships["S-1-c1"]
-            assert child.genome.stage_tank_kinds == ()
+            assert child.genome.stage_tank_kinds == ("storable", "storable")
             assert all(
                 s.propellant_kind == "storable"
                 for s in getattr(child, "stage_structs", ())
             )
             return
-    pytest.fail("the plain designed child never built (acceptance changed?)")
+    pytest.fail("the explicitly-storable designed child never built")

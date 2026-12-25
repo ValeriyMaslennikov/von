@@ -507,17 +507,29 @@ class FleetMixin:
             synth_plan,
         )
 
+        # B-1 (canon §21): the kind/water read BEFORE the window budget so
+        # the LH2-measured launch line pays the SUM of the named stage
+        # energies (S1..S6) out of the SAME ONE window (V-10) -- every
+        # legacy degenerate keeps the registered PROP_SYNTH basis
+        # bit-identical.
+        kind = ship.synth_product_kind()
+        water = self.crust_water_wt(ship.planet_id)
+        if kind == "LH2" and water is not None and water > 0.0:
+            from vnp_sim.engineering.prop_stages import stage_energy_j_per_kg
+
+            synth_j_per_kg = stage_energy_j_per_kg(water)
+        else:
+            synth_j_per_kg = PROP_SYNTH_J_PER_KG
         synth_cap = chain_budget_kg(
-            ship, self.tick, PROP_SYNTH_J_PER_KG, self._chain_flux(ship)
+            ship, self.tick, synth_j_per_kg, self._chain_flux(ship)
         )
         # B-3 / V-11 (cycle 4 2026-12-35): the fuel line is SUBSTANCE-AWARE
         # like every other conversion seam -- the product kind is the bus
         # stage's declared tank kind; a refused plan (dry crust for an LH2
         # bus, xenon) synthesizes NOTHING here and the honest ascent gate
         # below prices the launch on the tank the ship actually has.
-        kind = ship.synth_product_kind()
-        water = self.crust_water_wt(ship.planet_id)
         plan = synth_plan(kind, water)
+        staged_books: dict[str, Any] | None = None
         # B-2: the tanks take only what the FILL POLICY can still place
         # (bus first, auxiliaries in ascending order; carried tanks hold).
         # Uniform: the room IS the pool headroom -- the exact legacy min()
@@ -549,12 +561,16 @@ class FleetMixin:
             vented_o2 = 0.0
             ship.fill_stage_tanks(fuel_load)  # the B-2 fill policy (verbatim)
         elif plan is not None:
-            # the substance-aware batch: the pool/TWR terms stay POOL
-            # terms (the stack must still LIFT what the line places), the
-            # batch sizes in PRODUCT kg and the depot gives the ORE feed
-            # (product / yield); the O2 byproduct places into the LOX
-            # slots within the pool headroom, the excess vents.
-            yield_per_ore = plan[0]
+            # B-1 (canon §21): the STAGED batch -- the pool/TWR terms stay
+            # POOL terms (the stack must still LIFT what the line places),
+            # the batch sizes in PRODUCT kg on the NET staged yields and
+            # the depot gives the ORE feed; S8 flashes the line at the
+            # placement (chilldown, booked); the O2 byproduct (NET LOX)
+            # places into the LOX slots within the pool headroom, the
+            # excess VENTS with an event + the additive o2_vented_kg book.
+            from vnp_sim.engineering import prop_stages
+
+            chain = prop_stages.staged_plan(water)
             pool_room = min(
                 ship.fuel_cap_kg - ship.fuel_kg,
                 max(0.0, fill_cap - ship.fuel_kg),
@@ -565,17 +581,39 @@ class FleetMixin:
             drawn_ore = 0.0
             placed_fuel = 0.0
             vented_o2 = 0.0
+            staged_books = None
             if product > 0.0:
-                drawn_ore = self._take_from_depot(surface, product / yield_per_ore)
+                drawn_ore = self._take_from_depot(
+                    surface, product / chain.product_per_ore
+                )
                 if drawn_ore > 0.0:
-                    product = drawn_ore * yield_per_ore  # the depot may give less
-                    o2_kg = drawn_ore * float(water) - product
-                    o2_room = max(0.0, pool_room - product)
+                    # the depot may give less: the batch follows the ORE it
+                    # actually drew, on the SAME staged chain
+                    product = drawn_ore * chain.product_per_ore
+                    lox_kg = drawn_ore * chain.lox_per_ore
+                    reject_kg = drawn_ore * chain.reject_per_ore
+                    o2_kg = drawn_ore * chain.o2_gross_per_ore
+                    chill_f = prop_stages.chilldown_kg(product)
+                    chill_o = prop_stages.chilldown_kg(lox_kg)
+                    o2_room = max(0.0, pool_room - (product - chill_f))
                     placed_f, placed_o2 = ship.fill_stage_products(
-                        product, min(o2_kg, o2_room)
+                        product - chill_f, min(lox_kg - chill_o, o2_room)
                     )
                     placed_fuel = placed_f + placed_o2
-                    vented_o2 = o2_kg - placed_o2
+                    vented_o2 = (lox_kg - chill_o) - placed_o2
+                    if vented_o2 > 0.0:
+                        ship.o2_vented_kg = (
+                            float(getattr(ship, "o2_vented_kg", 0.0)) + vented_o2
+                        )
+                        self._emit(
+                            "O2_VENTED", ship_id=ship_id, kg=round(vented_o2, 3)
+                        )
+                    staged_books = {
+                        "lox_kg": round(lox_kg, 3),
+                        "o2_gross_kg": round(o2_kg, 3),
+                        "reject_kg": round(reject_kg, 3),
+                        "chilldown_kg": round(chill_f + chill_o, 3),
+                    }
         else:
             # a refused plan: no conversion on this body (the honest
             # reason reaches the bot through the refine seams; the launch
@@ -602,6 +640,9 @@ class FleetMixin:
                 # byproduct (the storable path: drawn == placed, vent 0).
                 drawn_ore_kg=round(drawn_ore, 3),
                 vented_o2_kg=round(vented_o2, 3),
+                # B-1 additive, ONLY on the staged path (the class-C
+                # payload is byte-identical).
+                **(staged_books or {}),
             )
         # 3) Ascent burn -- HONEST Meshchersky launch (PHYS stage 10): the
         #    gravity losses are priced from the craft's REAL ignition stack
@@ -2147,14 +2188,25 @@ class FleetMixin:
         )
         space = ship.fuel_cap_kg - fuel
         want = ship.hold_kg
+        # B-1 (canon §21): the can_refine projection pays the SAME stage
+        # book the refine action pays (the V-18 discipline: the verdict's
+        # price IS the execution's price) -- the staged Σ for the
+        # LH2-measured path, the registered PROP_SYNTH basis for every
+        # legacy degenerate.
+        kind = ship.synth_product_kind()
+        water = self.crust_water_wt(ship.planet_id) if ship.planet_id else None
+        if kind == "LH2" and water is not None and water > 0.0:
+            from vnp_sim.engineering.prop_stages import stage_energy_j_per_kg
+
+            synth_j_per_kg = stage_energy_j_per_kg(water)
+        else:
+            synth_j_per_kg = PROP_SYNTH_J_PER_KG
         budget = chain_budget_kg(
             ship,
             self.tick + DECIDE_EVERY_TICKS,
-            PROP_SYNTH_J_PER_KG,
+            synth_j_per_kg,
             self._chain_flux(ship),
         )
-        kind = ship.synth_product_kind()
-        water = self.crust_water_wt(ship.planet_id) if ship.planet_id else None
         plan = synth_plan(kind, water)
         ready = 0.0
         if want > 1e-9 and space > 1e-9 and budget > 1e-9 and plan is not None:
@@ -2164,8 +2216,21 @@ class FleetMixin:
                     conv = min(conv, ship.stage_fill_room_kg())
                 ready = conv
             else:
+                # B-1: the staged NET yields project the readiness (the
+                # staged_plan call mirrors the refine action's books)
+                from vnp_sim.engineering import prop_stages
+
+                chain = prop_stages.staged_plan(water)
                 room_kg = ship.stage_kind_room_kg(kind)
-                ready = max(0.0, min(want * plan[0], space, budget, room_kg))
+                ready = max(
+                    0.0,
+                    min(
+                        want * chain.product_per_ore,
+                        space,
+                        budget,
+                        room_kg,
+                    ),
+                )
         verdict["refine_ready_kg"] = ready
         verdict["can_refine"] = ready > 1e-9
         # (4) can_skim -- skim_belt()'s own gates under the owner gate.

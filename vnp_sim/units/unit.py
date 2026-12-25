@@ -311,6 +311,12 @@ class Unit:
         # WITHOUT the attribute and every reader is getattr-guarded (the
         # honest zero -- "no invented age", never a retroactive debit).
         self.boiled_kg = 0.0
+        # B-1 (canon §21.2): the additive O2-VENT book -- every kg of
+        # electrolysis-byproduct oxygen that left this craft's books
+        # without a consumer (the rover has NO oxidizer tank: the whole
+        # separated O2 stream vents as gas after S4). Published in
+        # FUEL_SYNTHESIZED ONLY when > 0 (the additive-key rule).
+        self.o2_vented_kg = 0.0
 
     @property
     def cargo_kg(self) -> float:
@@ -416,6 +422,10 @@ class Unit:
         # save path, the reactor_blocks/as_dict idiom).
         if self.zbo_coolers:
             d["zbo_coolers"] = int(self.zbo_coolers)
+        # B-1 (canon §21.2): the O2-VENT book rides the save only when
+        # the craft ever vented (the same 3-R additive idiom).
+        if self.o2_vented_kg:
+            d["o2_vented_kg"] = float(self.o2_vented_kg)
         return d
 
     @classmethod
@@ -471,4 +481,8 @@ class Unit:
         # pre-slice save (no key) reads the honest 0: the craft it saved
         # carried none, and no hardware is invented backwards.
         unit.zbo_coolers = max(0, min(DRONE_ZBO_MAX, int(data.get("zbo_coolers", 0) or 0)))
+        # B-1 (canon §21.2): the vent book resumes the same way -- a
+        # pre-slice save (no key) reads the honest 0.0: the craft it
+        # saved never vented oxygen.
+        unit.o2_vented_kg = float(data.get("o2_vented_kg", 0.0) or 0.0)
         return unit

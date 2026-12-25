@@ -192,26 +192,33 @@ SYNTH_REFUSAL_NOT_MINEABLE = "substance_not_mineable"
 def synth_plan(
     kind: str, crust_water_wt: float | None
 ) -> tuple[float, float, str] | None:
-    """The ore -> propellant MASS plan for one tank substance (B-3).
+    """The ore -> propellant MASS plan for one tank substance (B-3/B-1).
 
     Returns ``(product_per_ore, o2_per_ore, reason)`` -- the product and
-    the O2 byproduct per ONE kg of drawn ore -- or ``None`` for a refusal
-    (``reason`` in SYNTH_REFUSAL_*). ``None`` for ``crust_water_wt``
-    means the body carries NO measured chemistry (every legacy/test
-    world): the pre-N26 class-C convention holds -- the ore converts 1:1
-    with no byproduct, for EVERY kind (the registered degenerate the
-    anchors and the whole legacy battery replay on).
+    the O2-side deliverable per ONE kg of drawn ore -- or ``None`` for a
+    refusal (``reason`` in SYNTH_REFUSAL_*). ``None`` for
+    ``crust_water_wt`` means the body carries NO measured chemistry
+    (every legacy/test world): the pre-N26 class-C convention holds --
+    the ore converts 1:1 with no byproduct, for EVERY kind (the
+    registered degenerate the anchors and the whole legacy battery
+    replay on).
 
     - "storable" (and "" -- the historical water-like default): the
       registered V-11 class-C share -- 1:1 from the ore, whatever the
       crust. Re-pricing the storable path rotates every uniform anchor
       and the N33 departure economy: an owner-gated slice, never a
       night decision.
-    - "LH2": the ore's WATER electrolyzed 9:1 (+8:1 O2 byproduct). A dry
-      crust (water_wt == 0 -- measured sol-earth/mercury/mars, every
-      inner basaltic draw) refuses SYNTH_REFUSAL_NO_WATER: hydrogen
-      cannot be mined where the rock carries none (the honest ISRU
-      geography, TZ §9.1).
+    - "LH2" (B-1, canon §21): the STAGED chain S1-S8 of
+      prop_stages.staged_plan -- the tuple's yields are the NET
+      deliverables after the named stage losses (purify reject returns,
+      separation gas loss, liquefaction flash; the line's chilldown and
+      the slot overflow book at the SEAM). The GROSS 9:1 / 8:1
+      stoichiometry (the registered constants) lives inside the module;
+      the product of the eta chain is NEVER tuned back to the old 9:1
+      -- the honest yields drop. A dry crust (water_wt == 0 -- measured
+      sol-earth/mercury/mars, every inner basaltic draw) refuses
+      SYNTH_REFUSAL_NO_WATER: hydrogen cannot be mined where the rock
+      carries none (the honest ISRU geography, TZ §9.1).
     - "xenon" (or any other table substance): SYNTH_REFUSAL_NOT_MINEABLE
       -- xenon is 0.1 ppm crustal (the catalog's own note): recycling and
       transfers only, never synthesis.
@@ -223,8 +230,10 @@ def synth_plan(
     if kind == "LH2":
         if crust_water_wt <= 0.0:
             return None  # SYNTH_REFUSAL_NO_WATER
-        return (crust_water_wt / STORAGE_WATER_PER_H2_KG, crust_water_wt
-                - crust_water_wt / STORAGE_WATER_PER_H2_KG, "")
+        from vnp_sim.engineering.prop_stages import staged_plan
+
+        plan = staged_plan(crust_water_wt)  # the ship line (LOX produced)
+        return (plan.product_per_ore, plan.lox_per_ore, "")
     return None  # xenon and anything not mineable: SYNTH_REFUSAL_NOT_MINEABLE
 
 

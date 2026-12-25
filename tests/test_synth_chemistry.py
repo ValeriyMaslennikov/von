@@ -100,11 +100,33 @@ def test_synth_plan_table() -> None:
     for crust in (None, 0.0, 0.27):
         assert synth_plan("storable", crust) == (1.0, 0.0, "")
         assert synth_plan("", crust) == (1.0, 0.0, "")
-    # LH2 on Ceres-class rock: 0.27/9 H2 + the complement O2 per kg ore
+    # LH2 on Ceres-class rock: the B-1 STAGED chain (2026-12-49, canon
+    # §21; the dated rotation of the pre-B-1 single-conversion pins
+    # prod=0.03 / o2=0.24). The tuple's yields are now the NET
+    # deliverables after the NAMED stage losses (the purify reject, the
+    # separation gas loss, the liquefaction flash); the GROSS 9:1 / 8:1
+    # stoichiometry is UNCHANGED -- it lives on the CLEAN-water basis
+    # inside the module and the closure below pins it.
+    from vnp_sim.engineering.prop_stages import staged_plan
+    from vnp_sim.engineering.production import (
+        STORAGE_O2_PER_H2_KG,
+        STORAGE_WATER_PER_H2_KG,
+    )
+
+    plan = staged_plan(0.27)
     prod, o2, _ = synth_plan("LH2", 0.27)
-    assert prod == pytest.approx(0.03, abs=1e-9)
-    assert prod + o2 == pytest.approx(0.27, abs=1e-12)  # water = H2 + O2
-    assert o2 / prod == pytest.approx(8.0, rel=1e-9)  # the 8:1 byproduct
+    assert prod == pytest.approx(plan.product_per_ore, rel=1e-12)
+    assert o2 == pytest.approx(plan.lox_per_ore, rel=1e-12)
+    assert prod < 0.03  # the losses honestly DROP the yield (never tuned)
+    # the GROSS stoichiometry on the clean water reaching the stack:
+    # 9:1 water->H2 (+ the 8:1 O2 complement), bit-exact by construction
+    clean = 0.27 - plan.reject_per_ore
+    assert clean == pytest.approx(
+        clean / STORAGE_WATER_PER_H2_KG + plan.o2_gross_per_ore, rel=1e-12
+    )  # clean water == gross H2 + gross O2 (the mass core)
+    assert plan.o2_gross_per_ore == pytest.approx(
+        clean * STORAGE_O2_PER_H2_KG / STORAGE_WATER_PER_H2_KG, rel=1e-12
+    )
     # LH2 on a dry crust: the honest refusal
     assert synth_plan("LH2", 0.0) is None
     assert synth_refusal("LH2", 0.0) == SYNTH_REFUSAL_NO_WATER
@@ -183,9 +205,19 @@ def _lh2_bus(ship, lox: bool = False) -> None:
 
 
 def test_refine_lh2_on_icy_ore_closes_the_material_balance() -> None:
-    """THE material-balance acceptance (TZ §5.3): hold loses the ORE
-    batch; the tanks gain product + placed O2; water = H2 + O2 holds
-    BIT-EXACTLY (the complement construction); the vent is reported."""
+    """THE material-balance acceptance (TZ §5.3; re-pinned 2026-12-49 for
+    the B-1 staged chain, canon §21): hold loses the ORE batch; the tanks
+    gain the product that SURVIVES the chain -- the named losses (purify
+    reject -> tailings, separation gas, liquefaction flash, the S8 line
+    chilldown) each carry mass, and the drawn ore closes EXACTLY against
+    the full loss book (pin N48-B1 (a) at the seam). The vent is
+    reported with an event + the additive o2_vented_kg book."""
+    from vnp_sim.engineering import prop_stages
+    from vnp_sim.engineering.production import (
+        STORAGE_O2_PER_H2_KG,
+        STORAGE_WATER_PER_H2_KG,
+    )
+
     sim = _sim()
     ship = _designed(sim, "B-1")
     _lh2_bus(ship)
@@ -195,27 +227,54 @@ def test_refine_lh2_on_icy_ore_closes_the_material_balance() -> None:
     tank0 = ship.fuel_kg
     ok = sim.refine("B-1")
     assert ok
-    ev = sim.drain_events()[-1]
+    evs = sim.drain_events()
+    ev = evs[-1]
     assert ev["event"] == "ISRU_REFINED"
-    ore = ev["ore_kg"]
-    prod = ev["kg"]
-    o2 = ev["o2_kg"]
-    assert prod > 0.0
-    # the material balance on the UNROUNDED books (the event fields are
-    # rounded telemetry): hold lost the ore, the tank gained the product.
     ore_exact = hold0 - ship.hold_kg
-    prod_exact = ship.fuel_kg - tank0
-    water = ore_exact * 0.27
+    prod_exact = ship.fuel_kg - tank0  # the S8-surviving tank gain
     assert prod_exact > 0.0
-    assert water == pytest.approx(prod_exact * 9.0, rel=1e-9)  # the 9:1
-    # a single-slot NTP bus: the whole O2 byproduct vents (no LOX slot)
-    # -> o2 = water - prod holds BIT-EXACTLY by the complement construction
-    assert water - prod_exact == pytest.approx(8.0 * prod_exact, rel=1e-9)
-    assert ev["vented_o2_kg"] == pytest.approx(water - prod_exact, abs=0.01)
+    chain = prop_stages.staged_plan(0.27)
+    # the batch identity: the line's gross product sizes the ore feed
+    # (the event's kg is rounded telemetry: the tolerance carries the
+    # rounding amplified through the small staged yield)
+    gross_product = ev["kg"]
+    assert ore_exact == pytest.approx(
+        gross_product / chain.product_per_ore, rel=2e-5
+    )
+    # S8: the tank receives (1 - ETA_FUEL) of the line's gross product
+    assert prod_exact == pytest.approx(
+        gross_product * (1.0 - prop_stages.ETA_FUEL), rel=2e-5
+    )
+    # a single-slot NTP bus: the whole net LOX vents (no LOX slot) -- the
+    # vent carries the S8-surviving LOX, reported + BOOKED
+    lox_kg = ev["lox_kg"]
+    assert lox_kg == pytest.approx(ore_exact * chain.lox_per_ore, abs=0.01)
+    assert ev["vented_o2_kg"] == pytest.approx(
+        lox_kg * (1.0 - prop_stages.ETA_FUEL), abs=0.01
+    )
+    assert float(ship.o2_vented_kg) == pytest.approx(
+        ev["vented_o2_kg"], abs=0.011
+    )  # the additive book (canon §21.2)
+    # the O2_VENTED event fired (never a silent default) -- the additive
+    # book mirrors its payload exactly
+    vent_evs = [e for e in evs if e["event"] == "O2_VENTED"]
+    assert vent_evs, "the O2 vent must never be silent (canon §21.2)"
+    assert vent_evs[0]["kg"] == pytest.approx(ev["vented_o2_kg"], abs=0.01)
+    assert float(ship.o2_vented_kg) > 0.0
+    # the FULL closure: drawn ore == rock tailings + reject + every gas
+    # loss + the LH2 + the LOX (the module's own book, bit-consistent)
+    book = prop_stages.chain_closure(ore_exact, 0.27)
+    assert prop_stages.closure_residual(book) == pytest.approx(0.0, abs=1e-9)
+    assert lox_kg == pytest.approx(book["lox_kg"], abs=0.01)
+    assert ev["reject_kg"] == pytest.approx(book["purify_reject_kg"], abs=0.01)
+    assert ev["o2_kg"] == pytest.approx(
+        ore_exact * chain.o2_gross_per_ore, abs=0.01
+    )
     # the rounded telemetry mirrors the books
-    assert ore == pytest.approx(ore_exact, abs=0.01)
-    assert prod == pytest.approx(prod_exact, abs=0.01)
-    assert o2 == pytest.approx(water - prod_exact, abs=0.01)
+    assert ev["ore_kg"] == pytest.approx(ore_exact, abs=0.01)
+    assert ev["kg"] == pytest.approx(
+        prod_exact / (1.0 - prop_stages.ETA_FUEL), abs=0.02
+    )
 
 
 def test_refine_lh2_on_a_dry_crust_refuses_and_moves_nothing() -> None:
@@ -290,13 +349,17 @@ def test_refine_storable_keeps_the_class_c_1_1_on_icy_crust() -> None:
 
 
 def test_recall_fuel_line_synthesizes_the_pair_on_icy_ore() -> None:
-    """Seam 3 (the recall depot line): an LH2+LOX chemical bus filling at
-    ascent draws the ORE feed (product / yield), places H2 into the fuel
-    slot AND O2 into the oxidizer slot (the byproduct at the electrolysis
-    8:1 -- richer than the burn 6:1, all of it placed while the slot has
-    room, the vent honest when it does not). The LAUNCH itself may still
-    refuse on the ticket (one open window cannot fill an ascent) -- the
-    line's books are the pin."""
+    """Seam 3 (the recall depot line; re-pinned 2026-12-49 for the B-1
+    staged chain, canon §21): an LH2+LOX chemical bus filling at ascent
+    draws the ORE feed on the STAGED net yields, the line flashes the S8
+    chilldown share, and the tanks place what SURVIVES -- the placed pair
+    ratio shifts from the old 8:1 to 8 x (1-ETA_LIQ_O2)/(1-ETA_LIQ_H2)
+    (the honest finding: H2 flashes harder than O2, the LOX:LH2 delivery
+    ratio RISES), the LOX slot overflow vents with an event + the book.
+    The LAUNCH itself may still refuse on the ticket (one open window
+    cannot fill an ascent) -- the line's books are the pin."""
+    from vnp_sim.engineering import prop_stages
+
     sim = _sim()
     ship = _designed(sim, "B-6", fams=(ION, CHEM), fracs=(0.25, 0.75))
     _lh2_bus(ship, lox=True)
@@ -314,11 +377,32 @@ def test_recall_fuel_line_synthesizes_the_pair_on_icy_ore() -> None:
     o2_placed = st.propellant_2_kg
     placed = ev["fuel_kg"]
     assert placed == pytest.approx(prod + o2_placed, abs=0.01)
-    # the feed identity: the drawn ore carries its water; water = H2 + O2
-    water = drawn * 0.27
-    assert water == pytest.approx(prod + o2_placed + ev["vented_o2_kg"], rel=1e-6)
-    assert prod * 9.0 == pytest.approx(water, rel=1e-6)  # the 9:1
-    assert o2_placed == pytest.approx(8.0 * prod, rel=1e-6)  # the 8:1 pair fill
+    chain = prop_stages.staged_plan(0.27)
+    # the batch follows the ORE actually drawn, on the staged net yields
+    assert ev["lox_kg"] == pytest.approx(drawn * chain.lox_per_ore, abs=0.01)
+    # S8: both delivered fluids flash the line's chilldown share
+    assert ev["chilldown_kg"] == pytest.approx(
+        (drawn * chain.product_per_ore + drawn * chain.lox_per_ore)
+        * prop_stages.ETA_FUEL,
+        abs=0.02,
+    )
+    # the O2-side closure: net LOX == placed + vented (+ the line flash)
+    assert drawn * chain.lox_per_ore == pytest.approx(
+        o2_placed + ev["vented_o2_kg"] + ev["chilldown_kg"] * (
+            chain.lox_per_ore
+            / (chain.product_per_ore + chain.lox_per_ore)
+        ),
+        rel=1e-3,
+    )
+    # the placed pair ratio: the dated B-1 differential -- no longer the
+    # old flat 8:1; the staged ratio (H2 flashes harder than O2)
+    assert o2_placed == pytest.approx(
+        prod
+        * 8.0
+        * (1.0 - prop_stages.ETA_LIQ_O2)
+        / (1.0 - prop_stages.ETA_LIQ_H2),
+        rel=1e-6,
+    )
     # the pair holds its declared capacity ratio (the O/F 6:1 caps)
     assert st.propellant_cap_2_kg == pytest.approx(
         CHEM_STAGE_O_F * st.propellant_cap_kg, rel=1e-12
@@ -543,10 +627,16 @@ def test_the_migration_seeds_a_two_slot_bus_from_the_pool() -> None:
 
 
 def test_the_rover_plant_pays_the_water_stoichiometry() -> None:
-    """Seam 4: the rover's Pewee (LH2) depot plant on a measured icy
-    crust draws ore/YIELD per product kg (a 50% crust: 18 kg ore per kg
-    H2) -- the export books the drawn ore, the dry rock + the vented O2
-    leave with it, and the planet's mass books stay balanced."""
+    """Seam 4 (re-pinned 2026-12-49 for the B-1 staged chain, canon §21):
+    the rover's Pewee (LH2) depot plant on a measured icy crust draws
+    ore/YIELD per product kg on the STAGED net yield (a 50% crust with
+    the named stage losses), the export books the drawn ore, the dry
+    rock + the vented O2 leave with it, the planet's mass books stay
+    balanced -- and the whole separated O2 stream VENTS AS GAS with a
+    book (the rover has no oxidizer tank; the old SILENT discard of the
+    byproduct is closed, canon §21.2)."""
+    from vnp_sim.engineering import prop_stages
+
     sim = _sim()
     pid = "eps-eri-p1"
     _crust(sim, pid, 50.0)  # BEFORE the surface builds (the channel reads it)
@@ -563,9 +653,20 @@ def test_the_rover_plant_pays_the_water_stoichiometry() -> None:
     # the tank between synthesis and measurement -- the plant's PRODUCT is
     # the gained kg PLUS what the surface climate vented through the tank
     # on the way (the same mass book test_world pins: produced = tank + vent).
-    # yield = water/9 = 50/9 per kg ore -> drawn = product * 9 / 0.5
     produced = gained + float(getattr(unit, "boiled_kg", 0.0))
-    assert drawn == pytest.approx(produced * 9.0 / 0.5, rel=1e-6)
+    # B-1: the feed identity on the STAGED net yield -- the drawn ore =
+    # produced / product_per_ore (the dated differential: the pre-B-1 pin
+    # was produced * 9 / 0.5, the gross 9:1 with zero stage losses)
+    chain = prop_stages.staged_plan(0.5, produce_lox=False)
+    assert drawn == pytest.approx(produced / chain.product_per_ore, rel=1e-6)
+    # B-1 (canon §21.2): the O2 book -- the whole separated O2 stream
+    # vented as gas, booked on the additive counter (never silent)
+    assert float(getattr(unit, "o2_vented_kg", 0.0)) == pytest.approx(
+        drawn * chain.o2_gas_per_ore, rel=1e-6
+    )
+    # the battery pays the STAGED stage sum per kg product (V-10: the
+    # rover's one book; the old flat 60 kWh/kg basis is the legacy path)
+    assert unit.energy_out_kwh > 0.0
     # the planet's books: only the seed sits outside the export ledger
     assert surface.mass_balance_error == pytest.approx(900_000.0, abs=1.0)
 
