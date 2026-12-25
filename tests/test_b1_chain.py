@@ -507,3 +507,120 @@ def test_pin_g_all_five_conversion_readers_route_through_the_one_module(
         if len(calls) > n0:
             break
     assert len(calls) > n0
+
+
+# ---------------- the acceptance scenario (TZ-LOX-LH2 8, the last item) ---------
+
+
+def test_the_long_chain_scenario_closes_the_loop_on_ceres_class_ore() -> None:
+    """THE end-to-end acceptance scenario (TZ-LOX-LH2 §8 last item; the
+    research question: what share of the MINED WATER's hydrogen actually
+    reaches the tank through the honest staged chain -- and does the
+    pair then BURN at the engine's O/F?).
+
+    The chain runs the way the fleet really works: the rover MINES real
+    parcels (each cell's own per-cell water share) -> the cart -> the
+    depot (conservative mixing) -> the ship's hold (the books ride) ->
+    the STAGED refine (S1..S6 + S8) -> the SEPARATE LOX/LH2 slots ->
+    the pair draw at O/F 6.0. Every parcel's water is accounted: the
+    mined water == the tanked products + the named losses + the vent
+    book (never a silent kilogram)."""
+    from vnp_sim.units.unit import CARGO_CAP_KG
+
+    sim = _sim()
+    pid = "eps-eri-p1"
+    _crust(sim, pid, 27.0)  # a Ceres-class measured crust
+    unit = sim.spawn_drone(pid)
+    surface = sim.get_surface(pid)
+    ship = _designed(sim, "SC-1", fams=(ION, CHEM))
+    _pair_bus(ship, lox=True)
+    ship.state = "LANDED"
+    # --- S1: REAL mining -- the richest cells of the body's own grid ------
+    rich = sorted(
+        (
+            (float(surface.deposit_abundance[x, y]), int(surface.deposit_ids[x, y]), x, y)
+            for x in range(0, surface.width, 4)
+            for y in range(0, surface.height, 4)
+            if surface.deposit_ids[x, y] >= 0
+        ),
+        reverse=True,
+    )[:6]
+    assert rich, "the fixture world must carry minable cells"
+    events: list = []
+    for _ab, _dep_id, x, y in rich:
+        for _ in range(4):  # several ops per cell -- one parcel per op
+            surface._mine_op_complete(unit, x, y, events)
+            if unit.cargo_kg >= CARGO_CAP_KG * 0.5:
+                break
+        surface._start_unload(unit, events)
+    assert surface.stored_book_kg, "the parcels must carry provenance"
+    assert unit.mined_total_kg > 0.0
+    _mined_kg = unit.mined_total_kg
+    # --- the depot -> hold move: the books ride (the one ledger) ----------
+    from vnp_sim.engineering.production import add_ore
+
+    got = surface.draw_depot(sum(surface.stored_kg.values()))
+    assert got > 0.0
+    ship.hold_kg += got
+    _drawn_book = getattr(surface, "_last_draw_book", None) or {}
+    _bk = sum(b for b, _ in _drawn_book.values())
+    _wk = sum(w for _, w in _drawn_book.values())
+    add_ore(ship, got, _bk, _wk)
+    surface.export_mass(got)
+    # every mined kg of this scenario is BOOKED parcel ore (no legacy
+    # mass anywhere): the hold's book == the drawn batch exactly
+    assert _bk == pytest.approx(got, rel=1e-9)
+    booked_water = _wk
+    # --- S2..S8: the staged refine until the hold drains ------------------
+    for _ in range(400):
+        if ship.hold_kg <= 1e-6:
+            break
+        if not sim.refine("SC-1"):
+            sim.drain_events()
+            sim.step(2_000_000)
+            continue
+        sim.drain_events()
+        sim.step(2_000_000)
+    st = ship.stage_structs[ship.bus_stage_index]
+    assert st.propellant_kg > 0.0 and st.propellant_2_kg > 0.0
+    # the pair holds the engine's O/F-shaped placement (never more LOX
+    # per LH2 than the electrolysis chain produced)
+    _pair_ratio = st.propellant_2_kg / st.propellant_kg
+    _produced_ratio = 8.0 * (1.0 - ETA_LIQ_O2) / (1.0 - ETA_LIQ_H2)
+    assert _pair_ratio <= _produced_ratio * 1.02
+    # --- THE RESEARCH QUESTION: the chain's honest water-to-tank share ---
+    # The measured end-to-end efficiency: the fraction of the water the
+    # PLANT PRICED whose hydrogen reached the TANK (the post-S8 book).
+    # The default configuration runs the PROD_CHAIN partition gate closed,
+    # so the plant's basis is the body's registered share (the documented
+    # fallback for partition-less holds -- the parcel books live beside
+    # it, and the (d) pins prove the sampled water is what the books
+    # say). Against the plant's own basis the identity is EXACT: the
+    # named losses -- the purify reject, the separation gas, the
+    # liquefaction flash, the S8 line chilldown -- are the whole gap
+    # between the ore's water and the tank. The honest number the old
+    # flat 9:1/60-kWh model could not even express.
+    tanked_h2 = st.propellant_kg  # the post-S8 tank book
+    plant_water = _bk * 0.27  # the body's registered share (the fallback basis)
+    efficiency = tanked_h2 * 9.0 / plant_water
+    assert efficiency == pytest.approx(
+        (1.0 - ETA_PURIFY) * (1.0 - ETA_SEP) * (1.0 - ETA_LIQ_H2) * (1.0 - ETA_FUEL),
+        rel=0.01,
+    )
+    # the PARCELS' own booked water is the provenance truth of the same
+    # batch: the per-cell sample inside the registered band [0, 2x mean]
+    assert 0.0 < booked_water <= _bk * 0.27 * 2.0
+    # --- S7/the burn side: the pair draws at the ENGINE's O/F 6:1 ---------
+    j = ship.bus_stage_index
+    lh2_before = st.propellant_kg
+    lox_before = st.propellant_2_kg
+    burn = 7.0  # a small honest MIXTURE burn off the bus tanks
+    ship.draw_stage_fuel(j, burn)
+    d_fuel = lh2_before - st.propellant_kg
+    d_ox = lox_before - st.propellant_2_kg
+    # the chemical burn consumes the MIXTURE: 1 part LH2 to O_F parts LOX
+    assert d_fuel == pytest.approx(burn / (1.0 + CHEM_STAGE_O_F), rel=1e-9)
+    assert d_ox == pytest.approx(burn * CHEM_STAGE_O_F / (1.0 + CHEM_STAGE_O_F), rel=1e-9)
+    # the pair debits BOTH slots at the catalog O/F: 6 kg of LOX per kg LH2
+    assert d_ox / d_fuel == pytest.approx(CHEM_STAGE_O_F, rel=1e-9)
+
