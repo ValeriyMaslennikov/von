@@ -1,29 +1,67 @@
 #!/usr/bin/env python3
-"""N51 (V-19 contract): the BEFORE-CODE numeric probe.
+"""N51 (V-19): the BEFORE-CODE numeric probe, v2 (methodology corrected).
 
-Freezes the legacy-vs-honest ticket prices on ONE concrete witness-class
-stack so the canon section 23 contract can carry exact numbers (the night-42
-precedent: the 4.6x three-books demo). Read-only: prices tickets through the
-CURRENT kernel expressions and through the to-be-frozen m0-ignition forms
-side by side. No kernel state is modified.
+v1's honest numbers were artifacts (a naive iteration of a DECREASING map --
+oscillation; and the reserve fixed point used a burn form the gate never
+flies). v2 prices every class with the kernel's OWN books:
+
+- the legacy gate booking: book_cluster_burn(final, dv, theta) -- exactly
+  what travel_to_planet charges today (the deficit fixed point included);
+- the honest gate booking: the SAME deficit fixed point with the canon-23
+  ignition forms (F1 for designed sets, F2 for uniform virtual staging),
+  m0 = dry + hold + T -- replicated here from the propulsion primitives
+  before the kernel change lands.
 
 Usage: uv run python scripts/n51_v19_probe.py
 """
-
 from __future__ import annotations
 
-import math
-import os
-
 import vnp_sim.universe.sim as simmod
+from vnp_sim.universe.propulsion import (
+    ignition_burn_kg,
+    seq_burn_from_ignition,
+    staged_burn_from_ignition,
+    staged_fuel_for_dv_seq,
+    surface_burn_ticket,
+    surface_burn_ticket_seq,
+)
 from vnp_sim.universe.sim import SimState
 
 simmod.WARP_MAX_DECIDE_ROUNDS = 4
 
 
-def show(tag: str, **kw: float) -> None:
-    parts = [f"{k}={v:,.1f}" for k, v in kw.items()]
-    print(f"{tag:34s} " + "  ".join(parts))
+def honest_cluster_booking(ship, m0: float, dv_ms: float, theta: float):
+    """The canon-23 booking: the deficit fixed point with ignition forms.
+
+    Uniform craft: F2 (the C3-3 virtual walk self-consistent in the riding
+    tank). Designed craft: F1 (the atomic parallel burn, the V-18 doctrine,
+    from the real m0 -- dropped stages' tanks keep riding as mass).
+    Returns (fire, fuel_req, ue_eff) or None.
+    """
+    if not ship.stage_families:
+        ue = ship.burn_ue_eff_ms(None, theta)
+        n = ship._firing_stages_n()
+        pool = staged_burn_from_ignition(m0, dv_ms, ue, n)
+        return ((), pool, ue)
+    fire = list(ship.burn_set_stages(None))
+    for _ in range(len(fire) + 1):
+        if not fire:
+            return None
+        shares = ship.cluster_flow_shares(tuple(fire), theta)
+        if sum(shares) <= 0.0:
+            return None
+        ue = ship.set_ue_eff_ms(tuple(fire), theta)
+        fuel_req = ignition_burn_kg(m0, dv_ms, ue)
+        short = [
+            j
+            for j, w_j in zip(fire, shares, strict=True)
+            if ship.stage_fuel_kg(j) + 1e-9 < fuel_req * w_j
+        ]
+        if not short:
+            return (tuple(fire), fuel_req, ue)
+        short_set = set(short)
+        fire = [j for j in fire if j not in short_set]
+    return None
 
 
 def main() -> None:
@@ -33,129 +71,132 @@ def main() -> None:
     Bot = load_bot_class()
     for _ in range(3):
         sim.spawn_bot_ship(Bot)
-    sim.step(200)
-    sim.step(60 * 40)
-    ships = list(sim.ships.values())
-    ship = ships[0]
-    planet = sim._ship_planet(ship)
-    T = ship.fuel_kg
+    founders = list(sim.ships.values())
+    f0 = founders[0]
+    # ---- the UNIFORM FOUNDER at spawn (probe-01, ORBITING, T=675,000) ----
     print(
-        f"ship={ship.id} state={ship.state} dry={ship.dry_kg:,.0f} "
-        f"hold={ship.hold_kg:,.0f} fuel={T:,.1f} "
-        f"ue={ship.ue_ms:,.0f} stages={ship._firing_stages_n()}"
+        f"FOUNDER {f0.id} dry={f0.dry_kg:,.0f} hold={f0.hold_kg:,.0f} "
+        f"fuel={f0.fuel_kg:,.1f} ue={f0.ue_ms:,.0f} "
+        f"stages={f0._firing_stages_n()} designed={bool(f0.stage_families)}"
     )
-    # --- the intra-system hop this ship actually flies (legacy book) ---
-    cands = sim._hop_candidates(ship)
+    cands = sim._hop_candidates(f0)
     intra = [c for c in cands if not c["interstellar"]]
     c = intra[0]
     dv = c["dv_ms"]
-    dry_hold = ship.dry_kg + ship.hold_kg
-
-    ue = ship.ue_ms
-    # legacy: staged inverse from m1 = dry+hold (the V-19 defect basis)
-    legacy_pool = ship.staged_fuel(dry_hold, dv)
-    # honest m0-ignition: pool = staged_fuel_for_dv(m0 - pool, ...) fixed point
-    pool = legacy_pool
-    for _ in range(50):
-        m1 = dry_hold + (T - pool)
-        new = ship.staged_fuel(m1, dv)
-        if abs(new - pool) < 1e-9:
-            pool = new
-            break
-        pool = new
-    honest_pool = pool
-    # the explicit single-stage comparison (n=1 algebra)
-    m0 = dry_hold + T
-    explicit = m0 * -math.expm1(-dv / ue)
-    show(
-        "HOP",
-        dv_ms=dv,
-        tank_kg=T,
-        legacy_kg=legacy_pool,
-        honest_kg=honest_pool,
-        delta_pct=100.0 * (honest_pool / legacy_pool - 1.0),
-        explicit_n1_kg=explicit,
+    dh = f0.dry_kg + f0.hold_kg
+    m0 = dh + f0.fuel_kg
+    theta = sim._burn_throttle(f0, None)
+    legacy = f0.book_cluster_burn(dh, dv, theta)
+    honest = honest_cluster_booking(f0, m0, dv, theta)
+    print(
+        f"  HOP dv={dv:,.1f}  legacy={legacy[1]:,.1f}  "
+        f"honest={honest[1]:,.1f}  "
+        f"delta={100.0 * (honest[1] / legacy[1] - 1.0):+.1f}%  "
+        f"tank={f0.fuel_kg:,.1f}"
     )
-
-    # --- the launch this ship would fly from its world (worst-case bay) ---
+    # the landing reserve the hop must keep (the MINIMAL self-consistent
+    # load -- the legacy load-form IS the honest minimum, canon 23.2)
+    tgt = sim.planet(c["planet_id"])
     from vnp_sim.universe.orbits import low_orbit_speed_ms, surface_gravity_ms2
-    from vnp_sim.universe.propulsion import (
-        ascent_dv_ms,
-        fuel_for_dv,
-        staged_fuel_for_dv,
+    from vnp_sim.universe.propulsion import landing_dv_ms
+
+    ue_l, thrust_l, stages_l = f0.surface_burn_params()
+    v_l = low_orbit_speed_ms(tgt)
+    g_l = surface_gravity_ms2(tgt)
+    leg_land = surface_burn_ticket(
+        dh, v_l, thrust_l, g_l, ue_l, stages_l, phase="landing"
     )
+    print(
+        f"  RESERVE(minimal, load-form) dv={leg_land[0]:,.1f} "
+        f"pool={leg_land[1]:,.1f} leak={f0.tank_leak_frac:.4f}"
+    )
+
+    # ---- the DESIGNED CHILD (probe-01 at t~2600, LANDED) ----
+    sim.step(200)
+    sim.step(60 * 40)
+    ship = list(sim.ships.values())[0]
+    print(
+        f"CHILD   {ship.id} dry={ship.dry_kg:,.0f} hold={ship.hold_kg:,.0f} "
+        f"fuel={ship.fuel_kg:,.1f} designed={bool(ship.stage_families)} "
+        f"stages={ship._firing_stages_n()}"
+    )
+    cands2 = sim._hop_candidates(ship)
+    intra2 = [c for c in cands2 if not c["interstellar"]]
+    c2 = intra2[0]
+    dv2 = c2["dv_ms"]
+    dh2 = ship.dry_kg + ship.hold_kg
+    m02 = dh2 + ship.fuel_kg
+    theta2 = sim._burn_throttle(ship, None)
+    legacy2 = ship.book_cluster_burn(dh2, dv2, theta2)
+    honest2 = honest_cluster_booking(ship, m02, dv2, theta2)
+    print(
+        f"  HOP dv={dv2:,.1f}  legacy={legacy2[1]:,.1f} "
+        f"honest={honest2[1]:,.1f}  "
+        f"delta={100.0 * (honest2[1] / legacy2[1] - 1.0):+.1f}%  "
+        f"tank={ship.fuel_kg:,.1f}"
+    )
+
+    # ---- the LAUNCH the child would fly (the ASCEND gate's own basis) ----
+    planet = sim._ship_planet(ship)
+    from vnp_sim.universe.orbits import low_orbit_speed_ms, surface_gravity_ms2
 
     v_orb = low_orbit_speed_ms(planet)
     g = surface_gravity_ms2(planet)
-    thrust = ship.burn_eff_thrust_n(None, 1.0)
-    # legacy: pool==ticket fixed point from m1 = dry+hold (full bay)
-    basis = dry_hold + ship.hold_cap_kg
-    pool_l = fuel_for_dv(basis, v_orb, ue)
-    for _ in range(80):
-        dv_l = ascent_dv_ms(v_orb, basis + pool_l, thrust, g)
-        if math.isinf(dv_l):
-            pool_l = math.inf
-            break
-        new = staged_fuel_for_dv(basis, dv_l, ue, 1)
-        if abs(new - pool_l) < 1e-6:
-            pool_l = new
-            break
-        pool_l = new
-    # honest: m0 = dry + hold + tank at ignition (the SAME tank T as the hop)
-    m0_launch = dry_hold + T
-    dv_h = ascent_dv_ms(v_orb, m0_launch, thrust, g)
-    pool_h = m0_launch * -math.expm1(-dv_h / ue)
-    print(f"LAUNCH v_orb={v_orb:,.0f} m/s  g={g:,.2f}  TWR(real m0)={thrust / (m0_launch * g):.3f}")
-    if math.isfinite(dv_h) and math.isfinite(pool_h) and math.isfinite(pool_l):
-        show(
-            "LAUNCH",
-            legacy_dv=ascent_dv_ms(v_orb, basis + pool_l, thrust, g),
-            legacy_kg=pool_l,
-            honest_dv=dv_h,
-            honest_kg=pool_h,
-            delta_pct=100.0 * (pool_h / pool_l - 1.0),
+    basis = ship.ascent_burn_basis()
+    theta_a = sim._burn_throttle(ship, ship.bus_stage_index)
+    if basis is not None:
+        thrust_lift, j_lift, ue_seq, fracs = basis
+        if theta_a < 1.0 and ship.stage_family_electric(j_lift):
+            thrust_lift *= theta_a
+        # legacy: the pool-loaded seq ticket from final = dry + hold
+        legacy_launch = surface_burn_ticket_seq(
+            dh2, v_orb, thrust_lift, g, ue_seq, fracs, phase="ascent"
+        )
+        # honest: the same ladder from the REAL ignition stack
+        from vnp_sim.universe.propulsion import ascent_dv_ms
+
+        dv_req = ascent_dv_ms(v_orb, m02, thrust_lift, g)
+        honest_pool = seq_burn_from_ignition(
+            m02, dv_req, ue_seq, fracs, (True,) * len(ue_seq)
+        )
+        print(
+            f"  LAUNCH(seq) v_orb={v_orb:,.0f} m0={m02:,.1f} "
+            f"legacy={legacy_launch[1] if legacy_launch else float('inf'):,.1f} "
+            f"honest={honest_pool:,.1f} tank={ship.fuel_kg:,.1f}"
         )
     else:
-        print(f"LAUNCH honest: dv={dv_h} pool={pool_h} legacy_pool={pool_l}")
-
-    # --- the landing reserve the hop must keep (reserve-on-itself fixed pt) ---
-    land_tgt = sim.planet(c["planet_id"])
-
-    ue_land, thrust_land, stages_land = ship.surface_burn_params()
-    v_land = low_orbit_speed_ms(land_tgt)
-    g_land = surface_gravity_ms2(land_tgt)
-    from vnp_sim.universe.propulsion import surface_burn_ticket
-
-    legacy_land = surface_burn_ticket(
-        dry_hold, v_land, thrust_land, g_land, ue_land, stages_land, phase="landing"
-    )
-    if legacy_land is not None:
-        r = legacy_land[1]
-        # honest reserve: R must cover burn(dry+hold+R) and its own leak
-        leak = ship.tank_leak_frac
-        from vnp_sim.universe.propulsion import landing_dv_ms
-
-        for _ in range(80):
-            m0_r = dry_hold + r
-            dv_r = landing_dv_ms(v_land, m0_r, thrust_land, g_land)
-            if math.isinf(dv_r):
-                r = math.inf
-                break
-            burn = m0_r * -math.expm1(-dv_r / ue_land)
-            new = burn * (1.0 + leak)
-            if abs(new - r) < 1e-9:
-                r = new
-                break
-            r = new
-        show(
-            "LAND RESERVE",
-            legacy_kg=legacy_land[1],
-            legacy_dv=legacy_land[0],
-            honest_kg=r,
-            delta_pct=100.0 * (r / legacy_land[1] - 1.0),
+        ue_sur, thrust_sur, stages_sur = ship.surface_burn_params()
+        if theta_a < 1.0 and ship.stage_family_electric(ship.bus_stage_index):
+            thrust_sur *= theta_a
+        legacy_launch = surface_burn_ticket(
+            dh2, v_orb, thrust_sur, g, ue_sur, stages_sur, phase="ascent"
         )
+        from vnp_sim.universe.propulsion import ascent_dv_ms, staged_burn_from_ignition as _sbi
+
+        dv_req = ascent_dv_ms(v_orb, m02, thrust_sur, g)
+        honest_pool = _sbi(m02, dv_req, ue_sur, stages_sur)
+        print(
+            f"  LAUNCH(non-seq) v_orb={v_orb:,.0f} m0={m02:,.1f} "
+            f"legacy={legacy_launch[1] if legacy_launch else float('inf'):,.1f} "
+            f"honest={honest_pool:,.1f} tank={ship.fuel_kg:,.1f} "
+            f"dv_legacy={legacy_launch[0] if legacy_launch else float('inf'):,.1f} "
+            f"dv_honest={dv_req:,.1f}"
+        )
+    # the landing the child could fly now (the DEPLOY gate basis, real tank)
+    ue_s, thrust_s, stages_s = ship.surface_burn_params()
+    from vnp_sim.universe.propulsion import landing_dv_ms as _ldv
+
+    dv_land_now = _ldv(v_orb, m02, thrust_s, g)
+    honest_land = staged_burn_from_ignition(m02, dv_land_now, ue_s, stages_s)
+    leg_land_now = surface_burn_ticket(
+        dh2, v_orb, thrust_s, g, ue_s, stages_s, phase="landing"
+    )
+    print(
+        f"  LAND-now(real tank) legacy={leg_land_now[1]:,.1f} "
+        f"honest={honest_land:,.1f} tank={ship.fuel_kg:,.1f}"
+    )
+    _ = staged_fuel_for_dv_seq  # reference check
 
 
 if __name__ == "__main__":
-    os.environ.setdefault("PYTHONHASHSEED", "0")
     main()

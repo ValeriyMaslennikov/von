@@ -710,6 +710,235 @@ def fuel_for_dv(final_mass_kg: float, dv_ms: float, ue_ms: float) -> float:
     return final_mass_kg * math.expm1(dv_ms / ue_ms)
 
 
+def ignition_burn_kg(ignition_mass_kg: float, dv_ms: float, ue_ms: float) -> float:
+    """N51 (V-19, canon 23.1 form F1): the burn that delivers dv_ms from the
+    REAL ignition stack -- p = m0*(1 - exp(-dv/ue)), so the surviving tank
+    m0 - p rides the maneuver as mass instead of accelerating for free.
+
+    The m1-side twin is exact algebra: fuel_for_dv(m0*exp(-dv/ue), dv, ue)
+    == m0*(exp(dv/ue)-1)*exp(-dv/ue) == m0*(1-exp(-dv/ue)) == this value;
+    the direct form keeps float error one-sided (no exp overflow at hot
+    dv/ue, expm1 precision at the cold end). dv <= 0 -> 0.0; ue <= 0 or an
+    infinite ratio -> inf (no impulsive book on a degenerate drive).
+    """
+    if dv_ms <= 0.0:
+        return 0.0
+    if ignition_mass_kg <= 0.0:
+        return 0.0
+    if ue_ms <= 0.0 or math.isinf(ue_ms):
+        return float("inf")
+    x = dv_ms / ue_ms
+    if math.isinf(x):
+        return float("inf")
+    return ignition_mass_kg * -math.expm1(-x)
+
+
+def staged_burn_from_ignition(
+    ignition_mass_kg: float, dv_ms: float, ue_ms: float, stages: int
+) -> float:
+    """N51 (V-19, canon 23.1 form F2): the C3-3 virtual-staging burn priced
+    from the REAL ignition stack. The pool solves the self-consistency
+
+        pool = staged_fuel_for_dv(m0 - pool, dv, ue, n)
+
+    (the surviving tank m0 - pool is the final mass the walk must carry).
+    stages <= 1 is the explicit F1 (the naive fixed-point iteration
+    DIVERGES at dv/ue > ln 2 -- never iterate the n=1 case). n >= 2 uses
+    bisection on the strictly decreasing residual g(pool) = S(m0 - pool)
+    - pool over [0, m0] (S increasing, g(0) = S(m0) > 0, g(m0) = -m0 < 0:
+    the unique root; the staged_fuel_for_dv bisection discipline). T = 0
+    keeps every legacy load-form number bit-identically (the callers that
+    price the old question keep the old primitive -- this is the fly book).
+    """
+    n = max(1, int(stages))
+    if n <= 1:
+        return ignition_burn_kg(ignition_mass_kg, dv_ms, ue_ms)
+    if dv_ms <= 0.0 or ignition_mass_kg <= 0.0:
+        return 0.0
+    lo = 0.0
+    hi = ignition_mass_kg
+    s_hi = staged_fuel_for_dv(0.0, dv_ms, ue_ms, n)
+    if s_hi - hi >= 0.0:  # pragma: no cover - S(0)=0 < m0 always
+        return float("inf")
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        s = staged_fuel_for_dv(ignition_mass_kg - mid, dv_ms, ue_ms, n)
+        if s - mid > 0.0:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def seq_burn_from_ignition(
+    ignition_mass_kg: float,
+    dv_ms: float,
+    ue_ms_seq: tuple[float, ...],
+    fracs: tuple[float, ...] | None = None,
+    keep: tuple[bool, ...] | None = None,
+) -> float:
+    """N51 (V-19, canon 23.1 form F3, the DESIGNED seq ladder): the
+    per-stage sequential burn priced from the REAL ignition stack. The
+    pool solves pool = staged_fuel_for_dv_seq(m0 - pool, ...) -- the
+    surviving content rides every phase of the climb. Bisection over
+    [0, m0] on the same strictly decreasing residual (the F-2 discipline).
+    """
+    if not ue_ms_seq:
+        return float("inf")  # no drive: no honest book
+    if len(ue_ms_seq) <= 1 and fracs is None:
+        return ignition_burn_kg(ignition_mass_kg, dv_ms, ue_ms_seq[0])
+    if dv_ms <= 0.0 or ignition_mass_kg <= 0.0:
+        return 0.0
+    lo = 0.0
+    hi = ignition_mass_kg
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        s = staged_fuel_for_dv_seq(
+            ignition_mass_kg - mid, dv_ms, ue_ms_seq, fracs, keep
+        )
+        if s - mid > 0.0:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def surface_burn_ticket_ignition(
+    ignition_mass_kg: float,
+    v_orb_ms: float,
+    thrust_n: float,
+    g_ms2: float,
+    ue_ms: float,
+    stages: int,
+    phase: str = "ascent",
+) -> tuple[float, float] | None:
+    """N51 (V-19, canon 23.1 form F3, the FLY question): the surface burn
+    priced from the REAL ignition stack m0 = dry + hold + T.
+
+    The gravity losses read the REAL stack (heavier tank -> bigger dv_req,
+    the Meshchersky m_ignition was always ready for this) and the fuel
+    side prices the burn that leaves m0 - pool riding. No fixed point:
+    m0 is KNOWN, so the ticket is direct (the legacy pool-loaded fixed
+    point stays for the LOAD question -- surface_burn_ticket). Refusals
+    (TWR cannot climb / cannot arrest) come back as None, same semantics.
+    """
+    if ignition_mass_kg <= 0.0:
+        return None
+    dv_of = ascent_dv_ms if phase == "ascent" else landing_dv_ms
+    dv_req = dv_of(v_orb_ms, ignition_mass_kg, thrust_n, g_ms2)
+    if math.isinf(dv_req):
+        return None
+    pool = staged_burn_from_ignition(ignition_mass_kg, dv_req, ue_ms, stages)
+    if math.isinf(pool):
+        return None
+    return (dv_req, pool)
+
+
+def surface_burn_ticket_seq_ignition(
+    ignition_mass_kg: float,
+    v_orb_ms: float,
+    thrust_n: float,
+    g_ms2: float,
+    ue_ms_seq: tuple[float, ...],
+    fracs: tuple[float, ...] | None = None,
+    phase: str = "ascent",
+) -> tuple[float, float] | None:
+    """N51 (V-19, canon 23.1 form F3, the DESIGNED bottom-up ladder from the
+    REAL ignition stack): the liftoff stage's thrust prices the climb's
+    gravity losses on m0; the fuel side walks the per-stage sequence with
+    the surviving content riding every phase. The keep policy is the
+    V-18 F-2 ascent doctrine (KEEP-ALL: no stage sheds mid-climb)."""
+    if ignition_mass_kg <= 0.0:
+        return None
+    dv_of = ascent_dv_ms if phase == "ascent" else landing_dv_ms
+    dv_req = dv_of(v_orb_ms, ignition_mass_kg, thrust_n, g_ms2)
+    if math.isinf(dv_req):
+        return None
+    n = len(ue_ms_seq)
+    keep = (True,) * n if phase == "ascent" else None
+    pool = seq_burn_from_ignition(
+        ignition_mass_kg, dv_req, ue_ms_seq, fracs, keep
+    )
+    if math.isinf(pool):
+        return None
+    return (dv_req, pool)
+
+
+def reserve_surface_kg(
+    dry_hold_kg: float,
+    v_orb_ms: float,
+    thrust_n: float,
+    g_ms2: float,
+    ue_ms: float,
+    stages: int,
+    leak_frac: float,
+    phase: str = "landing",
+) -> float:
+    """N51 (V-19, canon 23.1 form F4): the MINIMAL tank that can fly this
+    surface maneuver -- the reserve covering its own burn AND its own leak:
+
+        R = burn(dry + hold + R) * (1 + leak_frac)
+
+    with the gravity losses priced on the stack that carries R (a heavier
+    reserve is itself payload). Monotone fixed-point iteration from the
+    legacy load-form ticket (the least fixed point; the sequence only
+    climbs, so a divergence past the sanity ceiling is the honest
+    "no finite reserve flies this" -- inf). This is what a hop/launch must
+    GUARANTEE at arrival/ignition; the gate then prices the actual maneuver
+    from the actual tank (surface_burn_ticket_ignition).
+    """
+    base = surface_burn_ticket(
+        dry_hold_kg, v_orb_ms, thrust_n, g_ms2, ue_ms, stages, phase=phase
+    )
+    if base is None:
+        return float("inf")
+    r = base[1] * (1.0 + leak_frac)
+    ceiling = max(1.0, dry_hold_kg) * 1000.0
+    for _ in range(80):
+        ticket = surface_burn_ticket_ignition(
+            dry_hold_kg + r, v_orb_ms, thrust_n, g_ms2, ue_ms, stages,
+            phase=phase,
+        )
+        if ticket is None:
+            return float("inf")
+        new = ticket[1] * (1.0 + leak_frac)
+        if new > ceiling:
+            return float("inf")
+        if abs(new - r) < 1e-9:
+            return new
+        r = new
+    return r
+
+
+def reserve_cluster_kg(
+    book,  # Callable[[float], tuple | None] -- the cluster booking at m0
+    dry_hold_kg: float,
+    leak_frac: float,
+    ceiling_mult: float = 1000.0,
+) -> float:
+    """N51 (V-19, canon 23.1 form F4, the cluster variant): the minimal tank
+    that can fly a CRUISE-class maneuver (giant exit, nav keep): iterate
+    R = book(dry + hold + R)[1] * (1 + leak_frac) over the caller's booking
+    (the deficit fixed point included). Monotone, least fixed point; inf
+    when no finite reserve books."""
+    booking = book(dry_hold_kg)
+    if booking is None:
+        return float("inf")
+    r = booking[1] * (1.0 + leak_frac)
+    ceiling = max(1.0, dry_hold_kg) * ceiling_mult
+    for _ in range(80):
+        booking = book(dry_hold_kg + r)
+        if booking is None:
+            return float("inf")
+        new = booking[1] * (1.0 + leak_frac)
+        if new > ceiling or math.isinf(new):
+            return float("inf")
+        if abs(new - r) < 1e-9:
+            return new
+        r = new
+    return r
+
+
 def staged_delta_v_kms(dry_kg: float, fuel_kg: float, stages: int, ue_kms: float) -> float:
     """Total Δv budget of a staged ship (km/s) -- SEQUENTIAL model.
 
