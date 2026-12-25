@@ -201,6 +201,10 @@ def test_design_channel_proposes_the_sail_and_the_child_is_born():
     design["engine"] = SAIL_FAMILY
     design["stages"] = 2
     design["stage_engines"] = [SAIL_FAMILY, "chemical"]
+    # B-1 (canon 21.4, 2026-12-49): the deliberate legacy declaration -- a
+    # kinds-less designed proposal refuses design_requires_substance now
+    # (the sail burns nothing; the chemical bus declares storable explicitly)
+    design["stage_tank_kinds"] = ["storable", "storable"]
     clamped = sim.apply_design(mother, design)
     assert clamped.stage_engines[0] == SAIL_FAMILY  # accepted at tier <= tech
     mother.hold_kg = mother.hold_cap_kg  # pay for the print honestly

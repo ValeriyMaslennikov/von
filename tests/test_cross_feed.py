@@ -406,6 +406,9 @@ def test_the_birth_channel_gates_the_flag_to_designed_stacks(
         design={
             "engine": ION, "stages": 2, "engines": 2,
             "stage_engines": [ION, NTP], "stage_fuel_frac": [0.25, 0.75],
+            # B-1 (canon 21.4, 2026-12-49): the deliberate legacy declaration
+            # -- lets the bool-validation refusal under test fire as pinned
+            "stage_tank_kinds": ["storable", "storable"],
             "cross_feed": "yes",
         },
     ) is False

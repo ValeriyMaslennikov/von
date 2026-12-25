@@ -371,6 +371,8 @@ def test_pickle_round_trip_and_pre_3e_defaults():
 _E2E = {
     "engine": ION, "stages": 2, "dry_kg": 300_000.0, "engines": 2,
     "stage_engines": [ION, NTP], "stage_fuel_frac": [0.85, 0.15],
+    # B-1 (canon 21.4, 2026-12-49): the deliberate legacy declaration
+    "stage_tank_kinds": ["storable", "storable"],
     "panels_m2": 2000.0, "bus_kw": 700.0,
     # PHASE 3-E: the booked fission compliment of the honest NEP cruiser
     "reactor_blocks": 2,

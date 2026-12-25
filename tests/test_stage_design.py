@@ -374,6 +374,9 @@ def test_chemical_bus_honestly_refuses_a_heavy_stack_on_a_heavy_world() -> None:
     design = {
         "engine": ION, "stages": 2, "dry_kg": 300_000.0, "engines": 1,
         "stage_engines": [ION, CHEM], "stage_fuel_frac": [0.85, 0.15],
+        # B-1 (canon 21.4, 2026-12-49): the deliberate legacy declaration
+        # -- lets the heavy-stack verdict under test fire as pinned
+        "stage_tank_kinds": ["storable", "storable"],
     }
     refusals = 0
     for _ in range(120):

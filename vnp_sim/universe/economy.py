@@ -1487,17 +1487,17 @@ class EconomyMixin:
         # `design_requires_substance`: the historical silent "storable"
         # fallback for new constructions was the auto-substitution the
         # owner banned (TZ-LOX-LH2 §9 п.1/п.3). An EXPLICIT "storable"
-        # declaration is honored (a deliberate legacy choice), and a real
-        # PARENT substance inherits as before (the designed lineage).
+        # declaration is honored (a deliberate legacy choice), and a
+        # parent carrying ANY declared kinds (storable included -- the
+        # explicit LINEAGE propagates, that is provenance, not
+        # substitution) inherits as before (the designed lineage).
         if design and base.is_stage_designed:
             _explicit = design.get("stage_tank_kinds")
             _parent_kinds = (
                 getattr(ship.genome, "stage_tank_kinds", ()) or ()
             )
             if not (isinstance(_explicit, (list, tuple)) and len(_explicit) > 0):
-                if not any(
-                    k and k != "storable" for k in _parent_kinds
-                ):
+                if not any(k for k in _parent_kinds):
                     return self._fail(ship, "design_requires_substance")
         child_genome = base.mutate(mut_rng, tech_level(self))
         # 2026-12-04: the price is the ACTUAL child's component sum (the

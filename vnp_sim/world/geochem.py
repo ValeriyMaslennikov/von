@@ -461,21 +461,25 @@ def parcel_water_wt(
     bit-identical (the anchor discipline), and the SAME cell always
     yields the SAME share: the parcel provenance is a property of the
     GROUND, deterministic by seed (no per-op state, nothing to save).
+    The derivation flows through core/rng.py's OWN factory idiom
+    (stream_seed + generator -- invariant I-3: no random API outside
+    the registry module; the guard caught the first draft's local
+    np.random call -- fixed by routing through the one allowed home).
     A dry/unmeasured crust reads 0.0 WITHOUT any draw activity (the
     dry-body scenes stay bit-identical by construction).
     """
     if crust_water_wt is None or crust_water_wt <= 0.0:
         return 0.0
-    import hashlib
+    from vnp_sim.core.rng import generator, stream_seed
 
-    material = (
-        f"parcel-water:{int(episode_seed)}:{int(dep_id)}:"
-        f"{int(x)}:{int(y)}"
+    u = float(
+        generator(
+            stream_seed(
+                int(episode_seed),
+                f"parcel-water:{int(dep_id)}:{int(x)}:{int(y)}",
+            )
+        ).random()
     )
-    seed_int = int.from_bytes(
-        hashlib.sha256(material.encode()).digest()[:8], "big"
-    )
-    u = float(np.random.default_rng(seed_int).random())
     return float(crust_water_wt) * 2.0 * u
 
 

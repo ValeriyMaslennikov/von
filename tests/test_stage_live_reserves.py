@@ -379,6 +379,8 @@ def test_a_designed_child_whose_bus_cannot_hold_its_landing_is_refused() -> None
     heavy = dict(
         engine=ION, stages=2, dry_kg=300_000.0, engines=2,
         stage_engines=[ION, NTP], stage_fuel_frac=[0.85, 0.15],
+        # B-1 (canon 21.4, 2026-12-49): the deliberate legacy declaration
+        stage_tank_kinds=["storable", "storable"],
     )
     verdicts = []
     for _ in range(12):

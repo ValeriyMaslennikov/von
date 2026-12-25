@@ -138,6 +138,9 @@ def test_designed_stack_publishes_per_stage_masses_that_sum() -> None:
         "dry_kg": 200000.0,
         "stage_engines": [ION, ION, NTP],
         "stage_fuel_frac": [0.6, 0.25, 0.15],
+        # B-1 (canon 21.4, 2026-12-49): the deliberate legacy declaration --
+        # a kinds-less designed proposal refuses design_requires_substance now
+        "stage_tank_kinds": ["storable", "storable", "storable"],
     }
     child = _build_desired_or_designed(sim, parent, design)
     card = child.to_view(sim.tick, sim)["blueprint"]
@@ -195,6 +198,8 @@ def test_designed_stack_publishes_the_full_engineering_record() -> None:
         "dry_kg": 200000.0,
         "stage_engines": [NTP, NTP, ION],
         "stage_fuel_frac": [0.6, 0.25, 0.15],
+        # B-1 (canon 21.4): the deliberate legacy declaration (see above)
+        "stage_tank_kinds": ["storable", "storable", "storable"],
     }
     child = _build_desired_or_designed(sim, parent, design)
     card = child.to_view(sim.tick, sim)["blueprint"]
@@ -302,6 +307,8 @@ def test_stage_states_ride_the_card() -> None:
         "dry_kg": 200000.0,
         "stage_engines": [ION, NTP],
         "stage_fuel_frac": [0.7, 0.3],
+        # B-1 (canon 21.4): the deliberate legacy declaration (see above)
+        "stage_tank_kinds": ["storable", "storable"],
     }
     child = _build_desired_or_designed(sim, parent, design)
     assert sim.detach_stage(child.id)
