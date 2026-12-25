@@ -62,13 +62,33 @@ def _sim() -> SimState:
     return SimState.create(seed=SEED)
 
 
-def _spawn(sim: SimState, pid: str, ship_id: str, engine: str):
+def _spawn(sim: SimState, pid: str, ship_id: str, engine: str,
+           kinds: tuple[str, ...] = ()):
     """The standard orbiting mother/probe fixture (test_design_channel's
-    _mother shape): full tank, 350 t of hold, NTP-worthy 4-stage genome."""
+    _mother shape): full tank, 350 t of hold, NTP-worthy 4-stage genome.
+
+    N48 re-pin (2026-12-48, canon 20): `kinds=("LH2",)*4` builds the
+    DESIGNED-CRYO mother — her children INHERIT LH2 tanks, so the inter
+    design rows pay the N48 transit dead tail (canon 20: the blocks die
+    at 15 sim-years of continuous cruise, the tankage then boils
+    passively for the rest of the millennia ride) and the inter pass
+    refuses EVERY family — the ranking discrimination moved from the
+    STILLBORN ion inter row (pre-N48: the ion family converged with NO
+    arrival booked and won the walk — exactly the dead-missionary class
+    the expansion TZ 4.3 kills) to the honest pass-2 INTRA RESERVE
+    ladder, where the evidence still ranks the families. The uniform
+    mother (kinds=()) keeps the pre-party behavior: her children inherit
+    storable tanks (nothing boils — the N43/N48 family-kinds vs
+    child-kinds seam, the dated canon-20 amendment) and the NTP inter
+    row closes with the V7 arrival booking.
+    """
     genome = Genome(
         engine_name=engine, stages=4, dry_kg=260_000.0, rover_count=2,
         fuel_frac=1.6, hold_frac=2.0, engines=2,
-        stage_engines=(), stage_fuel_frac=(), traits=dict(TRAITS),
+        stage_engines=(engine,) * 4 if kinds else (),
+        stage_fuel_frac=(0.25,) * 4 if kinds else (),
+        stage_tank_kinds=kinds,
+        traits=dict(TRAITS),
     )
     sim.spawn_ship(ship_id, "sol", pid, is_bot=False, genome=genome)
     ship = sim.ships[ship_id]
@@ -157,42 +177,57 @@ def test_norm_fleet_is_defensive_and_keeps_the_legacy_shape() -> None:
 # --- the observed-outcome ranking is alive -----------------------------------
 
 
-def test_ranking_alive_ion_evidence_beats_the_static_ladder(monkeypatch) -> None:
+def test_ranking_alive_proven_evidence_beats_the_static_ladder(monkeypatch) -> None:
     """The channel the night-22 journal declared dead: with fleet evidence
-    that an electric-ion carrier is PROVEN (alive, reached stars, made
-    hops -- score (2*3+1)/1 = 7) while nuclear-thermal is unflown, the
-    non-exploration draw RANKS electric-ion above the static desire ladder;
-    with an empty fleet the SAME call selects nuclear-thermal -- the legacy
-    choice. The score arithmetic discriminates close cases (two proven NTP
-    carriers at score 2 still lose to an ion carrier at 6), and the 15%
-    exploration share is untouched by the evidence: a frozen exploration
-    draw still takes the ladder top (candidates[0] = nuclear-thermal at
-    tech 2), a frozen ranked draw takes the evidence."""
+    that a PROVEN carrier outranks the static desire ladder while the
+    legacy family is unproven, the non-exploration draw RANKS it first;
+    with an empty fleet the SAME call selects nuclear-thermal -- the
+    legacy choice. The score arithmetic discriminates close cases, and
+    the 15% exploration share is untouched by the evidence: a frozen
+    exploration draw still takes the ladder top (candidates[0] =
+    nuclear-thermal at tech 2), a frozen ranked draw takes the evidence.
+
+    [DATED RE-PIN -- N48 (canon 20), 2026-12-48] The evidence family
+    moved from electric-ion to CHEMICAL -- and that move IS the re-pin:
+    the pre-N48 ion pins rode on the STILLBORN ion inter row (the walk
+    converged with NO arrival booked: an ion cluster can neither land
+    nor ascent on any real world -- exactly the dead-missionary class
+    the expansion TZ 4.3 removes; post-N48 the row is REFUSED outright,
+    pinned in tests/test_e3_dead_tail.py). The ranking is re-pinned on
+    a family whose row HONESTLY CLOSES: a proven chemical hull (score
+    (2*3+1)/1 = 7) ranks chemical first and the chemical inter row
+    closes with the V7 arrival booking (the 3.5 km/s cruise keeps the
+    inter dv at 7 km/s -- an honest 395-thousand-year storable cruise).
+    The mother stays the UNIFORM fixture (the N48 dead tail never
+    fires for storable children -- the canon-20 inherited-kinds
+    amendment; the DESIGNED-LH2 mother's tail refusals are pinned in
+    tests/test_e3_dead_tail.py)."""
+    CHEM = "chemical"
     sim = _sim()
     mom = _spawn(sim, "sol-p1", "M-1", NTP)
     bot = _bot(sim, mom)
     obs = sim._bot_observation(mom)
-    assert obs["tech_unlocked"][ION] and obs["tech_unlocked"][NTP]  # tech 2
-    proven = dict(obs, fleet=[{"engine": ION, "visited_stars_n": 2, "hops": 1}])
-    assert bot._child_design(bot._norm(proven))["engine"] == ION
+    assert obs["tech_unlocked"][CHEM] and obs["tech_unlocked"][NTP]  # tech 2
+    proven = dict(obs, fleet=[{"engine": CHEM, "visited_stars_n": 2, "hops": 1}])
+    assert bot._child_design(bot._norm(proven))["engine"] == CHEM
     d_legacy = bot._child_design(bot._norm(dict(obs, fleet=[])))
     assert d_legacy["engine"] == NTP
-    # the REAL fresh-fleet observation ([mother]: score (1*3+0)/1 = 3, the
+    # the REAL fresh-fleet observation ([other]: score (1*3+0)/1 = 3, the
     # honest baseline a candidate must beat) keeps the legacy blueprint
     assert bot._child_design(bot._norm(obs)) == d_legacy
-    # the score math, not mere presence: ion 6 beats two NTP carriers at 2
+    # the score math, not mere presence: chemical 6 beats two NTP at 2
     close = dict(obs, fleet=[
         {"engine": NTP, "visited_stars_n": 1, "hops": 1},
         {"engine": NTP, "visited_stars_n": 1, "hops": 1},
-        {"engine": ION, "visited_stars_n": 2, "hops": 0},
+        {"engine": CHEM, "visited_stars_n": 2, "hops": 0},
     ])
-    assert bot._child_design(bot._norm(close))["engine"] == ION
+    assert bot._child_design(bot._norm(close))["engine"] == CHEM
     # the exploration share: below 0.15 the draw takes the ladder top
     # regardless of the evidence; above it, the evidence ranks
     monkeypatch.setattr(type(bot), "_rand", lambda self: 0.05)
     assert bot._child_design(bot._norm(proven))["engine"] == NTP
     monkeypatch.setattr(type(bot), "_rand", lambda self: 0.99)
-    assert bot._child_design(bot._norm(proven))["engine"] == ION
+    assert bot._child_design(bot._norm(proven))["engine"] == CHEM
 
 
 def test_alive_but_unproven_carrier_does_not_outrank_the_proven_ladder() -> None:
@@ -222,17 +257,24 @@ def test_fleet_ranking_is_deterministic_same_seed_same_choice() -> None:
     randomness source): two same-seed instances given one observation
     produce the IDENTICAL blueprint (seed 7's first draw is 0.625 -- the
     non-exploration branch, so the pin exercises the ranked channel), and
-    a pickle round-trip replays the same design."""
+    a pickle round-trip replays the same design.
+
+    [DATED RE-PIN -- N48 (canon 20), 2026-12-48]: the evidence moved
+    to a PROVEN CHEMICAL carrier (the stillborn ion row is refused
+    post-N48 -- see test_ranking_alive... for the full re-pin note);
+    the ranked channel now closes the chemical inter row with the V7
+    arrival booking; the determinism property itself is unchanged."""
     sim = _sim()
     mom = _spawn(sim, "sol-p1", "M-1", NTP)
     proven = sim._bot_observation(mom)
-    proven["fleet"] = [{"engine": ION, "visited_stars_n": 2, "hops": 1}]
+    proven["fleet"] = [{"engine": "chemical", "visited_stars_n": 2,
+                        "hops": 1}]
     designs = []
     for _ in range(2):
         bot = _bot(sim, mom, np.random.default_rng(7))
         designs.append(bot._child_design(bot._norm(proven)))
     assert designs[0] == designs[1]
-    assert designs[0]["engine"] == ION
+    assert designs[0]["engine"] == "chemical"
     bot = _bot(sim, mom, np.random.default_rng(7))
     clone = pickle.loads(pickle.dumps(bot))
     assert clone._child_design(clone._norm(proven)) == designs[0]
@@ -244,18 +286,32 @@ def test_fleet_ranking_is_deterministic_same_seed_same_choice() -> None:
 def test_decide_proposes_the_ranked_family_build() -> None:
     """The mirror rule (PROJECT_STRUCTURE §3): the pin goes through the
     FULL decide() -- the public entry the environment polls -- not the
-    _child_design internals. A live ion probe with two reached stars sits
-    in the mother's REAL observation (fleet scores: the ion carrier 6, the
-    NTP mother 3): decide() proposes the ranked family's build. Without
-    the probe the SAME scene proposes the legacy nuclear-thermal build --
-    the pre-slice policy, byte-identical."""
+    _child_design internals. A live PROVEN carrier sits in the mother's
+    REAL observation and decide() proposes the ranked family's build.
+    Without the probe the SAME scene proposes the legacy nuclear-thermal
+    build.
+
+    [DATED RE-PIN -- N48 (canon 20), 2026-12-48]: the evidence moved from
+    a live ION probe to a live PROVEN CHEMICAL probe. The reason is the
+    honest core of the N48 party: the pre-N48 pin proposed the build of
+    the STILLBORN ion inter design (the walk converged with NO arrival
+    booked -- an ion cluster can neither land nor ascent on any real
+    world; the row is the dead-missionary class the expansion TZ 4.3
+    removes, and post-N48 it is REFUSED outright, pinned in
+    tests/test_e3_dead_tail.py). A proven chemical carrier (fleet
+    scores: the chemical carrier 6, the NTP mother 3) ranks chemical
+    first and its inter row HONESTLY CLOSES (3.5 km/s cruise, the V7
+    arrival booking) -- so the full decide() path keeps proposing a
+    BIRTHING build and the night-23 feature pin stays a build pin, on
+    physics that actually flies.actually flies."""
+    CHEM = "chemical"
     sim = _sim()
     mom = _spawn(sim, "sol-p1", "M-1", NTP)
-    ion = _spawn(sim, "sol-p2", "ION-1", ION)
-    ion.visited_stars = ("sol", "barnard")
+    probe = _spawn(sim, "sol-p2", "CHEM-1", CHEM)
+    probe.visited_stars = ("sol", "barnard")
     action = _bot(sim, mom).decide(sim._bot_observation(mom))
     assert isinstance(action, dict) and action["type"] == "build"
-    assert action["design"]["engine"] == ION
+    assert action["design"]["engine"] == CHEM
     # the same scene without the probe: the legacy ladder engine
     sim2 = _sim()
     mom2 = _spawn(sim2, "sol-p1", "M-1", NTP)
