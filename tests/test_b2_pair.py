@@ -7,7 +7,20 @@ contract FROZEN BEFORE CODE at commit d8bb407; the pair-bus slice 1 core
         of the LOX slots, the min-link sizing, the in-ratio draws and
         fill -- no substance is ever relabeled);
     (b) an ABSENT half refuses `substance_mismatch` before any book
-        moves (never a silently incomplete pair);
+        moves (never a silently incomplete pair); [the contract (a)
+        refusal clause]
+    (b-tickets) the pair stage's ticket paths (the landing gate, the
+        ascent-kind reserve, the strand bus-reserve) read the MIN-LINK
+        (stage_fuel_kg): a chemical pair holding m kg in-ratio and a
+        chemical storable single-slot holding the same m kg are the
+        SAME craft to every path -- bit-identical tickets, gates and
+        refusals, and the destroyed-LOX pair reads exactly like the
+        empty storable tank; [the contract's own pin (b)]
+    (c) the pair child's transit cryo books BOTH slots at their OWN
+        T_sat/h_vap schools (LH2 20.3 K the first limiter), the N43
+        separation feeds the primary cooler first, and the pair's draw
+        is the SUM of the two per-slot demands -- never one slot's
+        book; [the contract's own pin (c)]
     (d) the kinded PUMP moves each slot by its own substance (the audit
         pin: the B-12 semantics exist and refuse mismatches);
     (e) the UNIFORM/storable births never enter the pair paths (the
@@ -15,10 +28,11 @@ contract FROZEN BEFORE CODE at commit d8bb407; the pair-bus slice 1 core
     (f) the MIXTURE draw caps at the MIN-LINK: a one-half shortage
         limits the burn (never substitutes one substance for another).
 
-The remaining contract pins ride the corpus (the min-link stock read,
-the O/F draw, the per-reagent cryo) -- the B-1 matrix (b1_chain) and the
-substance battery already pin them; this file carries the pair-bus
-delta.
+With (b-tickets) and (c) the N49-B2 matrix (a)-(f) of canon §22 is
+FULLY landed: every remaining contract pin rides the corpus (the
+min-link stock read, the O/F draw, the per-reagent cryo) -- the B-1
+matrix (b1_chain) and the substance battery already pin them; this
+file carries the pair-bus delta.
 
 The N50 restoration record (2026-12-50, the honest finding of the
 interrupted session's recovery -- the pins' physics unchanged):
@@ -321,5 +335,237 @@ def test_pin_f_the_mixture_draw_caps_at_the_min_link() -> None:
     # the shortage NEVER substitutes one substance for another: the LH2
     # slot keeps exactly what the O/F book says, the LOX side is spent
     assert float(st.propellant_2_kg) == pytest.approx(0.0, abs=1e-9)
+
+
+# ---------------- (b-tickets) the three ticket paths ----------------------------
+
+TICKET_STOCK_KG = 175_000.0
+
+
+def _chem_single(sim: SimState, ship_id: str, kind: str, stock_kg: float):
+    """A DESIGNED ion-cruise + chem-bus craft: with bus kind 'LH2' the
+    kernel books the LOX pair (B-3) -- the PAIR stage; with an EXPLICIT
+    'storable' bus the single-slot class-C degenerate (the honored
+    explicit declaration, the conftest blueprint's own convention).
+    Same hull, same families, same engines, same split: the ONLY
+    difference is the bus tank's slot structure. (A one-stage designed
+    stack is deliberately UNIFORM -- stage_structures returns () for
+    n <= 1 -- so the pair rides a two-stage stack, the corpus' own
+    convention.)"""
+    g = Genome(
+        engine_name=ION,
+        stages=2,
+        dry_kg=300_000.0,
+        rover_count=2,
+        fuel_frac=2.0,
+        hold_frac=1.7,
+        engines=2,
+        stage_engines=(ION, CHEM),
+        stage_fuel_frac=(0.6, 0.4),
+        stage_tank_kinds=("xenon", kind),
+        traits=dict(TRAITS),
+    )
+    sim.spawn_ship(ship_id, PAIR_STAR, PAIR_WORLD, is_bot=False, genome=g)
+    ship = sim.ships[ship_id]
+    ship.state = "ORBITING"
+    ship.set_tanks(0.0)
+    placed = ship.fill_stage_tanks(stock_kg, kind)
+    assert placed == pytest.approx(stock_kg, rel=1e-9)
+    return ship
+
+
+def test_pin_b_the_pair_ticket_paths_read_the_min_link_bit_identically() -> None:
+    sim = _sim()
+    _crust(sim, PAIR_WORLD, 27.0)
+    pair = _chem_single(sim, "T-P", "LH2", TICKET_STOCK_KG)
+    single = _chem_single(sim, "T-S", "storable", TICKET_STOCK_KG)
+    pst = pair.stage_structs[pair.bus_stage_index]
+    sst = single.stage_structs[single.bus_stage_index]
+    assert pst.propellant_kind_2 == "LOX"
+    assert not sst.propellant_kind_2
+    # the in-ratio pair holds 25,000 LH2 + 150,000 LOX: the min-link is
+    # 175,000.0 EXACTLY on both float paths (25000*7 == 150000*7/6)
+    assert float(pst.propellant_kg) == pytest.approx(25_000.0, rel=1e-9)
+    # (1) THE ONE SEAM: every ticket path reads stage_fuel_kg -- the pair
+    # and the single-slot craft expose THE SAME effective stock,
+    # bit-identical (the min-link never spends the fuel slot alone)
+    assert (
+        pair.stage_fuel_kg(pair.bus_stage_index)
+        == single.stage_fuel_kg(single.bus_stage_index)
+        == TICKET_STOCK_KG
+    )
+    assert pair.fuel_kg == single.fuel_kg
+    # (2) THE LANDING PATH (the strand gate's can_land mirror of
+    # deploy's gates): same ticket, same verdict, same refusal
+    v_p = sim._orbit_strand_state(pair)
+    v_s = sim._orbit_strand_state(single)
+    assert v_p["can_land"] is v_s["can_land"] is True
+    assert v_p["landing_kg"] == v_s["landing_kg"]
+    assert v_p["stranded"] is v_s["stranded"] is False
+    # (3) THE ASCENT-KIND RESERVE PATH: the climb's own claim on the
+    # tanks of one substance -- the pair books under its primary kind,
+    # the single-slot under storable: the SAME bus phase share (0.4 of
+    # the reversed walk), never a fuel-slot-only claim
+    assert sim._ascent_kind_reserve_share(
+        pair, 50_000.0, "LH2"
+    ) == sim._ascent_kind_reserve_share(
+        single, 50_000.0, "storable"
+    ) == 20_000.0
+    # (4) THE STRAND BUS-RESERVE PATH (the anti-strand predicate): the
+    # same hypothetical arguments price the same shortage -- covered and
+    # short cases -- through the same min-link read
+    args_short = dict(
+        fire=(pair.bus_stage_index,),
+        theta=1.0,
+        fuel_req=200_000.0,
+        leak_dep=0.0,
+        landing_fuel=100_000.0,
+        leak_land=0.0,
+    )
+    args_ok = dict(args_short, fuel_req=50_000.0)
+    assert pair._bus_reserve_shortage_at(
+        pair.stage_fuel_kg(pair.bus_stage_index), **args_ok
+    ) == single._bus_reserve_shortage_at(
+        single.stage_fuel_kg(single.bus_stage_index), **args_ok
+    ) == 0.0
+    assert pair._bus_reserve_shortage_at(
+        pair.stage_fuel_kg(pair.bus_stage_index), **args_short
+    ) == single._bus_reserve_shortage_at(
+        single.stage_fuel_kg(single.bus_stage_index), **args_short
+    ) == pytest.approx(125_000.0, rel=1e-9)
+    # (5) THE REFUSAL SYMMETRY: a destroyed LOX half collapses the pair's
+    # effective stock to exactly the empty single-slot tank -- every
+    # gate refuses the same way (the existing need_frac-class semantics,
+    # no pair special rules anywhere)
+    pst.propellant_2_kg = 0.0
+    pair._sync_fuel_from_stocks()
+    sst.propellant_kg = 0.0
+    single._sync_fuel_from_stocks()
+    assert pair.stage_fuel_kg(pair.bus_stage_index) == 0.0
+    assert single.stage_fuel_kg(single.bus_stage_index) == 0.0
+    d_p = sim._orbit_strand_state(pair)
+    d_s = sim._orbit_strand_state(single)
+    assert d_p["can_land"] is d_s["can_land"] is False
+    # the honest FLOOR still publishes on both (the ticket prices the
+    # craft, not the tank) -- the refusal lives in can_land, never in a
+    # silently withdrawn number
+    assert d_p["landing_kg"] == d_s["landing_kg"]
+    assert d_p["stranded"] is d_s["stranded"] is True
+    # (6) THE DRAW SIDE: back at the full stock, the same booked burn
+    # leaves the same pool, and the pair pays it in-ratio
+    pst.propellant_2_kg = 150_000.0
+    pair._sync_fuel_from_stocks()
+    sst.propellant_kg = TICKET_STOCK_KG
+    single._sync_fuel_from_stocks()
+    burn = 100_000.0
+    pair.draw_stage_fuel(pair.bus_stage_index, burn)
+    single.draw_stage_fuel(single.bus_stage_index, burn)
+    assert pair.fuel_kg == pytest.approx(single.fuel_kg, rel=1e-9)
+    d_lox = 150_000.0 - float(pst.propellant_2_kg)
+    d_lh2 = 25_000.0 - float(pst.propellant_kg)
+    assert d_lox / d_lh2 == pytest.approx(CHEM_STAGE_O_F, rel=1e-9)
+
+
+# ---------------- (c) the pair's transit ZBO booking ------------------------------
+
+
+def test_pin_c_the_pair_transit_zbo_books_both_slots_at_their_own_schools() -> None:
+    from vnp_sim.engineering.cryo import (
+        CRYO_REAGENT,
+        REAGENTS,
+        drift_debits_after_zbo,
+        ship_cryo_slots,
+        tank_area_m2,
+        tank_heat_w,
+        transit_debits_at_flux,
+        zbo_cop,
+        zbo_watts,
+    )
+
+    sim = _sim()
+    _crust(sim, PAIR_WORLD, 27.0)
+    # the pair CHILD (the inherited kinds, canon 20) -- the honest
+    # channel, the same retry idiom as pin (a)
+    parent = _pair_parent(sim, "P-5", mix_kg=200_000.0)
+    child = None
+    for _ in range(400):
+        parent.hold_kg = HOLD_FEED_KG
+        if sim.build_child("P-5", design=dict(_pair_genome().as_dict())):
+            cand = sim.ships["P-5-c1"]
+            cst = cand.stage_structs[cand.bus_stage_index]
+            if cst.propellant_kind == "LH2" and cst.propellant_kind_2 == "LOX":
+                child = cand
+                break
+            # a degraded success cannot be the pair under test
+            pytest.fail("the first P-5 draw built a non-pair child (fixture dice)")
+    assert child is not None
+    bus = child.bus_stage_index
+    # (1) the LIVE cryo slots: BOTH halves of the pair, at their OWN
+    # schools (the one source, CRYO_REAGENT); the xenon auxiliary is not
+    # cryo and never lists
+    slots = {
+        kind: (j, cap, stock)
+        for j, kind, cap, stock, _t, _h in ship_cryo_slots(child)
+    }
+    assert set(slots) == {"LH2", "LOX"}
+    assert slots["LH2"][0] == slots["LOX"][0] == bus
+    lh2_cap, lox_cap = slots["LH2"][1], slots["LOX"][1]
+    assert slots["LH2"][2] > 0.0 and slots["LOX"][2] > 0.0
+    # (2) the per-slot demands at the module's own primitives: the LH2
+    # cooler is the FIRST LIMITER -- the 20.3 K school costs more watts
+    # per intercepted watt (the Carnot book) AND its tank is the bigger
+    # shell (rho 71 vs 1141 kg/m3 -> ~6x the area per kg of capacity)
+    flux, node_k = 100.0, 280.0
+    t_lh2, h_lh2 = CRYO_REAGENT["LH2"]
+    t_lox, h_lox = CRYO_REAGENT["LOX"]
+    heat_lh2 = tank_heat_w(
+        tank_area_m2(lh2_cap, REAGENTS["LH2"].density_kg_m3), t_lh2, flux, node_k
+    )
+    heat_lox = tank_heat_w(
+        tank_area_m2(lox_cap, REAGENTS["LOX"].density_kg_m3), t_lox, flux, node_k
+    )
+    dem_lh2 = zbo_watts(heat_lh2, t_lh2)
+    dem_lox = zbo_watts(heat_lox, t_lox)
+    assert t_lh2 < t_lox  # 20.3 K vs 90.2 K
+    assert zbo_cop(t_lh2) < zbo_cop(t_lox)  # the colder school is dearer
+    assert dem_lh2 > dem_lox  # the LH2 cooler is the binding first limiter
+    # (3) the FULL-service booking: BOTH slots held at zero boil, the
+    # pair's draw is the SUM of the two per-slot demands -- never one
+    transit_s = 10.0 * 365.25 * 86_400.0
+    debits, draw_ws = transit_debits_at_flux(
+        child, transit_s, flux, reactor_w=dem_lh2 + dem_lox, bus_k=node_k
+    )
+    assert debits == ()
+    assert draw_ws == pytest.approx((dem_lh2 + dem_lox) * transit_s, rel=1e-9)
+    # (4) the N43 SEPARATION: a budget that serves exactly the primary
+    # leaves the oxidizer boiling at its FULL rate (primary first,
+    # never the other order); half the LOX demand halves its debit
+    debits, _ = transit_debits_at_flux(
+        child, transit_s, flux, reactor_w=dem_lh2, bus_k=node_k
+    )
+    assert [(j, w, k) for j, w, k, _m in debits] == [(bus, "oxidizer", "LOX")]
+    assert debits[0][3] == pytest.approx(heat_lox / h_lox * transit_s, rel=1e-9)
+    debits, _ = transit_debits_at_flux(
+        child, transit_s, flux, reactor_w=dem_lh2 + dem_lox / 2.0, bus_k=node_k
+    )
+    assert debits[0][3] == pytest.approx(
+        heat_lox / (2.0 * h_lox) * transit_s, rel=1e-9
+    )
+    # (5) the ZERO-service floor (a dead-man's transit): BOTH slots
+    # boil at their own schools -- the pair's book is never one slot's
+    debits, draw_ws = transit_debits_at_flux(
+        child, transit_s, flux, reactor_w=0.0, bus_k=node_k
+    )
+    assert draw_ws == 0.0
+    by_kind = {k: m for _j, _w, k, m in debits}
+    assert set(by_kind) == {"LH2", "LOX"}
+    assert by_kind["LH2"] == pytest.approx(heat_lh2 / h_lh2 * transit_s, rel=1e-9)
+    assert by_kind["LOX"] == pytest.approx(heat_lox / h_lox * transit_s, rel=1e-9)
+    # (6) the same machinery at the debits seam: the listing order feeds
+    # the primary cooler first (the N43 discipline inside
+    # drift_debits_after_zbo itself)
+    rates, draw_w = drift_debits_after_zbo(child, flux, dem_lh2, node_k)
+    assert [k for _j, _w, k, _r in rates] == ["LOX"]
+    assert draw_w == pytest.approx(dem_lh2, rel=1e-9)
 
 
