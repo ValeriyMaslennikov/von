@@ -1818,7 +1818,16 @@ class Ship:
         oxidizer = kg - fuel (the complement, mass-conserving
         bit-exactly). The booking that priced the burn read the stage's
         EFFECTIVE stock (stage_fuel_kg), so a booked kg never overdraws
-        either slot. Single-slot stages keep the exact B-2 subtraction."""
+        either slot. Single-slot stages keep the exact B-2 subtraction.
+
+        B-2 (canon §22, 2026-12-49): the MIN-LINK cap lives HERE too --
+        the engine burns the MIXTURE at O/F, so a shortage of one half
+        LIMITS the burn (the effective stock), never substitutes one
+        substance for another and never leaves the pair out of ratio.
+        Every booked kg is bit-identical (the bookings read stage_fuel_kg
+        -- the same number -- so min(kg, eff) == kg); the cap only bites
+        a raw over-draw (the asymmetric-stock pin), which used to
+        overdraw the long half (a physically unburnable 3:1 debit)."""
         structs = self.stage_structs
         j = max(0, min(int(stage), len(structs) - 1))
         st = structs[j]
@@ -1828,6 +1837,11 @@ class Ship:
         from vnp_sim.universe.propulsion import CHEM_STAGE_O_F
 
         kg = max(0.0, float(kg))
+        eff = min(
+            float(st.propellant_kg) * (1.0 + CHEM_STAGE_O_F),
+            float(st.propellant_2_kg) * (1.0 + CHEM_STAGE_O_F) / CHEM_STAGE_O_F,
+        )
+        kg = min(kg, eff)
         fuel = kg / (1.0 + CHEM_STAGE_O_F)
         st.propellant_kg = max(0.0, float(st.propellant_kg) - fuel)
         st.propellant_2_kg = max(0.0, float(st.propellant_2_kg) - (kg - fuel))
