@@ -146,15 +146,19 @@ from vnp_sim.universe.propulsion import (
     burn_time_s,
     drop_tank_fuel_for_dv,
     drop_tank_walk,
+    ignition_burn_kg,
     landing_dv_ms,
     reactor_alive_blocks,
     reactor_bank_seconds,
     reactor_supply_w,
+    staged_burn_from_ignition,
     staged_delta_v_kms,
     staged_delta_v_seq_kms,
     staged_fuel_for_dv,
     surface_burn_ticket,
+    surface_burn_ticket_ignition,
     surface_burn_ticket_seq,
+    surface_burn_ticket_seq_ignition,
     ue_degradation_factor,
 )
 from vnp_sim.universe.propulsion import ENGINES as ENGINE_ROSTER
@@ -1035,6 +1039,7 @@ class Ship:
         thrust_n: float | None = None,
         stage: int | None = None,
         fire: tuple[int, ...] | None = None,
+        ignition_mass_kg: float | None = None,
     ) -> float:
         """Impulsive-burn duration at ignition mass; ALSO banks engine hours.
 
@@ -1047,6 +1052,14 @@ class Ship:
         and stage index (cruise burns -> stage 0, surface burns -> the bus);
         `None` keeps the legacy whole-cluster semantics (uniform ships are
         bit-identical: the defaults resolve to the same numbers).
+
+        N51 (V-19, canon 23.1 -- the ONE-BOOK calendar): an EXPLICIT
+        `ignition_mass_kg` prices the duration on the REAL stack the
+        ticket priced (dry + hold + the whole tank at ignition) -- the
+        riding content is dead mass the burn must push, so the honest
+        seconds are longer than the pool-loaded legacy form. The booking
+        paths pass it; the None default keeps the legacy expression for
+        the pure unit callsites.
         """
         # PHASE 3-R (TZ-SIM-DEEPENING §13): the burn's electric demand is the
         # AT-IGNITION draw (the modules that actually fired) -- read it BEFORE
@@ -1064,7 +1077,9 @@ class Ship:
         t = burn_time_s(
             dv_ms,
             self.thrust_n if thrust_n is None else thrust_n,
-            self.dry_kg + self.hold_kg + fuel_burned_kg,
+            (self.dry_kg + self.hold_kg + fuel_burned_kg)
+            if ignition_mass_kg is None
+            else ignition_mass_kg,
         )
         self.bank_burn(t, stage, fire)
         # The mounted reactor blocks bank the SAME real seconds the engines
@@ -2183,42 +2198,43 @@ class Ship:
         self._sync_fuel_from_stocks()
 
     def book_cluster_burn(
-        self, final_mass_kg: float, dv_ms: float, theta: float
+        self, ignition_mass_kg: float, dv_ms: float, theta: float
     ) -> tuple[tuple[int, ...], float, float, float, float] | None:
-        """B-2 + N42/V-18: the whole-cluster booking with LIVE tanks -- the
-        booked-set fixed point (the deficit rule, TZ §2: "дефицит вещества
-        ступени = её theta_j = 0") on the HONEST ATOMIC PARALLEL price.
+        """B-2 + N42/V-18 + N51/V-19: the whole-cluster booking with LIVE
+        tanks -- the booked-set fixed point (the deficit rule, TZ §2:
+        "дефицит вещества ступени = её theta_j = 0") on the HONEST ATOMIC
+        PARALLEL price FROM THE REAL IGNITION STACK.
 
-        Iterate: price the ticket on the current set's flow mixture -- N42
-        (V-18, canon 12.1 F-1): fuel_for_dv(m_final, dv, ue_mix), the
-        single-stage equation on the mixture, NO virtual-staging credit
-        (the configuration is FIXED during the maneuver; the debit below
-        burns the stages in PARALLEL from their own tanks, so the priced
-        kg deliver the sold dv EXACTLY) -- split it by the flow shares,
-        DROP every stage whose own tank cannot cover its share, re-price
-        on the smaller set. Terminates in <= |set| rounds (every round
-        drops at least one stage, ascending-index order is preserved --
-        deterministic). None when no subset can book the dv (the uniform
-        caller never reaches that: it keeps the legacy pool arithmetic).
+        N51 (V-19, canon 23.1): the price is the ignition form -- the burn
+        that leaves m0 - p riding (the surviving tank content is mass the
+        maneuver must carry, never free acceleration). Designed sets: F1,
+        p = m0*(1-exp(-dv/ue_mix)) -- NO virtual-staging credit (the
+        configuration is FIXED during the maneuver; the debit below burns
+        the stages in PARALLEL from their own tanks, so the priced kg
+        deliver the sold dv EXACTLY). Uniform craft: F2, the C3-3 virtual
+        walk self-consistent in the riding tank (the bisection form; T = 0
+        keeps the legacy load-form quotes for the minimal-load corner --
+        thresholds keep calling Ship.staged_fuel). The deficit fixed point
+        is UNCHANGED: iterate on the current set's flow mixture, split by
+        the flow shares, DROP every stage whose own tank cannot cover its
+        share, re-price on the smaller set -- m0 stays the caller's stack
+        across rounds (a dropped stage's tank RIDES as mass). None when no
+        subset can book the dv (the uniform caller never reaches that: it
+        keeps the legacy pool arithmetic).
 
         Returns (fire, fuel_req, ue_eff_ms, thrust_eff_n, demand_w) -- the
         SAME numbers every downstream booking line uses (thrust, hours,
         power draw, the leak split), so a deficit stage never banks hours
-        or bus power for a burn it did not perform. Uniform craft: the
-        exact legacy expressions (burn_ue_eff_ms(None, theta) is ue_ms
-        IEEE-exactly; _firing_stages_n is the legacy stage count) -- the
-        anchors' byte-identity is by construction.
+        or bus power for a burn it did not perform.
         """
         if not self.stage_families:
+            ue = self.burn_ue_eff_ms(None, theta)
             return (
                 (),
-                staged_fuel_for_dv(
-                    final_mass_kg,
-                    dv_ms,
-                    self.burn_ue_eff_ms(None, theta),
-                    self._firing_stages_n(),
+                staged_burn_from_ignition(
+                    ignition_mass_kg, dv_ms, ue, self._firing_stages_n()
                 ),
-                self.burn_ue_eff_ms(None, theta),
+                ue,
                 self.burn_eff_thrust_n(None, theta),
                 self.electric_burn_demand_w(None),
             )
@@ -2240,7 +2256,7 @@ class Ship:
                 # -- this guard lives only on the designed live-tank path).
                 return None
             ue = self.set_ue_eff_ms(tuple(fire), theta)
-            fuel_req = fuel_for_dv(final_mass_kg, dv_ms, ue)
+            fuel_req = ignition_burn_kg(ignition_mass_kg, dv_ms, ue)
             if math.isinf(fuel_req):
                 return None
             short = [
@@ -2432,8 +2448,11 @@ class Ship:
         return firing, fracs
 
     def staged_fuel(self, final_mass_kg: float, dv_ms: float) -> float:
-        """The cruise ticket facade for the reservations (uniform) and the
-        honest atomic book (designed).
+        """The LOAD-FORM cruise facade (the minimal self-consistent corner,
+        N51/V-19 canon 23.1 Ф4): the pool that rides and burns to the end
+        mass -- the HONEST THRESHOLD for reserve quotes and load planning.
+        The FLY book (what a burn costs from the tank the ship actually
+        holds) is book_cluster_burn -- never mix the two books.
 
         N42 (V-18, canon 12.1): a designed cruise burn is ONE ATOMIC
         PARALLEL event -- the flow mixture at full throttle over the firing
@@ -3611,9 +3630,11 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             v = hop_cruise_ms(
                 parts["dep_star_id"], tgt.star_id, ship.engine_name
             )
-            accel = ship.burn_eff_thrust_n(None, theta) / (
-                parts["dry"] + fuel_dep
-            )
+            # N51 (V-19, canon 23.1 Ф5): the drift calendar's seconds ride
+            # the REAL ignition stack (falling back to the caller's legacy
+            # "dry" basis -- the strand projections' hypothetical states).
+            _ign = parts.get("ignition_kg", parts["dry"] + fuel_dep)
+            accel = ship.burn_eff_thrust_n(None, theta) / _ign
             total_s = hop_duration_s(parts["dist_m"], v, accel)
             s_dep = self.stars.get(dep.star_id)
             s_tgt = self.stars.get(tgt.star_id)
@@ -3875,11 +3896,23 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         for q in candidates:
             dv_ms, _t = hohmann(giant.a_au, q.a_au, mu)
             # N42 (V-18, canon 12.4): the giant-exit reserve reads THE ONE
-            # BOOK (book_cluster_burn -- the deficit fixed point included);
-            # uniform craft: the booking IS the legacy staged_fuel_for_dv
-            # expression bit-identically. A candidate no subset can book
-            # has no honest price and leaves the floor to the survivors.
-            booking = ship.book_cluster_burn(final_mass, dv_ms, theta_exit)
+            # BOOK (the deficit fixed point included). N51 (V-19, canon
+            # 23.1 Ф4 -- the corner-collapse lemma): the THRESHOLD is the
+            # minimal-load book: pool_load rides and burns to the end
+            # mass, so the honest ignition form from the LOADED corner
+            # (final_mass + pool_load) returns exactly pool_load when the
+            # full set books (the bisection root and the load-form agree
+            # at the corner), and the deficit's survivor price when a
+            # stage drops -- never the meaningless "fly quote from an
+            # empty tank" the raw m0-form would give. A candidate no
+            # subset can book has no honest price and leaves the floor to
+            # the survivors.
+            pool_load = ship.staged_fuel(final_mass, dv_ms)
+            if math.isinf(pool_load):
+                continue
+            booking = ship.book_cluster_burn(
+                final_mass + pool_load, dv_ms, theta_exit
+            )
             if booking is None:
                 continue
             fuel = booking[1]
@@ -3926,6 +3959,11 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         ):
             return self._fail(ship, "bus_overtemp")
         final_mass = ship.dry_kg + ship.hold_kg
+        # N51 (V-19, canon 23.1): the REAL ignition stack -- the whole tank
+        # rides (firing and non-firing stages alike); every FLY booking,
+        # the calendar accel and the drift seconds read THIS mass. The
+        # reserve thresholds below keep the load-form basis (final_mass).
+        ignition_mass = final_mass + ship.fuel_kg
         # A trip must leave the ship able to DEORBIT at the destination, not
         # just to reach it: a probe that arrives in orbit with no landing fuel
         # is stranded (it can mine nothing and can neither build nor leave).
@@ -4012,7 +4050,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             # survivors; no bookable subset refuses the hop (not_enough_fuel).
             # Uniform craft: the booking IS the legacy expression pair
             # byte-identically (book_cluster_burn's uniform branch).
-            booking = ship.book_cluster_burn(final_mass, dv_ms, theta)
+            booking = ship.book_cluster_burn(ignition_mass, dv_ms, theta)
             if booking is None:
                 return self._fail(ship, "not_enough_fuel")
             fire, fuel_req, _ue_eff_dep, thrust_eff_dep, draw_demand_w = booking
@@ -4031,7 +4069,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 {
                     "interstellar": False,
                     "total_s": wait_ticks * TICK_SECONDS + t_h_s,
-                    "dry": final_mass,
+                    "ignition_kg": ignition_mass,
                     "dep_star_id": dep.star_id,
                     "dist_m": 0.0,
                 },
@@ -4054,7 +4092,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                         # CORE-1 variant A/B-2: the assist ticket prices by
                         # the same live-tank booking at the same theta.
                         fb_booking = ship.book_cluster_burn(
-                            final_mass, route.dv_total_ms, theta
+                            ignition_mass, route.dv_total_ms, theta
                         )
                         if fb_booking is not None:
                             fire_fb, fuel_fb, _ue_fb, _th_fb, _dm_fb = fb_booking
@@ -4084,6 +4122,9 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 return self._fail(ship, "not_enough_fuel")
             total_s = wait_ticks * TICK_SECONDS + t_h_s
             duration_ticks = max(1, int(total_s / TICK_SECONDS))
+            # N51 (V-19): the duration's m0 -- captured BEFORE the draw
+            # (the stack the ticket priced: dry + hold + the whole tank).
+            _ign_dep = ship.dry_kg + ship.hold_kg + ship.fuel_kg
             ship.draw_cluster_fuel(fire, theta, fuel_req)
             # PHYS stage 3: the departure burn runs on the ship's own drive.
             # PHASE 3-T -> CORE-1 variant A (§16 п.6) -> B-2: the burn books
@@ -4100,6 +4141,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 fuel_req,
                 thrust_eff_dep,
                 fire=fire,
+                ignition_mass_kg=_ign_dep,
             )
             ship.book_burn_draw(theta, draw_demand_w, t_dep)
             self._note_engine_service(ship)  # Э6: the hop flew (no refusal)
@@ -4210,7 +4252,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # CORE-1 variant A (§16 п.7) -> B-2: the live-tank booking -- the
         # deficit rule drops fuel-short stages, the ticket re-prices on the
         # survivors; uniform craft: the legacy expressions bit-identically.
-        booking = ship.book_cluster_burn(final_mass, dv, theta)
+        booking = ship.book_cluster_burn(ignition_mass, dv, theta)
         if booking is None:
             return self._fail(ship, "not_enough_fuel")
         fire, fuel_req, _ue_dep, thrust_eff_dep, draw_demand_w = booking
@@ -4226,7 +4268,9 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # banked the cluster: a 2-module ship dated its own arrival 2x late
         # (calendar, menu and books disagreed with each other). Sails: the
         # set thrust already carries the departure-station flux.
-        accel = thrust_eff_dep / (final_mass + fuel_req)
+        # N51 (V-19, canon 23.1 Ф5): the calendar acceleration reads the
+        # REAL ignition stack (the whole tank rides the boost).
+        accel = thrust_eff_dep / ignition_mass
         total_s = hop_duration_s(dist_m, v, accel)
         # N43 (V-20, canon §14.8): the ATOMIC transit drift quote for THIS
         # booking's own calendar -- the same closed form the menu row and
@@ -4237,7 +4281,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             {
                 "interstellar": True,
                 "total_s": 0.0,
-                "dry": final_mass,
+                "ignition_kg": ignition_mass,
                 "dep_star_id": dep.star_id,
                 "dist_m": dist_m,
             },
@@ -4258,6 +4302,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         ) > 0.0:
             return self._fail(ship, "not_enough_fuel")
         duration_ticks = max(1, int(total_s / TICK_SECONDS))
+        _ign_inter = ship.dry_kg + ship.hold_kg + ship.fuel_kg
         ship.draw_cluster_fuel(fire, theta, fuel_req)
         # PHYS stage 3: boost + brake both run this drive (dv = out and back).
         # PHASE 3-T -> CORE-1 variant A (§16 п.6) -> B-2: the booked thrust,
@@ -4269,6 +4314,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             fuel_req,
             thrust_eff_dep,
             fire=fire,
+            ignition_mass_kg=_ign_inter,
         )
         ship.book_burn_draw(theta, draw_demand_w, t_dep)
         self._note_engine_service(ship)  # Э6: the interstellar hop flew
@@ -4386,6 +4432,9 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 "interstellar": False,
                 "total_s": total_s,
                 "dry": ship.dry_kg + ship.hold_kg,
+                # N51 (V-19, Ф5): the assist calendar rides the REAL
+                # ignition stack (the booking's own basis).
+                "ignition_kg": ship.dry_kg + ship.hold_kg + ship.fuel_kg,
                 "dep_star_id": dep.star_id,
                 "dist_m": 0.0,
             },
@@ -4976,6 +5025,10 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         """
         here = self.planet(ship.planet_id)
         dry = ship.dry_kg + ship.hold_kg
+        # N51 (V-19, canon 23.1): the REAL ignition stack the FLY rows price
+        # from (the whole current tank rides; "dry" stays the load-form
+        # basis for the reserve thresholds).
+        ignition = dry + ship.fuel_kg
         for p in self._intel["planets"]:
             pid = str(p["id"])
             if pid == ship.planet_id:
@@ -5008,6 +5061,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 "wait_ticks": wait,
                 "total_s": total_s,
                 "dry": dry,
+                "ignition_kg": ignition,
                 "dep_star_id": here.star_id,
             }
 
@@ -5057,7 +5111,9 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 # Uniform craft: the booking IS the legacy staged_fuel_for_dv
                 # expression bit-identically (burn_ue_eff_ms is ue_ms
                 # IEEE-exactly; _firing_stages_n is the legacy count).
-                booking_menu = ship.book_cluster_burn(dry, dv_ms, theta_menu)
+                booking_menu = ship.book_cluster_burn(
+                    parts["ignition_kg"], dv_ms, theta_menu
+                )
                 if booking_menu is None:
                     continue
                 fuel_dep = booking_menu[1]
@@ -5075,14 +5131,13 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     v = hop_cruise_ms(
                         parts["dep_star_id"], tgt.star_id, ship.engine_name
                     )
-                    # N23-1 companion (night 23): the menu's years fly on the
-                    # same basis the ticket books -- the firing SET's F_eff at
-                    # this station's theta over the departure mass plus the
-                    # trip fuel (the gate's own accel denominator). The old
-                    # menu priced designed stacks' interstellar legs on the
-                    # BUS stage's thrust -- the landing engines.
+                    # N23-1 companion (night 23) + N51/V-19 (Ф5): the menu's
+                    # years fly on the same basis the ticket books -- the
+                    # firing SET's F_eff at this station's theta over the
+                    # REAL ignition stack (the whole tank rides the boost;
+                    # the old dry+fuel_dep basis under-counted riders).
                     menu_accel = ship.burn_eff_thrust_n(None, theta_menu) / (
-                        dry + fuel_dep
+                        parts["ignition_kg"]
                     )
                     years = hop_duration_s(dist_m, v, menu_accel) / YEAR_S
                 else:
@@ -5444,9 +5499,12 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             # Э3 facade: uniform ships keep the legacy arguments; designed
             # ships quote the BUS stage (the stage that will fly the burn).
             ue_sur, thrust_sur, stages_sur = ship.surface_burn_params()
-            landing_ticket = surface_burn_ticket(
-                ship.dry_kg + ship.hold_kg, v_orb, thrust_sur, g_ms2,
-                ue_sur, stages_sur, phase="landing",
+            # N51 (V-19, canon 23.1 Ф3): the FLY book -- the descent the
+            # ship could fly NOW prices the REAL tank (everything aboard
+            # rides down; the can_land verdict the gates enforce).
+            landing_ticket = surface_burn_ticket_ignition(
+                ship.dry_kg + ship.hold_kg + ship.fuel_kg, v_orb, thrust_sur,
+                g_ms2, ue_sur, stages_sur, phase="landing",
             )
             landing_fuel = landing_ticket[1] if landing_ticket else None
             # Ascent is quoted worst-case: return with a full cargo bay aboard.
@@ -5487,16 +5545,19 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             # "stranded forever" and burned a thinking cycle on the fear.
             # Same leak surcharge convention as the neighbor tickets; the
             # old fields keep their names and semantics (additive only).
+            # N51 (V-19, canon 23.1 Ф3): the FLY book for the NOW climb --
+            # the real tank at the current hold (the ticket the recall gate
+            # will actually charge).
             if _ascent_basis is not None:
                 _t_lift, _j0, _ue_seq, _fracs = _ascent_basis
-                ascent_now_ticket = surface_burn_ticket_seq(
-                    ship.dry_kg + ship.hold_kg, v_orb, _t_lift, g_ms2,
-                    _ue_seq, _fracs, phase="ascent",
+                ascent_now_ticket = surface_burn_ticket_seq_ignition(
+                    ship.dry_kg + ship.hold_kg + ship.fuel_kg, v_orb, _t_lift,
+                    g_ms2, _ue_seq, _fracs, phase="ascent",
                 )
             else:
-                ascent_now_ticket = surface_burn_ticket(
-                    ship.dry_kg + ship.hold_kg, v_orb, thrust_sur, g_ms2,
-                    ue_sur, stages_sur, phase="ascent",
+                ascent_now_ticket = surface_burn_ticket_ignition(
+                    ship.dry_kg + ship.hold_kg + ship.fuel_kg, v_orb,
+                    thrust_sur, g_ms2, ue_sur, stages_sur, phase="ascent",
                 )
             ascent_fuel_now = ascent_now_ticket[1] if ascent_now_ticket else None
             if ascent_fuel_now is not None:
@@ -5524,13 +5585,16 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             g_lp = surface_gravity_ms2(planet_lp)
             theta_lp = self._burn_throttle(ship, ship.bus_stage_index)
             basis_lp = ship.ascent_burn_basis()
+            # N51 (V-19, canon 23.1 Ф3): the FLY book -- the plan prices
+            # the CURRENT tank (the recall line can only top it further, so
+            # the plan is the honest conservative floor of the gate price).
             if basis_lp is not None:
                 thrust_lift_lp, j_lift_lp, ue_seq_lp, fracs_lp = basis_lp
                 if theta_lp < 1.0 and ship.stage_family_electric(j_lift_lp):
                     thrust_lift_lp *= theta_lp
-                ticket_lp = surface_burn_ticket_seq(
-                    ship.dry_kg + ship.hold_kg, v_orb_lp, thrust_lift_lp,
-                    g_lp, ue_seq_lp, fracs_lp, phase="ascent",
+                ticket_lp = surface_burn_ticket_seq_ignition(
+                    ship.dry_kg + ship.hold_kg + ship.fuel_kg, v_orb_lp,
+                    thrust_lift_lp, g_lp, ue_seq_lp, fracs_lp, phase="ascent",
                 )
             else:
                 ue_sur_lp, thrust_sur_lp, stages_sur_lp = (
@@ -5540,9 +5604,10 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     ship.bus_stage_index
                 ):
                     thrust_sur_lp *= theta_lp
-                ticket_lp = surface_burn_ticket(
-                    ship.dry_kg + ship.hold_kg, v_orb_lp, thrust_sur_lp,
-                    g_lp, ue_sur_lp, stages_sur_lp, phase="ascent",
+                ticket_lp = surface_burn_ticket_ignition(
+                    ship.dry_kg + ship.hold_kg + ship.fuel_kg, v_orb_lp,
+                    thrust_sur_lp, g_lp, ue_sur_lp, stages_sur_lp,
+                    phase="ascent",
                 )
             if ticket_lp is None:
                 # Too heavy to lift at all: the existing too_heavy_to_lift
@@ -5569,12 +5634,16 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 )
                 _launch_plan_block = {
                     "ascent_fuel_kg": round(fuel_req_lp + leak_lp, 1),
+                    # N51 (V-19, dated note): the verdict_lp call above runs with the
+                    # POST-ASCENT fuel levels, so its landing_kg IS the
+                    # honest post-state return quote (the fly book prices
+                    # the state it is asked about).
                     "return_fuel_kg": (
                         None
                         if verdict_lp["landing_kg"] is None
                         else round(verdict_lp["landing_kg"], 1)
                     ),
-                    "hop_min_fuel_kg": (
+"hop_min_fuel_kg": (
                         None
                         if verdict_lp["hop_min_kg"] is None
                         else round(verdict_lp["hop_min_kg"], 1)
@@ -5611,12 +5680,12 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 # delivers the dv; the drive lands dead) -- the number the
                 # design channel routes on, the witness this key closes.
                 if basis_lp is not None:
+                    # N51 (V-19): the climb's seconds on the REAL stack
+                    # (the tank at ignition -- the same m0 the recall gate
+                    # banks).
                     _launch_plan_block["ascent_burn_s"] = (
                         ticket_lp[0]
-                        * (
-                            (ship.dry_kg + ship.hold_kg)
-                            + ticket_lp[1]
-                        )
+                        * (ship.dry_kg + ship.hold_kg + ship.fuel_kg)
                         / thrust_lift_lp
                     )
                     if verdict_lp.get("landing_burn_s") is not None:

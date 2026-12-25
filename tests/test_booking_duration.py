@@ -135,7 +135,8 @@ from vnp_sim.universe.propulsion import (
     ENGINE_FAIL_FRACTION,
     ENGINES,
     surface_burn_ticket,
-    surface_burn_ticket_seq,
+    surface_burn_ticket_ignition,
+    surface_burn_ticket_seq_ignition,
 )
 from vnp_sim.universe.sim import (
     SimState,
@@ -298,8 +299,10 @@ def _hand_ascent_s(sim: SimState, ship) -> tuple[float | None, tuple | None]:
     thrust_lift, j_lift, ue_seq, fracs = basis
     if theta_lp < 1.0 and ship.stage_family_electric(j_lift):
         thrust_lift *= theta_lp
-    ticket = surface_burn_ticket_seq(
-        ship.dry_kg + ship.hold_kg,
+    # N51 (V-19): the FLY form -- the plan prices the REAL ignition stack
+    # (dry + hold + the whole tank) and the seconds ride the same m0.
+    ticket = surface_burn_ticket_seq_ignition(
+        ship.dry_kg + ship.hold_kg + ship.fuel_kg,
         low_orbit_speed_ms(planet),
         thrust_lift,
         surface_gravity_ms2(planet),
@@ -309,11 +312,13 @@ def _hand_ascent_s(sim: SimState, ship) -> tuple[float | None, tuple | None]:
     )
     if ticket is None:
         return None, None
-    dry_hold = ship.dry_kg + ship.hold_kg
-    return ticket[0] * (dry_hold + ticket[1]) / thrust_lift, ticket
+    m0 = ship.dry_kg + ship.hold_kg + ship.fuel_kg
+    return ticket[0] * m0 / thrust_lift, ticket
 
 
-def _hand_return_s(sim: SimState, ship) -> float | None:
+def _hand_return_s(
+    sim: SimState, ship, asc_ticket: tuple | None = None
+) -> float | None:
     """return_burn_s: the same impulsive form on the verdict's RETURN
     (landing-here) ticket -- the can_land branch's own basis (the bus
     stage's params at the LOCAL theta).  None = landing_kg is None."""
@@ -326,8 +331,17 @@ def _hand_return_s(sim: SimState, ship) -> float | None:
     ue_sur, thrust_sur, stages_sur = ship.surface_burn_params()
     if theta_land < 1.0 and ship.stage_family_electric(ship.bus_stage_index):
         thrust_sur *= theta_land
-    ticket = surface_burn_ticket(
-        ship.dry_kg + ship.hold_kg,
+    # N51 (V-19, dated -- the post-state basis): the RETURN program is
+    # priced from the POST-ASCENT state (the kernel's plan invokes its
+    # verdict with the post-climb levels); the ascent ticket comes as the
+    # explicit `asc_ticket` argument -- None prices the CURRENT state.
+    m0 = ship.dry_kg + ship.hold_kg + ship.fuel_kg
+    if asc_ticket is not None:
+        _leak = sim._leak_kg(ship, asc_ticket[1])
+        fuel_post, _bus_post = sim._post_ascent_levels(ship, asc_ticket[1], _leak)
+        m0 = ship.dry_kg + ship.hold_kg + max(0.0, fuel_post)
+    ticket = surface_burn_ticket_ignition(
+        m0,
         low_orbit_speed_ms(planet),
         thrust_sur,
         surface_gravity_ms2(planet),
@@ -337,8 +351,7 @@ def _hand_return_s(sim: SimState, ship) -> float | None:
     )
     if ticket is None:
         return None
-    dry_hold = ship.dry_kg + ship.hold_kg
-    return ticket[0] * (dry_hold + ticket[1]) / thrust_sur
+    return ticket[0] * m0 / thrust_sur
 
 
 def _hand_hop_min(sim: SimState, ship) -> tuple | None:
@@ -375,24 +388,25 @@ def _hand_hop_min(sim: SimState, ship) -> tuple | None:
         )
         if landing_ticket is None:
             continue  # land_ok=False: the walk skips the row
-        booking = ship.book_cluster_burn(dry_hold, parts["dv_ms"], theta)
+        # N51 (V-19): the FLY book -- the booking prices the REAL ignition
+        # stack (parts["ignition_kg"]), the transit and burn seconds ride
+        # the same m0 (the menu's own basis post-V-19).
+        booking = ship.book_cluster_burn(
+            parts["ignition_kg"], parts["dv_ms"], theta
+        )
         if booking is None:
             continue  # no honest price: the floor keeps the survivors
         fire, fuel_dep, _ue, thrust_eff, _dem = booking
         price = (fuel_dep + landing_ticket[1]) * (1.0 + ship.tank_leak_frac)
         if parts["interstellar"]:
-            # the menu row's own calendar: the family cruise cap and the
-            # firing set's booked thrust over the departure mass
             v = hop_cruise_ms(
                 parts["dep_star_id"], tgt.star_id, ship.engine_name
             )
-            accel = ship.burn_eff_thrust_n(None, theta) / (dry_hold + fuel_dep)
+            accel = ship.burn_eff_thrust_n(None, theta) / parts["ignition_kg"]
             transit = hop_duration_s(parts["dist_m"], v, accel)
         else:
             transit = parts["total_s"]
-        # the BOOKING's t_dep (the burn_time_s form both travel branches
-        # bank): dv * (dry + hold + fuel) / F_eff over the firing set
-        burn = parts["dv_ms"] * (dry_hold + fuel_dep) / thrust_eff
+        burn = parts["dv_ms"] * parts["ignition_kg"] / thrust_eff
         if best is None or price < best[0]:
             best = (
                 price, parts["planet_id"], transit, burn, fire, fuel_dep,
@@ -453,10 +467,13 @@ def test_b_designed_stack_carries_the_four_duration_keys() -> None:
     sim = SimState.create(SEED)
     ship = _designed(
         sim, "B-1", FOUR_STAR, FOUR_WORLD, ("storable", "storable"),
-        (NTP, NTP), fuel_frac=3.0, shares=(0.6, 0.4),
+        # N51 (V-19, dated): the honest climb prices the REAL tank (the
+        # whole 3.0-frac tank rides the ladder) -- the 2-engine design
+        # honestly cannot lift it; the fixture grows the cluster.
+        (NTP, NTP), fuel_frac=3.0, shares=(0.6, 0.4), engines=6,
     )
     asc_s, asc_ticket = _hand_ascent_s(sim, ship)
-    ret_s = _hand_return_s(sim, ship)
+    ret_s = _hand_return_s(sim, ship, asc_ticket)
     best = _hand_hop_min(sim, ship)
     # scene guards: this stack prices EVERY leg (the whole-cluster booking)
     assert asc_s is not None and asc_ticket is not None, (
@@ -518,10 +535,21 @@ def test_c_plan_sees_the_ion_decade_killer() -> None:
     sim = SimState.create(SEED)
     ship = _designed(
         sim, "C-1", KILLER_STAR, KILLER_WORLD, ("xenon", "storable"),
-        (ION, NTP), fuel_frac=8.0, shares=(0.8, 0.2),
+        # N51 (V-19, dated): the honest climb prices the REAL tank (the
+        # whole 8.0-frac tank rides the ladder) -- the 2-module cluster
+        # honestly cannot lift it; the fixture grows the bus cluster to
+        # 12 modules. The killer (the ION burn seconds vs the rating)
+        # is intact -- the m0-form books MORE seconds than the legacy.
+        (ION, NTP), fuel_frac=8.0, shares=(0.8, 0.2), engines=12,
     )
     assert ship.tank_leak_frac == 0.0, "scene guard: a sealed stack"
     best = _hand_hop_min(sim, ship)
+    # N51 (V-19, dated note): with the honest 12-module cluster the scene
+    # KEEPS its original shape -- the intra pair stays the cheapest row
+    # and the bus still drops from the 33.7 km/s ticket (its flow share
+    # exceeds the 0.2 tank share); the honest m0-form only moves the
+    # NUMBERS (the price and the burn seconds both grow with the real
+    # tank riding).
     assert best is not None and best[1] == KILLER_TARGET, (
         "scene guard: the cheapest hop is the intra pair"
     )
@@ -564,7 +592,9 @@ def test_c_execution_banks_the_decade_and_retires_modules() -> None:
     sim = SimState.create(SEED)
     ship = _designed(
         sim, "C-X", KILLER_STAR, KILLER_WORLD, ("xenon", "storable"),
-        (ION, NTP), fuel_frac=8.0, shares=(0.8, 0.2), state="ORBITING",
+        # N51 (V-19, dated): the C-1 honest scene -- see the C-1 note.
+        (ION, NTP), fuel_frac=8.0, shares=(0.8, 0.2), engines=12,
+        state="ORBITING",
     )
     best = _hand_hop_min(sim, ship)
     assert best is not None and best[1] == KILLER_TARGET, (
@@ -575,11 +605,9 @@ def test_c_execution_banks_the_decade_and_retires_modules() -> None:
     parts = next(
         p for p in sim._hop_candidates(ship) if p["planet_id"] == KILLER_TARGET
     )
-    t_exp = (
-        parts["dv_ms"]
-        * (ship.dry_kg + ship.hold_kg + best[5])
-        / best[6]
-    )
+    # N51 (V-19): the booking's t_dep rides the REAL ignition stack (the
+    # whole tank at ignition -- the same m0 the execution banks).
+    t_exp = parts["dv_ms"] * parts["ignition_kg"] / best[6]
     pre_ion = list(ship._stage_ledger(0))
     pre_bus = list(ship._stage_ledger(1))
     assert all(s == 0.0 for s in pre_ion), "scene guard: a fresh drive"
@@ -604,8 +632,10 @@ def test_c_execution_banks_the_decade_and_retires_modules() -> None:
     assert ship._stage_alive_n(0) == 0, "the ion drive banked itself dead"
     events = sim.drain_events()  # ONE drain: everything the booking emitted
     fails = _of(events, "ENGINE_MODULE_FAILED")
-    assert len(fails) == 2, "both ion modules crossed the hard threshold"
-    assert {e["module_idx"] for e in fails} == {0, 1}
+    # N51 (V-19, dated): the honest fixture flies a 12-module ion cluster
+    # (the 2-module stack cannot lift its real tank) -- ALL twelve cross.
+    assert len(fails) == 12, "every ion module crossed the hard threshold"
+    assert {e["module_idx"] for e in fails} == set(range(12))
     assert all(e["stage"] == 0 for e in fails)
     assert all(
         e["hours"] == pytest.approx(round(t_exp / 3600.0, 2))
@@ -728,12 +758,30 @@ def test_f_no_return_ticket_omits_return_burn_s() -> None:
     sim = SimState.create(SEED)
     ship = _designed(
         sim, "F-1", NORET_STAR, NORET_WORLD, ("storable", "storable"),
-        (NTP, NTP), fuel_frac=45.0, shares=(0.75, 0.25), hold_frac=40.0,
+        # N51 (V-19, dated): the honest burns both price the REAL stack
+        # (dry + the 2 Mt hold + the whole tank). The scene rides the
+        # honest T-band [0.682, 0.808): the ascent program's class cap
+        # (mult <= 3) admits at T = 0.716 while the landing's stricter
+        # cap (mult <= 2) refuses -- the legacy 45-frac scene sat below
+        # BOTH honest bars, so the tank shrinks and the cluster grows.
+        # N51 (V-19, dated): the honest burns both price the REAL stack
+        # (dry + the 2 Mt hold + the whole 45-frac tank -- m0 20.4 Mt).
+        # The scene rides the honest T-band at the legacy world's g: the
+        # ascent program's class cap (mult <= 3) admits at T ~ 0.745
+        # while the landing's stricter cap (mult <= 2) refuses -- the
+        # legacy 2-module cluster sat below BOTH honest bars; the cluster
+        # grows to 10.
+        # The honest inter row must PRICE on the cruise tank alone
+        # (the 0.95/0.05 split): the m0-form inter price ~21 Mt exceeds
+        # any split's per-stage share except a near-single tank. The
+        # band moves to the 11-module cluster (T = 0.744).
+        (NTP, NTP), fuel_frac=50.0, shares=(0.95, 0.05), hold_frac=40.0,
+        engines=11,
     )
     ship.hold_kg = 2_000_000.0
     assert ship.hold_kg <= ship.hold_cap_kg, "scene guard: honest hold"
     asc_s, asc_ticket = _hand_ascent_s(sim, ship)
-    ret_s = _hand_return_s(sim, ship)
+    ret_s = _hand_return_s(sim, ship, asc_ticket)
     best = _hand_hop_min(sim, ship)
     assert asc_s is not None and asc_ticket is not None, (
         "scene guard: the ascent ticket still admits this stack"
@@ -779,7 +827,9 @@ def test_g_duration_keys_ignore_the_cryo_gate(
     sim = SimState.create(SEED)
     ship = _designed(
         sim, "G-1", FOUR_STAR, FOUR_WORLD, ("storable", "storable"),
-        (NTP, NTP), fuel_frac=3.0, shares=(0.6, 0.4),
+        # N51 (V-19, dated): the pin-(b) honest cluster (the 2-module
+        # stack is honestly unliftable from the full 3.0-frac tank).
+        (NTP, NTP), fuel_frac=3.0, shares=(0.6, 0.4), engines=6,
     )
     plan_on = _plan(sim, ship)
     asc_s, _ticket = _hand_ascent_s(sim, ship)

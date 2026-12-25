@@ -76,10 +76,15 @@ def test_staged_ship_pays_less_for_the_same_interstellar_hop() -> None:
         staged.thrust_n, surface_gravity_ms2(sim.planet("alpha-cen-p1")),
         staged.ue_ms, 5, phase="landing",
     )
-    hop5 = staged_fuel_for_dv(
-        final_mass, 2.0 * hop_cruise_ms("sol", "alpha-cen", staged.engine_name),
-        staged.ue_ms, 5,
-    )
+    # N51 (V-19, dated re-pin -- the ONE-BOOK doctrine): the charge is the
+    # kernel's own ignition booking for the REAL full tank (the whole tank
+    # rides the boost; the old staged inverse from dry+hold under-counted
+    # the 900 t of propellant standing in the tanks).
+    hop5 = staged.book_cluster_burn(
+        final_mass + staged.fuel_cap_kg,
+        2.0 * hop_cruise_ms("sol", "alpha-cen", staged.engine_name),
+        1.0,
+    )[1]
     assert staged.fuel_cap_kg >= hop5 + landing[1]  # the flight is honestly payable
     expected = hop5
     assert sim.travel_to_planet("s5", "alpha-cen-p1")
@@ -90,11 +95,15 @@ def test_staged_ship_pays_less_for_the_same_interstellar_hop() -> None:
     # the 160 t seed -- the refusal is pinned in the interstellar test).
     tgt = sim.planet("sol-p2")
     dv_ms, _t = hohmann(sim.planet(planet).a_au, tgt.a_au, star_mu(sim.stars["sol"]))
-    expected1 = fuel_for_dv(
-        single.dry_kg, dv_ms, single.ue_ms,
-    )
     single.set_tanks(single.fuel_cap_kg)
     single.hold_kg = 0.0
+    # N51 (V-19, dated re-pin -- the ONE-BOOK doctrine): the single-stage
+    # intra charge is the kernel's ignition booking from the REAL full tank
+    # (the whole tank rides the burn; the textbook inverse from dry+hold
+    # under-counted it).
+    expected1 = single.book_cluster_burn(
+        single.dry_kg + single.hold_kg + single.fuel_cap_kg, dv_ms, 1.0
+    )[1]
     assert sim.travel_to_planet("s1", tgt.id)
     assert single.state == "TRANSIT"
     assert single.fuel_kg == pytest.approx(single.fuel_cap_kg - expected1, abs=0.1)

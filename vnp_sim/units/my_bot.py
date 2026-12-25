@@ -1163,9 +1163,25 @@ class Bot:
         hold, fuel = ship["hold"], ship["fuel"]
         deficit = self._recall_deficit_kg(o)
         if deficit is None:
-            ascent = ship.get("ascent_fuel")
-            if ascent is None or ascent <= 0.0:
-                ascent = ship.get("ascent_fuel_now")
+            # N51 (V-19, canon 23.1): the launch need reads the PLAN'S FLY
+            # QUOTE first -- launch_plan.ascent_fuel_kg is the kernel's own
+            # ignition ticket for THIS stack (dry + hold + tank), INVARIANT
+            # under the hold->tank refine (the mass moves, the stack does
+            # not grow), so driving the tank to it makes the recall gate
+            # affordable by construction. The worst-case load-form quotes
+            # stay the no-plan fallback.
+            plan = ship.get("launch_plan")
+            plan_asc = (
+                plan.get("ascent_fuel_kg")
+                if isinstance(plan, dict)
+                else None
+            )
+            if isinstance(plan_asc, (int, float)) and plan_asc > 0.0:
+                ascent = float(plan_asc)
+            else:
+                ascent = ship.get("ascent_fuel")
+                if ascent is None or ascent <= 0.0:
+                    ascent = ship.get("ascent_fuel_now")
             deficit = (
                 max(0.0, ascent - fuel) if ascent is not None and ascent > 0.0
                 else None
@@ -3435,9 +3451,26 @@ class Bot:
             lift_cap = None
         if lift_cap is not None:
             planned = min(planned, max(0.0, lift_cap - hold))
+        # N51 (V-19, canon 23.1): when the kernel publishes its FLY quote
+        # (launch_plan.ascent_fuel_kg -- the ignition ticket for the CURRENT
+        # stack), the ASC member reads IT and the mirror contributes only
+        # the DELTA of the planned depot load (a load-form pair on both
+        # sides of the small increment; the full fly-mirror matrix for the
+        # depot composition is the registered V-19 bot debt).
+        plan = ship.get("launch_plan")
+        plan_asc = (
+            plan.get("ascent_fuel_kg")
+            if isinstance(plan, dict)
+            else None
+        )
         asc = self._ascent_with_cargo_kg(o, hold + planned)
         if asc is None:
             return None
+        if isinstance(plan_asc, (int, float)) and plan_asc > 0.0:
+            base = self._ascent_with_cargo_kg(o, hold)
+            if base is None:
+                return None
+            asc = float(plan_asc) + max(0.0, asc - base)
         leg = self._hop_leg_fuel_kg(o)
         if leg is None:
             # N40 (§21): дыра ночи N33 закрыта — лега-фолбэк теперь ЧЕСТНЫЙ

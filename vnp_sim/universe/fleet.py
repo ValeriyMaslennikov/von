@@ -55,13 +55,15 @@ from vnp_sim.universe.propulsion import (
     bench_acceptance,
     bench_defect_p,
     family_defect_factor,
-    fuel_for_dv,
     hop_duration_s,
+    ignition_burn_kg,
     reactor_alive_blocks,
     reactor_supply_w,
     safe_fill_cap_kg,
+    staged_burn_from_ignition,
     surface_burn_ticket,
-    surface_burn_ticket_seq,
+    surface_burn_ticket_ignition,
+    surface_burn_ticket_seq_ignition,
 )
 from vnp_sim.universe.propulsion import (
     ENGINES as ENGINE_ROSTER,
@@ -165,18 +167,21 @@ class FleetMixin:
         # PHYS stage 10: the descent is priced by the HONEST powered-landing
         # model (gravity losses from the REAL stack and cluster thrust; the
         # old 1.0 x v_orb was the T->infinity ideal -- optimistic physics the
-        # honesty audit replaced). A craft whose TWR cannot arrest the fall
-        # (landing_dv_ms refuses) stays in orbit -- it must not fly here.
-        # Э3 facade: uniform ships keep the legacy arguments; designed ships
-        # price the descent on their BUS stage (surface_burn_params).
+        # honesty audit replaced). Э3 facade: uniform ships keep the legacy
+        # arguments; designed ships price the descent on their BUS stage
+        # (surface_burn_params).
+        # N51 (V-19, canon 23.1 Ф3): the FLY book -- the descent prices from
+        # the REAL ignition stack (the whole tank rides down; the extra
+        # content is dead mass the braking burn must arrest too). The old
+        # pool-loaded form assumed the tank arrives empty at the target.
         ue_sur, thrust_sur, stages_sur = ship.surface_burn_params()
         # PHASE 3-T: the descent flies at the throttled electric thrust when
         # the array cannot cover the wall (the ticket re-prices with F_eff;
         # a non-electric booked family never scales -- bit-identical).
         if theta < 1.0 and ship.stage_family_electric(ship.bus_stage_index):
             thrust_sur *= theta
-        ticket = surface_burn_ticket(
-            ship.dry_kg + ship.hold_kg,
+        ticket = surface_burn_ticket_ignition(
+            ship.dry_kg + ship.hold_kg + ship.fuel_kg,
             low_orbit_speed_ms(planet),
             thrust_sur,
             surface_gravity_ms2(planet),
@@ -225,6 +230,9 @@ class FleetMixin:
             if theta < 1.0 and ship.stage_family_electric(ship.bus_stage_index)
             else None,
             stage=ship.bus_stage_index,
+            # N51 (V-19): the descent pushed the REAL stack (the whole
+            # tank rode down -- the same m0 the ticket priced).
+            ignition_mass_kg=ship.dry_kg + ship.hold_kg + ship.fuel_kg,
         )  # PHYS stage 3: landing-burn hours
         ship.book_burn_draw(theta, draw_demand_w, t_land)
         self._note_engine_service(
@@ -704,6 +712,11 @@ class FleetMixin:
         # gravity losses, the fuel side walks the per-stage sequence
         # (surface_burn_ticket_seq). Uniform ships keep the legacy
         # single-family ticket bit-identically.
+        # N51 (V-19, canon 23.1 Ф3): the FLY book -- the climb prices from the
+        # REAL ignition stack (dry + hold_loaded + the tank AFTER the fuel
+        # line topped it): every kilogram that survives the climb to orbit
+        # is dead mass the liftoff must carry. The pool-loaded form priced
+        # only the burn's own pool.
         basis = ship.ascent_burn_basis()
         if basis is not None:
             thrust_lift, j_lift, ue_seq, fracs = basis
@@ -712,8 +725,8 @@ class FleetMixin:
             # answers too_heavy_to_lift where thrust, not power, limits.
             if theta < 1.0 and ship.stage_family_electric(j_lift):
                 thrust_lift *= theta
-            ticket = surface_burn_ticket_seq(
-                ship.dry_kg + ship.hold_kg,
+            ticket = surface_burn_ticket_seq_ignition(
+                ship.dry_kg + ship.hold_kg + ship.fuel_kg,
                 low_orbit_speed_ms(planet),
                 thrust_lift,
                 g_ms2,
@@ -728,8 +741,8 @@ class FleetMixin:
             # too_heavy_to_lift where thrust, not power, is the real limit).
             if theta < 1.0 and ship.stage_family_electric(ship.bus_stage_index):
                 thrust_sur *= theta
-            ticket = surface_burn_ticket(
-                ship.dry_kg + ship.hold_kg,
+            ticket = surface_burn_ticket_ignition(
+                ship.dry_kg + ship.hold_kg + ship.fuel_kg,
                 low_orbit_speed_ms(planet),
                 thrust_sur,
                 g_ms2,
@@ -826,6 +839,9 @@ class FleetMixin:
             fuel_req,
             booked_lift,
             stage=ship.bus_stage_index,
+            # N51 (V-19): the climb pushed the REAL stack (the tank the
+            # fuel line left at ignition -- the same m0 the ticket priced).
+            ignition_mass_kg=ship.dry_kg + ship.hold_kg + ship.fuel_kg,
         )  # PHYS stage 3: ascent-burn hours
         ship.book_burn_draw(theta, draw_demand_w, t_lift)
         self._note_engine_service(
@@ -2066,8 +2082,13 @@ class FleetMixin:
                     ship.bus_stage_index
                 ):
                     thrust_sur *= theta_land
-                ticket = surface_burn_ticket(
-                    ship.dry_kg + ship.hold_kg,
+                # N51 (V-19, canon 23.1 Ф3): the FLY book -- the verdict
+                # answers "can I land NOW" about the state it is ASKED
+                # about (the RESOLVED fuel level: the live tank for the
+                # orbiting verdict, the hypothetical post-ascent tank when
+                # the launch plan projects), exactly like the deploy gate.
+                ticket = surface_burn_ticket_ignition(
+                    ship.dry_kg + ship.hold_kg + fuel,
                     low_orbit_speed_ms(planet),
                     thrust_sur,
                     surface_gravity_ms2(planet),
@@ -2082,9 +2103,11 @@ class FleetMixin:
                     # duration at the ticket's ignition mass on the SAME
                     # (theta-scaled) thrust the ticket was priced with --
                     # the plan publishes it as return_burn_s.
+                    # N51 (V-19): the descent's seconds on the SAME
+                    # resolved stack the ticket priced.
                     verdict["landing_burn_s"] = (
                         ticket[0]
-                        * ((ship.dry_kg + ship.hold_kg) + ticket[1])
+                        * (ship.dry_kg + ship.hold_kg + fuel)
                         / thrust_sur
                     )
                     verdict["can_land"] = (
@@ -2142,8 +2165,16 @@ class FleetMixin:
                     # booking IS the legacy staged_fuel_for_dv expression
                     # bit-identically; an unbookable row has no honest
                     # price and leaves the floor to the survivors).
+                    # N51 (V-19, canon 23.1): the FLY book -- the floor
+                    # reads the same ignition basis the menu row and the
+                    # gate booking price from (the whole tank rides).
                     booking = ship.book_cluster_burn(
-                        ship.dry_kg + ship.hold_kg, parts["dv_ms"], theta
+                        parts.get(
+                            "ignition_kg",
+                            ship.dry_kg + ship.hold_kg + ship.fuel_kg,
+                        ),
+                        parts["dv_ms"],
+                        theta,
                     )
                     if booking is None:
                         continue
@@ -2185,8 +2216,11 @@ class FleetMixin:
                         # the transit seconds of the row's own calendar
                         # (intra: the Hohmann window; interstellar: the menu
                         # basis -- cruise cap over the eff-thrust accel).
-                        verdict["hop_burn_s"] = parts["dv_ms"] * (
-                            (ship.dry_kg + ship.hold_kg) + fuel_req_dep
+                        # N51 (V-19): the booking's own ignition stack
+                        # (the whole tank rides the departure burn).
+                        verdict["hop_burn_s"] = parts["dv_ms"] * parts.get(
+                            "ignition_kg",
+                            (ship.dry_kg + ship.hold_kg + ship.fuel_kg),
                         ) / th_m
                         if parts["interstellar"]:
                             # The cruise cap lives in the sim module (the
@@ -2198,9 +2232,14 @@ class FleetMixin:
                             _v_hop = hop_cruise_ms(
                                 planet.star_id, tgt.star_id, ship.engine_name
                             )
+                            # N51 (V-19, Ф5): the transit calendar on the
+                            # REAL ignition stack (the menu's own basis).
                             _accel_hop = ship.burn_eff_thrust_n(
                                 None, theta
-                            ) / ((ship.dry_kg + ship.hold_kg) + fuel_req_dep)
+                            ) / parts.get(
+                                "ignition_kg",
+                                (ship.dry_kg + ship.hold_kg + ship.fuel_kg),
+                            )
                             verdict["hop_transit_s"] = hop_duration_s(
                                 parts["dist_m"], _v_hop, _accel_hop
                             )
@@ -2301,9 +2340,11 @@ class FleetMixin:
                 # book -- designed craft price the atomic cluster burn
                 # (booking, deficit fixed point included); uniform craft
                 # keep the legacy single-stage expression bit-identically.
+                # N51 (V-19, canon 23.1): the FLY book -- the skim burn
+                # prices from the REAL ignition stack (the tank rides).
                 if ship.stage_families:
                     skim_booking = ship.book_cluster_burn(
-                        ship.dry_kg + ship.hold_kg,
+                        ship.dry_kg + ship.hold_kg + ship.fuel_kg,
                         SKIM_DV_KMS * 1000.0,
                         1.0,
                     )
@@ -2312,10 +2353,11 @@ class FleetMixin:
                         else float("inf")
                     )
                 else:
-                    burn_kg = fuel_for_dv(
-                        ship.dry_kg + ship.hold_kg,
+                    burn_kg = staged_burn_from_ignition(
+                        ship.dry_kg + ship.hold_kg + ship.fuel_kg,
                         SKIM_DV_KMS * 1000.0,
                         ship.ue_ms,
+                        ship._firing_stages_n(),
                     )
                 verdict["can_skim"] = fuel + 1e-9 >= burn_kg
         verdict["stranded"] = not (
@@ -2825,10 +2867,11 @@ class FleetMixin:
         shares_nav: tuple[float, ...] | None = None
         thrust_nav: float | None = None
         demand_nav: float | None = None
+        # N51 (V-19, canon 23.1): the FLY book -- the correction prices
+        # from the REAL ignition stack (the whole tank rides the burn).
+        nav_ignition = ship.dry_kg + ship.hold_kg + ship.fuel_kg
         if ship.stage_families:
-            booking = ship.book_cluster_burn(
-                ship.dry_kg + ship.hold_kg, corr_dv, theta_corr
-            )
+            booking = ship.book_cluster_burn(nav_ignition, corr_dv, theta_corr)
             if booking is not None:
                 nav_fire, corr_fuel, _ue_nav, thrust_nav, demand_nav = booking
                 shares_nav = ship.cluster_flow_shares(nav_fire, theta_corr)
@@ -2839,14 +2882,11 @@ class FleetMixin:
                     if fire_all
                     else ship.ue_ms
                 )
-                try:
-                    corr_fuel = fuel_for_dv(
-                        ship.dry_kg + ship.hold_kg, corr_dv, ue_all
-                    )
-                except OverflowError:
-                    corr_fuel = float("inf")
+                corr_fuel = ignition_burn_kg(nav_ignition, corr_dv, ue_all)
         else:
-            corr_fuel = ship.staged_fuel(ship.dry_kg + ship.hold_kg, corr_dv)
+            corr_fuel = staged_burn_from_ignition(
+                nav_ignition, corr_dv, ship.ue_ms, ship._firing_stages_n()
+            )
         leak = self._leak_kg(ship, corr_fuel) if corr_fuel > 0.0 else 0.0
         # B-2: the debit follows the book that priced it -- the designed
         # correction draws the FIRING tanks by their flow shares (inside
@@ -2858,12 +2898,19 @@ class FleetMixin:
             and (not ship.stage_families or nav_fire)
         ):
             if nav_fire:
+                # N51 (V-19): the correction's duration pushes the REAL
+                # stack (captured before the draw).
+                _ign_corr = ship.dry_kg + ship.hold_kg + ship.fuel_kg
                 ship.draw_cluster_fuel(nav_fire, theta_corr, corr_fuel)
                 t_corr = ship.burn_time_s(
-                    corr_dv, corr_fuel, thrust_nav, fire=nav_fire
+                    corr_dv, corr_fuel, thrust_nav, fire=nav_fire,
+                    ignition_mass_kg=_ign_corr,
                 )
                 draw_demand_w = demand_nav
             else:
+                # N51 (V-19): the uniform correction pushes the REAL stack
+                # too (captured before the pool subtraction).
+                _ign_corr_u = ship.dry_kg + ship.hold_kg + ship.fuel_kg
                 ship.fuel_kg = max(0.0, ship.fuel_kg - corr_fuel)
                 corr_thrust = ship.cruise_thrust_n
                 # V-8b (§18): the correction draws the CRUISE stage's demand
@@ -2875,11 +2922,13 @@ class FleetMixin:
                 if theta_corr < 1.0 and ship.stage_family_electric(0):
                     corr_thrust *= theta_corr
                     t_corr = ship.burn_time_s(
-                        corr_dv, corr_fuel, corr_thrust, stage=0
+                        corr_dv, corr_fuel, corr_thrust, stage=0,
+                        ignition_mass_kg=_ign_corr_u,
                     )
                 else:
                     t_corr = ship.burn_time_s(
-                        corr_dv, corr_fuel, ship.cruise_thrust_n, stage=0
+                        corr_dv, corr_fuel, ship.cruise_thrust_n, stage=0,
+                        ignition_mass_kg=_ign_corr_u,
                     )
             ship.book_burn_draw(theta_corr, draw_demand_w, t_corr)
             self._note_engine_service(ship, 0)  # Э6: the correction flew

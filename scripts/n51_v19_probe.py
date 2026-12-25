@@ -98,7 +98,6 @@ def main() -> None:
     # load -- the legacy load-form IS the honest minimum, canon 23.2)
     tgt = sim.planet(c["planet_id"])
     from vnp_sim.universe.orbits import low_orbit_speed_ms, surface_gravity_ms2
-    from vnp_sim.universe.propulsion import landing_dv_ms
 
     ue_l, thrust_l, stages_l = f0.surface_burn_params()
     v_l = low_orbit_speed_ms(tgt)
@@ -171,7 +170,8 @@ def main() -> None:
         legacy_launch = surface_burn_ticket(
             dh2, v_orb, thrust_sur, g, ue_sur, stages_sur, phase="ascent"
         )
-        from vnp_sim.universe.propulsion import ascent_dv_ms, staged_burn_from_ignition as _sbi
+        from vnp_sim.universe.propulsion import ascent_dv_ms
+        from vnp_sim.universe.propulsion import staged_burn_from_ignition as _sbi
 
         dv_req = ascent_dv_ms(v_orb, m02, thrust_sur, g)
         honest_pool = _sbi(m02, dv_req, ue_sur, stages_sur)

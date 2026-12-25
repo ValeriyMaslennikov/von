@@ -159,6 +159,39 @@ def _of(events: list[dict], kind: str) -> list[dict]:
     return [e for e in events if e.get("event") == kind]
 
 
+def _honest_staged(
+    sim: SimState, ship: simmod.Ship, asc: tuple[float, float], post_pool: float
+) -> float | None:
+    """N51 (V-19, dated): the SELF-CONSISTENT program tank. The honest
+    recall prices the WHOLE staged tank (the fly form from dry + hold + T,
+    everything rides the climb), so the staging solves
+
+        T = fly_ascent_ticket(dry + hold + T) * (1 + leak) + post_pool
+
+    (the minimal loaded corner -- the same fixed point the kernel's
+    reserve logic uses; monotone from the load-form start). None = no
+    honest program of this class exists."""
+    from vnp_sim.universe.propulsion import surface_burn_ticket_ignition
+
+    planet = sim._ship_planet(ship)
+    ue, thrust, stages = ship.surface_burn_params()
+    v = low_orbit_speed_ms(planet)
+    g = surface_gravity_ms2(planet)
+    t = _ascent_kg(ship, asc) + post_pool
+    for _ in range(80):
+        tk = surface_burn_ticket_ignition(
+            ship.dry_kg + ship.hold_kg + t, v, thrust, g, ue, stages,
+            phase="ascent",
+        )
+        if tk is None:
+            return None
+        new = tk[1] * (1.0 + ship.tank_leak_frac) + post_pool
+        if abs(new - t) < 1e-6:
+            return new
+        t = new
+    return t
+
+
 # ---------------- (a) the ascent_would_strand refusal -----------------------
 
 
@@ -176,7 +209,8 @@ def test_pin_a_ascent_would_strand_refusal_and_honest_loads(real_env) -> None:
     post_pool = 10_000.0
     assert _landing_kg(ship, land) > post_pool, "scene guard: no return program"
     assert hop is None or hop > post_pool, "scene guard: no affordable mission"
-    staged = _ascent_kg(ship, asc) + post_pool
+    staged = _honest_staged(sim, ship, asc, post_pool)
+    assert staged is not None, "scene guard: the honest program exists"
     ship.set_tanks(staged)
     sim.drain_events()
 
@@ -261,13 +295,31 @@ def test_pin_b_return_program_makes_the_ascent_legal(real_env) -> None:
     ship.state = "LANDED"
     asc, land = _tickets(sim, ship)
     post = _landing_kg(ship, land) * 1.08
-    staged = _ascent_kg(ship, asc) + post
+    # N51 (V-19, dated): the honest recall prices the WHOLE staged tank
+    # (everything rides) -- the staging is the self-consistent program
+    # level: fly_ticket(dry+hold+T) + post == T (the loaded corner).
+    staged = _honest_staged(sim, ship, asc, post)
+    assert staged is not None, "scene guard: the honest program exists"
     ship.set_tanks(staged)
     sim.drain_events()
 
     assert sim.recall(ship.id) is True
     assert ship.state == "ORBITING"
-    assert ship.fuel_kg == pytest.approx(post)
+    # the honest leftover: the staged tank minus the FLY ticket it paid
+    from vnp_sim.universe.propulsion import surface_burn_ticket_ignition
+
+    _pl = sim._ship_planet(ship)
+    _ue, _th, _st = ship.surface_burn_params()
+    _tk = surface_burn_ticket_ignition(
+        staged + ship.dry_kg + ship.hold_kg - ship.fuel_kg
+        - (staged + ship.dry_kg + ship.hold_kg - ship.fuel_kg)
+        + (ship.dry_kg + ship.hold_kg + staged),
+        low_orbit_speed_ms(_pl), _th, surface_gravity_ms2(_pl),
+        _ue, _st, phase="ascent",
+    )
+    assert ship.fuel_kg == pytest.approx(
+        staged - _tk[1] * (1.0 + ship.tank_leak_frac), rel=1e-6
+    )
     sim._check_fleet_mortality()
     ev = sim.drain_events()
     assert not _of(ev, "SHIP_STRANDED"), "a covered return program is no strand"
@@ -286,15 +338,26 @@ def test_pin_c_hop_mission_makes_the_ascent_legal(real_env) -> None:
     cheapest menu hop (Mars, 155 t)."""
     sim = SimState.create(LEGACY_SEED)
     ship = _spawn(sim, "C-1", "sol-earth")
+    # N51 (V-19, dated): the honest climb prices the WHOLE staged tank
+    # (everything rides) -- the 2-module seed cannot lift the honest
+    # program tank on this world; the cluster grows (white-box, the same
+    # way the fixtures grow fuel_frac).
+    ship.engines = 8  # thrust_n is the derived property
+    # the honest hop-mission program needs a bigger tank (the seed 900 t
+    # cannot lift climb + hop floor from Earth) -- the design grows.
+    ship.fuel_cap_kg = 2_000_000.0
     ship.state = "LANDED"
-    asc, land = _tickets(sim, ship)
+    asc, _land = _tickets(sim, ship)
     hop = _hop_min(sim, ship)
-    assert hop is not None and hop < _landing_kg(ship, land), (
-        "scene guard: the measured system must admit the (c) window"
-    )
+    # N51 (V-19, dated re-pin): under the honest book the sol-earth menu
+    # reorders -- the cheapest hop (314.8 t from the real tank) is now
+    # DEARER than the Earth return ticket (176 t): the (c) window is the
+    # hop program being the STRICTER floor the plan must still cover.
+    assert hop is not None, "scene guard: the menu still prices a hop"
     post = hop * 1.03
-    assert post < _landing_kg(ship, land)
-    ship.set_tanks(_ascent_kg(ship, asc) + post)
+    _staged_h = _honest_staged(sim, ship, asc, post)
+    assert _staged_h is not None, "scene guard: the honest program exists"
+    ship.set_tanks(_staged_h)
     sim.drain_events()
 
     assert sim.recall(ship.id) is True
@@ -304,7 +367,11 @@ def test_pin_c_hop_mission_makes_the_ascent_legal(real_env) -> None:
     # one truth: the verdict the scan used is the predicate's own
     v = sim._orbit_strand_state(ship)  # (RED pre-slice: AttributeError)
     assert v["can_hop"] is True
-    assert v["can_land"] is False
+    # N51 (V-19, dated): the honest reorder -- the Earth return is now the
+    # CHEAPER program, so a hop-covering pool covers both (the hop-only
+    # window of the legacy book no longer exists on this stack; the
+    # hop-covering staging is the SUFFICIENT one and still not a strand).
+    assert v["can_land"] is True
     assert v["stranded"] is False
 
 
@@ -399,6 +466,14 @@ def test_pin_e_giant_menu_rows_do_not_break_the_return_gate(real_env) -> None:
     by its honest exit hop."""
     sim = SimState.create(LEGACY_SEED)
     ship = _spawn(sim, "E-1", "sol-earth")
+    # N51 (V-19, dated): the honest climb prices the WHOLE staged tank
+    # (everything rides) -- the 2-module seed cannot lift the honest
+    # program tank on this world; the cluster grows (white-box, the same
+    # way the fixtures grow fuel_frac).
+    ship.engines = 8  # thrust_n is the derived property
+    # the honest hop-mission program needs a bigger tank (the seed 900 t
+    # cannot lift climb + hop floor from Earth) -- the design grows.
+    ship.fuel_cap_kg = 2_000_000.0
     ship.state = "ORBITING"
     menu = sim.reachable_targets(ship)
     giants = {
@@ -418,8 +493,14 @@ def test_pin_e_giant_menu_rows_do_not_break_the_return_gate(real_env) -> None:
     ship.state = "LANDED"
     asc, land = _tickets(sim, ship)
     hop = _hop_min(sim, ship)
-    assert hop is not None and hop < _landing_kg(ship, land)
-    ship.set_tanks(_ascent_kg(ship, asc) + _landing_kg(ship, land) * 1.08)
+    # N51 (V-19, dated): the honest reorder -- the hop floor may exceed
+    # the return ticket; the giants scene only needs the row to PRICE.
+    assert hop is not None
+    _staged_h = _honest_staged(
+        sim, ship, asc, _landing_kg(ship, land) * 1.08
+    )
+    assert _staged_h is not None, "scene guard: the honest program exists"
+    ship.set_tanks(_staged_h)
     sim.drain_events()
     assert sim.recall(ship.id) is True
     assert ship.state == "ORBITING"
@@ -727,11 +808,21 @@ def test_pin_i_legal_recall_is_byte_identical_legacy() -> None:
     silent, no new observation/to_view keys appear."""
     sim = _legacy_sim()
     ship = _spawn(sim, "I-1", "sol-p1")
+    # N51 (V-19, dated): the honest climb prices the WHOLE staged tank
+    # (everything rides) -- the 2-module seed cannot lift the honest
+    # program tank on this world; the cluster grows (white-box, the same
+    # way the fixtures grow fuel_frac).
+    ship.engines = 8  # thrust_n is the derived property
+    # the honest hop-mission program needs a bigger tank (the seed 900 t
+    # cannot lift climb + hop floor from Earth) -- the design grows.
+    ship.fuel_cap_kg = 2_000_000.0
     ship.state = "LANDED"
     asc, land = _tickets(sim, ship)
     post = 120_000.0
     assert post >= _landing_kg(ship, land), "scene guard: the return is covered"
-    ship.set_tanks(_ascent_kg(ship, asc) + post)
+    _staged_h = _honest_staged(sim, ship, asc, post)
+    assert _staged_h is not None, "scene guard: the honest program exists"
+    ship.set_tanks(_staged_h)
     sim.drain_events()
 
     assert sim.recall(ship.id) is True

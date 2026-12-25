@@ -14,13 +14,11 @@ from vnp_sim.universe.catalog import (
     Star,
 )
 from vnp_sim.universe.propulsion import (
-    staged_fuel_for_dv,
     surface_burn_ticket,
 )
 from vnp_sim.universe.sim import (
     ENGINES,
     SHIP_DRY_KG,
-    START_FUEL_KG,
     SimState,
     fuel_for_dv,
     hohmann,
@@ -117,25 +115,31 @@ def test_intra_hop_is_hohmann_with_window() -> None:
     # the same hop is pinned in test_ntp_cannot_afford_the_dearest_sol_hop.
     ship.engine_name = "nuclear-pulse"
     others = [p for p in sim.planets_by_star["sol"] if p.id != ship.planet_id]
+    t_ign = ship.fuel_kg  # the REAL tank at ignition (N51/V-19)
     assert sim.travel_to_planet(ship.id, others[0].id)
     dep = sim.planet(ship.depart_planet_id)
     tgt = sim.planet(others[0].id)
     dv_ms, t_h_s = hohmann(dep.a_au, tgt.a_au, star_mu(sim.stars["sol"]))
-    # The seed design sheds a spent stage (3-stage stack, REALISM 2026-12-12).
-    # The hop charge is the staged price; the HONEST landing reserve at the
-    # target (PHYS stage 10) is a required CHECK (the flight must leave the
-    # ship able to deorbit), not an extra spend -- the fuel stays in the tank
-    # for the arrival burn.
-    expected_fuel = staged_fuel_for_dv(
-        ship.dry_kg, dv_ms, ship.ue_ms, ship.stages
-    )
+    # N51 (V-19, canon 23.1 -- dated re-pin): the hop charge is the IGNITION
+    # form -- the virtual-staged burn from the REAL ignition stack m0 =
+    # dry + hold + tank (the whole tank rides; the legacy staged inverse
+    # from dry+hold under-counted it). The HONEST landing reserve at the
+    # target (PHYS stage 10) stays the load-form threshold CHECK (the
+    # minimal self-consistent corner), not an extra spend.
+    # the ONE-BOOK pin (N51/V-19): the debit is exactly the kernel's own
+    # ignition booking for this stack and dv (theta = 1.0 -- the pulse
+    # family is not electric), never a second derivation of the rocket
+    # equation.
+    expected_fuel = ship.book_cluster_burn(
+        ship.dry_kg + ship.hold_kg + t_ign, dv_ms, 1.0
+    )[1]
     landing_reserve = surface_burn_ticket(
         ship.dry_kg, low_orbit_speed_ms(tgt), ship.thrust_n,
         surface_gravity_ms2(tgt), ship.ue_ms,
         ship.stages, phase="landing",
     )
-    assert START_FUEL_KG >= expected_fuel + landing_reserve[1]
-    assert ship.fuel_kg == pytest.approx(START_FUEL_KG - expected_fuel, rel=1e-6)
+    assert t_ign >= expected_fuel + landing_reserve[1]
+    assert ship.fuel_kg == pytest.approx(t_ign - expected_fuel, rel=1e-6)
     # Duration = window wait + transfer time (exact closed form).
     assert ship.wait_ticks >= 0
     span_s = (ship.arrival_tick - ship.depart_tick) * 60.0

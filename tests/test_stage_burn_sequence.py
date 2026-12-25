@@ -23,6 +23,7 @@ Pinned here:
 
 from __future__ import annotations
 
+import math
 import sys
 
 sys.path.insert(0, ".")
@@ -51,9 +52,13 @@ def _mixed_ship(sim: SimState, ship_id: str, cruise: str, bus: str):
         stages=2,
         dry_kg=260_000.0,
         rover_count=2,
-        fuel_frac=3.5,
+        # N51 (V-19, dated): the honest surface burns price the REAL tank
+        # (the whole tank rides every climb/descent) -- the 3.5-frac tank
+        # of the N40 era cannot cover the honest landing+ascent+return
+        # program on this heavy world; the fixture design grows to 6.0.
+        fuel_frac=6.0,
         hold_frac=1.7,
-        engines=2,
+        engines=4,
         stage_engines=(cruise, bus),
         # N40 (§21): the split carries the ROUND trip -- BOTH surface burns
         # fire the BUS tank alone (Q1), so the bus must hold the landing
@@ -66,7 +71,25 @@ def _mixed_ship(sim: SimState, ship_id: str, cruise: str, bus: str):
     )
     sim.spawn_ship(ship_id, "eps-eri", "eps-eri-p1", is_bot=False, genome=genome)
     ship = sim.ships[ship_id]
-    ship.set_tanks(ship.fuel_cap_kg)
+    # N51 (V-19, dated re-pin): the honest deploy prices the descent from
+    # the REAL ignition stack (the whole tank rides down) -- a FULL 3.5-frac
+    # tank prices beyond the bus stage's own cover and the gate honestly
+    # refuses. The fixture loads the F4 self-consistent landing threshold
+    # (+10%, rescaled over the 0.9 bus share) instead of filling: the
+    # hours-book partition this file pins is tank-size-free.
+    from vnp_sim.universe.orbits import low_orbit_speed_ms, surface_gravity_ms2
+    from vnp_sim.universe.propulsion import reserve_surface_kg
+
+    planet = sim.planet("eps-eri-p1")
+    ue_bus, thrust_bus, stages_bus = ship.surface_burn_params()
+    dry_hold = ship.dry_kg + ship.hold_kg
+    t_land = reserve_surface_kg(
+        dry_hold, low_orbit_speed_ms(planet), thrust_bus,
+        surface_gravity_ms2(planet), ue_bus, stages_bus,
+        ship.tank_leak_frac, phase="landing",
+    )
+    assert math.isfinite(t_land)
+    ship.set_tanks(min(ship.fuel_cap_kg, t_land / 0.9 * 1.10))
     assert ship.stage_families == (cruise, bus)
     return ship
 
@@ -106,7 +129,22 @@ def test_designed_ascent_banks_only_the_bus_book() -> None:
     assert sim.deploy(ship.id) is True
     cruise_after_landing = list(ship.stage_structs[0].module_s)
     bus_after_landing = list(ship.stage_structs[1].module_s)
-    assert sim.recall(ship.id) is True
+    # N51 (V-19, dated re-pin): the honest climb prices the REAL tank (the
+    # whole tank rides the ladder); the post-descent leftovers cannot cover
+    # it, so the fixture reloads the honest program level -- a white-box
+    # ladder over tank levels until the kernel's own recall gate accepts
+    # (refusals are side-effect-free). The hours-book partition this test
+    # pins is tank-size-free.
+    _loaded = False
+    _t = ship.fuel_kg
+    while _t < ship.fuel_cap_kg:
+        _t = min(ship.fuel_cap_kg, _t * 1.25 + 1_000.0)
+        ship.set_tanks(_t)
+        if sim.recall(ship.id) is True:
+            _loaded = True
+            break
+    assert _loaded, "no honest tank level flies the climb+return program"
+    ship = sim.ships[ship.id]
     cruise_after_ascent = list(ship.stage_structs[0].module_s)
     bus_after_ascent = list(ship.stage_structs[1].module_s)
     # The cruise book did not move through BOTH surface burns.

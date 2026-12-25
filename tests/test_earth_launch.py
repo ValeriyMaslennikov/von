@@ -283,9 +283,18 @@ def test_the_bot_refines_the_unliftable_excess_on_earth(real_env):
     action = bot.decide(sim._bot_observation(ship))
     assert isinstance(action, dict) and action["type"] == "refine"
     kg = action["kg"]
-    # The excess goes to the tank (the mass moves, it never vanishes).
-    assert kg == pytest.approx(min(ship.hold_kg - lift_cap,
-                                   ship.fuel_cap_kg - ship.fuel_kg), rel=0.01)
+    # N51 (V-19, dated re-pin -- the honest launch need): the refine kg is
+    # the kernel's OWN fly quote for this stack (launch_plan.ascent_fuel_kg
+    # -- the ignition ticket from dry + hold + tank) minus the current tank.
+    # The stack is INVARIANT under the hold->tank refine (the mass moves,
+    # never vanishes), so driving the tank to the plan quote makes the
+    # recall gate affordable by construction; the old pin was the
+    # load-form excess only (93.3 t), which left the tank below the
+    # honest ignition ticket and the recall gate refusing.
+    plan = sim._bot_observation(ship)["ship"]["launch_plan"]
+    expected_kg = max(0.0, plan["ascent_fuel_kg"] - ship.fuel_kg)
+    assert expected_kg > ship.hold_kg - lift_cap  # the excess converts AND more
+    assert kg == pytest.approx(min(ship.hold_kg, expected_kg), rel=0.01)
     hold_before, fuel_before = ship.hold_kg, ship.fuel_kg
     # V-13 (2026-12-28): the committed excess executes over REAL kernel
     # windows (216 MJ/kg from the bus; at the real Earth's flux this is

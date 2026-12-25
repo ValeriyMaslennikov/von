@@ -446,10 +446,36 @@ def test_pin_b_the_pair_ticket_paths_read_the_min_link_bit_identically() -> None
     d_p = sim._orbit_strand_state(pair)
     d_s = sim._orbit_strand_state(single)
     assert d_p["can_land"] is d_s["can_land"] is False
-    # the honest FLOOR still publishes on both (the ticket prices the
-    # craft, not the tank) -- the refusal lives in can_land, never in a
-    # silently withdrawn number
-    assert d_p["landing_kg"] == d_s["landing_kg"]
+    # N51 (V-19, dated re-pin): the floors are NO LONGER equal -- the
+    # destroyed-LOX pair still carries its ORPHANED primary (25 t LH2 in
+    # the surviving slot) as REAL ignition mass, and the fly book prices
+    # it (the craft is heavier than the emptied single). The old
+    # "the ticket prices the craft, not the tank" premise WAS the V-19
+    # defect; the honest floor now prices each craft as it stands.
+    from vnp_sim.universe.orbits import (
+        low_orbit_speed_ms,
+        surface_gravity_ms2,
+    )
+    from vnp_sim.universe.propulsion import surface_burn_ticket_ignition
+
+    _pl = sim._ship_planet(pair)
+    _ue, _th, _st = pair.surface_burn_params()
+    _tk_p = surface_burn_ticket_ignition(
+        pair.dry_kg + pair.hold_kg + pair.fuel_kg,
+        low_orbit_speed_ms(_pl), _th, surface_gravity_ms2(_pl),
+        _ue, _st, phase="landing",
+    )
+    _tk_s = surface_burn_ticket_ignition(
+        single.dry_kg + single.hold_kg + single.fuel_kg,
+        low_orbit_speed_ms(_pl), _th, surface_gravity_ms2(_pl),
+        _ue, _st, phase="landing",
+    )
+    assert d_p["landing_kg"] == pytest.approx(_tk_p[1], rel=1e-9)
+    assert d_s["landing_kg"] == pytest.approx(_tk_s[1], rel=1e-9)
+    assert d_p["landing_kg"] > d_s["landing_kg"], (
+        "the orphaned primary rides as real mass -- the honest book "
+        "prices it"
+    )
     assert d_p["stranded"] is d_s["stranded"] is True
     # (6) THE DRAW SIDE: back at the full stock, the same booked burn
     # leaves the same pool, and the pair pays it in-ratio
