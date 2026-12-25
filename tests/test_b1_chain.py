@@ -589,26 +589,22 @@ def test_the_long_chain_scenario_closes_the_loop_on_ceres_class_ore() -> None:
     _produced_ratio = 8.0 * (1.0 - ETA_LIQ_O2) / (1.0 - ETA_LIQ_H2)
     assert _pair_ratio <= _produced_ratio * 1.02
     # --- THE RESEARCH QUESTION: the chain's honest water-to-tank share ---
-    # The measured end-to-end efficiency: the fraction of the water the
-    # PLANT PRICED whose hydrogen reached the TANK (the post-S8 book).
-    # The default configuration runs the PROD_CHAIN partition gate closed,
-    # so the plant's basis is the body's registered share (the documented
-    # fallback for partition-less holds -- the parcel books live beside
-    # it, and the (d) pins prove the sampled water is what the books
-    # say). Against the plant's own basis the identity is EXACT: the
+    # The measured end-to-end efficiency: the fraction of the PARCELS'
+    # OWN BOOKED WATER (the per-cell sample the books carry) whose
+    # hydrogen REACHED THE TANK. The hold seams read the true mix
+    # (hold_ore_water_share -- the basis is the hold itself, independent
+    # of the PROD_CHAIN partition gate), so the identity is EXACT: the
     # named losses -- the purify reject, the separation gas, the
     # liquefaction flash, the S8 line chilldown -- are the whole gap
-    # between the ore's water and the tank. The honest number the old
-    # flat 9:1/60-kWh model could not even express.
+    # between the parcels' water and the tank. The honest number the
+    # old flat 9:1/60-kWh model could not even express.
     tanked_h2 = st.propellant_kg  # the post-S8 tank book
-    plant_water = _bk * 0.27  # the body's registered share (the fallback basis)
-    efficiency = tanked_h2 * 9.0 / plant_water
+    efficiency = tanked_h2 * 9.0 / booked_water
     assert efficiency == pytest.approx(
         (1.0 - ETA_PURIFY) * (1.0 - ETA_SEP) * (1.0 - ETA_LIQ_H2) * (1.0 - ETA_FUEL),
         rel=0.01,
     )
-    # the PARCELS' own booked water is the provenance truth of the same
-    # batch: the per-cell sample inside the registered band [0, 2x mean]
+    # the booked water is the per-cell sample inside the registered band
     assert 0.0 < booked_water <= _bk * 0.27 * 2.0
     # --- S7/the burn side: the pair draws at the ENGINE's O/F 6:1 ---------
     j = ship.bus_stage_index

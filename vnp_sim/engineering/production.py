@@ -457,46 +457,48 @@ def add_ore(
 def drain_ore_book(ship: Any, ore_kg: float) -> None:
     """B-1 (canon §21.3): drain the hold's parcel WATER BOOK with an ORE
     draw (proportional: the drawn kg splits the booked/unbooked shares
-    exactly as the ore partition holds them). A no-op for an empty book
-    -- the pre-B-1 legacy keeps the body-share fallback bit-identically.
-    Called by rebalance_after_take (the ONE choke point of the typed
-    draws) and by refine_ore's direct partition take.
+    exactly as the hold holds them -- the HOLD is the basis the
+    propellant seams draw on, so the book drains on that basis too,
+    partition or not). A no-op for an empty book -- the pre-B-1 legacy
+    keeps the body-share fallback bit-identically. Called by
+    rebalance_after_take (the ONE choke point of the hold draws) and by
+    refine_ore's direct partition take.
     """
-    stocks = getattr(ship, "chain_stocks", None)
     book_m = float(getattr(ship, "hold_ore_book_kg", 0.0) or 0.0)
     book_w = float(getattr(ship, "hold_ore_water_kg", 0.0) or 0.0)
-    if stocks is None or book_m <= 0.0 or ore_kg <= 0.0:
+    hold_pre = float(getattr(ship, "hold_kg", 0.0) or 0.0) + float(ore_kg)
+    if book_m <= 0.0 or ore_kg <= 0.0 or hold_pre <= 0.0:
         return
-    ore_mass = float(stocks.get("ore", 0.0) or 0.0) + float(ore_kg)
-    if ore_mass <= 0.0:
-        return
-    frac = min(1.0, float(ore_kg) / ore_mass)
+    frac = min(1.0, float(ore_kg) / hold_pre)
     ship.hold_ore_book_kg = max(0.0, book_m - book_m * frac)
     ship.hold_ore_water_kg = max(0.0, book_w - book_w * frac)
 
 
 def hold_ore_water_share(ship: Any, body_share: float | None) -> float | None:
-    """B-1 (canon §21.3): the hold's ORE-mix effective water share.
+    """B-1 (canon §21.3): the hold's ore-mix effective water share.
 
     The booked parcel mass carries ITS OWN per-cell share; the UNBOOKED
     ore (legacy seeds, pre-slice saves, birth refunds) keeps the body's
-    registered share -- the documented fallback. Returns ``body_share``
-    unchanged for an empty book / no partition (the legacy read, the
-    pre-B-1 seams' exact semantics); None passes through None (the
-    unmeasured degenerate never reads a share at all).
+    registered share -- the documented fallback. The basis is the HOLD
+    itself (the mass the propellant seams actually draw as ore) -- the
+    read is INDEPENDENT of the PROD_CHAIN partition gate: the parcel
+    provenance is live at the hold seams in every configuration (the
+    2026-12-49 follow-up to the core party; before it the read required
+    the partition and the default-gate scenes fell back to the body
+    mean). Returns ``body_share`` unchanged for an empty book or an
+    empty hold (the legacy read, the pre-B-1 seams' exact semantics);
+    None passes through None (the unmeasured degenerate never reads a
+    share at all).
     """
     if body_share is None:
         return None
-    stocks = getattr(ship, "chain_stocks", None)
     book_m = float(getattr(ship, "hold_ore_book_kg", 0.0) or 0.0)
     book_w = float(getattr(ship, "hold_ore_water_kg", 0.0) or 0.0)
-    if not stocks or book_m <= 0.0:
+    basis = float(getattr(ship, "hold_kg", 0.0) or 0.0)
+    if basis <= 0.0 or book_m <= 0.0:
         return body_share
-    ore_mass = float(stocks.get("ore", 0.0) or 0.0)
-    if ore_mass <= 0.0:
-        return body_share
-    unbooked = max(0.0, ore_mass - book_m)
-    return min(1.0, (book_w + unbooked * float(body_share)) / ore_mass)
+    unbooked = max(0.0, basis - book_m)
+    return min(1.0, (book_w + unbooked * float(body_share)) / basis)
 
 
 def add_scrap(ship: Any, kg: float) -> None:
