@@ -15,6 +15,7 @@ from vnp_sim.universe.propulsion import (
     BUILD_LOSS_FACTOR,
     DEFAULT_ENGINE,
     surface_burn_ticket,
+    surface_burn_ticket_ignition,
 )
 from vnp_sim.universe.sim import (
     ENGINES,
@@ -61,10 +62,15 @@ def test_landing_and_ascent_burn_fuel() -> None:
     # at recall (net zero), so the ascent stack is dry_spawn + cargo.
     planet = sim.planet(ship.planet_id)
     ue = ENGINES[DEFAULT_ENGINE].exhaust_velocity_ms
-    # PHYS stage 10: BOTH surface burns are priced by the honest fixed-point
-    # tickets (gravity losses from the real stack and the cluster thrust).
-    land_fuel = surface_burn_ticket(
-        ship.dry_kg, low_orbit_speed_ms(planet), ship.thrust_n,
+    # PHYS stage 10: BOTH surface burns are priced by the honest tickets
+    # (gravity losses from the real stack and the cluster thrust).
+    # N53 (V-19): the landing is the FLY ticket from the REAL ignition
+    # stack (the whole spawn tank rides down -- the same call the deploy
+    # gate prices by); the rover-grant reserve below keeps the kernel's
+    # own load-form corner (the corner lemma).
+    land_fuel = surface_burn_ticket_ignition(
+        ship.dry_kg + ship.hold_kg + START_FUEL_KG,
+        low_orbit_speed_ms(planet), ship.thrust_n,
         surface_gravity_ms2(planet), ue, ship.stages, phase="landing",
     )[1]
     # DRONE-F: deploy also tops the rover's tank up from the bus (one fuel
@@ -118,8 +124,10 @@ def test_landing_and_ascent_burn_fuel() -> None:
     # PHYS stage 10: the honest ascent ticket of the actual ignition stack
     # (the boarding rover's 6 t body nets out against the spare that rolled
     # off at deploy -- dry_spawn is the honest bookkeeping base).
-    ascend_fuel = surface_burn_ticket(
-        dry_spawn + hold_load, low_orbit_speed_ms(planet),
+    # N53 (V-19): the FLY ticket from the REAL stack (the synthesized
+    # tank rides the climb -- the same basis the recall gate burns).
+    ascend_fuel = surface_burn_ticket_ignition(
+        dry_spawn + hold_load + ship.fuel_kg, low_orbit_speed_ms(planet),
         ship.thrust_n, surface_gravity_ms2(planet), ue, ship.stages,
         phase="ascent",
     )[1]
@@ -218,11 +226,14 @@ def test_recall_loads_ore_and_refuels_isru() -> None:
         )
         assert sim.refine(ship.id, need) is True
     assert ship.fuel_kg == pytest.approx(target, rel=1e-6)
-    # PHYS stage 10: the ascent is the honest fixed-point ticket of the
-    # dry+cargo stack (gravity losses from the real cluster thrust); the
-    # boarding rover's 6 t nets out against the spare that rolled off.
-    ascend_fuel = surface_burn_ticket(
-        dry_spawn + ship.hold_cap_kg, low_orbit_speed_ms(planet), ship.thrust_n,
+    # PHYS stage 10: the ascent is the honest ticket of the dry+cargo
+    # stack (gravity losses from the real cluster thrust); the boarding
+    # rover's 6 t nets out against the spare that rolled off.
+    # N53 (V-19): the FLY ticket from the REAL stack (the synthesized
+    # tank rides the climb -- the same basis the recall gate burns).
+    ascend_fuel = surface_burn_ticket_ignition(
+        dry_spawn + ship.hold_cap_kg + ship.fuel_kg,
+        low_orbit_speed_ms(planet), ship.thrust_n,
         surface_gravity_ms2(planet), ue, ship.stages, phase="ascent",
     )[1]
     assert sim.recall(ship.id)
@@ -387,7 +398,17 @@ def test_rover_death_is_permanent() -> None:
     """I-2: the dead rover unit is never resurrected -- but the probe is a
     self-replicating factory: on the next landing it fabricates a REPLACEMENT
     rover instead of staying grounded forever (bug fix 2026-12-03: a rover
-    accident used to strand a healthy starship permanently)."""
+    accident used to strand a healthy starship permanently).
+
+    N53 (V-19, dated): the recall needs the honest SELF-CONSISTENT program
+    tank -- the post-deploy leftover (305,646.9 kg) strands the craft
+    under the fly book's post-climb verdict (the leftover covers neither
+    the return ticket nor a hop), so the scene places the pin_b fixed
+    point T = fly_ascent(dry + hold + T) + land x 1.08 (measured
+    327,836.9 kg) before the ascent."""
+    from vnp_sim.universe.propulsion import surface_burn_ticket_ignition
+    from vnp_sim.universe.sim import low_orbit_speed_ms, surface_gravity_ms2
+
     sim = _sim(bots=1)
     ship = next(iter(sim.ships.values()))
     sim.deploy(ship.id)
@@ -396,6 +417,27 @@ def test_rover_death_is_permanent() -> None:
     rover.energy_kwh = 0.0
     sim.step()
     assert not rover.alive  # the unit itself is dead for good (I-2)
+    planet = sim.planet(ship.planet_id)
+    ue_sur, thrust_sur, stages_sur = ship.surface_burn_params()
+    v_orb = low_orbit_speed_ms(planet)
+    g_ms2 = surface_gravity_ms2(planet)
+    land_ret = surface_burn_ticket(
+        ship.dry_kg + ship.hold_kg, v_orb, thrust_sur, g_ms2, ue_sur,
+        stages_sur, phase="landing",
+    )
+    post = land_ret[1] * (1.0 + ship.tank_leak_frac) * 1.08
+    t_staged = 200_000.0
+    for _ in range(80):
+        tk = surface_burn_ticket_ignition(
+            ship.dry_kg + ship.hold_kg + t_staged, v_orb, thrust_sur,
+            g_ms2, ue_sur, stages_sur, phase="ascent",
+        )
+        assert tk is not None, "scene guard: the ascent program exists"
+        new = tk[1] * (1.0 + ship.tank_leak_frac) + post
+        if abs(new - t_staged) < 1e-6:
+            break
+        t_staged = new
+    ship.set_tanks(t_staged)
     assert sim.recall(ship.id)
     assert any(e["event"] == "ROVER_LOST" for e in sim.drain_events())
     assert sim.deploy(ship.id)  # the loss no longer grounds the ship

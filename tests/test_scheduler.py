@@ -279,8 +279,86 @@ def test_universe_transits_ride_the_scheduler_and_arrive_exactly() -> None:
     assert ship.state == "LANDED"
     # launch an honest transit through the public API: ascend first
     # (recall: depot load + ISRU top-off + the real ascent burn), then hop.
-    ship.set_tanks(ship.fuel_cap_kg)
+    # N53 (V-19, dated): the FULL tank strands the craft under the fly
+    # book's post-climb verdict (the leftover covers neither the return
+    # ticket nor a hop) -- the scene places the honest SELF-CONSISTENT
+    # program tank first (the test_orbit_strand pin_b fixed point:
+    # T = fly_ascent(dry + hold + T) + land x 1.08), then ascends.
+    from vnp_sim.universe.propulsion import (
+        surface_burn_ticket,
+        surface_burn_ticket_ignition,
+    )
+    from vnp_sim.universe.sim import low_orbit_speed_ms, surface_gravity_ms2
+
+    _planet = sim.planet(ship.planet_id)
+    _ue, _thrust, _st = ship.surface_burn_params()
+    _v = low_orbit_speed_ms(_planet)
+    _g = surface_gravity_ms2(_planet)
+    _land = surface_burn_ticket(
+        ship.dry_kg + ship.hold_kg, _v, _thrust, _g, _ue, _st,
+        phase="landing",
+    )
+    _post = _land[1] * (1.0 + ship.tank_leak_frac) * 1.08
+    _t = 200_000.0
+    for _ in range(80):
+        _tk = surface_burn_ticket_ignition(
+            ship.dry_kg + ship.hold_kg + _t, _v, _thrust, _g, _ue, _st,
+            phase="ascent",
+        )
+        assert _tk is not None, "test setup: no honest ascent program"
+        _new = _tk[1] * (1.0 + ship.tank_leak_frac) + _post
+        if abs(_new - _t) < 1e-6:
+            break
+        _t = _new
+    ship.set_tanks(_t)
     assert sim.recall(ship.id), "test setup: ascent refused"
+    # N53 (V-19, dated): the program tank leaves the post-climb pool at
+    # the return-reserve level -- NO row is affordable from it.  The
+    # honest HOP program: the self-consistent loaded corner of the
+    # cheapest priced row (T = fly_price(dry+hold+T) + the landing
+    # reserve, iterated; measured: 173,043.5 kg for the sol-p1 row),
+    # then the public scan below finds its transit.
+    _theta = sim._burn_throttle(ship, None)
+    _best = None
+    for _p in sim._hop_candidates(ship):
+        _tgt = sim.planet(_p["planet_id"])
+        _lt = surface_burn_ticket(
+            ship.dry_kg + ship.hold_kg, low_orbit_speed_ms(_tgt), _thrust,
+            surface_gravity_ms2(_tgt), _ue, _st, phase="landing",
+        )
+        if _lt is None:
+            continue
+        _b = ship.book_cluster_burn(
+            ship.dry_kg + ship.hold_kg + 200_000.0, _p["dv_ms"], _theta
+        )
+        if _b is None:
+            continue
+        _cand = (
+            _b[1] * (1.0 + ship.tank_leak_frac)
+            + _lt[1] * (1.0 + ship.tank_leak_frac)
+        )
+        if _best is None or _cand < _best[0]:
+            _best = (_cand, _p)
+    assert _best is not None, "test setup: no priced hop row"
+    _th = 200_000.0
+    for _ in range(80):
+        _b = ship.book_cluster_burn(
+            ship.dry_kg + ship.hold_kg + _th, _best[1]["dv_ms"], _theta
+        )
+        assert _b is not None, "test setup: the hop program exists"
+        _tgt = sim.planet(_best[1]["planet_id"])
+        _lt = surface_burn_ticket(
+            ship.dry_kg + ship.hold_kg, low_orbit_speed_ms(_tgt), _thrust,
+            surface_gravity_ms2(_tgt), _ue, _st, phase="landing",
+        )
+        _new = (
+            _b[1] * (1.0 + ship.tank_leak_frac)
+            + _lt[1] * (1.0 + ship.tank_leak_frac)
+        )
+        if abs(_new - _th) < 1e-6:
+            break
+        _th = _new
+    ship.set_tanks(_th + 500.0)  # the honest corner + a hair
     launched = False
     for planets in sim.planets_by_star.values():
         for planet in planets:

@@ -51,7 +51,10 @@ sys.path.insert(0, ".")
 from dataclasses import replace
 
 from vnp_sim.universe.genome import Genome, design_fingerprint
-from vnp_sim.universe.propulsion import CHEM_STAGE_O_F, staged_fuel_for_dv
+from vnp_sim.universe.propulsion import (
+    CHEM_STAGE_O_F,
+    ignition_burn_kg,
+)
 from vnp_sim.universe.sim import SimState
 from vnp_sim.universe.stages import STAGE_ENERGY_NONE
 
@@ -252,13 +255,16 @@ def test_full_era_strip_unpickles_into_the_bus_tank_policy_and_flies() -> None:
 
     # 5) one BURN works: the empty auxiliaries are IN DEFICIT, the ticket
     #    re-prices on the bus tank alone and debits ONLY it
-    final_mass = r.dry_kg + r.hold_kg
-    booking = r.book_cluster_burn(final_mass, 500.0, 1.0)
+    # N53 (V-19): the REAL ignition stack (the riding bus tank included --
+    # the empty auxiliaries ride as dry mass); the re-price mirror is the
+    # ignition form on the bus chemistry.
+    ignition = r.dry_kg + r.hold_kg + r.fuel_kg
+    booking = r.book_cluster_burn(ignition, 500.0, 1.0)
     assert booking is not None
     fire, fuel_req, _ue_eff, _thrust_eff, _demand = booking
     assert fire == (bus,)
     assert fuel_req == pytest.approx(
-        staged_fuel_for_dv(final_mass, 500.0, r.stage_ue_ms(bus), 1),
+        ignition_burn_kg(ignition, 500.0, r.stage_ue_ms(bus)),
         rel=1e-9,
     )
     bus_before = r.stage_fuel_kg(bus)
