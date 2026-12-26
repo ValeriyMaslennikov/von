@@ -280,23 +280,31 @@ def _designed(
     planet: str,
     blocks: int = 0,
     state: str = "ORBITING",
+    fuel_frac: float = 3.0,
+    shares: tuple[float, ...] = (0.6, 0.4),
 ):
     """A DESIGNED stack through the genome DESIGN channel (the
     test_cryo_route_hours._designed idiom): an LH2 cruise stage over a
     storable bus stage, every tank filled to its own cap, per-stage stocks
     synced into the pool, optionally with booked fission blocks (the
-    ship-level ledger the cascade reads and the aging banks)."""
+    ship-level ledger the cascade reads and the aging banks).
+
+    N53 (V-19, dated): fuel_frac/shares are scene parameters now -- the
+    fly book's per-tank needs (the bus must carry its flow share + the
+    landing reserve; the LH2 tank its share + the cascade drift) differ
+    per scene, and the legacy one-size (0.6/0.4 at frac 3.0) fits only the
+    scenes whose tickets are small."""
     n = len(kinds)
     genome = Genome(
         engine_name=NTP,
         stages=n,
         dry_kg=400_000.0,
         rover_count=2,
-        fuel_frac=3.0,
+        fuel_frac=fuel_frac,
         hold_frac=1.0,
         engines=2,
         stage_engines=(NTP,) * n,
-        stage_fuel_frac=(0.6, 0.4),
+        stage_fuel_frac=shares,
         stage_tank_kinds=tuple(kinds),
         reactor_blocks=blocks,
         traits=dict(TRAITS),
@@ -368,16 +376,20 @@ def _min_hop(sim: SimState, ship):
     that price (a landing ticket AND a live-tank booking), the price with
     the drift the walk subtracts.  The drift is read through SHAPE-AGNOSTIC
     INDEXING (q[1]) so the mirror runs identically before and after the
-    return tuple grows its fifth element."""
+    return tuple grows its fifth element.
+
+    N53 (V-19, canon 23.1): the walk prices from the REAL ignition stack
+    (dry + hold + T) -- the predicate's own basis (parts["ignition_kg"]),
+    never the legacy dry+hold corner."""
     theta = sim._burn_throttle(ship, None)
-    dry_hold = ship.dry_kg + ship.hold_kg
+    ignition = ship.dry_kg + ship.hold_kg + ship.fuel_kg
     best = None
     for parts in sim._hop_candidates(ship):
         tgt = sim.planet(parts["planet_id"])
         land = _menu_landing_ticket(sim, ship, tgt)
         if land is None:
             continue  # land_ok=False: the walk skips the row
-        booking = ship.book_cluster_burn(dry_hold, parts["dv_ms"], theta)
+        booking = ship.book_cluster_burn(ignition, parts["dv_ms"], theta)
         if booking is None:
             continue  # no honest price: the floor keeps the survivors
         q = sim._hop_transit_drift(ship, parts, tgt, booking[1], theta)
@@ -454,6 +466,40 @@ def _books(ship) -> dict:
 # ---------------- (a) one quote, four consumers -------------------------------
 
 
+def _place_launch_program(sim: SimState, ship, hop_target: str) -> None:
+    """N53 (V-19, dated): the honest LANDED staging of the four-consumer
+    scene.  Under the fly book the FULL 1.8 Mt stack cannot LIFT off
+    eps-eri-p2 (the SEQ ticket None at that TWR), and the minimal
+    launch-then-HOP program (each post-climb tank carrying its share of
+    the p3 hop: the ion its share + the cascade drift, the bus its share
+    + the 410,239 kg reserve) exceeds the 900 t caps by ~330 t -- measured
+    (scripts/n53_cascade_probe.py); even a 6-module cluster's ticket
+    (1.70 Mt) does not fit.  The honest program that DOES fly is the
+    pin_a precedent: a LIFTABLE tank (the SEQ ticket exists) plus ORE in
+    the hold -- the post-climb craft's refine program keeps the ascent
+    legal (ascent_would_strand reads programs, not wishes), and the plan
+    prices its hop floor with the cascade.  Measured at 350 t + 350 t:
+    the climb 661,231.6 kg, the plan floor 829,184.8, the drift 377,658.3,
+    deaths 1.
+    """
+    from vnp_sim.universe.propulsion import surface_burn_ticket_seq_ignition
+    from vnp_sim.universe.sim import low_orbit_speed_ms, surface_gravity_ms2
+
+    planet = sim._ship_planet(ship)
+    basis = ship.ascent_burn_basis()
+    assert basis is not None, "scene guard: the designed SEQ ladder"
+    ship.set_tanks(700_000.0, per_stage=(350_000.0, 350_000.0))
+    tk = surface_burn_ticket_seq_ignition(
+        ship.dry_kg + ship.hold_kg + ship.fuel_kg, low_orbit_speed_ms(planet),
+        basis[0], surface_gravity_ms2(planet), basis[2], basis[3],
+        phase="ascent",
+    )
+    assert tk is not None, "scene guard: the placed stack lifts"
+    assert tk[1] <= ship.fuel_kg, "scene guard: the tank covers the climb"
+    ship.hold_kg = 5_000.0  # ore in the hold: the post-climb refine program
+    sim.drain_events()
+
+
 def test_a_one_quote_four_consumers_and_the_deaths_key() -> None:
     """(a) RED (18.7-S2 (a); canon 18.4/18.6): ONE designed cascade scene
     -- a fresh 1-block LH2 stack at eps-eri-p2 whose only priced hop (the
@@ -467,10 +513,20 @@ def test_a_one_quote_four_consumers_and_the_deaths_key() -> None:
     node's t_natural, and the new dead_bus_k keyword reconciles the
     kernel's quote.  RED pre-core: ValueError -- the 4-tuple return."""
     sim = SimState.create(SEED)
+    # N53 (V-19, dated scene tune): fuel_frac 4.0 + the symmetric split --
+    # the FULL 1.8 Mt stack cannot LIFT off eps-eri-p2 (the SEQ ticket None
+    # at that TWR), and the minimal launch-then-hop program needs ion
+    # ~782 t (its climb share + its hop share + the cascade drift) and
+    # bus ~815 t (its climb share + the p3 landing reserve) -- the 900 t
+    # tanks of this config admit it (measured, scripts/n53_cascade_probe.py).
     ship = _designed(
         sim, "A-1", ("LH2", "storable"), star=EPS, planet=EPS_P2,
-        blocks=1, state="LANDED",
+        blocks=1, state="LANDED", fuel_frac=4.0, shares=(0.5, 0.5),
     )
+    # --- the honest LAUNCH program (the compound fixed point): after the
+    # SEQ climb each tank still covers its share of the p3 hop -- the ion
+    # its departure share + the drift, the bus its share + the reserve.
+    _place_launch_program(sim, ship, EPS_P3)
     # --- the scene guards (all green today) -----------------------------
     assert ship.tank_leak_frac == 0.0, "scene guard: a sealed stack"
     assert list(ship.reactor_s) == [0.0], "scene guard: a fresh block"
@@ -577,17 +633,21 @@ def test_a_one_quote_four_consumers_and_the_deaths_key() -> None:
 
     # --- (iv) the booking: the per-slot debit of the same quote ----------
     sim2 = SimState.create(SEED)
+    # N53 (V-19): the twin shares the A-1 config (fuel_frac 4.0, 0.5/0.5);
+    # ORBITING and FULL -- the impulse booking has no liftoff TWR bar, the
+    # whole 1.8 Mt tank rides the burn and the p3 row books fire=(0,1).
     ship2 = _designed(
         sim2, "A-2", ("LH2", "storable"), star=EPS, planet=EPS_P2,
-        blocks=1,
+        blocks=1, fuel_frac=4.0, shares=(0.5, 0.5),
     )
     parts2 = next(
         p for p in sim2._hop_candidates(ship2) if p["planet_id"] == EPS_P3
     )
     tgt2 = sim2.planet(EPS_P3)
     theta2 = sim2._burn_throttle(ship2, None)
+    # N53 (V-19): the REAL ignition stack (the twin shares the full tank).
     booking2 = ship2.book_cluster_burn(
-        ship2.dry_kg + ship2.hold_kg, parts2["dv_ms"], theta2
+        ship2.dry_kg + ship2.hold_kg + ship2.fuel_kg, parts2["dv_ms"], theta2
     )
     assert booking2 is not None and booking2[0] == (0, 1)
     q2 = sim2._hop_transit_drift(
@@ -621,7 +681,7 @@ def test_a_one_quote_four_consumers_and_the_deaths_key() -> None:
     sim3 = SimState.create(SEED)
     ship3 = _designed(
         sim3, "A-3", ("LH2", "storable"), star=EPS, planet=EPS_P2,
-        blocks=1,
+        blocks=1, fuel_frac=4.0, shares=(0.5, 0.5),
     )
     structs3 = ship3.stage_structs
     bus3 = ship3.bus_stage_index
@@ -643,7 +703,7 @@ def test_a_one_quote_four_consumers_and_the_deaths_key() -> None:
         p for p in sim3._hop_candidates(ship3) if p["planet_id"] == EPS_P3
     )
     booking3 = ship3.book_cluster_burn(
-        ship3.dry_kg + ship3.hold_kg, parts3["dv_ms"], theta3
+        ship3.dry_kg + ship3.hold_kg + ship3.fuel_kg, parts3["dv_ms"], theta3
     )
     shares3 = ship3.cluster_flow_shares(booking3[0], theta3)
     expected_clamp_n46 = (kg0 - 1.0) - shares3[1 - bus3] * booking3[1]
@@ -728,8 +788,9 @@ def test_b_booking_banks_the_exact_death_cap() -> None:
         p for p in sim._hop_candidates(ship) if p["planet_id"] == EPS_P3
     )
     window_s = parts["total_s"]
+    # N53 (V-19): the REAL ignition stack.
     booking = ship.book_cluster_burn(
-        ship.dry_kg + ship.hold_kg, parts["dv_ms"], theta
+        ship.dry_kg + ship.hold_kg + ship.fuel_kg, parts["dv_ms"], theta
     )
     assert booking is not None and booking[0] == (0, 1)
     assert list(ship.reactor_s) == [0.0, 0.0], "scene guard: fresh blocks"
@@ -803,9 +864,18 @@ def test_b_repeated_booking_is_silent_for_the_dead(real_env) -> None:
     calendar, is the truth.  RED pre-core: AssertionError -- the ledger
     stays at its seeded wear."""
     sim = SimState.create(SEED)
+    # N53 (V-19, dated scene tune): fuel_frac 4.0 + the symmetric split.
+    # The fly book's per-tank needs bind twice here: the sol-earth ->
+    # sol-mars departure (the bus must carry its flow share 414,462 + the
+    # 200,396.1 reserve = 614,858 kg -- the legacy 540 t bus cap sits
+    # 74,858 kg SHORT, honest not_enough_fuel) and the SECOND booking at
+    # mars (the lean post-climb LH2 tank must still cover its share of
+    # the ceres row -- at frac 3.0 every mars row goes deficit-None).
+    # Measured: the first travel banks the exact death cap
+    # [473,040,000.0, 51,120,832.8]; the ceres row books 582,055 kg.
     ship = _designed(
         sim, "B-2", ("LH2", "storable"), star=SOL, planet=EARTH,
-        blocks=2,
+        blocks=2, fuel_frac=4.0, shares=(0.5, 0.5),
     )
     theta = sim._burn_throttle(ship, None)
     parts = next(
@@ -818,7 +888,7 @@ def test_b_repeated_booking_is_silent_for_the_dead(real_env) -> None:
         "scene guard: block 0 dies strictly inside the window"
     )
     booking = ship.book_cluster_burn(
-        ship.dry_kg + ship.hold_kg, parts["dv_ms"], theta
+        ship.dry_kg + ship.hold_kg + ship.fuel_kg, parts["dv_ms"], theta
     )
     assert booking is not None and booking[0] == (0, 1)
     sim.drain_events()
@@ -958,13 +1028,27 @@ def test_c_wallet_cannot_disagree_with_the_cascade() -> None:
     )
     _set_pool(ship2, legacy_sum + total_kg + 1.0, bus_floor)
     pre2 = [st.propellant_kg for st in ship2.stage_structs]
+    # N53 (V-19): the placed pool prices its OWN fly ticket (cheaper than
+    # the full-tank booking above -- the lean stack, canon 23.2); the
+    # debit mirror composes THE booking the gate debits.
+    theta2_c = sim2._burn_throttle(ship2, None)
+    booking2_c = ship2.book_cluster_burn(
+        ship2.dry_kg + ship2.hold_kg + ship2.fuel_kg, parts["dv_ms"],
+        theta2_c,
+    )
+    assert booking2_c is not None and booking2_c[0] == fire, (
+        "scene guard: the topped twin books the same set"
+    )
+    shares2_c = ship2.cluster_flow_shares(booking2_c[0], theta2_c)
     sim2.drain_events()
     assert sim2.travel_to_planet(ship2.id, EPS_P3) is True, (
         "topped up to the cascade price the wallet books again"
     )
-    take = min(total_kg, pre2[0])
+    take = min(
+        total_kg, pre2[0] - shares2_c[0] * booking2_c[1]
+    )
     assert ship2.stage_structs[0].propellant_kg == pytest.approx(
-        pre2[0] - shares[0] * fuel_dep - take, abs=1e-6
+        pre2[0] - shares2_c[0] * booking2_c[1] - take, abs=1e-6
     ), "the topped-up booking debits the quote's own drift"
     assert ship2.boiled_kg == pytest.approx(take, rel=1e-9)
 
@@ -1091,14 +1175,33 @@ def test_d_stranded_block_carries_the_deaths_key(real_env) -> None:
     )
     wear = _seed_half_window(ship, window_s, idx=0)
     assert 0.0 < _THR - wear < window_s
-    # the (j) knife-edge pool: the price minus 5000, the bus 5000 short of
-    # the landing reserve -- the craft is stranded today and post-core
+    # the (j) knife-edge pool.  N53 (V-19, dated): under the fly book the
+    # placed pool prices its OWN (cheaper) ticket -- the old one-shot
+    # 'full-state price - 5000' placement now OVERCOVERS the lean-stack
+    # price and the craft stops being stranded.  The honest edge is the
+    # SELF-CONSISTENT corner: iterate pool = (the min row's price from the
+    # PLACED pool) - 5000 until stable, then the pool sits strictly under
+    # its own price and can_hop honestly refuses.
     shares = ship.cluster_flow_shares(booking[0], theta)
     bus_j = ship.bus_stage_index
     share_bus = shares[booking[0].index(bus_j)] if bus_j in booking[0] else 0.0
+    pool_c = price - 5_000.0
+    for _ in range(60):
+        _set_pool(
+            ship,
+            pool_c,
+            share_bus * booking[1] + land[1] - 5_000.0,
+        )
+        best_c = _min_hop(sim, ship)
+        if best_c is None:
+            break  # no row prices at all: the strand is even stronger
+        new_pool = best_c[0] - 5_000.0
+        if abs(new_pool - pool_c) < 1e-6:
+            break
+        pool_c = new_pool
     _set_pool(
         ship,
-        price - 5_000.0,
+        pool_c,
         share_bus * booking[1] + land[1] - 5_000.0,
     )
     verdict = sim._orbit_strand_state(ship)
@@ -1142,9 +1245,26 @@ def test_d_stranded_block_carries_the_deaths_key(real_env) -> None:
     share_bus_t = (
         shares_t[booking_t[0].index(bus_t)] if bus_t in booking_t[0] else 0.0
     )
+    # N53 (V-19): the same self-consistent corner as the LH2 twin (the
+    # storable quote class reads drift exactly 0.0, the price walk the
+    # same fly book).
+    pool_t = best_t[0] - 5_000.0
+    for _ in range(60):
+        _set_pool(
+            twin,
+            pool_t,
+            share_bus_t * booking_t[1] + land_t[1] - 5_000.0,
+        )
+        best_tc = _min_hop(sim_t, twin)
+        if best_tc is None:
+            break
+        new_pool = best_tc[0] - 5_000.0
+        if abs(new_pool - pool_t) < 1e-6:
+            break
+        pool_t = new_pool
     _set_pool(
         twin,
-        best_t[0] - 5_000.0,
+        pool_t,
         share_bus_t * booking_t[1] + land_t[1] - 5_000.0,
     )
     assert sim_t._orbit_strand_state(twin)["stranded"] is True
@@ -1194,8 +1314,10 @@ def test_e_uniform_anchor_cleanliness() -> None:
     )
     assert parts["interstellar"] is False, "scene guard: the ordinary hop"
     tgt = sim.planet(ACEN_P2)
+    # N53 (V-19): the REAL ignition stack (the anchor fence composes THE
+    # booking the gate debits).
     booking = ship.book_cluster_burn(
-        ship.dry_kg + ship.hold_kg, parts["dv_ms"], theta
+        ship.dry_kg + ship.hold_kg + ship.fuel_kg, parts["dv_ms"], theta
     )
     assert booking is not None, "scene guard: the plain craft books the row"
     q = sim._hop_transit_drift(ship, parts, tgt, booking[1], theta)
