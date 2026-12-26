@@ -68,10 +68,17 @@ def test_parts_room_gives_qc_headroom() -> None:
 
 
 def test_refining_wears_the_plant_ungated() -> None:
-    """The ledger accrues while the gate is closed, exactly conv x rate."""
+    """The ledger accrues while the gate is closed, exactly conv x rate.
+
+    N54 (dated scene tune): the founding endowment moved to FULL tanks
+    (reproduction.py -- the V-19 bootstrap re-derivation), and the
+    synth chain refuses honestly on a FULL tank (no headroom for the
+    product); the scene places a 10 t headroom -- the substance (the
+    wear accrual, conv x rate) is unchanged."""
     sim = sim_mod.SimState.create(seed=20261207)
     ship = sim.spawn_ship("Q-1", "sol", "sol-p1", is_bot=False)
     assert ship.plant_wear == pytest.approx(0.0)
+    ship.fuel_kg = ship.fuel_cap_kg - 10_000.0  # headroom for the product
     ship.hold_kg = 10_000.0
     assert sim.refine(ship.id) is True
     conv = 10_000.0 - ship.hold_kg

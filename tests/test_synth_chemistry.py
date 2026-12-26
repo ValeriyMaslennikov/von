@@ -533,6 +533,13 @@ def test_booked_set_checks_both_slots_of_a_pair() -> None:
     ship = _chem_pair_ship(sim, "P-4")
     j = ship.bus_stage_index
     st = ship.stage_structs[j]
+    # N54 (dated scene tune): the founding endowment moved to FULL tanks
+    # and the designed spawn now seeds EVERY stage cap (the old 0.75
+    # fit exactly the pair's caps and left the cruise empty) -- the
+    # pair-acceptance scene isolates the pair by emptying the cruise
+    # stage's stock first.
+    ship.stage_structs[0].propellant_kg = 0.0
+    ship._sync_fuel_from_stocks()
     final_mass = ship.dry_kg + ship.hold_kg
     # the oxidizer slot EMPTY: the pair's effective stock is 0 -> the set
     # empties -> the burn cannot book
@@ -799,6 +806,11 @@ def test_a_uniform_ship_keeps_the_exact_legacy_refine_path() -> None:
     ship = sim.ships["U-1"]
     _crust(sim, ship.planet_id, 27.0)
     ship.state = "ORBITING"
+    # N54 (dated scene tune): the founding endowment moved to FULL tanks
+    # and the synth chain refuses honestly on a full tank (no headroom
+    # for the product); the scene places a 50 t headroom -- the legacy
+    # 1:1 path itself (ore_kg == kg, the hold draw, o2 0.0) is unchanged.
+    ship.fuel_kg = ship.fuel_cap_kg - 50_000.0
     ship.hold_kg = 25_000.0
     hold0, tank0 = ship.hold_kg, ship.fuel_kg
     assert sim.refine("U-1")
