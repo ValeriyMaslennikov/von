@@ -113,7 +113,7 @@ def main() -> None:
     # ---- the DESIGNED CHILD (probe-01 at t~2600, LANDED) ----
     sim.step(200)
     sim.step(60 * 40)
-    ship = list(sim.ships.values())[0]
+    ship = next(iter(sim.ships.values()))
     print(
         f"CHILD   {ship.id} dry={ship.dry_kg:,.0f} hold={ship.hold_kg:,.0f} "
         f"fuel={ship.fuel_kg:,.1f} designed={bool(ship.stage_families)} "

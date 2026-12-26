@@ -74,7 +74,9 @@ from vnp_sim.units.my_bot import MIN_FUEL_KG, Bot
 from vnp_sim.universe.genome import Genome
 from vnp_sim.universe.propulsion import (
     fuel_for_dv,
+    reserve_surface_kg,
     surface_burn_ticket,
+    surface_burn_ticket_ignition,
     surface_burn_ticket_seq,
 )
 from vnp_sim.universe.sim import (
@@ -342,7 +344,16 @@ def test_pin_c_hop_mission_makes_the_ascent_legal(real_env) -> None:
     # (everything rides) -- the 2-module seed cannot lift the honest
     # program tank on this world; the cluster grows (white-box, the same
     # way the fixtures grow fuel_frac).
+    # N52 (V-19 reconciliation, dated): the cluster growth must touch
+    # BOTH faces -- `engines` is the label, module_s is the FLAT BOOK
+    # alive_module_count (and so thrust_n) reads; engines alone never
+    # reached the physics and the program fixed point diverged to
+    # None. With the honest 8-module book the measured Earth program
+    # converges: staged 678.0 kt (climb + the hop floor x1.03), recall
+    # flies, the verdict publishes can_hop AND can_land -- no strand
+    # (scripts/n52_c_program_scan.py, the engines x cap band map).
     ship.engines = 8  # thrust_n is the derived property
+    ship.module_s = [0.0] * 8
     # the honest hop-mission program needs a bigger tank (the seed 900 t
     # cannot lift climb + hop floor from Earth) -- the design grows.
     ship.fuel_cap_kg = 2_000_000.0
@@ -466,13 +477,13 @@ def test_pin_e_giant_menu_rows_do_not_break_the_return_gate(real_env) -> None:
     by its honest exit hop."""
     sim = SimState.create(LEGACY_SEED)
     ship = _spawn(sim, "E-1", "sol-earth")
-    # N51 (V-19, dated): the honest climb prices the WHOLE staged tank
-    # (everything rides) -- the 2-module seed cannot lift the honest
-    # program tank on this world; the cluster grows (white-box, the same
-    # way the fixtures grow fuel_frac).
-    ship.engines = 8  # thrust_n is the derived property
-    # the honest hop-mission program needs a bigger tank (the seed 900 t
-    # cannot lift climb + hop floor from Earth) -- the design grows.
+    # N52 (V-19 reconciliation, dated): the night-51 "cluster grows" note
+    # was WRONG for this scene -- the engines=8 label was a no-op
+    # (module_s is the flat book thrust_n reads) and the honest program
+    # measured CONVERGENT at the seed 2-module cluster itself: TWR 1.156
+    # at the 522.2 kt program tank, mult 1.105 -- comfortably inside the
+    # ascent class. The label is deleted (a lying label is worse than
+    # none); the tank headroom line stays (the design-growth fixture).
     ship.fuel_cap_kg = 2_000_000.0
     ship.state = "ORBITING"
     menu = sim.reachable_targets(ship)
@@ -505,13 +516,37 @@ def test_pin_e_giant_menu_rows_do_not_break_the_return_gate(real_env) -> None:
     assert sim.recall(ship.id) is True
     assert ship.state == "ORBITING"
     v = sim._orbit_strand_state(ship)  # (RED pre-slice: AttributeError)
-    assert v["landing_kg"] == pytest.approx(_landing_kg(ship, land), rel=1e-9)
+    # N52 (V-19, dated re-pin): the verdict prices the RESOLVED state --
+    # the post-climb tank RIDES the descent (the fly book, canon 23.1
+    # "the verdict prices the state it is ASKED about"), so the landing
+    # quote is the ignition form from the CURRENT level, strictly dearer
+    # than the tank-independent load corner (which stays the gate's
+    # threshold). Measured: 182.3 t fly vs 176.0 t corner on this scene.
+    planet_e = sim._ship_planet(ship)
+    ue_le, thrust_le, stages_le = ship.surface_burn_params()
+    tk_e = surface_burn_ticket_ignition(
+        ship.dry_kg + ship.hold_kg + ship.fuel_kg,
+        low_orbit_speed_ms(planet_e), thrust_le,
+        surface_gravity_ms2(planet_e), ue_le, stages_le, phase="landing",
+    )
+    assert tk_e is not None, "scene guard: the fly landing ticket exists"
+    assert v["landing_kg"] == pytest.approx(
+        tk_e[1] * (1.0 + ship.tank_leak_frac), rel=1e-9
+    )
+    assert v["landing_kg"] > _landing_kg(ship, land), (
+        "the residual tank rides the descent (never free acceleration)"
+    )
+    # the hop minimum: the SAME menu walk on the SAME post-climb state
+    # (the menu re-prices from the current tank under V-19 -- the
+    # pre-climb walk priced the heavier spawn tank) -- one truth.
+    hop_now = _hop_min(sim, ship)
+    assert hop_now is not None and math.isfinite(hop_now)
     assert v["hop_min_kg"] is not None and math.isfinite(v["hop_min_kg"]), (
         "the giant rows' inf must never leak into the hop minimum"
     )
     # the menu row is ROUNDED to 0.1 kg at publication; the predicate's
     # hop_min is the same raw price (rounded only where blocks publish).
-    assert v["hop_min_kg"] == pytest.approx(hop, abs=0.05)
+    assert v["hop_min_kg"] == pytest.approx(hop_now, abs=0.05)
     assert v["stranded"] is False
 
     # a craft parked at the giant: the honest exit-hop verdicts
@@ -805,17 +840,24 @@ def test_pin_h_five_years_of_continuous_strand_lose_the_ship() -> None:
 def test_pin_i_legal_recall_is_byte_identical_legacy() -> None:
     """(i) §21.5: a legally covered recall (post fuel >= the return ticket)
     produces the EXACT legacy event sequence and telemetry -- the gate is
-    silent, no new observation/to_view keys appear."""
+    silent, no new observation/to_view keys appear.
+
+    N52 (V-19, dated re-pin): the byte-identity this pin guards is the
+    SCHEMA -- the event sequence, the field set, the absence of every
+    additive key on the legal path. The NUMBERS are the fly book's own
+    (canon 23.1: the climb prices the REAL ignition stack -- the same
+    call recall itself makes), mirrored here argument-for-argument; the
+    pre-V-19 load-form numbers were the tank-independent corner the
+    executed climb no longer flies."""
     sim = _legacy_sim()
     ship = _spawn(sim, "I-1", "sol-p1")
-    # N51 (V-19, dated): the honest climb prices the WHOLE staged tank
-    # (everything rides) -- the 2-module seed cannot lift the honest
-    # program tank on this world; the cluster grows (white-box, the same
-    # way the fixtures grow fuel_frac).
-    ship.engines = 8  # thrust_n is the derived property
-    # the honest hop-mission program needs a bigger tank (the seed 900 t
-    # cannot lift climb + hop floor from Earth) -- the design grows.
-    ship.fuel_cap_kg = 2_000_000.0
+    # N52 (V-19 reconciliation, dated): the night-51 engines=8 label was
+    # a NO-OP here (module_s is the flat book thrust_n reads; the scene
+    # measured convergent at the seed 2-module cluster -- the fly climb
+    # 172.8 t + the 120 t post pool on the 294.6 kt program tank) and is
+    # deleted; the cap-growth line was unused headroom (the program sits
+    # far under the seed cap) and is deleted with it. The plain seed
+    # craft IS the honest scene on this world.
     ship.state = "LANDED"
     asc, land = _tickets(sim, ship)
     post = 120_000.0
@@ -824,20 +866,31 @@ def test_pin_i_legal_recall_is_byte_identical_legacy() -> None:
     assert _staged_h is not None, "scene guard: the honest program exists"
     ship.set_tanks(_staged_h)
     sim.drain_events()
+    # the ignition state BEFORE the gate mutates anything -- the same
+    # basis recall's own uniform branch prices from
+    planet_i = sim._ship_planet(ship)
+    m0_ign = ship.dry_kg + ship.hold_kg + ship.fuel_kg
+    ue_i, thrust_i, stages_i = ship.surface_burn_params()
+    tk_i = surface_burn_ticket_ignition(
+        m0_ign, low_orbit_speed_ms(planet_i), thrust_i,
+        surface_gravity_ms2(planet_i), ue_i, stages_i, phase="ascent",
+    )
+    assert tk_i is not None, "scene guard: the fly climb admits this stack"
+    fly_dv, fly_pool = tk_i
+    fly_leak = ship.tank_leak_frac * fly_pool
 
     assert sim.recall(ship.id) is True
     ev = sim.drain_events()
     assert [e["event"] for e in ev] == ["ASCENT_BURN", "SHIP_ORBITING"], (
         "the exact legacy event sequence -- nothing added on the legal path"
     )
-    leak = ship.tank_leak_frac * asc[1]
     assert ev[0] == {
         "event": "ASCENT_BURN",
         "tick": sim.tick,
         "ship_id": "I-1",
-        "dv_kms": round(asc[0] / 1000.0, 2),
-        "fuel_spent_kg": round(asc[1], 1),
-        "leaked_kg": round(leak, 1),
+        "dv_kms": round(fly_dv / 1000.0, 2),
+        "fuel_spent_kg": round(fly_pool, 1),
+        "leaked_kg": round(fly_leak, 1),
     }
     assert ev[1] == {
         "event": "SHIP_ORBITING",
@@ -890,49 +943,128 @@ def test_pin_j_stranded_tick_survives_pickle_and_pre_slice_reads_none() -> None:
 def test_pin_k_launch_plan_is_the_gates_own_verdict(real_env) -> None:
     """(k) §21.5: the LANDED observation's launch_plan block carries the
     (a)-(c) stagings with would_strand EXACTLY agreeing with the predicate
-    on the same hypothetical post-ascent tank (one truth)."""
+    on the same hypothetical post-ascent tank (one truth).
+
+    N52 (V-19, dated re-pin): the plan's numbers are the fly book's own
+    -- the climb priced from the REAL ignition stack (the tank the craft
+    actually holds), the verdict called on the POST-ASCENT state --
+    mirrored here argument-for-argument (the kernel's _launch_plan_block
+    basis). The pre-V-19 identities were the load-form corners the plan
+    no longer prices. The staging tanks grow through the honest fixed
+    points: _honest_staged (the self-consistent program tank), the F4
+    reserve for the return leg (the minimal post tank covering its own
+    descent), and the hop row's own contraction (the dep's m0
+    sensitivity is the mass-ratio (1-exp(-dv/ue)) < 1, so the cover
+    loop converges geometrically)."""
     sim = SimState.create(LEGACY_SEED)
     ship = _spawn(sim, "K-1", "sol-earth")
+    # the stagings' program tanks grow past the seed cap -- the same
+    # design-growth headroom the (c)/(e) pins use. N52 (V-19, dated):
+    # the (c) hop-mission program DIVERGED at the seed 2-module thrust
+    # (the fly cover of a 493 t start tank is 318 t, the iteration walks
+    # the TWR bar to None at m0 1.44 Mt) -- the cluster grows through
+    # BOTH faces (engines AND module_s, the flat book thrust_n reads;
+    # the night-51 label-only growth was a no-op).
+    ship.fuel_cap_kg = 2_000_000.0
+    ship.engines = 8
+    ship.module_s = [0.0] * 8
     ship.state = "LANDED"
-    asc, land = _tickets(sim, ship)
+    asc, _land = _tickets(sim, ship)
     hop = _hop_min(sim, ship)
     assert hop is not None
+    planet_k = sim._ship_planet(ship)
+    v_orb_k = low_orbit_speed_ms(planet_k)
+    g_k = surface_gravity_ms2(planet_k)
+    ue_k, thrust_k, stages_k = ship.surface_burn_params()
 
     def _launch_plan(fuel: float) -> dict:
         ship.set_tanks(fuel)
         obs = sim._bot_observation(ship)
         return obs["ship"]["launch_plan"]  # (RED pre-slice: KeyError)
 
-    # the (a) staging: no return program, no mission
-    lp_a = _launch_plan(_ascent_kg(ship, asc) + 10_000.0)
+    def _plan_mirror(fuel: float) -> dict:
+        """The kernel's own plan basis, hand-mirrored: the fly cover from
+        the CURRENT tank, the verdict from the post-ascent state (the
+        same _orbit_strand_state call _launch_plan_block makes)."""
+        ship.set_tanks(fuel)
+        tk_m = surface_burn_ticket_ignition(
+            ship.dry_kg + ship.hold_kg + ship.fuel_kg, v_orb_k, thrust_k,
+            g_k, ue_k, stages_k, phase="ascent",
+        )
+        assert tk_m is not None, "scene guard: the fly climb admits the tank"
+        cover_m = tk_m[1] * (1.0 + ship.tank_leak_frac)
+        post_m = ship.fuel_kg - cover_m
+        verdict_m = sim._orbit_strand_state(
+            ship, fuel_kg=post_m, bus_fuel_kg=post_m
+        )
+        return {"cover": cover_m, "post": post_m, "verdict": verdict_m}
+
+    # the (a) staging: the climb covered, NO return program, no mission
+    fuel_a = _honest_staged(sim, ship, asc, 10_000.0)
+    assert fuel_a is not None, "scene guard: the honest program exists"
+    lp_a = _launch_plan(fuel_a)
+    mir_a = _plan_mirror(fuel_a)
+    v_a = mir_a["verdict"]
     assert set(lp_a) == {
         "ascent_fuel_kg", "return_fuel_kg", "hop_min_fuel_kg",
         "would_strand", "note",
     }
-    assert lp_a["ascent_fuel_kg"] == pytest.approx(_ascent_kg(ship, asc), abs=0.5)
-    assert lp_a["return_fuel_kg"] == pytest.approx(_landing_kg(ship, land), abs=0.5)
-    assert lp_a["hop_min_fuel_kg"] == pytest.approx(hop, abs=0.5)
+    assert lp_a["ascent_fuel_kg"] == pytest.approx(mir_a["cover"], abs=0.5), (
+        "the plan's climb quote is the fly cover of the tank it holds"
+    )
+    assert v_a["landing_kg"] is not None, (
+        "scene guard: the post state still PRICES the return (the cover is "
+        "the fuel question, not the program)"
+    )
+    assert lp_a["return_fuel_kg"] == pytest.approx(v_a["landing_kg"], abs=0.5)
+    assert lp_a["hop_min_fuel_kg"] == pytest.approx(
+        v_a["hop_min_kg"], abs=0.1
+    )
     assert lp_a["would_strand"] is True
     assert isinstance(lp_a["note"], str) and lp_a["note"]
-    # one truth: the predicate on the post-ascent tank agrees
-    post_a = ship.fuel_kg - _ascent_kg(ship, asc)
-    v_a = sim._orbit_strand_state(ship, fuel_kg=post_a, bus_fuel_kg=post_a)
+    # one truth: the predicate on the same post-ascent tank agrees
     assert v_a["stranded"] is True
     assert lp_a["would_strand"] is v_a["stranded"]
 
-    # the (b) staging: the return program covers
-    lp_b = _launch_plan(_ascent_kg(ship, asc) + _landing_kg(ship, land) * 1.08)
-    post_b = ship.fuel_kg - _ascent_kg(ship, asc)
-    v_b = sim._orbit_strand_state(ship, fuel_kg=post_b, bus_fuel_kg=post_b)
+    # the (b) staging: the return program covers -- the post tank must
+    # cover the FLY landing from the POST state (F4: the minimal tank
+    # covering its own descent + leak; x1.08 keeps the honest margin)
+    post_b = reserve_surface_kg(
+        ship.dry_kg + ship.hold_kg, v_orb_k, thrust_k, g_k, ue_k,
+        stages_k, ship.tank_leak_frac, phase="landing",
+    )
+    assert math.isfinite(post_b), "scene guard: a finite return program"
+    fuel_b = _honest_staged(sim, ship, asc, post_b * 1.08)
+    assert fuel_b is not None, "scene guard: the honest program exists"
+    lp_b = _launch_plan(fuel_b)
+    mir_b = _plan_mirror(fuel_b)
+    v_b = mir_b["verdict"]
     assert lp_b["would_strand"] is False
     assert v_b["stranded"] is False
+    assert lp_b["would_strand"] is v_b["stranded"]
 
-    # the (c) staging: the hop mission covers
-    lp_c = _launch_plan(_ascent_kg(ship, asc) + hop * 1.03)
-    post_c = ship.fuel_kg - _ascent_kg(ship, asc)
-    v_c = sim._orbit_strand_state(ship, fuel_kg=post_c, bus_fuel_kg=post_c)
+    # the (c) staging: the hop mission covers -- the row's own full need
+    # (dep + the target's landing reserve, leak- and drift-scaled) priced
+    # from the tank it departs; the monotone contraction re-prices until
+    # the cover is self-consistent
+    post_c = hop * 1.03
+    fuel_c = mir_c = v_c = None
+    for _ in range(80):
+        fuel_c = _honest_staged(sim, ship, asc, post_c)
+        assert fuel_c is not None, "scene guard: the honest program exists"
+        mir_c = _plan_mirror(fuel_c)
+        v_c = mir_c["verdict"]
+        need_c = v_c["hop_min_kg"]
+        assert need_c is not None and math.isfinite(need_c)
+        new_c = need_c * 1.03
+        if abs(new_c - post_c) < 1.0:
+            break
+        post_c = new_c
+    lp_c = _launch_plan(fuel_c)
     assert lp_c["would_strand"] is False
     assert v_c["stranded"] is False
+    assert v_c["can_hop"] is True, "scene guard: the hop mission really covers"
+    assert lp_c["would_strand"] is v_c["stranded"]
 
 
 # ---------------- (l) the my_bot mirrors -----------------------------------

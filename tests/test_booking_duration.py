@@ -175,11 +175,23 @@ FOUR_TARGET = "eps-eri-p3"
 KILLER_STAR = "sol"
 KILLER_WORLD = "sol-p1"
 KILLER_TARGET = "sol-p2"
-# The no-return world (the (f) pin): procyon-p4 with a 2 Mt hold rides the
-# landing/ascent T-band -- the landing fixed point diverges (the verdict's
-# landing ticket is None) while the ascent ticket still admits.
-NORET_STAR = "procyon"
-NORET_WORLD = "procyon-p4"
+# The no-return world (the (f) pin), N52/V-19 dated re-derivation: the
+# fly book prices the RETURN from the POST-ASCENT state, so the branch
+# "the landing ticket refuses while the ascent admits" needs the climb
+# to burn a SMALL share of the ignition stack (TWR_post = TWR_full /
+# (1 - burn_share) must stay under the descent bar 0.808). A pure-NTP
+# stack burns ~49% of itself on any legacy world (the smallest landable
+# v_orb is 1985 m/s: 1-exp(-3*1985/8720) = 0.49) -- the branch is
+# physically unreachable there. The MIXED ladder (an ion cruise stage
+# riding 95% of the climb pool at ue 41.1 km/s, the corpus's own C-1
+# architecture) opens the window on small-v_orb worlds only
+# (v_orb < ~2315 for the ion ue): alpha-cen-p2 (v_orb 1985, g 2.349) is
+# the legacy universe's smallest landable v_orb. The measured scene
+# (engines=10, tank 55-frac, shares 0.95/0.05, hold 2 Mt): TWR_full
+# 0.6963 (mult 2.748 vs the class cap 3), pool 3.496 Mt (14.1% of the
+# stack), TWR_post 0.7992 < 0.808 -- the descent program class REFUSES.
+NORET_STAR = "alpha-cen"
+NORET_WORLD = "alpha-cen-p2"
 # The uniform legacy key set of the launch_plan block (night 40; the
 # conditional transit_drift_kg of night 43 never fires for a uniform
 # craft -- hop_drift is exactly 0.0, the key stays absent).
@@ -750,33 +762,38 @@ def test_e_too_heavy_refusal_keeps_its_legacy_block() -> None:
 
 
 def test_f_no_return_ticket_omits_return_burn_s() -> None:
-    """(f) RED (15.5 (f)): a DESIGNED stack whose landing-here ticket is
-    None (the verdict's landing_kg None -- a 2 Mt hold rides the
-    landing/ascent T-band at procyon-p4: the landing fixed point diverges
-    while the ascent still admits) publishes ascent_burn_s and the hop
-    keys but NOT return_burn_s: there is no return to time."""
+    """(f) (15.5 (f), the N52/V-19 dated re-derivation): a DESIGNED stack
+    whose landing-here ticket is None (the verdict's landing_kg None --
+    the POST-ASCENT state cannot arrest the fall: the climb burned 14%
+    of the stack, yet the post-ascent TWR 0.799 stays under the descent
+    bar 0.808 at alpha-cen-p2) publishes ascent_burn_s and the hop keys
+    but NOT return_burn_s: there is no return to time.
+
+    N52 (V-19 reconciliation): the pre-V-19 scene (procyon-p4, a
+    tank-independent LOAD-form landing fixed point) priced the return
+    from dry+hold and "diverged" on the hold alone; the fly book prices
+    the state it is asked about -- the post-ascent tank rides the
+    descent -- and on every pure-NTP legacy world the climb burns
+    ~49% of the stack, more than doubling the post-ascent TWR past the
+    descent bar: the branch did not exist in the old scene's physics.
+    The honest scene rides the mixed ladder (the ion cruise carrying
+    95% of the climb pool at ue 41.1 km/s -- the C-1 architecture),
+    measured on the kernel's own books (scripts/n52_f_band_probe.py,
+    the engines x fuel_frac band map)."""
     sim = SimState.create(SEED)
     ship = _designed(
         sim, "F-1", NORET_STAR, NORET_WORLD, ("storable", "storable"),
-        # N51 (V-19, dated): the honest burns both price the REAL stack
-        # (dry + the 2 Mt hold + the whole tank). The scene rides the
-        # honest T-band [0.682, 0.808): the ascent program's class cap
-        # (mult <= 3) admits at T = 0.716 while the landing's stricter
-        # cap (mult <= 2) refuses -- the legacy 45-frac scene sat below
-        # BOTH honest bars, so the tank shrinks and the cluster grows.
-        # N51 (V-19, dated): the honest burns both price the REAL stack
-        # (dry + the 2 Mt hold + the whole 45-frac tank -- m0 20.4 Mt).
-        # The scene rides the honest T-band at the legacy world's g: the
-        # ascent program's class cap (mult <= 3) admits at T ~ 0.745
-        # while the landing's stricter cap (mult <= 2) refuses -- the
-        # legacy 2-module cluster sat below BOTH honest bars; the cluster
-        # grows to 10.
-        # The honest inter row must PRICE on the cruise tank alone
-        # (the 0.95/0.05 split): the m0-form inter price ~21 Mt exceeds
-        # any split's per-stage share except a near-single tank. The
-        # band moves to the 11-module cluster (T = 0.744).
-        (NTP, NTP), fuel_frac=50.0, shares=(0.95, 0.05), hold_frac=40.0,
-        engines=11,
+        # N52 (V-19, dated): the honest no-return band -- the ion cruise
+        # (95% of the tank) carries the climb pool at ue 41.1 km/s, the
+        # NTP bus (5%) prices the liftoff thrust: 10 modules put the
+        # full-stack TWR at 0.696 (mult 2.748, inside the ascent class
+        # cap 3) while the post-ascent TWR 0.7992 sits under the descent
+        # bar 0.808 -- the verdict's landing ticket from the POST-ASCENT
+        # state honestly refuses. The inter row books on the ion stage
+        # ALONE (the NTP bus is deficit-dropped: its flow share dwarfs
+        # its 5% tank), fire == (0,).
+        (ION, NTP), fuel_frac=55.0, shares=(0.95, 0.05), hold_frac=40.0,
+        engines=10,
     )
     ship.hold_kg = 2_000_000.0
     assert ship.hold_kg <= ship.hold_cap_kg, "scene guard: honest hold"
@@ -802,7 +819,7 @@ def test_f_no_return_ticket_omits_return_burn_s() -> None:
         "the legacy block already admits: no landing-here ticket"
     )
     assert plan["hop_min_fuel_kg"] is not None
-    assert plan["ascent_burn_s"] == pytest.approx(asc_s, rel=1e-6)  # RED
+    assert plan["ascent_burn_s"] == pytest.approx(asc_s, rel=1e-6)
     assert "return_burn_s" not in plan, (
         "no return ticket -> no return duration"
     )
