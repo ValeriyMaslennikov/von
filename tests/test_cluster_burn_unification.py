@@ -113,9 +113,9 @@ from vnp_sim.universe.navigation import correction_dv_ms
 from vnp_sim.universe.orbits import hohmann, star_mu
 from vnp_sim.universe.propulsion import (
     ascent_dv_ms,
-    fuel_for_dv,
+    ignition_burn_kg,
+    staged_burn_from_ignition,
     staged_delta_v_seq_kms,
-    staged_fuel_for_dv,
     surface_burn_ticket,
     surface_burn_ticket_seq,
 )
@@ -300,26 +300,32 @@ def _seq_ticket_oracle(
 
 def test_a_designed_hop_booking_is_the_atomic_parallel_price():
     """F-1 / §12.8 (a): a designed stack's whole-cluster booking prices the
-    SINGLE-STAGE Tsiolkovsky on the firing set's flow mixture,
-    fuel_for_dv(m_final, dv, ue_mix) -- the virtual-staging convention
-    (equal 1/n shares with a dry/n shed credit no execution performs) is
-    gone from the designed path.
+    SINGLE-STAGE Tsiolkovsky on the firing set's flow mixture -- the
+    virtual-staging convention (equal 1/n shares with a dry/n shed credit
+    no execution performs) is gone from the designed path.
+
+    N52 (V-19, canon 23.1, dated re-pin): the first argument of
+    book_cluster_burn is the IGNITION stack (dry + hold + the tank --
+    everything rides), and the atomic inverse is the IGNITION form
+    p = m0*(1-exp(-dv/ue_mix)) -- the price that leaves m0-p riding. The
+    V-18 load-form mirror (fuel_for_dv from the final mass) is the
+    m1-twin algebra (equal only at the self-consistent corner, the
+    v19_ticket (g) lemma); the booking's own book is the fly form.
 
     The scene is the §11.1 demo stack (ion 41.1 km/s cruise + chemical
-    4.42 km/s bus, dry 260 t, tanks full, dv 3 km/s): the honest price here
-    is 252 558 kg where the current convention books 156 327 kg (both echoed
-    by the ship's own methods, never hardcoded)."""
+    4.42 km/s bus, dry 260 t, tanks full, dv 3 km/s)."""
     sim = _sim()
     ship = _designed(sim, "A-1")
-    final_mass = ship.dry_kg + ship.hold_kg
-    booking = ship.book_cluster_burn(final_mass, dv_ms=3000.0, theta=1.0)
+    m0 = ship.dry_kg + ship.hold_kg + ship.fuel_kg
+    booking = ship.book_cluster_burn(m0, dv_ms=3000.0, theta=1.0)
     assert booking is not None, "scene guard: full tanks must book 3 km/s"
     fire, fuel_req, ue_eff, _thrust, _demand = booking
     # full tanks: nobody is deficit-dropped, the whole attached set fires
     assert fire == ship.burn_set_stages(None) == (0, 1)
-    # THE CONTRACT: the price is the parallel-burn inverse on the set's mix
+    # THE CONTRACT: the price is the ignition form on the set's mix --
+    # the burn that leaves m0 - fuel_req riding
     assert fuel_req == pytest.approx(
-        fuel_for_dv(final_mass, 3000.0, ship.set_ue_eff_ms(fire, 1.0)),
+        ignition_burn_kg(m0, 3000.0, ship.set_ue_eff_ms(fire, 1.0)),
         rel=1e-9,
     )
     # the published mixture is the set's own (one book, no second convention)
@@ -338,8 +344,8 @@ def test_b_closed_loop_price_equals_debit_equals_execution():
     for the old 156 327 kg the stack reaches only 2080.9 of 3000 m/s."""
     sim = _sim()
     ship = _designed(sim, "B-1")
-    final_mass = ship.dry_kg + ship.hold_kg
-    booking = ship.book_cluster_burn(final_mass, dv_ms=3000.0, theta=1.0)
+    m0 = ship.dry_kg + ship.hold_kg + ship.fuel_kg
+    booking = ship.book_cluster_burn(m0, dv_ms=3000.0, theta=1.0)
     assert booking is not None
     fire, fuel_req, _ue, _thrust, _demand = booking
     before = [ship.stage_fuel_kg(j) for j in fire]
@@ -350,9 +356,10 @@ def test_b_closed_loop_price_equals_debit_equals_execution():
         assert before[k] - ship.stage_fuel_kg(j) == pytest.approx(
             fuel_req * shares[k], rel=1e-9, abs=1e-6
         )
-    # the closure: the debited propellant, burned in parallel on the mix,
-    # delivers the dv the ticket sold (rel 1e-6 -- the §12.1 acceptance)
-    m0 = final_mass + fuel_req
+    # the closure (N52/V-19: STRONGER under the fly book -- the price IS
+    # the form that leaves m0 - fuel_req riding): the debited propellant,
+    # burned in parallel on the mix from the REAL ignition stack,
+    # delivers the dv the ticket sold exactly
     ue_mix = ship.set_ue_eff_ms(fire, 1.0)
     assert ue_mix * math.log(m0 / (m0 - fuel_req)) == pytest.approx(
         3000.0, rel=1e-6
@@ -371,22 +378,26 @@ def test_c_deficit_fixed_point_drops_and_reprices_survivors():
     the batch."""
     sim = _sim()
     ship = _designed(sim, "C-1")
-    final_mass = ship.dry_kg + ship.hold_kg
+    m0 = ship.dry_kg + ship.hold_kg + ship.fuel_kg
     # scene guard: with both tanks healthy the full set books a small dv
-    healthy = ship.book_cluster_burn(final_mass, dv_ms=100.0, theta=1.0)
+    healthy = ship.book_cluster_burn(m0, dv_ms=100.0, theta=1.0)
     assert healthy is not None and healthy[0] == (0, 1)
     # the short bus: its tank cannot cover its ~whole flow share of 3 km/s
     ship.set_tanks(
         ship.fuel_cap_kg,
         per_stage=(ship.stage_fuel_cap_kg(0), 10_000.0),
     )
-    booking = ship.book_cluster_burn(final_mass, dv_ms=3000.0, theta=1.0)
+    m0 = ship.dry_kg + ship.hold_kg + ship.fuel_kg
+    booking = ship.book_cluster_burn(m0, dv_ms=3000.0, theta=1.0)
     assert booking is not None, "the ion survivor alone must book 3 km/s"
     fire, fuel_req, ue_eff, thrust_eff, demand_w = booking
     assert fire == (0,)  # the short stage dropped, the survivor re-priced
     ue_surv = ship.set_ue_eff_ms((0,), 1.0)
+    # N52 (V-19, dated): the survivor re-price is the ignition form from
+    # the SAME m0 (the dropped stage's tank RIDEs as mass -- the deficit
+    # round's m0 invariance, the v19_ticket (d) pin)
     assert fuel_req == pytest.approx(
-        fuel_for_dv(final_mass, 3000.0, ue_surv), rel=1e-9
+        ignition_burn_kg(m0, 3000.0, ue_surv), rel=1e-9
     )
     # the whole returned tuple is the SURVIVOR set's own book
     assert ue_eff == pytest.approx(ue_surv, rel=1e-12)
@@ -407,7 +418,15 @@ def test_d_menu_row_equals_the_booking_designed():
     prices the full-set staged expression while the booking deficit-drops
     the chemical bus."""
     sim = _sim()
-    ship = _designed(sim, "D-1", star=MENU_STAR, planet=MENU_PLANET)
+    # N52 (V-19, dated scene growth): under the fly book the 0.3/0.7
+    # chem-bus design CANNOT buy the p3 hop at ANY fill (measured: the
+    # full-set pool 1063 kt exceeds every tank, the ion-alone pool 274.5
+    # kt exceeds its 0.3 share at every level -- the row honestly refuses);
+    # the design grows the ION tank share so the row books on the cruise
+    # alone (the deficit drops the chem bus, fire == (0,))
+    ship = _designed(
+        sim, "D-1", star=MENU_STAR, planet=MENU_PLANET, fracs=(0.8, 0.2)
+    )
     theta_menu = sim._burn_throttle(ship, None)  # the menu's own theta
     menu = sim.reachable_targets(ship)
     row = next(r for r in menu if r["planet_id"] == MENU_TARGET)
@@ -415,8 +434,11 @@ def test_d_menu_row_equals_the_booking_designed():
     parts = next(
         p for p in sim._hop_candidates(ship) if p["planet_id"] == MENU_TARGET
     )
-    final_mass = ship.dry_kg + ship.hold_kg
-    booking = ship.book_cluster_burn(final_mass, parts["dv_ms"], theta_menu)
+    # N52 (V-19, dated): the menu row books the IGNITION stack the parts
+    # themselves carry (parts["ignition_kg"] -- the whole current tank)
+    booking = ship.book_cluster_burn(
+        parts["ignition_kg"], parts["dv_ms"], theta_menu
+    )
     assert booking is not None, "scene guard: the row must be bookable"
     land = _menu_landing_ticket(sim, ship, sim.planet(MENU_TARGET))
     assert land is not None
@@ -435,7 +457,9 @@ def test_d_menu_row_equals_the_booking_designed():
         tgt = sim.planet(cand["planet_id"])
         if _menu_landing_ticket(sim, ship, tgt) is None:
             continue  # land_ok=False rows read inf already
-        b = ship.book_cluster_burn(final_mass, cand["dv_ms"], theta_menu)
+        b = ship.book_cluster_burn(
+            cand["ignition_kg"], cand["dv_ms"], theta_menu
+        )
         if b is None:
             unbookable.append(cand["planet_id"])
     assert unbookable, "scene guard: the menu carries an unbookable row"
@@ -448,10 +472,14 @@ def test_d_menu_row_equals_the_booking_designed():
 
 
 def test_d_uniform_menu_row_keeps_the_legacy_expression():
-    """§12.8 (d), the uniform half (GREEN, the anchor fence): a uniform
-    craft's menu row still equals the legacy staged_fuel_for_dv expression
-    bit-exactly -- through the booking, whose uniform branch IS that
-    expression."""
+    """§12.8 (d), the uniform half. N52 (V-19, dated re-pin): the uniform
+    DEPARTURE leg left the legacy numbers on the V-19 kernel (the anchors
+    rotated 202531a -- the fly book prices the whole current tank); the
+    byte-identity that remains is the uniform booking == the kernel's
+    own staged_burn_from_ignition (the C3-3 self-consistent bisection
+    from the firing count), EXACT float equality, and the row == that
+    booking through the menu's own landing corner (which KEPT the legacy
+    load form -- the corner lemma)."""
     sim = _sim()
     ship = _uniform(sim, "D-U1", star=MENU_STAR, planet=MENU_PLANET)
     theta_menu = sim._burn_throttle(ship, None)
@@ -460,12 +488,15 @@ def test_d_uniform_menu_row_keeps_the_legacy_expression():
         for p in sim._hop_candidates(ship)
         if p["planet_id"] == MENU_TARGET_UNIFORM
     )
-    final_mass = ship.dry_kg + ship.hold_kg
-    booking = ship.book_cluster_burn(final_mass, parts["dv_ms"], theta_menu)
+    booking = ship.book_cluster_burn(
+        parts["ignition_kg"], parts["dv_ms"], theta_menu
+    )
     assert booking is not None and booking[0] == ()
-    # the uniform branch is the legacy expression, EXACT float equality
-    assert booking[1] == staged_fuel_for_dv(
-        final_mass, parts["dv_ms"], ship.ue_ms, ship.stages
+    # the uniform branch is the staged_burn_from_ignition form, EXACT
+    # float equality (the kernel's own uniform path, one book)
+    assert booking[1] == staged_burn_from_ignition(
+        parts["ignition_kg"], parts["dv_ms"], ship.burn_ue_eff_ms(None, theta_menu),
+        ship._firing_stages_n(),
     )
     menu = sim.reachable_targets(ship)
     row = next(r for r in menu if r["planet_id"] == MENU_TARGET_UNIFORM)
@@ -487,17 +518,24 @@ def test_e_strand_hop_min_reads_the_booking_designed():
     book (the full-set staged expression, 1 666 522.6 kg) while the bookable
     floor is 204 594.0 kg."""
     sim = _sim()
-    ship = _designed(sim, "E-1", star=MENU_STAR, planet=MENU_PLANET)
+    # N52 (V-19, dated scene growth): the same honest growth as pin (d) --
+    # the 0.8/0.2 ion-heavy design books the p3 row on the cruise alone
+    ship = _designed(
+        sim, "E-1", star=MENU_STAR, planet=MENU_PLANET, fracs=(0.8, 0.2)
+    )
     verdict = sim._orbit_strand_state(ship)
     theta = sim._burn_throttle(ship, None)
-    final_mass = ship.dry_kg + ship.hold_kg
     best = None
     for cand in sim._hop_candidates(ship):
         tgt = sim.planet(cand["planet_id"])
         land = _menu_landing_ticket(sim, ship, tgt)
         if land is None:
             continue  # land_ok=False rows are not bookable programs
-        booking = ship.book_cluster_burn(final_mass, cand["dv_ms"], theta)
+        # N52 (V-19, dated): the verdict's walk books the parts' OWN
+        # ignition stack (the whole current tank rides)
+        booking = ship.book_cluster_burn(
+            cand["ignition_kg"], cand["dv_ms"], theta
+        )
         if booking is None:
             continue  # unbookable rows carry no booking price at all
         price = (booking[1] + land[1]) * (1.0 + ship.tank_leak_frac)
@@ -508,22 +546,23 @@ def test_e_strand_hop_min_reads_the_booking_designed():
 
 
 def test_e_uniform_strand_hop_min_keeps_the_legacy_floor():
-    """§12.8 (e), the uniform half (GREEN, the anchor fence): the uniform
-    hop_min_kg stays the legacy expression -- the min over rows of
-    (staged_fuel_for_dv(dry+hold, dv, ue, stages) + landing) * (1 + leak)."""
+    """§12.8 (e), the uniform half. N52 (V-19, dated re-pin): the uniform
+    hop_min floor rides the SAME fly book the verdict walks (the
+    staged_burn_from_ignition from the parts' ignition stack, the firing
+    count of the attached stages); the landing reserve part keeps the
+    menu's load-form corner (the corner lemma)."""
     sim = _sim()
     ship = _uniform(sim, "E-U1", star=MENU_STAR, planet=MENU_PLANET)
     verdict = sim._orbit_strand_state(ship)
     theta = sim._burn_throttle(ship, None)
-    final_mass = ship.dry_kg + ship.hold_kg
     best = None
     for cand in sim._hop_candidates(ship):
         tgt = sim.planet(cand["planet_id"])
         land = _menu_landing_ticket(sim, ship, tgt)
         if land is None:
             continue
-        fuel_dep = staged_fuel_for_dv(
-            final_mass,
+        fuel_dep = staged_burn_from_ignition(
+            cand["ignition_kg"],
             cand["dv_ms"],
             ship.burn_ue_eff_ms(None, theta),
             ship._firing_stages_n(),
@@ -583,8 +622,10 @@ def test_f_nav_correction_is_a_full_cluster_burn(monkeypatch):
     assert corr_dv == pytest.approx(3000.0, rel=1e-12)  # the linearization
     theta_corr = sim._burn_throttle(ship, None)
     assert theta_corr == 1.0  # scene guard: unthrottled at this station
-    final_mass = ship.dry_kg + ship.hold_kg
-    booking = ship.book_cluster_burn(final_mass, corr_dv, theta_corr)
+    # N52 (V-19, dated): the correction books the REAL ignition stack
+    # (the whole tank the craft carries in transit)
+    m0_corr = ship.dry_kg + ship.hold_kg + ship.fuel_kg
+    booking = ship.book_cluster_burn(m0_corr, corr_dv, theta_corr)
     assert booking is not None, "scene guard: the correction is bookable"
     fire, fuel_req, _ue, _thrust, _demand = booking
     before = [ship.stage_fuel_kg(j) for j in fire]
@@ -669,17 +710,24 @@ def test_h_uniform_paths_stay_the_legacy_expressions(monkeypatch):
     monkeypatch.setattr(navigation, "NAV_UNCERTAINTY", True)
     sim = _sim()
     ship = _uniform(sim, "H-1")  # sol-p1, the default NTP craft
-    final_mass = ship.dry_kg + ship.hold_kg
-    # (1) the booking is the legacy staged expression, EXACT float equality
+    # N52 (V-19, dated re-pin): the uniform fence's byte-identity is now
+    # against the kernel's own V-19 forms (the anchors rotated 202531a):
+    # the booking == staged_burn_from_ignition (the C3-3 self-consistent
+    # bisection); the landing corners and the worst-case ascent quote
+    # KEPT the legacy load forms (the corner lemma) and stay byte-exact.
+    # (1) the booking is the kernel's uniform fly expression, EXACT float
+    # equality, from the REAL ignition stack
     parts = next(
         p for p in sim._hop_candidates(ship) if p["planet_id"] == "sol-p2"
     )
     theta = sim._burn_throttle(ship, None)
-    booking = ship.book_cluster_burn(final_mass, parts["dv_ms"], theta)
+    booking = ship.book_cluster_burn(
+        parts["ignition_kg"], parts["dv_ms"], theta
+    )
     assert booking is not None
     assert booking[0] == ()
-    assert booking[1] == staged_fuel_for_dv(
-        final_mass, parts["dv_ms"], ship.ue_ms, ship.stages
+    assert booking[1] == staged_burn_from_ignition(
+        parts["ignition_kg"], parts["dv_ms"], ship.ue_ms, ship.stages
     )
     # (2) the menu row is the same expression (through the booking)
     menu = sim.reachable_targets(ship)
@@ -689,11 +737,14 @@ def test_h_uniform_paths_stay_the_legacy_expressions(monkeypatch):
     assert row["fuel_kg"] == round(
         (booking[1] + land[1]) * (1.0 + ship.tank_leak_frac), 1
     )
-    # (3) the nav correction debits the single pool by the legacy price
+    # (3) the nav correction debits the single pool by the FLY price
     ship.nav_eps = 0.01
     ship.nav_dv_ms = 1_000_000.0
     corr_dv = correction_dv_ms(ship.nav_dv_ms, ship.nav_eps)
-    corr_fuel = ship.staged_fuel(final_mass, corr_dv)
+    corr_fuel = staged_burn_from_ignition(
+        ship.dry_kg + ship.hold_kg + ship.fuel_kg, corr_dv, ship.ue_ms,
+        ship.stages,
+    )
     sim.drain_events()
     fuel_before = ship.fuel_kg
     sim._nav_correction_burn(ship)
@@ -703,7 +754,8 @@ def test_h_uniform_paths_stay_the_legacy_expressions(monkeypatch):
         max(0.0, fuel_before - corr_fuel - sim._leak_kg(ship, corr_fuel)),
         rel=1e-12,
     )
-    # (4) the ascent stays the legacy single-family ticket
+    # (4) the ascent stays the legacy single-family ticket (the worst-case
+    # full-bay quote KEPT the load-form corner)
     assert ship.ascent_burn_basis() is None
     planet = sim._ship_planet(ship)
     ue_sur, thrust_sur, stages_sur = ship.surface_burn_params()
@@ -814,7 +866,17 @@ def test_j_giant_exit_reserve_equals_the_booking(real_env):
     best = None
     for q in candidates:
         dv_ms, _t = hohmann(giant.a_au, q.a_au, mu)
-        booking = ship.book_cluster_burn(final_mass, dv_ms, theta_exit)
+        # N52 (V-19, dated -- the corner-collapse lemma, canon 23.1 F4):
+        # the reserve is a THRESHOLD: the minimal-load corner pool rides and
+        # burns to the end mass, and the booking prices the corner-ignition
+        # stack final_mass + pool_load (the bisection root and the load
+        # form agree at the corner; the survivor price when a stage drops)
+        pool_load = ship.staged_fuel(final_mass, dv_ms)
+        if math.isinf(pool_load):
+            continue
+        booking = ship.book_cluster_burn(
+            final_mass + pool_load, dv_ms, theta_exit
+        )
         if booking is not None and (best is None or booking[1] < best):
             best = booking[1]
     assert best is not None, "scene guard: one exit is bookable"
