@@ -258,8 +258,10 @@ single homes in the (b) pins).  No wall clock, no RNG beyond the seeded
 universes the fixtures build; every scene runs on DECIDE grids.  The
 drift scenes need the REAL measured universe (the real_env fixture: the
 conftest default is the legacy generation and sol-ceres/sol-neptune/
-sol-earth only exist there); the gate scenes use the LEGACY battery-default
-universe (sol-p1 at 0.199 AU, sol-p2 at 1.258 AU).
+sol-earth only exist there); since N54 the GATE family rides the same
+REAL universe (sol-mercury/sol-earth/sol-ceres -- see the constants
+block below for the dated reseed record), and only the UNIFORM family
+keeps the legacy battery-default worlds (sol-p1 at 0.199 AU).
 """
 
 from __future__ import annotations
@@ -289,10 +291,40 @@ TRAITS = {"boldness": 0.5, "drive": 0.5, "patience": 0.5, "curiosity": 0.5}
 NTP = "nuclear-thermal"
 ION = "electric-ion"
 # The legacy gate scenes: sol-p1 (0.199 AU -- the farm feeds the whole
-# cluster, theta 1) and sol-p2 (1.258 AU -- theta ~ 0.5, the throttled waste).
+# cluster, theta 1) and sol-p2 (1.258 AU -- theta ~ 0.5, the throttled
+# waste).
+# THE N54 RESEED (dated; the N53 ledger's route-block repair, measured in
+# scripts/n54_gate_probe.py / n54_scene_probe.py / n54_min1_probe.py /
+# n54_final_probe.py before any pin edit): the seed-42 legacy pair
+# sol-p1 <-> sol-p2 has a Hohmann dv of 33,651.6 m/s -- past the V-19
+# single-tank corner for every BOTH-STAGE layout of the gate family (the
+# NTP stage's flow share is 1.0: its own tank must carry the whole
+# price), and the ION-DOMINANT (0.75, 0.25) layouts that DO book the
+# transit ion-alone strand the craft structurally on that pair (no
+# single layout both hops the route and lands/ascends at sol-p1, and the
+# return ticket can never fit the post-hop tank -- the honest one-way
+# trap, the measured MIN-1 refusals).  The repair is the ledger's own
+# branch 1 -- reseed the gate family onto worlds that host the ladder --
+# and the measured truth keeps the thermal substance BIT-IDENTICAL: the
+# node's burn window reads ONLY the throttle and the hull scale (canon
+# 16.7: t_nat = (heat/(2*e*sigma*A))**0.25 has NO solar term), so at any
+# theta-1 station the whole 342/323.2/316.2 K window family stands
+# unchanged.  The REAL universe hosts it:
+#   GATE_HOME   sol-mercury (0.387 AU -- the farm feeds the whole
+#               8-module cluster: theta 1.0, window 341.97 K = the
+#               canon's own 342.0 pin, measured);
+#   GATE_FAR    sol-ceres (2.768 AU -- the small landable target: the
+#               row prices the ion-alone transit + the cheap landing
+#               reserve, land_ok True);
+#   GATE_THROT  sol-earth (1.0 AU -- the throttled anchor: theta 0.789,
+#               window 326.38 K, the DATED re-pin of the 300.5 K /
+#               theta-0.5 pair that belonged to the legacy sol-p2).
 GATE_STAR = "sol"
-GATE_WORLD = "sol-p1"
-GATE_FAR_WORLD = "sol-p2"
+GATE_WORLD = "sol-mercury"  # the overhot station (real_env since N54)
+GATE_FAR_WORLD = "sol-ceres"  # the landable target (real_env since N54)
+GATE_THROTTLE_WORLD = "sol-earth"  # the throttled anchor station
+# The UNIFORM family keeps the legacy battery universe (no route needed).
+UNIFORM_WORLD = "sol-p1"
 # The real-measured drift scenes (real_env): the light threshold, the dark
 # and the electric-family observation world.
 DRIFT_STAR = "sol"
@@ -472,12 +504,22 @@ def _gate_stack(
     fams: tuple[str, ...] = (ION, NTP),
     drain_kg: float = 0.0,
     hold_kg: float = 0.0,
+    shares: tuple[float, ...] = (0.25, 0.75),
+    fuel_frac: float = 3.0,
 ):
     """The gate scene stack: an ion cruise stage over an NTP bus stage
     (storable tanks, `engines` modules per stage) at dry `dry` -- craft A
     (the 16.3 overhot departure) or craft B (all-electric, fams=(ION, ION)).
     `drain_kg` empties tank room per stage (the can_refine scene) and
-    `hold_kg` loads ore."""
+    `hold_kg` loads ore.
+
+    N54 (dated): the flight-needing scenes grow the ion share SYMMETRIC
+    (0.5, 0.5) -- the 9fa167b cluster_burn_unification (d)/(e) precedent
+    ("the design grows the ION tank share ... and the row books on the
+    cruise alone (fire == (0,))") -- and the measured GATE_FAR route
+    prices the transit ion-alone on the real stack; the (0.25, 0.75)
+    bus-dominant default stays the honest layout for the pure-refusal
+    scenes and the landing/ascension anchor."""
     ship = _designed(
         sim,
         ship_id,
@@ -487,8 +529,8 @@ def _gate_stack(
         planet=planet,
         engines=engines,
         dry=dry,
-        fuel_frac=3.0,
-        shares=(0.25, 0.75),
+        fuel_frac=fuel_frac,
+        shares=shares,
     )
     if drain_kg > 0.0:
         for st in ship.stage_structs:
@@ -667,7 +709,7 @@ def test_s2_a_uniform_lifecycle_is_bus_gate_invariant(
     and this fence must hold."""
     def _scene() -> tuple:
         sim = SimState.create(SEED)
-        ship = _uniform(sim, "A-U1", GATE_STAR, GATE_WORLD)
+        ship = _uniform(sim, "A-U1", GATE_STAR, UNIFORM_WORLD)
         assert sim.deploy(ship.id) is True  # lands + fabricates the rover
         sim.step(DECIDE_EVERY_TICKS)
         assert sim.recall(ship.id) is True  # the pump-back runs
@@ -711,7 +753,7 @@ def test_s2_a_cross_cryo_lifecycle_is_honestly_different(
     rover's surface node is its own temp_c, never the ship bus)."""
     def _scene() -> tuple:
         sim = SimState.create(SEED)
-        ship = _uniform(sim, "A-U2", GATE_STAR, GATE_WORLD)
+        ship = _uniform(sim, "A-U2", GATE_STAR, UNIFORM_WORLD)
         assert sim.deploy(ship.id) is True
         sim.step(DECIDE_EVERY_TICKS)
         assert sim.recall(ship.id) is True  # the pump-back fires at boarding
@@ -735,9 +777,34 @@ def test_s2_a_cross_cryo_lifecycle_is_honestly_different(
         "the cross-cryo books differ: the four-way comparison is a false "
         "premise (the rover's own cryo tank, not the ship's)"
     )
-    # every OTHER event is identical: the differential is exactly the boil
-    rest_on = [e for e in evs_on if e.get("event") != "ROVER_FUEL_TRANSFERRED"]
-    rest_off = [e for e in evs_off if e.get("event") != "ROVER_FUEL_TRANSFERRED"]
+    # every OTHER event is identical EXCEPT the ASCENT_BURN's own
+    # fuel_spent_kg: V-19 (canon 23.1) prices the ascent from the REAL
+    # ignition stack, so the pump-back's boiled differential propagates
+    # into the ticket HONESTLY (measured N54, scripts/n54_residual_probe.py:
+    # 240,122.0 kg under CRYO=1 vs 240,122.2 kg under CRYO=0 -- the leaner
+    # tank books the leaner ticket; pre-V-19 the load form was tank-blind
+    # and the two streams were byte-equal -- the dated re-expression of the
+    # pin_i class: the event SCHEMA stays identical, the NUMBERS ride the
+    # fly book's own stack).
+    asc_on = _of(evs_on, "ASCENT_BURN")
+    asc_off = _of(evs_off, "ASCENT_BURN")
+    assert len(asc_on) == 1 and len(asc_off) == 1, (
+        "scene guard: both lifecycles ascended"
+    )
+    on_fields = {k: v for k, v in asc_on[0].items() if k != "fuel_spent_kg"}
+    off_fields = {k: v for k, v in asc_off[0].items() if k != "fuel_spent_kg"}
+    assert on_fields == off_fields, "the ascent SCHEMA is cryo-identical"
+    assert asc_on[0]["fuel_spent_kg"] < asc_off[0]["fuel_spent_kg"], (
+        "the boiled pump-back books the honest leaner ascent ticket"
+    )
+    rest_on = [
+        e for e in evs_on
+        if e.get("event") not in ("ROVER_FUEL_TRANSFERRED", "ASCENT_BURN")
+    ]
+    rest_off = [
+        e for e in evs_off
+        if e.get("event") not in ("ROVER_FUEL_TRANSFERRED", "ASCENT_BURN")
+    ]
     assert rest_on == rest_off
 
 
@@ -1088,17 +1155,20 @@ def test_s2_c_dark_telemetry_rotates_down(real_env) -> None:
 # ---------------- (d) the burn-entry gates ------------------------------------
 
 
-def test_s2_d_travel_refuses_bus_overtemp_before_fuel() -> None:
+def test_s2_d_travel_refuses_bus_overtemp_before_fuel(real_env) -> None:
     """(d) RED (16.9 (d); canon 16.3): craft A -- an electric-ion CRUISE
     stage over an NTP bus stage, storable tanks, 4 modules per stage, dry
-    120 t (node scale exactly 1.0) parked at sol-p1 where the farm feeds
-    the whole cluster (theta = 1): the 4-module whole-cluster departure
-    reads 27 550 + 4*28 785 = 142 690 W over 100 m2 -> ~342 K > 333.15 K,
-    and travel_to_planet refuses 'bus_overtemp' BEFORE any fuel pricing --
-    no book moves, the craft stays ORBITING, last_result carries the code
-    and ONE ACTION_FAILED event fires.  RED pre-core: AssertionError --
-    the hop still flies (travel returns True).  The scene runs on the
-    LEGACY battery-default universe (no real_env)."""
+    120 t (node scale exactly 1.0) parked at sol-mercury where the farm
+    feeds the whole cluster (theta = 1): the 4-module whole-cluster
+    departure reads 27 550 + 4*28 785 = 142 690 W over 100 m2 -> ~342 K >
+    333.15 K, and travel_to_planet refuses 'bus_overtemp' BEFORE any fuel
+    pricing -- no book moves, the craft stays ORBITING, last_result carries
+    the code and ONE ACTION_FAILED event fires.  RED pre-core: AssertionError
+    -- the hop still flies (travel returns True).
+    N54 (dated): the station is sol-mercury, the target sol-ceres (the
+    reseed record at the constants block); theta 1.0 and the 342.0 K
+    window are the canon's own numbers, unchanged -- the node reads only
+    the throttle and the hull scale."""
     sim = SimState.create(SEED)
     ship = _gate_stack(sim, "D-A", engines=4, dry=120_000.0)
     theta = sim._burn_throttle(ship, None)
@@ -1121,7 +1191,7 @@ def test_s2_d_travel_refuses_bus_overtemp_before_fuel() -> None:
     assert len(failed) == 1 and failed[0]["reason"] == "bus_overtemp"
 
 
-def test_s2_d_all_electric_deploy_and_recall_refuse() -> None:
+def test_s2_d_all_electric_deploy_and_recall_refuse(real_env) -> None:
     """(d) RED (16.9 (d); canon 16.3 + the ambiguity note 2): craft B --
     ALL-ELECTRIC (an ion cruise stage AND an ion bus stage, 4 modules per
     stage): deploy refuses 'bus_overtemp' (the bus stage's own firing set
@@ -1130,7 +1200,10 @@ def test_s2_d_all_electric_deploy_and_recall_refuse() -> None:
     fuel pricing, so no book moves.  RED pre-core: AssertionError -- deploy
     answers landing_impossible and recall too_heavy_to_lift today (the
     gate does not exist yet; the pin's reading places it right after the
-    theta refusal, BEFORE the landing/ascent ticket)."""
+    theta refusal, BEFORE the landing/ascent ticket).
+    N54 (dated): the station is sol-mercury (the reseed record at the
+    constants block); the scene's substance (the bus stage's own overhot
+    firing set) is station-independent at theta 1."""
     sim = SimState.create(SEED)
     ship = _gate_stack(sim, "D-B", engines=4, fams=(ION, ION))
     theta = sim._burn_throttle(ship, ship.bus_stage_index)
@@ -1157,43 +1230,59 @@ def test_s2_d_all_electric_deploy_and_recall_refuse() -> None:
     assert [e["reason"] for e in failed] == ["bus_overtemp", "bus_overtemp"]
 
 
-def test_s2_d_green_anchors_no_over_refusal() -> None:
+def test_s2_d_green_anchors_no_over_refusal(real_env) -> None:
     """(d) GREEN anchors (16.9 (d); canon 16.7): the gate must NOT
-    over-refuse -- every honest neighbor of the overhot scene still flies:
-      - the 3-module cluster: 27 550 + 3*28 785 W -> ~323 K (under 333.15);
+    over-refuse -- every honest neighbor of the overhot scene still flies.
+    N54 reseed (dated; the constants block): the station is sol-mercury
+    (theta 1.0 -- the whole 342/323.2/316.2 K window family is
+    theta-1-invariant, canon 16.7 has no solar term) and the target is
+    sol-ceres (the small landable world).  The flight-needing anchors
+    grow the ion share symmetric (0.5, 0.5) -- the 9fa167b (d)/(e)
+    precedent -- and the 174 t hull grows fuel_frac 3.0 -> 4.0: the
+    ceres transit books ION-ALONE (fire == (0,), the measured 864,269.9
+    kg ticket needs the 900 t ion cap; at frac 3.0 the same row honestly
+    refuses not_enough_fuel -- the honest scene growth):
+      - the 3-module cluster: 27,550 + 3*28,785 W -> ~323 K (unchanged);
       - the same 4-module cluster on a 174 t hull (node scale 1.5, 150 m2):
-        ~316 K -- the big hull honestly carries the same cluster;
-      - the 4-module cluster at sol-p2 (1.258 AU): theta ~ 0.5, the
-        THROTTLED waste 4*28 785*0.5 W -> ~300 K -- the gate's own physics;
+        ~316 K (unchanged) -- the big hull honestly carries the same cluster;
+      - the 4-module cluster at sol-earth (theta 0.789, the DATED re-pin
+        of the 0.5 legacy value): the THROTTLED waste 4*28,785*0.789 W ->
+        ~326.4 K (the dated re-pin of 300.5) -- the gate's own physics;
       - the mixed craft still LANDS and ASCENDS on its cold NTP bus stage
-        (deploy + recall succeed -- the stage threading differential: the
-        landing fires the bus alone, whose waste member reads 0.0).
+        (deploy + recall succeed at mercury -- v_orb 3.05 km/s, no honest
+        strand; the (0.25, 0.75) bus-dominant layout: the stage threading
+        differential, the landing fires the bus alone, waste member 0.0).
     All True today; the core must keep every one."""
     # the 3-module cluster flies
     sim3 = SimState.create(SEED)
-    s3 = _gate_stack(sim3, "D-G3", engines=3)
+    s3 = _gate_stack(sim3, "D-G3", engines=3, shares=(0.5, 0.5))
     th3 = sim3._burn_throttle(s3, None)
     t3 = _burn_window_t_k(s3, th3, 3, sim3._chain_flux(s3))
     assert t3 == pytest.approx(323.2, abs=0.3) and t3 < _BUS_HOT_K
     assert sim3.travel_to_planet(s3.id, GATE_FAR_WORLD) is True
     # the 174 t hull flies (node scale exactly 1.5)
     sim15 = SimState.create(SEED)
-    s15 = _gate_stack(sim15, "D-G15", engines=4, dry=174_000.0)
+    s15 = _gate_stack(
+        sim15, "D-G15", engines=4, dry=174_000.0, shares=(0.5, 0.5),
+        fuel_frac=4.0,
+    )
     assert _node_scale(s15) == 1.5
     t15 = _burn_window_t_k(s15, 1.0, 4, sim15._chain_flux(s15))
     assert t15 == pytest.approx(316.2, abs=0.3) and t15 < _BUS_HOT_K
     assert sim15.travel_to_planet(s15.id, GATE_FAR_WORLD) is True
-    # the throttled waste at sol-p2 flies
+    # the throttled waste at sol-earth flies (the dated re-pin: 0.789)
     sim2 = SimState.create(SEED)
-    s2 = _gate_stack(sim2, "D-G2", engines=4, planet=GATE_FAR_WORLD)
+    s2 = _gate_stack(
+        sim2, "D-G2", engines=4, planet=GATE_THROTTLE_WORLD, shares=(0.5, 0.5)
+    )
     th2 = sim2._burn_throttle(s2, None)
-    assert th2 == pytest.approx(0.5, rel=5e-2), "the sol-p2 throttle"
+    assert th2 == pytest.approx(0.789, rel=5e-2), "the sol-earth throttle"
     t2 = _burn_window_t_k(s2, th2, 4, sim2._chain_flux(s2))
-    assert t2 == pytest.approx(300.5, abs=0.3) and t2 < _BUS_HOT_K
-    assert sim2.travel_to_planet(s2.id, GATE_WORLD) is True
+    assert t2 == pytest.approx(326.4, abs=0.3) and t2 < _BUS_HOT_K
+    assert sim2.travel_to_planet(s2.id, GATE_FAR_WORLD) is True
     # the mixed craft lands and ascends on its cold bus stage
     simm = SimState.create(SEED)
-    sm = _gate_stack(simm, "D-GM", engines=4)
+    sm = _gate_stack(simm, "D-GM", engines=4)  # (0.25, 0.75) frac 3.0
     t_land = _burn_window_t_k(sm, 1.0, 0, simm._chain_flux(sm))
     assert t_land == _T_HOLD_K, "the bus stage's own node is cold (waste 0)"
     assert simm.deploy(sm.id) is True
@@ -1204,17 +1293,24 @@ def test_s2_d_green_anchors_no_over_refusal() -> None:
 # ---------------- (e) the menu + verdict mirroring ----------------------------
 
 
-def test_s2_e_menu_prices_but_refuses_executable() -> None:
+def test_s2_e_menu_prices_but_refuses_executable(real_env) -> None:
     """(e) RED (16.9 (e); canon 16.3/16.4): the menu mirrors the gate -- the
     affordable flag gains 'and not menu_gated' where menu_gated =
     burn_overhot(ship, None, theta_menu, station flux): craft A's overhot
     whole-cluster departure makes every row NOT executable, while the row
     itself still PRICES (fuel_kg -- the honest price, land_ok -- the honest
     landing verdict).  RED pre-core: AssertionError -- the row still reads
-    affordable=True."""
+    affordable=True.
+    N54 (dated): the scene rides the reseed (sol-mercury -> sol-ceres, the
+    constants block) with the SYMMETRIC layout (0.5, 0.5) and fuel_frac
+    4.0 -- the honest growth: the ceres transit books ion-alone (the
+    measured 864,269.9 kg ticket needs the 900 t ion cap; at frac 3.0
+    the row honestly vanishes).  Measured menu: six sol rows, the ceres
+    row land_ok True / fuel 824,273.6 kg, every row affordable False."""
     sim = SimState.create(SEED)
     ship = _gate_stack(
-        sim, "E-1", engines=4, drain_kg=75_000.0, hold_kg=50_000.0
+        sim, "E-1", engines=4, drain_kg=75_000.0, hold_kg=50_000.0,
+        shares=(0.5, 0.5), fuel_frac=4.0,
     )
     rows = sim.reachable_targets(ship)
     assert rows, "scene guard: the menu has the intra row"
@@ -1230,7 +1326,7 @@ def test_s2_e_menu_prices_but_refuses_executable() -> None:
     )
 
 
-def test_s2_e_strand_verdict_mirrors_the_gate() -> None:
+def test_s2_e_strand_verdict_mirrors_the_gate(real_env) -> None:
     """(e) RED (16.9 (e); canon 16.3, the V-18 mirroring): the ONE strand
     verdict mirrors the gate VERBATIM: craft A's can_hop walk (theta > 0)
     sees the overhot whole-cluster firing set -> can_hop False while
@@ -1239,10 +1335,16 @@ def test_s2_e_strand_verdict_mirrors_the_gate() -> None:
     own node is cold), can_refine stays True (the ore holds the refine
     program).  Craft B's can_land reads False (the co-occurring overhot
     branch of the bus stage -- the ambiguity note 3).  RED pre-core:
-    AssertionError -- can_hop still reads True."""
+    AssertionError -- can_hop still reads True.
+    N54 (dated): the scene rides the reseed (sol-mercury, the constants
+    block) with the (e) layout (0.5, 0.5) frac 4.0; measured verdict:
+    can_hop False (gated), hop_min_kg 706,465.5 (the cheapest honest
+    floor -- the venus row), can_land True (the mercury landing books
+    on the 900 t bus tank), can_refine True, stranded False."""
     sim = SimState.create(SEED)
     ship = _gate_stack(
-        sim, "E-2", engines=4, drain_kg=75_000.0, hold_kg=50_000.0
+        sim, "E-2", engines=4, drain_kg=75_000.0, hold_kg=50_000.0,
+        shares=(0.5, 0.5), fuel_frac=4.0,
     )
     verdict = sim._orbit_strand_state(ship)
     # RED pre-core: can_hop still reads True (the hop is affordable today)
@@ -1316,7 +1418,7 @@ def test_s2_f_uniform_stack_gains_no_keys() -> None:
     observation publish NONE of the three bus keys (the golden fleet's
     digest stays untouched).  Green today; must STAY green."""
     sim = SimState.create(SEED)
-    ship = _uniform(sim, "F-U", GATE_STAR, GATE_WORLD)
+    ship = _uniform(sim, "F-U", GATE_STAR, UNIFORM_WORLD)
     sim.step(DECIDE_EVERY_TICKS)
     view = ship.to_view(sim.tick, sim)
     bot = sim._bot_observation(ship)
@@ -1347,16 +1449,22 @@ def test_s2_f_gate_off_publishes_nothing(
 
 
 def test_s2_f_gate_off_refuses_nothing(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, real_env
 ) -> None:
     """(f) RED (16.9 (f); canon 16.1, the differential escape hatch): under
     VON_BUS_THERM=0 NO entry refuses -- craft A's overhot departure flies
     again, the strand verdict keeps can_hop True, and the electric stack's
     view carries no keys: the exact pre-batch behavior at every consumer.
-    RED pre-core: ModuleNotFoundError -- the gate module."""
+    RED pre-core: ModuleNotFoundError -- the gate module.
+    N54 (dated): the scene rides the reseed (sol-mercury -> sol-ceres) with
+    the (e) layout (0.5, 0.5) frac 4.0 -- the gate-off twin of the SAME
+    craft the (e) pins refuse: with the gate off the mercury->ceres hop
+    books and flies (the measured True) and the can_hop verdict reads
+    True (the ceres landing reserve books on the bus tank)."""
     sim = SimState.create(SEED)
     ship = _gate_stack(
-        sim, "F-4", engines=4, drain_kg=75_000.0, hold_kg=50_000.0
+        sim, "F-4", engines=4, drain_kg=75_000.0, hold_kg=50_000.0,
+        shares=(0.5, 0.5), fuel_frac=4.0,
     )
     bus = _bus()  # RED: ModuleNotFoundError pre-core
     monkeypatch.setattr(bus, "BUS_THERM", False)
@@ -1367,7 +1475,8 @@ def test_s2_f_gate_off_refuses_nothing(
         "gate off: the overhot scene flies again (the differential hatch)"
     )
     ship2 = _gate_stack(
-        sim, "F-5", engines=4, drain_kg=75_000.0, hold_kg=50_000.0
+        sim, "F-5", engines=4, drain_kg=75_000.0, hold_kg=50_000.0,
+        shares=(0.5, 0.5), fuel_frac=4.0,
     )
     assert sim._orbit_strand_state(ship2)["can_hop"] is True
 
