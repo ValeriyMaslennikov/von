@@ -52,7 +52,9 @@ import pytest
 sys.path.insert(0, ".")
 
 from vnp_sim.universe.genome import Genome
-from vnp_sim.universe.propulsion import staged_fuel_for_dv
+from vnp_sim.universe.propulsion import (
+    ignition_burn_kg,
+)
 from vnp_sim.universe.sim import SimState
 
 SEED = 20261226
@@ -239,21 +241,26 @@ def test_landing_debits_the_bus_tank_only_and_refuses_on_a_poor_bus() -> None:
 
 def test_the_acceptance_mixed_stack_with_an_empty_ion_stage_flies_on_the_bus_tank():
     """THE B-2 acceptance (TZ §5.2): a mixed stack with an EMPTY ion stage
-    flies on the bus chemistry exactly on the bus's own tank."""
+    flies on the bus chemistry exactly on the bus's own tank.
+
+    N53 (V-19): the booking prices from the REAL ignition stack (the
+    riding bus tank included -- the empty ion stage rides as dry mass);
+    the re-price mirror is the ignition form on the bus chemistry."""
     sim = _sim()
     ship = _designed(sim, "A-1", fracs=(0.5, 0.5))
     ship.set_tanks(0.0, per_stage=(0.0, ship.stage_fuel_cap_kg(1)))
     final_mass = ship.dry_kg + ship.hold_kg
+    ignition = final_mass + ship.fuel_kg
     dv_ms = 3_000.0
-    booking = ship.book_cluster_burn(final_mass, dv_ms, 1.0)
+    booking = ship.book_cluster_burn(ignition, dv_ms, 1.0)
     assert booking is not None
     fire, fuel_req, ue_eff, thrust_eff, _demand = booking
     # the empty ion stage is IN DEFICIT: it dropped out of the firing set
     assert fire == (1,)
     # the ticket re-priced on the bus chemistry alone -- the bus-only
-    # staged inverse, bit-for-bit the single-stage equation
+    # IGNITION equation from the REAL stack (the whole tank rides)
     assert fuel_req == pytest.approx(
-        staged_fuel_for_dv(final_mass, dv_ms, ship.stage_ue_ms(1), 1),
+        ignition_burn_kg(ignition, dv_ms, ship.stage_ue_ms(1)),
         rel=1e-9,
     )
     assert ue_eff == pytest.approx(ship.stage_ue_ms(1), rel=1e-12)
@@ -268,26 +275,38 @@ def test_the_acceptance_mixed_stack_with_an_empty_ion_stage_flies_on_the_bus_tan
 
 
 def test_the_booked_set_deficit_drops_and_reprices_until_it_covers() -> None:
+    # N53 (V-19, dated scene tune): fracs (0.4, 0.6) + fuel_frac 4.5.  The
+    # fly price from the REAL stack rides the bus tank almost alone (the
+    # ion's 6.6 N thrust carries a ~1.6e-7 flow share): the full-set ticket
+    # is ~0.4363 x (dry + hold + T) kg, and the legacy 450 t bus cap sits
+    # UNDER it -- the deficit rule would drop the NTP stage and the
+    # survivor (the 6.6 N ion) would book a different question.  The
+    # bigger, bus-weighted layout lets the HONSET (0, 1) set book.
     sim = _sim()
-    ship = _designed(sim, "B-1", fracs=(0.5, 0.5))
+    ship = _designed(sim, "B-1", fracs=(0.4, 0.6), fuel_frac=4.5)
     final_mass = ship.dry_kg + ship.hold_kg
+    ignition = final_mass + ship.fuel_kg
     dv_ms = 5_000.0
-    full = ship.book_cluster_burn(final_mass, dv_ms, 1.0)
+    # N53 (V-19): the booking prices from the REAL ignition stack.
+    full = ship.book_cluster_burn(ignition, dv_ms, 1.0)
     assert full is not None and full[0] == (0, 1)
     shares = ship.cluster_flow_shares(full[0], 1.0)
     # the ion's own flow share of the full ticket, plus 1 kg of headroom
     ion_need = full[1] * shares[0]
     ship.set_tanks(0.0, per_stage=(ion_need - 1.0, ship.stage_fuel_cap_kg(1)))
-    rebooked = ship.book_cluster_burn(final_mass, dv_ms, 1.0)
+    rebooked = ship.book_cluster_burn(ignition, dv_ms, 1.0)
     assert rebooked is not None
     assert rebooked[0] == (1,)  # the short ion stage dropped
+    # m0 stays the caller's stack across rounds (the dropped stage's tank
+    # RIDES as mass): the re-price is the bus-only IGNITION form from the
+    # SAME ignition stack.
     assert rebooked[1] == pytest.approx(
-        staged_fuel_for_dv(final_mass, dv_ms, ship.stage_ue_ms(1), 1),
+        ignition_burn_kg(ignition, dv_ms, ship.stage_ue_ms(1)),
         rel=1e-9,
     )
     # EVERY stage short -> no bookable subset -> the honest refusal
     ship.set_tanks(0.0)
-    assert ship.book_cluster_burn(final_mass, dv_ms, 1.0) is None
+    assert ship.book_cluster_burn(ignition, dv_ms, 1.0) is None
 
 
 def test_a_zero_flow_remnant_never_mints_a_free_ticket() -> None:
@@ -299,7 +318,10 @@ def test_a_zero_flow_remnant_never_mints_a_free_ticket() -> None:
     ship = _designed(sim, "S-9", fams=("solar-sail", CHEM), fracs=(0.05, 0.95))
     ship.set_tanks(0.0, per_stage=(0.0, 1_000.0))  # the chem bus is in deficit
     final_mass = ship.dry_kg + ship.hold_kg
-    assert ship.book_cluster_burn(final_mass, 5_000.0, 1.0) is None
+    # N53 (V-19): the REAL ignition stack (the 1 t bus tank rides).
+    assert ship.book_cluster_burn(
+        final_mass + ship.fuel_kg, 5_000.0, 1.0
+    ) is None
 
 
 def test_the_cluster_debit_follows_the_flow_shares_exactly() -> None:

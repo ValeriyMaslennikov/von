@@ -51,13 +51,26 @@ def _sim() -> SimState:
     return SimState.create(seed=SEED)
 
 
-def _sail_bus_genome(fuel_frac: float = 2.0) -> Genome:
-    """A designed two-stage stack: sail cruise + chemical landing bus.
+def _sail_bus_genome(
+    fuel_frac: float = 2.0, bus: str = "chemical"
+) -> Genome:
+    """A designed two-stage stack: sail cruise + a landing bus.
 
     Night 23 (N23-2): fuel_frac is a parameter -- the honest landing
     reserve (the BUS stage's ticket) showed the old close-pair flight was
     a stranding artifact pinned as success; the wings/mixture substance
-    now flies the long route with an honest tank (see the S-5 pin)."""
+    now flies the long route with an honest tank (see the S-5 pin).
+
+    N53 (V-19, dated): the bus family is a parameter -- the CHEM bus can
+    no longer fly ANY battery route under the fly book (measured): the
+    p1 -> p3 route sits at x = dv/ue = 11,025/4,420 = 2.49 -- past the
+    single-tank chemical corner (the self-consistent pool would need
+    >= 15 Mt: 0.95T >= 0.9175 x (260k + T) + the reserve), and the
+    p1 -> p2 route is refused by the honest landing TWR at p2's g = 7.15
+    (the loaded-mass bar the old load-form ticket already refused).  The
+    NTP bus keeps the whole wings/mixture substance (the sail's ZERO
+    flow weight, the real-flow family paying the ticket) on the same
+    route at x = 1.26 (the corner T ~ 1.33 Mt, fuel_frac 3.0)."""
     return Genome(
         engine_name=SAIL_FAMILY,
         stages=2,
@@ -66,7 +79,7 @@ def _sail_bus_genome(fuel_frac: float = 2.0) -> Genome:
         fuel_frac=fuel_frac,
         hold_frac=1.7,
         engines=2,
-        stage_engines=(SAIL_FAMILY, "chemical"),
+        stage_engines=(SAIL_FAMILY, bus),
         # B-2/N32 (dated reason): the sail has ZERO propellant flow (the
         # free-thrust family) -- under live tanks the ENTIRE mixture
         # ticket debits the CHEM BUS tank, so the bus must own nearly the
@@ -251,9 +264,15 @@ def test_sail_cruise_stage_flies_and_spends_the_wings():
     # virtual-staging discount -- the same route now needs ~2.9 Mt of bus
     # propellant (fuel_frac 6.0 -> 8.0; the ticket's own numbers are
     # fuel-frac-independent, the N32 note).
+    # N53 (V-19, dated): the FLY book prices from the REAL stack -- the
+    # chem bus's x = 2.49 is past the single-tank corner for ANY tank
+    # (see _sail_bus_genome); the NTP bus flies the same route at frac 3.0
+    # (measured: the ticket 1,155,280.6 kg, the mixture ue 8,720.0006).
     sim = _sim()
     sim.spawn_ship("S-5", "alpha-cen", "alpha-cen-p1", is_bot=False,
-                   genome=_sail_bus_genome(fuel_frac=8.0))
+                   genome=_sail_bus_genome(
+                       fuel_frac=3.0, bus="nuclear-thermal"
+                   ))
     ship = sim.ships["S-5"]
     ship.set_tanks(ship.fuel_cap_kg)
     fuel_before = ship.fuel_kg
@@ -264,33 +283,34 @@ def test_sail_cruise_stage_flies_and_spends_the_wings():
     # alive-at-ignition power pin in test_burn_power).
     ue_at_ignition = ship.burn_ue_eff_ms(None, 1.0)
     assert sim.travel_to_planet("S-5", "alpha-cen-p3") is True
-    # the sail's free-thrust share lifts the mixture ue above the chem ue:
-    # ue_eff = (F_sail + F_chem) / (F_chem / ue_chem) exactly
+    # the sail's free-thrust share lifts the mixture ue above the bus ue:
+    # ue_eff = (F_sail + F_bus) / (F_bus / ue_bus) exactly
     f_sail = ship.stage_thrust_n(0)
-    f_chem = ship.stage_thrust_n(1)
-    ue_chem = ship.stage_ue_ms(1)
+    f_bus = ship.stage_thrust_n(1)
+    ue_bus = ship.stage_ue_ms(1)
     assert ship.burn_ue_eff_ms(None, 1.0) == pytest.approx(
-        (f_sail + f_chem) / (f_chem / ue_chem), rel=1e-12
+        (f_sail + f_bus) / (f_bus / ue_bus), rel=1e-12
     )
-    assert ship.burn_ue_eff_ms(None, 1.0) > ue_chem
+    assert ship.burn_ue_eff_ms(None, 1.0) > ue_bus
     # the fuel spent is the honest mixture-priced ATOMIC ticket (N42/V-18
-    # re-pin 2026-12-24: fuel_for_dv on the mixture -- no virtual-staging
+    # re-pin 2026-12-24: the mixture equation -- no virtual-staging
     # credit; the bus's flow share is the whole ticket, exactly what the
-    # debit charges)
+    # debit charges).  N53 (V-19): the FLY form from the REAL stack at
+    # departure (the whole tank rides the burn; measured: 1,155,280.6 kg).
     from vnp_sim.universe.orbits import hohmann, star_mu
-    from vnp_sim.universe.propulsion import fuel_for_dv
+    from vnp_sim.universe.propulsion import ignition_burn_kg
 
     dep = sim.planet("alpha-cen-p1")
     mu = star_mu(sim.stars[dep.star_id])
     dv_ms, _ = hohmann(dep.a_au, sim.planet("alpha-cen-p3").a_au, mu)
-    ticket = fuel_for_dv(
-        ship.dry_kg + ship.hold_kg, dv_ms, ue_at_ignition,
+    ticket = ignition_burn_kg(
+        ship.dry_kg + ship.hold_kg + fuel_before, dv_ms, ue_at_ignition,
     )
     spent = fuel_before - ship.fuel_kg
     assert spent > 0.0  # the bus's firing is no longer free
     assert spent == pytest.approx(ticket, rel=1e-9)
     # the whole attached cluster fired the booked burn (Э6 ledger)
-    assert sim.engine_service_record.get("chemical", 0) >= 1
+    assert sim.engine_service_record.get("nuclear-thermal", 0) >= 1
     assert sim.engine_service_record.get(SAIL_FAMILY, 0) >= 1
 
 

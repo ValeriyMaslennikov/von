@@ -211,7 +211,13 @@ def test_departure_event_carries_power_only_for_electric_burns():
     # publishes what was drawn, so the aliveness is captured HERE).
     alive_at_ignition = ship.stage_alive_modules(0)
     assert alive_at_ignition > 0
-    sim.travel_to_planet("I-8", "alpha-cen-p3")
+    # N53 (V-19, dated route tune): the alpha-cen-p3 route (dv 11 km/s) is
+    # past the honest (0, 1) book for this stack -- the NTP bus carries
+    # ~the whole flow and its 0.7-share tank cannot cover 0.72 x m0 for
+    # ANY tank (the same single-tank corner the sail suite measured); the
+    # p2 route (dv 2.1 km/s, landable at the NTP bus's loaded TWR) books
+    # and the burn_power_kw substance is route-independent.
+    sim.travel_to_planet("I-8", "alpha-cen-p2")
     events = [e for e in sim.drain_events() if e.get("event") == "SHIP_DEPARTED"]
     assert events and "burn_power_kw" in events[-1]
     assert events[-1]["burn_power_kw"] == round(
@@ -285,19 +291,23 @@ def test_throttled_departure_spends_the_exact_ue_ticket():
     assert ev["burn_power_kw"] == round(demand_kw * theta, 1)
     # the FUEL is the exact HONEST ATOMIC ticket priced by the FLOW MIXTURE
     # of the firing set (CORE-1 variant A re-pin 2026-12-16; N42/V-18 re-pin
-    # 2026-12-24: the virtual-staging credit is gone -- fuel_for_dv on the
-    # mixture, the form the parallel flow-share debit delivers exactly;
+    # 2026-12-24: the virtual-staging credit is gone -- the mixture
+    # equation, the form the parallel flow-share debit delivers exactly;
     # closed-loop pinned by the unification matrix (b)).
     # Thrust-independent (theta enters only through the mixture's flow
     # weights).
+    # N53 (V-19): the FLY form from the REAL stack at departure (the whole
+    # tank rides the burn).
     from vnp_sim.universe.orbits import hohmann, star_mu
-    from vnp_sim.universe.propulsion import fuel_for_dv
+    from vnp_sim.universe.propulsion import ignition_burn_kg
 
     dep = sim.planet("eps-eri-p1")
     mu = star_mu(sim.stars[dep.star_id])
     dv_ms, _ = hohmann(dep.a_au, planets[0].a_au, mu)
-    ticket = fuel_for_dv(
-        ship.dry_kg + ship.hold_kg, dv_ms,
+    # the stack AT DEPARTURE: the full tank the gate booked from (the
+    # post-flight pool is smaller by the paid ticket)
+    ticket = ignition_burn_kg(
+        ship.dry_kg + ship.hold_kg + ship.fuel_cap_kg, dv_ms,
         ship.burn_ue_eff_ms(None, theta),
     )
     assert ev["fuel_spent_kg"] == round(ticket, 1)
@@ -308,7 +318,7 @@ def test_throttled_correction_banks_one_over_theta_hours():
     sim = _sim()
     import vnp_sim.universe.navigation as navigation
     from vnp_sim.universe.navigation import correction_dv_ms
-    from vnp_sim.universe.propulsion import fuel_for_dv
+    from vnp_sim.universe.propulsion import ignition_burn_kg
 
     navigation.NAV_UNCERTAINTY = True
     try:
@@ -333,13 +343,20 @@ def test_throttled_correction_banks_one_over_theta_hours():
         fire = tuple(ship.burn_set_stages(None))
         ue_c = ship.set_ue_eff_ms(fire, theta)
         corr_dv = correction_dv_ms(5000.0, 0.002)
-        corr_fuel = fuel_for_dv(ship.dry_kg + ship.hold_kg, corr_dv, ue_c)
+        # N53 (V-19): the FLY form from the REAL stack -- the whole riding
+        # tank pays its own mass, and the hours bank dv*m0/F_eff on the
+        # SAME stack.
+        corr_fuel = ignition_burn_kg(
+            ship.dry_kg + ship.hold_kg + fuel_before, corr_dv, ue_c
+        )
         assert fuel_before - ship.fuel_kg == pytest.approx(corr_fuel)
         thrust_c = ship.set_thrust_eff_n(fire, theta)
         booked = (
             ship.stage_structs[0].module_s[0] - hours_before[0][0]
         )
-        t_expected = corr_dv * (ship.dry_kg + ship.hold_kg + corr_fuel) / thrust_c
+        t_expected = corr_dv * (
+            ship.dry_kg + ship.hold_kg + fuel_before
+        ) / thrust_c
         assert booked == pytest.approx(t_expected, rel=1e-9)
         # the CHEMICAL bus fired too -- its modules bank the SAME seconds
         # (the whole-set hours, the B-2 doctrine every cruise burn uses)
