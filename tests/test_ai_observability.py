@@ -40,7 +40,15 @@ from vnp_sim.engineering.production import (
     PROP_SYNTH_J_PER_KG,
     chain_budget_kg,
 )
-from vnp_sim.universe.sim import SimState
+from vnp_sim.universe.propulsion import (
+    surface_burn_ticket,
+    surface_burn_ticket_ignition,
+)
+from vnp_sim.universe.sim import (
+    SimState,
+    low_orbit_speed_ms,
+    surface_gravity_ms2,
+)
 
 
 @pytest.fixture()
@@ -179,15 +187,53 @@ def test_world_card_publishes_both_ascent_tickets(sim: SimState) -> None:
     worst = card["ascent_fuel_kg"]
     partial = card["ascent_fuel_partial_kg"]
     assert worst is not None and partial is not None
-    # the worst case prices a FULL bay; the partial prices the load aboard
-    assert partial <= worst
-    # the readable deadlock: fuel between the two tickets
-    ship.set_tanks((partial + worst) / 2.0)
+    # N52 (V-19, dated re-derivation): the two fields answer the two
+    # books' questions. worst = the FULL-BAY LOAD corner (the threshold:
+    # can this craft ever lift a full bay -- the corner lemma keeps the
+    # load form); partial = the FLY quote of the CURRENT stack (the
+    # recall gate's own charge -- the tank rides). The pre-V-19 invariant
+    # partial <= worst died with the load-form partial: at a LOADED tank
+    # the riding mass makes the NOW climb DEARER than the full-bay
+    # corner (measured on this very scene: 307,966.2 vs 292,061.3).
+    assert partial > worst, (
+        "the loaded tank rides the NOW climb -- dearer than the full-bay "
+        "corner (the dated V-19 inversion)"
+    )
+    # each field is its own book's mirror, argument-for-argument
+    planet = sim._ship_planet(ship)
+    v_orb = low_orbit_speed_ms(planet)
+    g_ms2 = surface_gravity_ms2(planet)
+    ue_sur, thrust_sur, stages_sur = ship.surface_burn_params()
+    corner = surface_burn_ticket(
+        ship.dry_kg + ship.hold_cap_kg, v_orb, thrust_sur, g_ms2, ue_sur,
+        stages_sur, phase="ascent",
+    )
+    assert corner is not None, "scene guard: the full-bay corner exists"
+    assert worst == pytest.approx(
+        corner[1] * (1.0 + ship.tank_leak_frac), abs=0.5
+    )
+    fly = surface_burn_ticket_ignition(
+        ship.dry_kg + ship.hold_kg + ship.fuel_kg, v_orb, thrust_sur,
+        g_ms2, ue_sur, stages_sur, phase="ascent",
+    )
+    assert fly is not None, "scene guard: the fly climb admits the stack"
+    assert partial == pytest.approx(
+        fly[1] * (1.0 + ship.tank_leak_frac), abs=0.5
+    )
+    # the readable deadlock: the LEAN-tank zone (the (g) under-corner
+    # region -- the fly quote below the full-bay corner): a tank above
+    # its own fly quote but under the corner can fly light, not full
+    lean = worst * 0.5
+    ship.set_tanks(lean)
     card2 = sim._bot_observation(ship)["ship"]
+    assert card2["ascent_fuel_partial_kg"] is not None
+    assert card2["ascent_fuel_partial_kg"] < lean < worst, (
+        "scene guard: the lean tank sits between its fly quote and the corner"
+    )
     assert card2["can_ascend"] is False
     assert card2["can_ascend_partial"] is True
     # and the honest both-false: not enough even light
-    ship.set_tanks(partial / 2.0)
+    ship.set_tanks(card2["ascent_fuel_partial_kg"] / 2.0)
     card3 = sim._bot_observation(ship)["ship"]
     assert card3["can_ascend"] is False
     assert card3["can_ascend_partial"] is False
