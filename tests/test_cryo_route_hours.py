@@ -582,8 +582,18 @@ def test_c_intra_menu_row_rotates_down_from_the_night43_bound(real_env) -> None:
     today with the old bound; it rotates together when the core lands),
     and uniform ships' intra rows are identical at both gate states."""
     sim = SimState.create(SEED)
+    # N53 (V-19, dated scene tune): shares (0.6, 0.4) -> (0.5, 0.5).  The
+    # fly price of the earth -> ceres hop (dv 11,179, x = 1.28) is
+    # ~0.722 x (dry + hold + T) = 1,264,386 kg and the pair's equal flow
+    # shares put 632,193 kg on EACH tank -- the legacy 540 t bus cap sat
+    # under it and the deficit rule dropped the bus (the solo LH2 stage
+    # cannot cover the whole ticket either: the row vanished).  The
+    # symmetric split books fire=(0,1) and the row is affordable (the
+    # drift substance -- the sweep vs the night-43 bound -- is cap-based
+    # and share-independent; measured: drift 57,898.5).
     ship = _designed(
         sim, "C-1", ("LH2", "storable"), star=DRIFT_STAR, planet=DRIFT_DEP,
+        shares=(0.5, 0.5),
     )
     cryo = _cryo()
     theta = sim._burn_throttle(ship, None)
@@ -631,10 +641,13 @@ def test_c_intra_menu_row_rotates_down_from_the_night43_bound(real_env) -> None:
     sim2 = SimState.create(SEED)
     ship2 = _designed(
         sim2, "C-2", ("LH2", "storable"), star=DRIFT_STAR, planet=DRIFT_DEP,
+        shares=(0.5, 0.5),
     )
     assert ship2.tank_leak_frac == 0.0, "scene guard: a sealed stack"
+    # N53 (V-19): the REAL ignition stack -- the same basis the gate
+    # books and debits (the mirror below composes THIS booking).
     booking = ship2.book_cluster_burn(
-        ship2.dry_kg + ship2.hold_kg, parts["dv_ms"], theta
+        ship2.dry_kg + ship2.hold_kg + ship2.fuel_kg, parts["dv_ms"], theta
     )
     assert booking is not None
     shares = ship2.cluster_flow_shares(booking[0], theta)
@@ -643,8 +656,14 @@ def test_c_intra_menu_row_rotates_down_from_the_night43_bound(real_env) -> None:
     assert sim2.travel_to_planet(ship2.id, DRIFT_TGT) is True
     assert ship2.state == "TRANSIT"
     after = [st.propellant_kg for st in ship2.stage_structs]
+    # N53 (V-19): the departure takes its OWN flow share out of the LH2
+    # tank BEFORE the vent hits -- the clamp is min(drift, stock-after-
+    # burn), the A-3 twin semantics (measured: the share 632,193 leaves
+    # 42,807; the 57,898.5 drift vents it to the floor).
     for j in (0, 1):
-        expected = pre[j] - shares[j] * booking[1] - row_drift * (j == 0)
+        stock_after_burn = pre[j] - shares[j] * booking[1]
+        take = min(row_drift, max(stock_after_burn, 0.0)) if j == 0 else 0.0
+        expected = pre[j] - shares[j] * booking[1] - take
         assert after[j] == pytest.approx(expected, abs=1.0), (
             f"stage {j}: the departure debited the row's own drift"
         )
