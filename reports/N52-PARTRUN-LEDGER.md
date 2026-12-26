@@ -13,6 +13,16 @@ N51-V19 (a)-(l) легла зелёной (tests/test_v19_ticket.py, комми�
 ai_observability::world_card примирён в дереве (не закоммичен отдельной
 партией — в составе финального коммита смены). first_departure 5/7.
 
+**Обновление в конце смены (коммит 9fa167b):** класс A, сьют 1 —
+cluster_burn_unification 10/10 красных закрыт (сьют 14/14 зелёный):
+бронирования на реальном ignition-стеке, зеркала на летающей книге,
+гигант-экзит на лемме corner-collapse, измеренный рост сцены (d)/(e)
+(ион-доля 0.8/0.2 — хим-бас 0.3/0.7 не бронирует хоп p3 ни при каком
+заполнении). ОСТАЛОСЬ: ~54 красных (класс A: cryo_drift 5, cryo_route_hours
+1, mixed_stack 5, calendar 3, transit_cascade 6, stage_leak 1,
+stage_live_reserves 2, sail 1, burn_power 3, bus_consumers 6; класс B: 7;
+класс C: 11; класс D: 2; gateway timeout).
+
 ## Классы (рецепты по прецедентам N52-A)
 
 ### Класс A — сигнатура book_cluster_burn теперь IGNITION-стек (~33 теста)
