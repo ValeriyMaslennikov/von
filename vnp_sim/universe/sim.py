@@ -3633,7 +3633,15 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             # N51 (V-19, canon 23.1 Ф5): the drift calendar's seconds ride
             # the REAL ignition stack (falling back to the caller's legacy
             # "dry" basis -- the strand projections' hypothetical states).
-            _ign = parts.get("ignition_kg", parts["dry"] + fuel_dep)
+            # The fallback is evaluated LAZILY: the hand-built travel dicts
+            # carry ignition_kg and no "dry" key, and dict.get evaluates its
+            # default EAGERLY -- the V-19 sweep's one-expression form raised
+            # KeyError on the interstellar travel branch (caught by the N53
+            # probe before any test edit; every menu/predicate caller passes
+            # the full _hop_candidates parts and never reaches the fallback).
+            _ign = parts.get("ignition_kg")
+            if _ign is None:
+                _ign = parts["dry"] + fuel_dep
             accel = ship.burn_eff_thrust_n(None, theta) / _ign
             total_s = hop_duration_s(parts["dist_m"], v, accel)
             s_dep = self.stars.get(dep.star_id)

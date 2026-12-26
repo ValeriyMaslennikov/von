@@ -190,7 +190,7 @@ from vnp_sim.engineering.production import (
 )
 from vnp_sim.universe.genome import Genome
 from vnp_sim.universe.propulsion import (
-    staged_fuel_for_dv,
+    staged_burn_from_ignition,
     surface_burn_ticket,
 )
 from vnp_sim.universe.sim import (
@@ -513,11 +513,19 @@ def _hand_route_drift_kg_s(
 
 def test_a_uniform_menu_keeps_the_legacy_expressions() -> None:
     """(a) GREEN anchor (14.12 (a), the uniform half): a uniform craft's
-    menu rows keep the EXACT legacy pricing -- the booking's uniform branch
-    IS staged_fuel_for_dv, the row adds the menu's own landing ticket and
-    the leak surcharge, affordable mirrors the pool check -- and no DECIDE
-    grid ever emits a cryo event or a new observation key.  This is green
-    TODAY and must STAY green when the core lands (the anchors' fence)."""
+    menu rows keep the STRUCTURAL legacy pricing -- the booking's uniform
+    branch IS the staged book, the row adds the menu's own landing ticket
+    and the leak surcharge, affordable mirrors the pool check -- and no
+    DECIDE grid ever emits a cryo event or a new observation key.
+
+    N53 (V-19, canon 23.1/23.3 p.8 -- dated re-expression): the booking
+    now prices from the REAL ignition stack (the whole tank rides) and
+    the uniform branch is the FLY book staged_burn_from_ignition -- the
+    byte-legacy load form survives only at the minimal-load corner (the
+    corner lemma 23.4 (g)); the anchors rotated the night this landed
+    (canon 23.1: all six, dated).  The SCHEMA pins below stay: no cryo
+    keys, the row composes THE booking verbatim, affordable mirrors the
+    pool check."""
     sim = SimState.create(SEED)
     ship = _uniform(sim, "A-U1", "sol", "sol-p1")
     theta_menu = sim._burn_throttle(ship, None)
@@ -528,17 +536,22 @@ def test_a_uniform_menu_keeps_the_legacy_expressions() -> None:
     obs = sim._bot_observation(ship)
     assert "cryo" not in obs["ship"]
     dry = ship.dry_kg + ship.hold_kg
+    # N51 (V-19): the menu rows price from the REAL ignition stack -- the
+    # same ignition_kg basis _hop_candidates hands every consumer (the
+    # whole tank rides the burn, never free acceleration).
+    ignition = dry + ship.fuel_kg
     by_pid = {r["planet_id"]: r for r in menu}
     for cand in sim._hop_candidates(ship):
         pid = cand["planet_id"]
         row = by_pid.get(pid)
         if row is None:
             continue  # an unbookable row is honestly absent (the N42 rule)
-        booking = ship.book_cluster_burn(dry, cand["dv_ms"], theta_menu)
+        booking = ship.book_cluster_burn(ignition, cand["dv_ms"], theta_menu)
         assert booking is not None and booking[0] == ()
-        # the uniform branch is the legacy expression, EXACT float equality
-        assert booking[1] == staged_fuel_for_dv(
-            dry, cand["dv_ms"], ship.ue_ms, ship.stages
+        # the uniform branch is the FLY book, EXACT float equality (the
+        # staged_burn_from_ignition bisection is the menu's own branch)
+        assert booking[1] == staged_burn_from_ignition(
+            ignition, cand["dv_ms"], ship.ue_ms, ship.stages
         )
         land = _menu_landing_ticket(sim, ship, sim.planet(pid))
         if land is None:
@@ -1183,8 +1196,11 @@ def test_i_intra_menu_row_and_atomic_booking(real_env) -> None:
     assert drift_exp > 0.0, (
         "scene guard: the far leg boils -- the farm-dead transit is the drift"
     )
+    # N51 (V-19): the booking prices from the REAL ignition stack (the
+    # whole tank rides) -- the same basis the menu row and the departure
+    # debit read (canon 23.1: price == debit == execution).
     booking = ship.book_cluster_burn(
-        ship.dry_kg + ship.hold_kg, parts["dv_ms"], theta
+        ship.dry_kg + ship.hold_kg + ship.fuel_kg, parts["dv_ms"], theta
     )
     assert booking is not None, "scene guard: the row books"
     land = _menu_landing_ticket(sim, ship, tgt)
@@ -1218,9 +1234,24 @@ def test_i_intra_menu_row_and_atomic_booking(real_env) -> None:
         r for r in sim.reachable_targets(ship)
         if r["planet_id"] == DRIFT_BOOK_TARGET
     )
-    assert row2["fuel_kg"] == row["fuel_kg"], (
-        "the burn price does not depend on the tank level here"
+    # N53 (V-19, canon 23.3 p.8 -- dated re-pin): the menu LOSES its
+    # independence from the riding tank -- the burn price is the FLY book
+    # from the CURRENT pool (the lean tank is CHEAPER: the lean-
+    # underpayment class of canon 23.2; the old byte-equality fence
+    # 'the burn price does not depend on the tank level here' was the
+    # legacy v3 convention, superseded by the owner-approved fix).  The
+    # row still composes THE booking verbatim -- on the reduced basis.
+    _ign_short = ship.dry_kg + ship.hold_kg + ship.fuel_kg
+    _booking_short = ship.book_cluster_burn(
+        _ign_short, parts["dv_ms"], theta
     )
+    assert _booking_short is not None, "scene guard: the short pool books"
+    assert row2["fuel_kg"] == round(
+        (_booking_short[1] + land[1]) * (1.0 + ship.tank_leak_frac), 1
+    ), "the burn price is the fly book from the riding tank"
+    # the drift line is cap-based (an empty tank does not boil, a half
+    # tank takes the FULL ingress) and the intra window is the Hohmann
+    # calendar -- both pool-independent, the row keeps the same quote.
     assert row2["transit_drift_kg"] == row["transit_drift_kg"]
     assert row2["affordable"] is False, (
         "affordable requires stock >= fuel + drift"
@@ -1233,8 +1264,10 @@ def test_i_intra_menu_row_and_atomic_booking(real_env) -> None:
         planet=DRIFT_BOOK_PLANET,
     )
     pre = [st.propellant_kg for st in ship2.stage_structs]
+    # N51 (V-19): the REAL ignition stack -- the same basis travel_to_planet
+    # books and debits (the mirror below composes THIS booking's price).
     booking2 = ship2.book_cluster_burn(
-        ship2.dry_kg + ship2.hold_kg, parts["dv_ms"], theta
+        ship2.dry_kg + ship2.hold_kg + ship2.fuel_kg, parts["dv_ms"], theta
     )
     assert booking2 is not None and booking2[0] == (0, 1)
     leak_dep = sim2._leak_kg(ship2, booking2[1])
@@ -1283,10 +1316,18 @@ def test_i_interstellar_refusal_and_zbo_twin() -> None:
     reactor twin intercepts the whole mid-cruise boil by REACTOR power
     only (the farm is dead out there) and books with drift exactly 0.0."""
     sim = SimState.create(SEED_MENU)
+    # N53 (V-19 scene tune, dated): the tank split follows the FLOW shares
+    # (0.5/0.5 on the equal-thrust pair).  The old asymmetric 0.85/0.15
+    # tanks fed HALF the fly price from a 15% tank -- the deficit rule
+    # dropped the small stage, and the survivor's own tank could not
+    # cover the whole 3.36 Mt ticket from the REAL 4.0 Mt stack: the
+    # honest V-19 refusal of a fuel-layout the thrust cannot back.  The
+    # symmetric split books the pair (fire=(0,1)); the drift lesson this
+    # pin teaches is unchanged (5.77 Gt dwarfs any tank).
     ship = _designed(
         sim, "I-3", ("LH2", "storable"), star=INTER_STAR,
         planet=INTER_PLANET, engines=(PULSE, PULSE), fuel_frac=8.0,
-        shares=(0.85, 0.15),
+        shares=(0.5, 0.5),
     )
     cryo = _cryo()
     theta = sim._burn_throttle(ship, None)
@@ -1307,8 +1348,10 @@ def test_i_interstellar_refusal_and_zbo_twin() -> None:
         sim.stars[dep.star_id].position_ly,
         sim.stars[tgt.star_id].position_ly,
     ) * cryo.LY_AU
+    # N51 (V-19): the REAL ignition stack -- the basis the menu row and
+    # the gate read (canon 23.1: the whole tank rides the boost).
     booking = ship.book_cluster_burn(
-        ship.dry_kg + ship.hold_kg, parts["dv_ms"], theta
+        ship.dry_kg + ship.hold_kg + ship.fuel_kg, parts["dv_ms"], theta
     )
     assert booking is not None, "scene guard: the pulse stack books the row"
     land = _menu_landing_ticket(sim, ship, tgt)
@@ -1322,9 +1365,12 @@ def test_i_interstellar_refusal_and_zbo_twin() -> None:
         + sim._leak_kg(ship, land[1])
     )
     # the transit calendar of this very row (the menu's own expression)
+    # N51 (V-19, canon 23.1 F5): the calendar acceleration reads the REAL
+    # ignition stack -- F_eff / (dry + hold + T), the menu's own basis
+    # (the old dry + fuel_dep form under-counted the riding tank).
     v = hop_cruise_ms(dep.star_id, tgt.star_id, ship.engine_name)
     accel = ship.burn_eff_thrust_n(None, theta) / (
-        ship.dry_kg + ship.hold_kg + booking[1]
+        ship.dry_kg + ship.hold_kg + ship.fuel_kg
     )
     dist_m = math.dist(
         sim.planet_pos_au(dep), sim.planet_pos_au(tgt)
@@ -1361,18 +1407,21 @@ def test_i_interstellar_refusal_and_zbo_twin() -> None:
     # the reactor twin: 5 x 100 kWe of fission covers the whole W_zbo of
     # the deep cruise -> drift exactly 0.0 and the SAME row books
     sim2 = SimState.create(SEED_MENU)
+    # N53 (V-19 scene tune): the same symmetric split as the unpowered
+    # twin (the 0.85/0.15 layout cannot back the pair's fly price).
     zbo = _designed(
         sim2, "I-4", ("LH2", "storable"), star=INTER_STAR,
         planet=INTER_PLANET, engines=(PULSE, PULSE), fuel_frac=8.0,
-        shares=(0.85, 0.15), reactor_blocks=5,
+        shares=(0.5, 0.5), reactor_blocks=5,
     )
     assert _reactor_supply_w(zbo) >= 5.0 * 100_000.0 * 0.99
     booking_z = zbo.book_cluster_burn(
-        zbo.dry_kg + zbo.hold_kg, parts["dv_ms"], theta
+        zbo.dry_kg + zbo.hold_kg + zbo.fuel_kg, parts["dv_ms"], theta
     )
     assert booking_z is not None
+    # N51 (V-19, F5): the twin's calendar on the REAL stack too.
     accel_z = zbo.burn_eff_thrust_n(None, theta) / (
-        zbo.dry_kg + zbo.hold_kg + booking_z[1]
+        zbo.dry_kg + zbo.hold_kg + zbo.fuel_kg
     )
     transit_z = hop_duration_s(dist_m, v, accel_z)
     drift_z, draw_z = cryo.transit_drift_kg(
@@ -1417,7 +1466,8 @@ def test_i_interstellar_refusal_and_zbo_twin() -> None:
     )
     _theta_z_n46 = sim2._burn_throttle(zbo, None)
     _booking_z_n46 = zbo.book_cluster_burn(
-        zbo.dry_kg + zbo.hold_kg, _parts_z_n46["dv_ms"], _theta_z_n46
+        zbo.dry_kg + zbo.hold_kg + zbo.fuel_kg, _parts_z_n46["dv_ms"],
+        _theta_z_n46
     )
     _q_n46 = sim2._hop_transit_drift(
         zbo, _parts_z_n46, tgt, _booking_z_n46[1], _theta_z_n46
@@ -1475,8 +1525,12 @@ def test_j_strand_predicate_prices_the_drift(real_env) -> None:
     dep = sim._ship_planet(ship)
     tgt = sim.planet(DRIFT_BOOK_TARGET)
     lum = sim.stars[dep.star_id].luminosity_solar
+    # N51 (V-19): the FULL-tank booking -- the pool placement and the bus
+    # floor derive from the fly book of the state the scene starts from
+    # (the verdict below re-prices from the PLACED pool: the lean tank is
+    # cheaper, canon 23.2).
     booking = ship.book_cluster_burn(
-        ship.dry_kg + ship.hold_kg, parts["dv_ms"], theta
+        ship.dry_kg + ship.hold_kg + ship.fuel_kg, parts["dv_ms"], theta
     )
     land = _menu_landing_ticket(sim, ship, tgt)
     assert booking is not None and land is not None
@@ -1505,14 +1559,27 @@ def test_j_strand_predicate_prices_the_drift(real_env) -> None:
         assert ship.stage_structs[j].propellant_kg >= share * booking[1], (
             f"scene guard: stage {j} covers its flow share"
         )
+    # N51 (V-19): the verdict prices from the PLACED pool -- the fly book
+    # of the CURRENT tank (the lean stack is CHEAPER than the full-tank
+    # ticket above: the surviving tank rides the burn, canon 23.2's lean
+    # class).  The drift is cap-based and window-based -- identical on
+    # both states (measured: the same 282,378.347 kg).
+    booking_r = ship.book_cluster_burn(
+        ship.dry_kg + ship.hold_kg + ship.fuel_kg, parts["dv_ms"], theta
+    )
+    assert booking_r is not None, "scene guard: the placed pool still books"
+    ticket_r = (booking_r[1] + land[1]) * (1.0 + ship.tank_leak_frac)
+    assert ship.fuel_kg + 1e-9 >= ticket_r, (
+        "scene guard: the pool covers the REDUCED ticket alone"
+    )
     verdict = sim._orbit_strand_state(ship)
     assert verdict["can_hop"] is False, (
         "the predicate prices ticket + drift: the knife-edge pool no "
         "longer books the hop it covered yesterday"
     )
     assert verdict["hop_min_kg"] == pytest.approx(
-        ticket + drift_exp, rel=1e-6
-    ), "the hop floor carries the drift verbatim"
+        ticket_r + drift_exp, rel=1e-6
+    ), "the hop floor carries the drift verbatim on the placed basis"
     assert verdict["stranded"] is True, "with the drift there is no program"
     pre = [st.propellant_kg for st in ship.stage_structs]
     sim.drain_events()
@@ -1802,8 +1869,10 @@ def test_m_gate_off_every_path_is_legacy(
         if p["planet_id"] == DRIFT_BOOK_TARGET
     )
     theta = sim._burn_throttle(ship, None)
+    # N51 (V-19): the REAL ignition stack -- the basis the gate books and
+    # debits (the mirror below composes THIS booking's own numbers).
     booking = ship.book_cluster_burn(
-        ship.dry_kg + ship.hold_kg, parts["dv_ms"], theta
+        ship.dry_kg + ship.hold_kg + ship.fuel_kg, parts["dv_ms"], theta
     )
     assert booking is not None
     pre = [st.propellant_kg for st in ship.stage_structs]
