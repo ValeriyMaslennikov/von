@@ -47,7 +47,9 @@ from vnp_sim.universe.genome import Genome
 from vnp_sim.universe.orbits import hohmann, star_mu
 from vnp_sim.universe.propulsion import (
     fuel_for_dv,
+    ignition_burn_kg,
     surface_burn_ticket,
+    surface_burn_ticket_ignition,
 )
 from vnp_sim.universe.sim import SimState, low_orbit_speed_ms, surface_gravity_ms2
 
@@ -227,9 +229,33 @@ def test_surface_demand_is_the_bus_stage_only():
 def test_chem_bus_landing_draws_no_ppu_power_telemetry():
     """The LANDING_BURN event of a mixed stack's chem landing publishes no
     electric draw: the old model published the IDLE cruise stage's demand
-    (the ion 'paid' kW for a burn its engines did not fire)."""
+    (the ion 'paid' kW for a burn its engines did not fire).
+
+    N53 (V-19, dated scene tune): the landing is priced from the REAL
+    ignition stack (the whole tank rides the descent) -- the FULL 900 t
+    tank makes the chem bus honest-refuse (landing_impossible at that
+    TWR), so the scene places the SELF-CONSISTENT landing program (the
+    fly-ticket fixed point + the honest margin): the minimal loaded
+    corner the reserve logic itself uses."""
     sim = _sim()
     ship = _ion_ship(sim, "M-8", "eps-eri", "eps-eri-p1", bus="chemical")
+    # the honest landing program: T = fly_landing_ticket(dry + hold + T)
+    # (the fixed point converges: the ticket grows sub-linearly in T)
+    planet = sim._ship_planet(ship)
+    ue_l, thrust_l, st_l = ship.surface_burn_params()
+    v_orb = low_orbit_speed_ms(planet)
+    g = surface_gravity_ms2(planet)
+    t_land = 200_000.0
+    for _ in range(80):
+        tk = surface_burn_ticket_ignition(
+            ship.dry_kg + ship.hold_kg + t_land, v_orb, thrust_l, g,
+            ue_l, st_l, phase="landing",
+        )
+        assert tk is not None, "scene guard: the landing program exists"
+        if abs(tk[1] - t_land) < 1e-6:
+            break
+        t_land = tk[1]
+    ship.set_tanks(t_land + 10.0)  # the honest margin over the corner
     assert sim.deploy(ship.id) is True
     events = [
         e for e in sim.drain_events()
@@ -296,11 +322,20 @@ def test_hop_books_the_set_thrust_and_the_honest_hours():
     # delivers exactly this dv (the closed-loop pin (b) of the unification
     # matrix). The old staged_fuel_for_dv(mix, stages) form priced a shed
     # the executor never flew.
-    fuel_req = fuel_for_dv(ship.dry_kg + ship.hold_kg, dv_ms, ue_eff)
+    # N53 (V-19, canon 23.1) re-pin: the FLY book -- the price from the
+    # REAL ignition stack (the whole tank rides the burn): p =
+    # ignition_burn_kg(dry + hold + T, dv, ue_mix) and the hours t =
+    # dv * (dry + hold + T) / F_eff on the SAME stack.  The stack is
+    # captured BEFORE the departure debit (the post-flight tank is
+    # smaller by the ticket the burn paid).
+    ignition = ship.dry_kg + ship.hold_kg + ship.fuel_kg
+    assert ignition_burn_kg(ignition, dv_ms, ue_eff) <= ship.fuel_kg, (
+        "scene guard: the full tank covers the fly ticket"
+    )
     assert sim.travel_to_planet(ship.id, planets[0].id) is True
     # every alive module banked the SAME real seconds: t = dv*m0/F_eff
     # (slice 3: the books live in the stage objects).
-    t_expected = dv_ms * (ship.dry_kg + ship.hold_kg + fuel_req) / f_eff
+    t_expected = dv_ms * ignition / f_eff
     for st in ship.stage_structs:
         for s in st.module_s:
             assert s == pytest.approx(t_expected, rel=1e-9)
@@ -319,8 +354,11 @@ def test_hop_ticket_is_the_flow_mixture_price():
     # N42 (V-18) re-pin 2026-12-24: the honest ATOMIC price on the flow
     # mixture (fuel_for_dv, no virtual-staging credit) -- the deficit rule
     # keeps the full set bookable on this scene.
-    fuel_req = fuel_for_dv(
-        ship.dry_kg + ship.hold_kg, dv_ms,
+    # N53 (V-19, canon 23.1) re-pin: the FLY book from the REAL ignition
+    # stack (the whole tank rides) -- the same basis the departure debit
+    # books (price == debit == execution).
+    fuel_req = ignition_burn_kg(
+        ship.dry_kg + ship.hold_kg + ship.fuel_kg, dv_ms,
         ship.burn_ue_eff_ms(None, theta),
     )
     assert sim.travel_to_planet(ship.id, planets[0].id) is True
@@ -348,8 +386,12 @@ def test_menu_prices_the_same_mixture():
     dv_ms, _ = hohmann(
         sim.planet("eps-eri-p1").a_au, tgt.a_au, star_mu(sim.stars["eps-eri"])
     )
-    hop_fuel = fuel_for_dv(
-        ship.dry_kg + ship.hold_kg, dv_ms, ue_eff
+    # N42 (V-18) re-pin + N53 (V-19, canon 23.1): the hop part is the FLY
+    # book from the REAL ignition stack (the whole tank rides); the
+    # landing part stays the BUS stage's load-form ticket at the target's
+    # throttle (the corner lemma: thresholds keep the load form).
+    hop_fuel = ignition_burn_kg(
+        ship.dry_kg + ship.hold_kg + ship.fuel_kg, dv_ms, ue_eff
     )
     menu = sim.reachable_targets(ship)
     entry = next(e for e in menu if e["planet_id"] == tgt.id)
@@ -580,14 +622,73 @@ def test_nav_correction_books_stage_zero_demand(monkeypatch):
 def test_chem_cycle_books_zero_draw_bit_identical(monkeypatch):
     """V-8b (§18 anchor): the witness-class craft (chem bus, electric
     demand 0) passes a full deploy->recall->refine cycle with the draw
-    ledger at EXACTLY 0.0 -- the chain budget rides the legacy expression."""
+    ledger at EXACTLY 0.0 -- the chain budget rides the legacy expression.
+
+    N53 (V-19, dated scene tune): the ascent is the SEQ fly book from the
+    REAL stack (the whole tank rides the climb) and the post-ascent state
+    must carry a program -- the FULL 900 t tank makes the post-climb
+    verdict strand (the leftover covers neither the return ticket nor a
+    hop).  The scene places the HONEST per-phase program before recall:
+    each phase tank carries its own SEQ share, the F4 return reserve
+    (the landing ticket x 1.08) rides the BUS tank (the landing fires
+    the bus, Q1) -- the same fixed-point idiom the reconciled
+    test_orbit_strand pin_b uses (scripts/n53_stack_probe.py measured
+    it BEFORE this pin: ion 30,959.8 + bus 286,589.9)."""
     from vnp_sim.engineering import production as prod
     from vnp_sim.engineering.production import REFINE_J_PER_KG, chain_budget_kg
+    from vnp_sim.universe.propulsion import (
+        surface_burn_ticket_seq_ignition as _seq_ign,
+    )
 
     monkeypatch.setattr(prod, "PROD_CHAIN", True)
     sim = _sim()
     ship = _ion_ship(sim, "B-5", "sol", "sol-p1", bus="chemical")
     assert sim.deploy(ship.id) is True
+    # the honest per-phase ascent program (the kernel's own SEQ book):
+    # pool share per phase + the F4 return reserve on the bus
+    planet = sim._ship_planet(ship)
+    v_orb = low_orbit_speed_ms(planet)
+    g = surface_gravity_ms2(planet)
+    ue_bus, thrust_bus, st_bus = ship.surface_burn_params()
+    land_ret = surface_burn_ticket(
+        ship.dry_kg + ship.hold_kg, v_orb, thrust_bus, g, ue_bus, st_bus,
+        phase="landing",
+    )
+    assert land_ret is not None, "scene guard: the return ticket exists"
+    post = land_ret[1] * (1.0 + ship.tank_leak_frac) * 1.08
+    basis = ship.ascent_burn_basis()
+    assert basis is not None, "scene guard: the designed SEQ ladder"
+    firing = ship.burn_set_stages(None)
+    phase_tanks = tuple(reversed(firing))
+    fr = basis[3]
+    n_ph = len(phase_tanks)
+    shares = fr if (fr is not None and len(fr) == n_ph) else (
+        1.0 / n_ph,
+    ) * n_ph
+    thrust_seq = basis[0]
+    theta_r = sim._burn_throttle(ship, None)
+    if theta_r < 1.0 and ship.stage_family_electric(basis[1]):
+        thrust_seq *= theta_r
+
+    def _seq_ticket(t: float):
+        return _seq_ign(
+            ship.dry_kg + ship.hold_kg + t, v_orb, thrust_seq, g,
+            basis[2], basis[3], phase="ascent",
+        )
+
+    ion_t = shares[1] * _seq_ticket(300_000.0)[1] + 5_000.0
+    bus_t = shares[0] * _seq_ticket(300_000.0)[1] + post
+    for _ in range(60):
+        tk = _seq_ticket(ion_t + bus_t)
+        assert tk is not None, "scene guard: the ascent program exists"
+        new_ion = shares[1] * tk[1] + 5_000.0
+        new_bus = shares[0] * tk[1] + post
+        if abs(new_ion - ion_t) < 1e-6 and abs(new_bus - bus_t) < 1e-6:
+            break
+        ion_t, bus_t = new_ion, new_bus
+    # the explicit per-stage placement: the fill policy (bus first) would
+    # leave the ion phase's tank empty -- each phase burns its OWN tank
+    ship.set_tanks(ion_t + bus_t, per_stage=(ion_t, bus_t))
     assert sim.recall(ship.id) is True
     add_ore(ship, 1000.0)
     assert sim.refine_ore(ship.id) is True

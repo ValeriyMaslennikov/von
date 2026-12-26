@@ -46,12 +46,18 @@ TRAITS = {"boldness": 0.5, "drive": 0.5, "patience": 0.5, "curiosity": 0.5}
 
 
 def _uniform_ship(sim: SimState, ship_id: str, engines: int = 2):
+    # N53 (V-19, dated scene tune): fuel_frac 1.6 -> 2.4.  The interstellar
+    # ticket is the FLY book from the REAL stack (the whole tank rides the
+    # boost): the old 720 t tank sat under the honest need (fly 861,778 +
+    # the alpha-cen-p1 landing reserve 200,730 = 1,062,509 -- measured,
+    # scripts/n53_stack_probe.py); the 1,080 t tank covers it and the
+    # calendar substance (the cluster-vs-module basis) is unchanged.
     genome = Genome(
         engine_name="nuclear-thermal",
         stages=4,
         dry_kg=260_000.0,
         rover_count=2,
-        fuel_frac=1.6,
+        fuel_frac=2.4,
         hold_frac=1.7,
         engines=engines,
         traits=dict(TRAITS),
@@ -100,6 +106,9 @@ def test_interstellar_calendar_uses_the_booked_cluster_thrust() -> None:
     dep = sim.planet(ship.planet_id)
     tgt_p = sim.planet(tgt)
 
+    # N53 (V-19): the REAL ignition stack, captured BEFORE the departure
+    # debit (the post-flight tank is smaller by the ticket the boost paid).
+    m0 = ship.dry_kg + ship.hold_kg + ship.fuel_kg
     assert sim.travel_to_planet(ship.id, tgt) is True
     departed = next(
         e for e in sim.drain_events() if e["event"] == "SHIP_DEPARTED"
@@ -107,10 +116,18 @@ def test_interstellar_calendar_uses_the_booked_cluster_thrust() -> None:
     duration_ticks = ship.arrival_tick - ship.depart_tick
 
     # Independent re-derivation of the honest legs.
+    # N53 (V-19, canon 23.1 F2/F5, dated re-pin): the ticket is the FLY
+    # book from the REAL ignition stack (the staged bisection), and the
+    # calendar's boost leg reads the SAME stack -- accel = F_eff / m0
+    # with m0 = dry + hold + T (the whole tank rides the boost; the old
+    # dry + fuel_req form under-counted the riding tank).
     dist_m = math.dist(sim.planet_pos_au(dep), sim.planet_pos_au(tgt_p)) * AU_M
     v = hop_cruise_ms(dep.star_id, tgt_p.star_id, ship.engine_name)
-    fuel_req = ship.staged_fuel(ship.dry_kg + ship.hold_kg, 2.0 * v)
-    m0 = ship.dry_kg + ship.hold_kg + fuel_req
+    # the fly ticket from the REAL stack -- the scene guard the calendar
+    # prices on (the full tank covers it by the fuel_frac tune)
+    assert ship.book_cluster_burn(
+        m0, 2.0 * v, sim._burn_throttle(ship, None)
+    ) is not None
     f_cluster = ENGINES["nuclear-thermal"].thrust_n * 2  # 2 alive modules
     f_module = ENGINES["nuclear-thermal"].thrust_n
     ticks_cluster = max(1, int(hop_duration_s(dist_m, v, f_cluster / m0) / TICK_SECONDS))
@@ -136,7 +153,7 @@ def test_hop_reserve_is_priced_by_the_landing_stage_not_the_cruise_ue() -> None:
     dep = sim.planet(ship.planet_id)
 
     # The honest legs, re-derived from the same primitives the gate uses.
-    from vnp_sim.universe.propulsion import fuel_for_dv
+    from vnp_sim.universe.propulsion import ignition_burn_kg
 
     v = hop_cruise_ms(dep.star_id, tgt_p.star_id, ship.engine_name)  # 0.5 km/s
     final_mass = ship.dry_kg + ship.hold_kg
@@ -144,11 +161,16 @@ def test_hop_reserve_is_priced_by_the_landing_stage_not_the_cruise_ue() -> None:
     # thrust contributes zero flow; the chemical bus burns real propellant
     # in the boost set -- the sail alone would price the hop at 0).
     # N42 (V-18, canon 12.1) re-pin 2026-12-24: the honest ATOMIC price is
-    # the single-stage equation on the mixture (fuel_for_dv) -- no
-    # virtual-staging credit; the flow-share debit delivers exactly this.
-    hop_fuel = fuel_for_dv(
-        final_mass, 2.0 * v,
-        ship.burn_ue_eff_ms(None, sim._burn_throttle(ship, None)),
+    # the single-stage equation on the mixture -- no virtual-staging
+    # credit; the flow-share debit delivers exactly this.
+    # N53 (V-19, canon 23.1) re-pin: the FLY book from the REAL ignition
+    # stack -- the whole tank rides the boost (measured: the full-tank row
+    # is 234,873.1 + 124,601.2 = 359,474.3, the old load-corner mirror
+    # read 177,245.2).
+    theta_gate = sim._burn_throttle(ship, None)
+    ue_mix = ship.burn_ue_eff_ms(None, theta_gate)
+    hop_fuel = ignition_burn_kg(
+        final_mass + ship.fuel_kg, 2.0 * v, ue_mix
     )
     ue_bus, thrust_bus, st_bus = ship.surface_burn_params()
     assert ue_bus == pytest.approx(
@@ -173,11 +195,24 @@ def test_hop_reserve_is_priced_by_the_landing_stage_not_the_cruise_ue() -> None:
     assert entry["fuel_kg"] == pytest.approx(hop_fuel + reserve, rel=1e-6)
 
     # The gate brackets at the honest ticket (leak-free craft).
-    ship.set_tanks(hop_fuel + reserve - 1.0)  # one kg short
+    # N53 (V-19): under the fly book the edge is the SELF-CONSISTENT
+    # loaded corner -- T = fly_price(dry + hold + T) + reserve (the
+    # ticket grows sub-linearly in T; the fixed point converges from
+    # the load-corner start).  The pin brackets the fixed point: one
+    # kg short refuses, one kg over flies (measured: T* = 222,244.5).
+    t_edge = hop_fuel + reserve
+    for _ in range(80):
+        t_new = ignition_burn_kg(
+            final_mass + t_edge, 2.0 * v, ue_mix
+        ) + reserve
+        if abs(t_new - t_edge) < 1e-6:
+            break
+        t_edge = t_new
+    ship.set_tanks(t_edge - 1.0)  # one kg short
     assert sim.travel_to_planet(ship.id, tgt) is False
     assert ship.last_result == "not_enough_fuel"
 
-    ship.set_tanks(hop_fuel + reserve)  # exactly enough
+    ship.set_tanks(t_edge + 1.0)  # one kg over the honest corner
     assert sim.travel_to_planet(ship.id, tgt) is True
     assert ship.state == "TRANSIT"
 
