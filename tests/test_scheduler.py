@@ -275,6 +275,15 @@ def test_universe_transits_ride_the_scheduler_and_arrive_exactly() -> None:
     ship = next(iter(sim.ships.values()))
     # family-agnostic mechanics: the earned pulse drive flies the Sol hop
     ship.engine_name = "nuclear-pulse"
+    # N54 (dated scene tune): the kernel's founding endowment moved to
+    # FULL tanks (reproduction.py -- the V-19 bootstrap re-derivation),
+    # and the full-endowment bot's honest first move at the legacy anchor
+    # is the HOP, not the landing -- this SCHEDULER-MECHANICS scene needs
+    # the LANDED branch for its white-box ascend-then-hop program, so the
+    # fixture pins the tank at the legacy 0.75 level (675 t of the 900 t
+    # cap) the scene was reconciled on in N53; the founding flow itself
+    # is pinned in test_first_departure/test_universe_real.
+    ship.set_tanks(675_000.0)
     sim.step(ticks=2400)  # bench-style setup: the probe lands with its rover
     assert ship.state == "LANDED"
     # launch an honest transit through the public API: ascend first

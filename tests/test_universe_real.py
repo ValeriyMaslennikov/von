@@ -248,11 +248,22 @@ def test_intel_publishes_the_planetology_card(real_env) -> None:
 
 
 def test_fleet_anchors_at_earth_and_bootstraps_the_mining_cycle(real_env) -> None:
-    """The real anchor is EARTH -- and the reference NTP cluster CAN land
-    there (2 x 4.44 MN at 260 t: TWR ~3.5, ticket ~176 t). The honest
-    bootstrap smoke: real gravity, real tickets, and the fleet actually
-    WORKS -- deploys and mines within the first quarter-year, no stranding,
-    no crash, no idle forever."""
+    """The real anchor is EARTH. The honest bootstrap smoke: real gravity,
+    real tickets, and the fleet actually WORKS within the first
+    quarter-year -- no stranding, no crash, no idle forever.
+
+    N54 (dated, the V-19 re-expression): the reference NTP cluster can
+    NO LONGER land at Earth FROM THE FULL-ENDORSEMENT STACK -- the deploy
+    gate prices the REAL ignition stack (m0 = dry 260 t + the full 900 t
+    tank = 1.16 Mt), and 2 x 4.44 MN against 1.16 Mt x 9.82 m/s2 reads
+    TWR 0.78 < 1: the descent cannot arrest -- the honest TWR refusal
+    (the old "TWR ~3.5, ticket ~176 t" premise was the LOAD-form basis
+    on dry+hold alone, the V-19 inversion the kernel party registered).
+    The fleet's honest bootstrap at Earth is therefore the FLY-OUT:
+    within the 90-sol window every probe pays the real ceres hop ticket
+    (~574.9 t of the 900 t endowment, measured scripts/n54_timeline_
+    probe.py) and rides a priced TRANSIT -- the acceptance's own "mine
+    or fly" clause, satisfied on the fly branch."""
     from vnp_sim.universe.bots import load_bot_class
 
     sim = SimState.create(seed=42)
@@ -262,10 +273,13 @@ def test_fleet_anchors_at_earth_and_bootstraps_the_mining_cycle(real_env) -> Non
     for s in ships:
         assert s.planet_id == "sol-earth"
         obs = sim._bot_observation(s)
-        # honest tickets at 9.82 m/s2 -- the heaviest landable anchor the
-        # battery ever anchored on: the ticket exists and is no small sum
-        assert obs["ship"]["can_land"] is True
-        assert obs["ship"]["landing_fuel_kg"] > 150_000.0
+        # the honest V-19 record at the heaviest landable anchor: the
+        # full-endowment stack (1.16 Mt) CANNOT arrest the fall at
+        # 9.82 m/s2 (TWR 0.78) -- the landing quote is None, the honest
+        # refusal, not a fuel shortage (the load-form "TWR ~3.5" premise
+        # was the pre-V-19 basis; dated).
+        assert obs["ship"]["can_land"] is False
+        assert obs["ship"]["landing_fuel_kg"] is None
     sim.step(60 * 24 * 90)  # ~90 sols of decision cycles
     assert len(sim.ships) == 3  # nobody died on the vine
     # the fleet WORKS: at least one probe is on a real surface (or in a

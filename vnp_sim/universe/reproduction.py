@@ -69,11 +69,23 @@ if TYPE_CHECKING:  # hints only: a runtime sim import here would be a cycle
     from vnp_sim.universe.sim import Ship
 
 # --- fleet spawn constants (moved verbatim from sim.py, P3-T3) --------------
-# First generation launches ~3/4 fueled. The tank follows the seed genome
-# (REALISM 2026-12-12 + N32 doc-drift fix: the NTP seed carries fuel_frac
-# 2.0 = a 900 t tank, so START_FUEL_KG = 675 t; the old "1.25 = 562.5 t"
-# comment above had been stale since the seed's fuel fraction moved).
-START_FUEL_KG = round(0.75 * Genome.seed_genome().fuel_cap_kg)
+# N54 (V-19 re-derivation, dated): the FIRST GENERATION launches with
+# FULL TANKS. The legacy "~3/4 fueled" (0.75 x cap = 675 t of the seed's
+# 900 t) was a cheap-form-era tuning fraction that the honest V-19 book
+# made physically non-viable: the earth landing alone prices 446,624.4 kg
+# (the ignition form from the 935 t stack), the return ascent 422,483.3
+# kg -- the land-mine-return bootstrap program needs 869.1 t > 675 t, the
+# cheapest menu hop plus its mission leg exceeds it too, and the E-probe
+# (scripts/n54_e_probe.py, pin (m) of canon 23.4) measured the honest
+# DEADLOCK: 19 years, ZERO proposals, zero refusals, the bots never even
+# try (scripts/n54_endowment_probe.py: 0.90 still stalls; at 1.00 the
+# fleet boots, mines, refines and hops within the acceptance horizon
+# with only the honest operational refusals). The doctrine (§23.5, the
+# owner's "old numbers do not survive if physically wrong"): the
+# founding population's endowment is a physical scene parameter -- the
+# builder fills the tanks. The six anchors rotate with the same dated
+# differential class as the N51 kernel rotation.
+START_FUEL_KG = round(Genome.seed_genome().fuel_cap_kg)
 
 SHIP_COLORS = (
     "#4fc3f7", "#ffb74d", "#81c784", "#f06292", "#9575cd",
