@@ -126,6 +126,7 @@ run corpus (P6), preregistration template (P6), release discipline (P0).
 | 18 | General stage 2026-12-47: first full chemical pair = LOX/LH₂ | Owner: the first full two-component production chain is **LOX/LH₂** (engine reference RS-25, O/F 6.0). Full TZ: `docs/TZ-LOX-LH2-PRODUCTION.md`. `storable` becomes an explicitly marked legacy mode (old saves/historical anchors only); repricing is a separate owner-gated migration party AFTER the working pair |
 | 19 | General stage 2026-12-47: V-19 approved | Owner: V-19 (fuel reserve not in final_mass) is **approved for fixing** — cycle 6 of the general plan, after E and B; formulas fixed before code; honest re-pinning of affected anchors with differentials, untouched paths byte-identical. **[Dated night 57:] EXECUTED — kernel night 51, reconciliation nights 52–55 (N52 ledger exhausted), anchors rotated twice with dated differentials (canon §23.1/§23.2)** |
 | 20 | General stage 2026-12-57 (documentation revision): plan N57–N61 | Owner: full Markdown revision first (reports/DOC-AUDIT-N56.md); then the registered sequence of large batches **N57 E-3 acceptance → N58 m0/burn-time math audit → N59 fixes + physical acceptance → N60 H1–H4 campaign preparation + preregistration → N61 first full campaign H2/H4**. Authoritative plan: `docs/TZ-PHYSICAL-ENGINEERING-REALISM.md` §26; continuation point — its §13 |
+| 21 | Night 57 (continuation): N57–N59 EXECUTED | **[Dated, night 57 continuation]** E-3 acceptance closed point-by-point (reports/EXP-E3-ACCEPTANCE-N57.md — all §7 criteria GREEN after the N59 repairs; the honest scientific record of the ISRU-rate limit on long horizons); the N58 math audit measured all 12 burn classes (reports/N58-MATH-AUDIT.md — one hours' basis restored on the three diverging sites, canon §27); the strategic comparisons added (honest-leave from a dead well + the target re-choice through the menu's affordable rows — kernel untouched, no new constants); anchors 6/6 byte-identical; next large batch — N60 (canon §26.4) |
 
 ---
 
@@ -411,6 +412,13 @@ no `random`/`np.random` outside `core/rng.py` (CI grep); runs/ and zoo weights n
 ---
 
 ## 6.5. Phase depth audit (owner directive 2026-12-12: "качество каждой фазы важнее продвижения")
+
+**Датированная запись (ночь 57, продолжение):** партия N57–N59 исполнена —
+приёмка E-3 (reports/EXP-E3-ACCEPTANCE-N57.md), математический аудит
+выжига (reports/N58-MATH-AUDIT.md), ремонт часов на одну базу зажигания
++ два стратегических сравнения (канон §27, коммит 740b97c; якоря 6/6
+байт-идентичны). Следующая партия — N60 (подготовка кампаний H1–H4,
+пререга ДО данных; предпосылки VKL/зоопарка — владельческие).
 
 | Phase | Depth | Что закрыто проверяемо | Главные пробелы (честно) |
 |---|---|---|---|

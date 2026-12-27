@@ -140,7 +140,7 @@ def test_ship_burn_hours_accumulate_on_every_burn() -> None:
         m0_land, low_orbit_speed_ms(planet), thrust_sur,
         surface_gravity_ms2(planet), ue_sur, stages_sur, phase="landing",
     )
-    dv_land, f_land = land_ticket
+    dv_land, _f_land = land_ticket  # the pool is not part of the hours form
     t_land = dv_land * m0_land / ship.thrust_n
     assert sim.deploy("probe-1") is True  # landing burn
     assert ship.engine_s == pytest.approx(t_land)
@@ -157,7 +157,7 @@ def test_ship_burn_hours_accumulate_on_every_burn() -> None:
         m0_asc, low_orbit_speed_ms(planet), thrust_sur,
         surface_gravity_ms2(planet), ue_sur, stages_sur, phase="ascent",
     )
-    dv_asc, f_asc = asc_ticket
+    dv_asc, _f_asc = asc_ticket  # N59: the ignition form
     t_asc = dv_asc * m0_asc / ship.thrust_n  # N59: the ignition form
     assert sim.recall("probe-1") is True  # ascent burn on top
     assert ship.engine_s == pytest.approx(t_land + t_asc)
