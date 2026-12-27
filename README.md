@@ -38,6 +38,26 @@ a full work cycle. Headless batch mode + realtime watch mode.
 
 ## Status
 
+**Current engineering program (dated 2026-12-57, HEAD `d5752e4`).** The
+authoritative general route of the physical-engineering program is
+[docs/TZ-PHYSICAL-ENGINEERING-REALISM.md](docs/TZ-PHYSICAL-ENGINEERING-REALISM.md)
+(§1 stages, §1.3 directions A–F, §13 continuation point, §26 the registered
+N57–N61 plan). Since the PHASE list below was last updated (2026-12-17), the
+program has closed: direction A (unified burn bookkeeping, V-18, night 42),
+CORE-1 variant B slices B-1…B-12 (nights 29–41), the full LOX/LH₂ production
+pair B-1/B-2 (nights 49–50: staged chain S1–S8, parcel water provenance,
+pair compatibility at O/F 6.0), cryogenic physics V-20 (nights 43–45:
+boil-off/ZBO/transit drift/bus thermal node), first resource slices D
+(night 46), the V-19 ignition-mass m0 base (nights 51–55, reconciliation
+ledger exhausted), and autonomous interstellar expansion E (nights
+47–48/55/56: honest decision flow, arrival + live colony, mobilization
+mirrors rebase, d0-designer under the assembly class floor — **live fleet
+replicates: SHIP_BUILT 0→1, a gen-2 child born through the honest channel**).
+Next per the registered plan (canon §26): N57 E-3 acceptance → N58 m0/burn
+math audit → N59 fixes + acceptance → N60 H1–H4 campaign preparation +
+preregistration → N61 first full campaign H2/H4. Full documentation audit:
+`reports/DOC-AUDIT-N56.md`.
+
 Per the master roadmap (`instructions.md` §26, the authoritative phase system).
 Further development follows the research program
 [docs/VON-NEUMANN-RESEARCH-PROGRAM.md](docs/VON-NEUMANN-RESEARCH-PROGRAM.md)

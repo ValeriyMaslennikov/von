@@ -124,7 +124,8 @@ run corpus (P6), preregistration template (P6), release discipline (P0).
 | 16 | Star-system scale first | Owner (2026-11-29): start from the star/planet scale per spec §0.1/§2.1/§2.2: **5–10 realistic stars** with planets, ships flying between them **by physical laws but class-C** ("без подробностей"); clicking a planet opens its map, zooming shows the robots (current surface sim). Approach: **gradual approximation**. Scope change vs I-7: the world is now a seeded universe of ~10 real nearby stars; surfaces are per-planet (generated lazily from the episode seed + planet id); only the **focused** planet's surface is simulated (others frozen); interstellar travel is a class-C brachistochrone **time-jump event** (duration/energy computed from real physics, no trajectory integration); probe resources stay on the planet where they were mined, the ship hold is a separate mass pool. Full orbital mechanics, propellant bookkeeping and multi-surface simultaneity remain post-MVP |
 | 17 | General stage 2026-12-47: direction E first | Owner: the next major engineering direction is **E — autonomous design & interstellar expansion** (BEFORE the storable repricing). Full TZ: `docs/TZ-AUTONOMOUS-INTERSTELLAR-EXPANSION.md` (E-1 diagnostics → E-2 design-channel/strategy → E-3 acceptance). No forced departure scripts, no game rules; physics stays the sole truth source |
 | 18 | General stage 2026-12-47: first full chemical pair = LOX/LH₂ | Owner: the first full two-component production chain is **LOX/LH₂** (engine reference RS-25, O/F 6.0). Full TZ: `docs/TZ-LOX-LH2-PRODUCTION.md`. `storable` becomes an explicitly marked legacy mode (old saves/historical anchors only); repricing is a separate owner-gated migration party AFTER the working pair |
-| 19 | General stage 2026-12-47: V-19 approved | Owner: V-19 (fuel reserve not in final_mass) is **approved for fixing** — cycle 6 of the general plan, after E and B; formulas fixed before code; honest re-pinning of affected anchors with differentials, untouched paths byte-identical |
+| 19 | General stage 2026-12-47: V-19 approved | Owner: V-19 (fuel reserve not in final_mass) is **approved for fixing** — cycle 6 of the general plan, after E and B; formulas fixed before code; honest re-pinning of affected anchors with differentials, untouched paths byte-identical. **[Dated night 57:] EXECUTED — kernel night 51, reconciliation nights 52–55 (N52 ledger exhausted), anchors rotated twice with dated differentials (canon §23.1/§23.2)** |
+| 20 | General stage 2026-12-57 (documentation revision): plan N57–N61 | Owner: full Markdown revision first (reports/DOC-AUDIT-N56.md); then the registered sequence of large batches **N57 E-3 acceptance → N58 m0/burn-time math audit → N59 fixes + physical acceptance → N60 H1–H4 campaign preparation + preregistration → N61 first full campaign H2/H4**. Authoritative plan: `docs/TZ-PHYSICAL-ENGINEERING-REALISM.md` §26; continuation point — its §13 |
 
 ---
 
@@ -450,6 +451,15 @@ V-10/V-13/V-14/V-15/V-16, спроектировал V-11/V-12/V-17 и вари�
 (TZ-CORE-1-VARIANT-B); согласование владельца на перечисленные пакеты
 дано этой директивой заранее. Строки глубины выше не менялись: закрытия
 регистрируются в реестре TZ-PHYSICS-FIDELITY §6 и CHANGELOG.
+
+[Ночь 57 (документационная ревизия, датировано):] генеральный маршрут
+живёт в каноне `docs/TZ-PHYSICAL-ENGINEERING-REALISM.md` (его §1–§1.3/
+§13/§26): направления A/B/C/E и V-19 исполнены (сводка — канон §1.3,
+строка «Исполнение»); следующий генеральный этап — план N57–N61
+(приёмка E-3 → аудит m0 → исправление+приёмка → подготовка кампаний
+H1–H4 → первая кампания H2/H4; канон §26). Эта таблица глубины
+остаётся критерием закрытия PHASE-фаз (система отсчёта глубины),
+не конкурирующим генеральным планом.
 
 ## 7. Roadmap — Phases and Tickets
 

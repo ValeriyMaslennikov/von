@@ -3,8 +3,11 @@
 > **Agent reading guide.** Four documents define the project:
 > - **RESEARCH.md** (this file) — the WHY: global goal, hypotheses, what counts as a result,
 >   what must never be claimed as novel, sources, and the science action plan.
-> - **instructions.md** — the master development roadmap (PHASE 0–12) and the working
->   protocol for the AI agent (§27–§57: task protocol, night protocol, bundle delivery).
+> - **instructions.md** — the constitution: philosophy, invariants, the working
+>   protocol for the AI agent (§27–§57: task protocol, night protocol, bundle
+>   delivery); phases live in `docs/ROADMAP_PHASES.md`, the authoritative
+>   engineering route in `docs/TZ-PHYSICAL-ENGINEERING-REALISM.md` (its §26
+>   carries the registered N57–N61 plan; dated night 57).
 > - **PLAN.md** — the HOW: architecture, tickets, phase mapping to instructions.md §26.
 > - `docs/spec_ru.md` — domain truth (the owner's 20-section technical project, v1.0).
 >   On any conflict (owner 2026-12-10): **instructions.md + RESEARCH.md > spec > PLAN.md**.
@@ -165,6 +168,18 @@ defaults; deviations require a new preregistration *before* data collection.
 
 ### H1 (physical grounding changes evolution)
 
+**[Dated night 57 — platform status, NOT a verdict:]** the pilot campaign
+was run (N28, `reports/EXP-H1-PILOT.md`): the platform conducts a paired
+seeded campaign end-to-end; the axis was INERT on the uniform RULE-bot
+class (arms byte-identical). A designed-fleet probe (N41-S2,
+`reports/EXP-H1-AXIS-DESIGNED.md`) showed the axis is REACHABLE for the
+designed class (chain_stocks_ships 0≠3) but behavior did not yet differ
+(SHIP_BUILT=0 at the time). Since night 56 the live fleet replicates
+(SHIP_BUILT>0), so a real campaign will see second-generation data.
+Confirm/refute remains FORBIDDEN until the preregistered campaign (canon
+§26.4–26.5, N60–N61); the pilot's legacy arm is NOT the fair abstract
+baseline (owner question registered in EXP-H1-PILOT).
+
 > Физически ограниченное производство и возможность необратимой гибели меняют результаты
 > эволюции интеллектуальных систем по сравнению с абстрактной средой самовоспроизводства.
 
@@ -262,7 +277,9 @@ No conclusions from single runs. For every arm: multiple independent series; ide
 conditions; varied seeds; **full history saved**; means with confidence intervals; outlier
 analysis; cause-of-death analysis; bootstrap for complex statistics; Kaplan–Meier survival
 curves (lifelines). Preregistration *before* each series (template `docs/prereg/TEMPLATE.md`,
-PLAN.md P6-T06): hypothesis, arms, metrics, confirmation/refutation criteria, N, seeds, budget.
+PLAN.md P6-T06; **dated night 57:** the `docs/prereg/` directory does not
+exist yet — it is created by the campaign-preparation batch N60, canon
+§26.4, before any data collection): hypothesis, arms, metrics, confirmation/refutation criteria, N, seeds, budget.
 
 ---
 
@@ -270,7 +287,7 @@ PLAN.md P6-T06): hypothesis, arms, metrics, confirmation/refutation criteria, N,
 
 | # | When | Action | Output |
 |---|------|--------|--------|
-| S1 | PLAN.md P0 | Preregistration template; README positioning section (D1–D8 contrast); ADR citing this file | `docs/prereg/TEMPLATE.md`, README |
+| S1 | PLAN.md P0 | Preregistration template; README positioning section (D1–D8 contrast); ADR citing this file | `docs/prereg/TEMPLATE.md` (создаётся партией N60, канон §26.4), README |
 | S2 | PLAN.md P3 gate | **Manual walkthrough criterion** (spec §23): the chain arrive → land → find ore → mine → refine → make part → assemble child must be passable *by hand*, each step validated by the physics core, before LLM experiments start | Gate-3 report section |
 | S3 | PLAN.md P6 | PREREG-H1, PREREG-H2 → runs → `reports/EXP-H1.md`, `EXP-H2.md` (English, publishable style) | first two experiment reports + corpus |
 | S4 | PLAN.md P6 | Corpus package: JSONL archives + parquet aggregates + manifest, DOI-ready layout, secrets scrubbed | `runs/` layout per PLAN.md P6-T03 |
