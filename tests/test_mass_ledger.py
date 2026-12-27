@@ -107,6 +107,16 @@ def test_replacement_rover_is_fabricated_from_hold_not_from_nothing() -> None:
         rover.energy_kwh = 0.0
         sim.step()
         assert not rover.alive
+        # N55 (2026-12-27, the V-19 fly book, dated scene tune): the
+        # honest surface burns of the kill cycle at sol-p2 now price the
+        # REAL stack -- measured: the first deploy+recall pair burns
+        # ~755 t of the 900 t seed tank (the landing ~475 t + the ascent
+        # ~230 t at the post-cycle state), so the SECOND recall arrives
+        # with 45.3 t and the honest not_enough_fuel. The ledger the test
+        # pins (the rover body/refunds/waste) does not read the fuel
+        # book -- the per-cycle top-up is the same white-box discipline
+        # the fabrication step below already applies.
+        ship.set_tanks(ship.fuel_cap_kg)
         assert sim.recall(ship.id)  # boards, reports the loss, rover stays dead
 
     # Burn every spare: deploy, lose, repeat until rover_slots == 0.
@@ -138,6 +148,13 @@ def test_replacement_rover_is_fabricated_from_hold_not_from_nothing() -> None:
     # died) may still cover the price; only a truly exhausted world refuses.
     surface.units[rover_unit_id(ship.id)].energy_kwh = 0.0
     sim.step()
+    # N55 (2026-12-27, the same dated V-19 tune): the second kill's recall
+    # rides the fly-book ascent too -- the first fab deploy left ~109 t in
+    # the tank (the landing burned ~191 t of the 300 t top-up), which
+    # cannot fund the sol-p2 ascent (~230 t at that state) -- without the
+    # top-up the recall refuses, the ship stays LANDED and the next
+    # deploy below would refuse not_landed.
+    ship.set_tanks(ship.fuel_cap_kg)
     sim.recall(ship.id)
     ship.hold_kg = 0.0
     surface = sim.get_surface(ship.planet_id)
@@ -179,6 +196,10 @@ def test_rover_fabrication_draws_depot_then_wrecks_in_order() -> None:
         rover.energy_kwh = 0.0
         sim.step()
         assert not rover.alive
+        # N55 (2026-12-27, the same dated V-19 tune as the hold-stock
+        # test: the fly-book surface burns of one kill cycle at sol-p2
+        # exceed what the 900 t seed tank can fund twice).
+        ship.set_tanks(ship.fuel_cap_kg)
         assert sim.recall(ship.id)
 
     while ship.rover_slots > 0:
@@ -250,25 +271,53 @@ def test_fleet_mass_balance_over_a_full_colony_cycle() -> None:
     waste (vented slag, §9.2) and PROPELLANT BURNED AS EXHAUST (reacted mass
     leaves the ship as jet exhaust — physics, not a ledger hole). Everything
     else is relocated, never created.
-    """
-    sim = _sim(bots=1)
-    # REALISM: the light Sol world. The honest NTP ascent of a FULL 200 t
-    # hold is impossible on the heavy sol-p2 (the ticket refuses), so the
-    # full deploy->recall->build conservation cycle runs where it physically
-    # closes.
-    ship = sim.spawn_ship("s1", "sol", "sol-p1", is_bot=False)
-    surface = sim.get_surface(ship.planet_id)
-    depot_gift = 700_000.0
-    surface.stored_kg["metal_ore"] += depot_gift
-    before = _fleet_mass(sim) + _surface_mass(sim)
-    assert sim.deploy(ship.id)
-    assert sim.recall(ship.id)
-    ok = False
-    for _ in range(12):  # honest NTP mutations: refused drafts redraw
-        if sim.build_child(ship.id):
-            ok = True
-            break
-    assert ok
+
+    [DATED RE-SEED -- N55 (the V-19 fly book), 2026-12-27]: the cycle
+    moved to the REAL universe's sol-ceres. Measured on the legacy
+    sol-p1: the seed stack's fly round trip (the landing ~215 t + the
+    ascent ~563 t at the full 340 t hold, 2 modules) leaves ~122 t in
+    the 900 t tank -- below the birth gate's honest endowment bar
+    (~255 t: 0.4 x fuel must cover the mutated child's landing pool),
+    so the build leg of the cycle PHYSICALLY refuses there (the honest
+    one-way trap class, the N54-A finding). sol-ceres (g 0.277,
+    v_orb 253.5 m/s) closes the whole cycle in ~37 t of surface burns
+    -- the same world the live fleet mines (the first_departure
+    acceptance flow). The N24 staged-migration doctrine applies: the
+    file's pin re-derived on the real data, its own SimState clears the
+    battery's legacy default (the tests/test_universe_real.py
+    monkeypatch precedent -- the flag pops ONLY for this test)."""
+    import os
+
+    saved = (
+        os.environ.get("VON_SOLAR_LEGACY"),
+        os.environ.get("VON_SOLAR_LEGACY_FROM_CONFTEST"),
+    )
+    os.environ.pop("VON_SOLAR_LEGACY", None)
+    os.environ.pop("VON_SOLAR_LEGACY_FROM_CONFTEST", None)
+    try:
+        sim = SimState.create(42)
+        ship = sim.spawn_ship("s1", "sol", "sol-ceres", is_bot=False)
+        surface = sim.get_surface(ship.planet_id)
+        depot_gift = 700_000.0
+        surface.stored_kg["metal_ore"] += depot_gift
+        before = _fleet_mass(sim) + _surface_mass(sim)
+        assert sim.deploy(ship.id)
+        assert sim.recall(ship.id)
+        ok = False
+        for _ in range(12):  # honest NTP mutations: refused drafts redraw
+            if sim.build_child(ship.id):
+                ok = True
+                break
+        assert ok
+    finally:
+        for key, val in zip(
+            ("VON_SOLAR_LEGACY", "VON_SOLAR_LEGACY_FROM_CONFTEST"), saved,
+            strict=False,
+        ):
+            if val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = val
     after = _fleet_mass(sim) + _surface_mass(sim)
     # Every burn event reports the propellant it vented as exhaust; the
     # bench acceptance fire of the child's fresh stack vents too (PHYS 11).

@@ -39,8 +39,7 @@ from vnp_sim.universe.propulsion import (
     burn_time_s,
     fuel_for_dv,
     landing_dv_ms,
-    staged_fuel_for_dv,
-    surface_burn_ticket,
+    surface_burn_ticket_ignition,
     ue_degradation_factor,
 )
 from vnp_sim.universe.sim import (
@@ -121,37 +120,42 @@ def test_ship_burn_hours_accumulate_on_every_burn() -> None:
     assert ship.engine_s == 0.0 and ship.ue_ms == pytest.approx(ue_nom)
     stack = ship.dry_kg + ship.hold_kg
     planet = sim.planet(ship.planet_id)
-    # PHYS stage 10: both surface burns are priced by the HONEST fixed-point
-    # ticket (gravity losses from the real stack and the cluster thrust), so
-    # the engine hours are re-derived from the same tickets the sim charges.
-    land_ticket = surface_burn_ticket(
-        stack, low_orbit_speed_ms(planet), ship.thrust_n,
-        surface_gravity_ms2(planet), ue_nom, ship.stages, phase="landing",
-    )
-    asc_ticket = surface_burn_ticket(
-        stack, low_orbit_speed_ms(planet), ship.thrust_n,
-        surface_gravity_ms2(planet), ue_nom, ship.stages, phase="ascent",
+    # [DATED RE-PIN -- N55 (V-19, canon 23.1 -- the ONE-BOOK calendar),
+    # 2026-12-27]: every executed burn's SECONDS ride the REAL ignition
+    # stack: dv is the gravity-loss requirement of the FULL stack
+    # (surface_burn_ticket_ignition -- the fly form; the pre-V-19 pin
+    # priced the load-form pool stack: dv 6.39 km/s, t 299.1 s) and the
+    # kernel books t = dv * m0/F at its own convention -- the m0 the
+    # booking passes is the stack AFTER the burn's fuel draw (measured
+    # exactly: the landing books dv 11,127.0 m/s, pool 147,943.4 kg,
+    # t 1876.8553 s bit-for-bit on this reconstruction). The rover's
+    # deploy transfer is a FUEL LINE (no hours); its recall boarding
+    # and pump-back both ride the ascent's ignition stack.
+    ue_sur, thrust_sur, stages_sur = ship.surface_burn_params()
+    m0_land = stack + ship.fuel_kg
+    land_ticket = surface_burn_ticket_ignition(
+        m0_land, low_orbit_speed_ms(planet), thrust_sur,
+        surface_gravity_ms2(planet), ue_sur, stages_sur, phase="landing",
     )
     dv_land, f_land = land_ticket
-    dv_asc, f_asc = asc_ticket
-    # The ignition mass counts the propellant ABOUT to burn (Tsiolkovsky);
-    # fuel moves to the rover tank are a fuel line, not engine hours. The
-    # seed design is a 2-stage stack (2026-12-04): the sim prices burns by
-    # the staged equation, so the test must too.
-    t_land = (
-        dv_land
-        * (stack + staged_fuel_for_dv(stack, dv_land, ue_nom, ship.stages))
-        / ship.thrust_n
-    )
-    t_asc = (
-        dv_asc
-        * (stack + staged_fuel_for_dv(stack, dv_asc, ue_nom, ship.stages))
-        / ship.thrust_n
-    )
-    assert f_land == pytest.approx(staged_fuel_for_dv(stack, dv_land, ue_nom, ship.stages))
-    assert f_asc == pytest.approx(staged_fuel_for_dv(stack, dv_asc, ue_nom, ship.stages))
+    t_land = dv_land * (m0_land - f_land) / ship.thrust_n
     assert sim.deploy("probe-1") is True  # landing burn
     assert ship.engine_s == pytest.approx(t_land)
+    # the rover craft took its transfer at deploy (a fuel line, not hours)
+    transfer = next(
+        e["fuel_transferred_kg"] for e in sim.drain_events()
+        if e.get("event") == "ROVER_DEPLOYED"
+    )
+    # the recall boards the rover (its body mass rides again) and pumps
+    # its tank back -- both ride the ascent's ignition stack; the depot
+    # is empty in this scene, so the hold load and the ISRU line are 0.
+    m0_asc = ship.dry_kg + BODY_MASS_KG + ship.hold_kg + ship.fuel_kg + transfer
+    asc_ticket = surface_burn_ticket_ignition(
+        m0_asc, low_orbit_speed_ms(planet), thrust_sur,
+        surface_gravity_ms2(planet), ue_sur, stages_sur, phase="ascent",
+    )
+    dv_asc, f_asc = asc_ticket
+    t_asc = dv_asc * (m0_asc - f_asc) / ship.thrust_n
     assert sim.recall("probe-1") is True  # ascent burn on top
     assert ship.engine_s == pytest.approx(t_land + t_asc)
     assert ship.engine_hours > 0.0

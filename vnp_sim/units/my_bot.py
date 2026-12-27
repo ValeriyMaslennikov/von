@@ -633,6 +633,12 @@ class Bot:
             # видит, сколько модулей ещё стреляют, и течь ли бак.
             "modules_ok": max(0, int(_num(s.get("modules_ok"), 0.0))),
             "modules_mounted": max(1, int(_num(s.get("modules_mounted"), 1.0))),
+            # N55 (канон §24.3 п.1): живая ue борта (ядро публикует
+            # ue_effective_kms с износом; до сих пор норм его ронял, и
+            # keep-зеркало формы загрузки читало геномную/дефолтную ue —
+            # 8.7 против 8.72, второй порядок, но зеркало обязано быть
+            # точным). Бот-сторона только: ядро уже публикует поле.
+            "ue_effective_kms": _num(s.get("ue_effective_kms"), -1.0),
             "tank_leak_pct": max(0.0, _num(s.get("tank_leak_pct"), 0.0)),
             # TZ-STAGE-OBJECTS slice 8: per-stage books of a DESIGNED stack
             # (family, cluster, alive modules, the book's max hours and the
@@ -1381,6 +1387,79 @@ class Bot:
 
     # --- В орбите ---
 
+    def _own_birth_keep_ticket(self, o):
+        """N55 (канон §24.3 п.1–2): ПОСАДОЧНЫЙ билет самой матери на ФОРМЕ
+        ЗАГРУЗКИ — база гейта рождения среды (economy.build_child:
+        parent_keep = surface_burn_ticket(ship.dry_kg + ship.hold_kg, …,
+        "landing") — лемма угла §23.1: birth-билеты остались на форме
+        загрузки).
+
+        До V-19 это число приходило полем наблюдения landing_fuel; Ф3
+        перевела ПОЛЕ на летающую книгу (dry+hold+fuel — «всё aboard едет
+        вниз»), и три потребителя-зеркала гейта рождения молча уехали на
+        чужую базу (измерено: пульс 253.2 т против точной 127.1 т; стена
+        1.5×keep 731.8 т > кап 720 т — матка, которую СРЕДА пускает строить,
+        стояла вечно, зонд n55_mobilization_probe.py). Развязка (§24.2):
+        поле честно отвечает СВОЙ вопрос (гейты deploy/recall), а зеркала
+        ГЕЙТА РОЖДЕНИЯ обязаны судить на ЕГО базе — считаем её сами,
+        зеркалом той же замкнутой формы (прецедент D1-фикса «Зеркалим
+        среду ТОЧНО").
+
+        Базис: uniform-мать -> (живая ue_effective_kms наблюдения | геном,
+        тяга кластера _cluster_thrust_n, стадии генома); designed-мать ->
+        тройка БУС-ступени (ue/thrust семьи буса, stages=1 — фасад среды
+        surface_burn_params для designed, Q1). Зарегистрированный остаток
+        (§24.4): износ ue БУС designed-матери и shed-ступени читаются
+        каталогом/геномом, не живой книгой — вторые порядки, датированы.
+        None — мир неизвестен или посадочной программы нет (честный NTP:
+        keep = 0, доктрина 2026-12-12 — матка, чей стек не садится, строит
+        с орбиты)."""
+        ship = o["ship"]
+        birth = self.by_id.get(ship.get("planet")) or {}
+        g = _num(birth.get("g"), 0.0)
+        v_orb = _num(birth.get("v_orb"), 0.0)
+        if g <= 0.0 or v_orb <= 0.0:
+            return None
+        fams0 = self.genome0.get("stage_engines")
+        if isinstance(fams0, (list, tuple)) and fams0:
+            ue, thrust, stages = self._design_basis(
+                {"stage_engines": fams0,
+                 "engines": _num(self.genome0.get("engines"), 1) or 1},
+                "landing",
+            )
+        else:
+            ue = _num(ship.get("ue_effective_kms"), self.ue) or self.ue
+            thrust = self._cluster_thrust_n(o)
+            stages = self.stages
+        if thrust <= 0.0 or ue <= 0.0:
+            return None
+        ticket = self._surface_ticket(
+            self.dry + _num(ship.get("hold"), 0.0), v_orb, thrust, g,
+            ue, stages, "landing",
+        )
+        return ticket
+
+    def _own_birth_keep_kg(self, o, design=None):
+        """N55 (§24.3 п.2): keep матери ПОСЛЕ стройки на форме загрузки —
+        §9.5-скейлинг (2026-12-29, база перенесена с переместившегося поля
+        на собственное зеркало): руда, уходящая в потомка, не весит в её
+        посадке. design=None — текущая масса (легаси-вопрос); ticket None —
+        честный 0."""
+        ticket = self._own_birth_keep_ticket(o)
+        if ticket is None:
+            return 0.0
+        landing = ticket[1]
+        hold = _num(o["ship"].get("hold"), 0.0)
+        mass_now = self.dry + hold
+        if design is None or landing <= 0.0 or mass_now <= 0.0:
+            return float(landing)
+        mass_post = self.dry + max(
+            0.0, hold - self._child_build_cost(o, design)
+        )
+        if mass_post < mass_now:
+            return landing * (mass_post / mass_now)
+        return float(landing)
+
     def _endowment_need(self, o, design=None):
         """(need, parent_keep) гарантии рождения — ровно те числа, которыми
         судит _endowment_ok (одно место: ветка мобилизации бака читает ту же
@@ -1405,7 +1484,6 @@ class Bot:
         отказ, не оценка).
         """
         if design is not None:
-            landing = o["ship"].get("landing_fuel")
             need = self._design_need_exact(o, design)
             # §9.5 (TZ-PHYSICAL-ENGINEERING-REALISM, 2026-12-29): the keep
             # side prices the mass the mother will ACTUALLY land with --
@@ -1423,20 +1501,20 @@ class Bot:
             # conservative, the 1.5 safety margin still stands on top.
             # Empty bay / equal mass / not derivable: the observed ticket
             # verbatim (no invented discount).
-            parent_keep = 0.0
-            if landing and landing > 0:
-                mass_now = self.dry + o["ship"]["hold"]
-                mass_post = self.dry + max(
-                    0.0, o["ship"]["hold"] - self._child_build_cost(o, design)
-                )
-                if mass_now > 0.0 and mass_post < mass_now:
-                    parent_keep = landing * (mass_post / mass_now)
-                else:
-                    parent_keep = float(landing)
+            # N55 (канон §24.3 п.2, 2026-12-27): база билета — форма
+            # ЗАГРУЗКИ гейта рождения среды, собственным зеркалом
+            # (Ф3 перевела ПОЛЕ наблюдения на летающую книгу — чужой
+            # вопрос для этого гейта; зонд n55_mobilization_probe.py).
+            parent_keep = self._own_birth_keep_kg(o, design)
             return need, parent_keep
         design = self._child_design(o)
         ue_child = _ue_of(design["engine"])
-        landing = o["ship"].get("landing_fuel")
+        # N55 (канон §24.3 п.1/п.3): пульс и легаси-keep читают ФОРМУ
+        # ЗАГРУЗКИ гейта рождения среды — собственным зеркалом, а не
+        # переместившимся полем Ф3 (до V-19 поле БЫЛО этой формой;
+        # калибровка ночей 17/22/25 восстановлена на её собственной базе).
+        keep_ticket = self._own_birth_keep_ticket(o)
+        landing = keep_ticket[1] if keep_ticket is not None else None
         mass_now = self.dry + o["ship"]["hold"]
         # D1-фикс, вторая половина (ТЗ §3): пульс-перенос структурно
         # когерентен ТОЛЬКО для uniform-матери — её посадка ступенчата, как
@@ -1771,8 +1849,15 @@ class Bot:
         v_orb = _num(birth.get("v_orb"), 0.0)
         if g <= 0.0 or v_orb <= 0.0:
             return None  # мир рождения неизвестен: не угадываем (ТЗ §4.4)
-        landing = ship_o.get("landing_fuel")
-        keep = landing if landing and landing > 0 else 0.0
+        # N55 (канон §24.3 п.4): ctx.keep — та же алгебра, что и гейт
+        # дизайна (_endowment_need на D0): форма ЗАГРУЗКИ гейта рождения
+        # среды, §9.5-скейлинг на после-стройной массе с ценой D0.
+        # До V-19 это читалось полем наблюдения; Ф3 перевела поле на
+        # летающую книгу, и V3-стена (1.5×keep > кап) молча опустошала
+        # ВСЁ пространство поиска (keep не зависит от кандидата) —
+        # измерено зондом n55_f3_probe.py (keep_ctx 754,016.7 при
+        # кап 900,000: decide=None у матки, которую среда пускает).
+        keep = self._own_birth_keep_kg(o, d0)
         lim = self.design_limits
         dry_lo, dry_hi = lim.get("dry_kg", [100_000.0, 320_000.0])
         fuel_lo, fuel_hi = lim.get("fuel_frac", [0.35, 1.6])
@@ -1936,7 +2021,27 @@ class Bot:
         if can_build and (not pioneer or hold > self._max_cargo(self.margin)):
             d0 = self._child_design(o)
             if self._endowment_ok(o):
-                return {"type": "build", "design": d0}
+                # N55 (канон §24.3 п.5): зеркальный V6-гейт сборки на
+                # легаси-пути. Измерено (зонд n55_f2_probe.py, живой флот
+                # полного эндовмента): легаси-путь предлагал d0 со
+                # стейджированным dv 17.28 < 20 — СРЕДА отказывала КАЖДЫЙ
+                # редрафром (design_invalid:delta_v_short ×23, SHIP_BUILT=0
+                # за 19 лет) — бот спамил невыполнимым, которое его
+                # СОБСТВЕННОЕ зеркало V6 знает (поиск V6 держит по
+                # построению, легаси-путь — не спрашивал). Провал ->
+                # падение в поиск (та же дисциплина, что у ядра:
+                # «не долбим невыполнимое»).
+                _ue_d0, _t_d0, _s_d0 = self._design_basis(d0, "landing")
+                if (
+                    self._staged_dv_kms(
+                        _num(d0.get("dry_kg"), 0.0),
+                        _num(d0.get("fuel_frac"), 1.0) * FUEL_CAP_KG,
+                        _ue_d0,
+                        int(_num(d0.get("stages"), 1) or 1),
+                    )
+                    >= DESIGN_MISSION_DV_KMS
+                ):
+                    return {"type": "build", "design": d0}
             search_design = self._viable_design(o, d0)
             if search_design is not None:
                 # Топливо сейчас коротко (V3 геометрию бака уже прошёл) или
@@ -3014,10 +3119,15 @@ class Bot:
         # Ребёнок получает CHILD_FUEL_SHARE топлива родителя. Если его сухая
         # масса слишком велика для его двигателя, он родится в орбите без
         # топлива даже на посадку и навсегда займёт слот флота. Оцениваем
-        # цену посадки на кг из наблюдения (landing_fuel / текущая масса) и
-        # ужимаем dry так, чтобы хватило на посадку + один взлёт.
+        # цену посадки на кг (форма ЗАГРУЗКИ гейта рождения / текущая масса)
+        # и ужимаем dry так, чтобы хватило на посадку + один взлёт.
+        # N55 (канон §24.3 п.3): пульс-цена посадки — та же ре-база: до
+        # V-19 поле БЫЛО формой загрузки; Ф3-поле (летающая книга) здесь
+        # занижало dry_max вдвое (измерено: зонд n55_mobilization_probe F2
+        # — миссионный d0 сжался до frac 0.54/1 движка).
         fuel_now = o["ship"]["fuel"]
-        landing = o["ship"].get("landing_fuel")
+        keep_ticket = self._own_birth_keep_ticket(o)
+        landing = keep_ticket[1] if keep_ticket is not None else None
         mass_now = self.dry + o["ship"]["hold"]
         if fuel_now > 0.0 and landing is not None and landing > 0.0 and mass_now > 0.0:
             k_land_parent = landing / mass_now          # кг топлива на кг массы

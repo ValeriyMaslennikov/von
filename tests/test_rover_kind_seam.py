@@ -38,11 +38,15 @@ def _of(events: list[dict], kind: str) -> list[dict]:
 
 
 def _designed_ship(sim: SimState, ship_id: str, kinds: tuple[str, ...],
-                   stocks: tuple[float, ...] | None = None):
-    """A LANDED designed probe at the legacy home world (sol-p1) whose
+                   stocks: tuple[float, ...] | None = None,
+                   planet_id: str = "sol-p1"):
+    """A LANDED designed probe whose
     stack declares `kinds` per stage via the DESIGN channel (the B-5
     genome field the spawn mirrors into stage_structs), with per-stage
-    stocks set when given. The uniform-legacy twin is the plain spawn."""
+    stocks set when given. The uniform-legacy twin is the plain spawn.
+    N55: the planet is a parameter (the default keeps every legacy
+    scene byte-identical; the (e)/(f) pump-back recall re-seeds at the
+    REAL universe's sol-ceres -- its dated note)."""
     ntp = "nuclear-thermal"
     n = len(kinds)
     g = Genome(
@@ -59,7 +63,7 @@ def _designed_ship(sim: SimState, ship_id: str, kinds: tuple[str, ...],
         traits={"boldness": 0.5, "drive": 0.5, "patience": 0.5,
                 "curiosity": 0.5},
     )
-    sim.spawn_ship(ship_id, "sol", "sol-p1", is_bot=False, genome=g)
+    sim.spawn_ship(ship_id, "sol", planet_id, is_bot=False, genome=g)
     ship = sim.ships[ship_id]
     assert ship.stage_families and ship.stage_structs, (
         "scene guard: the designed genome built a stack"
@@ -245,50 +249,81 @@ def test_pin_e_f_designed_pump_back_kind_checked() -> None:
     """(e)+(f) The boarding rover's leftover lands ONLY in tanks built
     for its substance: a storable-only stack places NOTHING (no event,
     the leftover vents -- the registered class-C); a stack WITH an LH2
-    stage places into it (bus-first among the matching)."""
-    # (e) storable-only: no event, the ship's tanks untouched
-    sim = SimState.create(42)
-    ship = _designed_ship(sim, "D-4", ("storable", "storable"),
-                          stocks=(200_000.0, 950_000.0))
-    _spawn_rover(sim, ship)  # the seam's own fabrication call (white-box)
-    from vnp_sim.universe.sim import rover_unit_id
+    stage places into it (bus-first among the matching).
 
-    rid = rover_unit_id(ship.id)
-    surface = sim.get_surface(ship.planet_id)
-    surface.units[rid].fuel_kg = 7_000.0
-    pool_before = ship.fuel_kg
-    sim.drain_events()
-    assert sim.recall(ship.id) is True
-    evs = sim.drain_events()
-    assert not _of(evs, "ROVER_FUEL_TRANSFERRED"), (
-        "no tank is built for the rover's substance: the leftover vents"
+    [DATED RE-SEED -- N55 (the V-19 fly book), 2026-12-27]: the recall
+    leg of both scenes moved to the REAL universe's sol-ceres. At the
+    legacy home (sol-p1) the anti-strand verdict now strands EVERY
+    recall honestly: the only leg of the seed-42 pair prices
+    33,652 m/s (the N53/N54-A route-block: mass ratio 47 in one tank --
+    no fuel level closes the gate, measured across the whole stock
+    band: the lean tanks refuse not_enough_fuel, the rich ones
+    ascent_would_strand). sol-ceres (g 0.277) flies the same designed
+    stack's climb in ~45 t -- the pump-back seam runs, and the KIND
+    semantics the pin is about are world-independent. The flag pops
+    ONLY inside this test (the colony-cycle precedent in
+    test_mass_ledger)."""
+    import os
+
+    saved = (
+        os.environ.get("VON_SOLAR_LEGACY"),
+        os.environ.get("VON_SOLAR_LEGACY_FROM_CONFTEST"),
     )
-    # the books balance WITHOUT the rover's 7 t: the only pool change is
-    # the climb the ASCENT_BURN event itself reports (fuel + leak) -- the
-    # leftover never entered the ship's tanks.
-    burn = _of(evs, "ASCENT_BURN")[0]
-    spent = burn["fuel_spent_kg"] + burn["leaked_kg"]
-    assert ship.fuel_kg == pytest.approx(pool_before - spent, abs=0.5)
+    os.environ.pop("VON_SOLAR_LEGACY", None)
+    os.environ.pop("VON_SOLAR_LEGACY_FROM_CONFTEST", None)
+    try:
+        # (e) storable-only: no event, the ship's tanks untouched
+        sim = SimState.create(42)
+        ship = _designed_ship(sim, "D-4", ("storable", "storable"),
+                              stocks=(200_000.0, 950_000.0),
+                              planet_id="sol-ceres")
+        _spawn_rover(sim, ship)  # the seam's own fabrication call (white-box)
+        from vnp_sim.universe.sim import rover_unit_id
 
-    # (f) with an LH2 stage: the leftover lands in IT, not in the storables
-    sim2 = SimState.create(42)
-    ship2 = _designed_ship(sim2, "D-5", ("LH2", "storable"),
-                           stocks=(200_000.0, 950_000.0))
-    _spawn_rover(sim2, ship2)  # the seam's own fabrication call (white-box)
-    from vnp_sim.universe.sim import rover_unit_id
+        rid = rover_unit_id(ship.id)
+        surface = sim.get_surface(ship.planet_id)
+        surface.units[rid].fuel_kg = 7_000.0
+        pool_before = ship.fuel_kg
+        sim.drain_events()
+        assert sim.recall(ship.id) is True
+        evs = sim.drain_events()
+        assert not _of(evs, "ROVER_FUEL_TRANSFERRED"), (
+            "no tank is built for the rover's substance: the leftover vents"
+        )
+        # the books balance WITHOUT the rover's 7 t: the only pool change is
+        # the climb the ASCENT_BURN event itself reports (fuel + leak) -- the
+        # leftover never entered the ship's tanks.
+        burn = _of(evs, "ASCENT_BURN")[0]
+        spent = burn["fuel_spent_kg"] + burn["leaked_kg"]
+        assert ship.fuel_kg == pytest.approx(pool_before - spent, abs=0.5)
 
-    rid2 = rover_unit_id(ship2.id)
-    surface2 = sim2.get_surface(ship2.planet_id)
-    surface2.units[rid2].fuel_kg = 7_000.0
-    aux_before = ship2.stage_structs[0].propellant_kg
-    bus_before = ship2.stage_structs[1].propellant_kg
-    sim2.drain_events()
-    assert sim2.recall(ship2.id) is True
-    evs2 = sim2.drain_events()
-    ev = _of(evs2, "ROVER_FUEL_TRANSFERRED")
-    assert ev, "the LH2 stage accepts the rover's leftover"
-    placed = ev[0]["fuel_kg"]
-    assert placed > 0.0
+        # (f) with an LH2 stage: the leftover lands in IT, not in the storables
+        sim2 = SimState.create(42)
+        ship2 = _designed_ship(sim2, "D-5", ("LH2", "storable"),
+                               stocks=(200_000.0, 950_000.0),
+                               planet_id="sol-ceres")
+        _spawn_rover(sim2, ship2)  # the seam's own fabrication call (white-box)
+        rid2 = rover_unit_id(ship2.id)
+        surface2 = sim2.get_surface(ship2.planet_id)
+        surface2.units[rid2].fuel_kg = 7_000.0
+        aux_before = ship2.stage_structs[0].propellant_kg
+        bus_before = ship2.stage_structs[1].propellant_kg
+        sim2.drain_events()
+        assert sim2.recall(ship2.id) is True
+        evs2 = sim2.drain_events()
+        ev = _of(evs2, "ROVER_FUEL_TRANSFERRED")
+        assert ev, "the LH2 stage accepts the rover's leftover"
+        placed = ev[0]["fuel_kg"]
+        assert placed > 0.0
+    finally:
+        for key, val in zip(
+            ("VON_SOLAR_LEGACY", "VON_SOLAR_LEGACY_FROM_CONFTEST"), saved,
+            strict=False,
+        ):
+            if val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = val
     # the books after the FULL recall: the LH2 tank gained the leftover
     # and paid ITS phase share of the climb (the ship's own basis algebra;
     # the storable bus tank paid its share and gained NOTHING -- the

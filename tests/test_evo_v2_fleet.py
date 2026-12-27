@@ -303,16 +303,42 @@ def test_decide_proposes_the_ranked_family_build() -> None:
     first and its inter row HONESTLY CLOSES (3.5 km/s cruise, the V7
     arrival booking) -- so the full decide() path keeps proposing a
     BIRTHING build and the night-23 feature pin stays a build pin, on
-    physics that actually flies.actually flies."""
+    physics that actually flies.
+
+    [DATED RE-PIN -- N55 (canon 24.3 п.5), 2026-12-27]: V-19 moved the
+    mission tickets the d0 fuel-sizing reads; the ranked chemical d0 at
+    this scene now lands at staged dv 12.62 < 20.0 -- the bot's OWN V6
+    mirror refuses it (exactly what the environment's delta_v_short
+    assembly gate does -- measured on the live full-endowment fleet:
+    23/23 such proposals refused, SHIP_BUILT=0 for 19 y, scripts/
+    n55_f2_probe.py). The honest decide() therefore does NOT propose
+    the ranked-but-unbuildable chemical, and the design search honestly
+    empties at this scene (the chemical k-clamp squeezed d0's dry to
+    the 112 t chemical floor; the NTP rungs all die on the V5 cluster
+    floor since the dry ladder only descends). The RANKING channel
+    itself is untouched and stays pinned (chemical evidence -> the
+    chemical d0 at the _child_design level). The no-probe pin survives
+    VERBATIM: its NTP d0 (staged dv 20.33) passes the same V6 mirror,
+    decide() proposes it and the environment accepts through the
+    mutation-redraw channel."""
     CHEM = "chemical"
     sim = _sim()
     mom = _spawn(sim, "sol-p1", "M-1", NTP)
     probe = _spawn(sim, "sol-p2", "CHEM-1", CHEM)
     probe.visited_stars = ("sol", "barnard")
-    action = _bot(sim, mom).decide(sim._bot_observation(mom))
-    assert isinstance(action, dict) and action["type"] == "build"
-    assert action["design"]["engine"] == CHEM
-    # the same scene without the probe: the legacy ladder engine
+    bot = _bot(sim, mom)
+    d0 = bot._child_design(bot._norm(sim._bot_observation(mom)))
+    # the ranking channel: the proven chemical evidence routes the draw
+    assert d0["engine"] == CHEM
+    # the full decide(): the ranked chemical is UNBUILDABLE at this scene
+    # (the bot's V6 mirror == the env's delta_v_short gate, both honest
+    # refusals) and the search empties -- decide() proposes NOTHING
+    # rather than spam the kernel with a known-unbuildable blueprint.
+    action = bot.decide(sim._bot_observation(mom))
+    assert action is None or action.get("type") != "build"
+    # the same scene without the probe: the legacy nuclear-thermal d0
+    # flies (staged dv 20.33 >= 20), decide() proposes the build and the
+    # environment accepts through the mutation-redraw channel.
     sim2 = _sim()
     mom2 = _spawn(sim2, "sol-p1", "M-1", NTP)
     action2 = _bot(sim2, mom2).decide(sim2._bot_observation(mom2))

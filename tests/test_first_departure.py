@@ -132,9 +132,21 @@ def test_the_mission_leg_is_reserved_before_recall(real_env) -> None:
     """The owner's screenshot scene: a LANDED probe whose tank covers
     ONLY the ascent lifts into the 2-t dead orbit. The NEW recall gate
     requires ascent + one menu leg; while the depot/hold can still
-    cover it the bot mobilizes (refine/load), it does not lift."""
+    cover it the bot mobilizes (refine/load), it does not lift.
+
+    [DATED RE-SEED -- N55 (the N54-B endowment fallout), 2026-12-27]:
+    the scene moved from the real sol-earth to the real sol-mars.
+    Since the founding endowment became the FULL tank (N54-B,
+    reproduction.py: the builder fills the tanks) the seed stack at
+    earth is TWR-UNLANDABLE (2 x 4.44 MN against 1.16 Mt x 9.82 = 0.78
+    -- the universe_real fly-out doctrine), so the deploy the scene
+    needs refuses honestly at earth. At mars (g 3.73, v_orb 3.32 km/s)
+    the same full-tank seed lands (the fly ticket 224,564.2 kg) and
+    the recall-reservation flow the pin is about runs verbatim (the
+    ascent-with-no-cargo 56,813.1 kg, the cheapest menu leg
+    349,916.1 kg -- ascent-only coverage must not lift)."""
     sim = SimState.create(seed=42)
-    ship = _orbiting_probe(sim, "M-1")
+    ship = sim.spawn_ship("M-1", "sol", "sol-mars", is_bot=False)
     bot = Bot(ship_id=ship.id, intel=sim._intel, rng=None, genome=None)
     # cache the ORBITING menu first (the recall gate reads the cached
     # quotes while LANDED -- the natural bot lifecycle)
@@ -158,10 +170,23 @@ def test_the_mission_leg_is_reserved_before_recall(real_env) -> None:
 def test_the_well_closure_mobilizes_the_hold(real_env) -> None:
     """The freeze-escape doctrine (night-25 + N33): when the gate is
     short but the HOLD can close it, the bot refines the exact deficit
-    (a bounded second target, never a loop)."""
+    (a bounded second target, never a loop).
+
+    [DATED RE-SEED -- N55 (the N54-B endowment fallout), 2026-12-27]:
+    the scene moved from the real sol-earth to the real sol-mars with
+    an honest program tank (100 t). At earth the seed's well NEVER
+    closes (measured across the whole tank band: the closure need
+    430-490 t against the TWR-unlandable full stack -- the fly-out
+    doctrine of universe_real); the gate-refine flow this pin is
+    about needs a world where the well CAN close: at mars the 100 t
+    program tank prices the honest closure need 166,249.8 kg, the
+    top-up closes the gate and the bot deploys (mining), never a bare
+    refine loop."""
     sim = SimState.create(seed=42)
-    ship = _orbiting_probe(sim, "W-1")
+    ship = sim.spawn_ship("W-1", "sol", "sol-mars", is_bot=False)
     bot = Bot(ship_id=ship.id, intel=sim._intel, rng=None, genome=None)
+    ship.hold_kg = 0.0
+    ship.set_tanks(100_000.0)
     o = bot._norm(sim._bot_observation(ship))
     need = bot._well_closure_need_kg(o)
     assert need is None or need > 0.0

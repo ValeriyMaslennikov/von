@@ -156,18 +156,34 @@ def test_pulse_wall_rescued_and_environment_accepts() -> None:
 
 def test_mother_keep_wall_stays_honest_none() -> None:
     """The MOTHER wall (found by the night-22 probes): 1.5*her own
-    landing ticket exceeds the tank (ff=0.8) -- no child design can fix
+    landing ticket exceeds the tank -- no child design can fix
     the mother's reserve; the channel returns None and decide() does not
     propose a build. The environment would have accepted (the base
     endowment is not keep-guarded) -- the bot refuses to strand itself;
-    the night-17 conservatism is preserved, not 'fixed'."""
+    the night-17 conservatism is preserved, not 'fixed'.
+
+    [DATED RE-SEED -- N55 (canon 24.3 п.2/п.4), 2026-12-27]: the wall
+    now binds on the POST-BUILD keep (the accepted §9.5 basis: the ore
+    that becomes the child is not her landing mass; V-19's F3 field move
+    had accidentally restored the raw CURRENT-mass wall via the fly
+    book). The old ff=0.8 scene (hold 350 t, d0 cost ~317.5 t) honestly
+    DISSOLVED on the post-build basis: 1.5*keep_post = 226.6 t <= the
+    360 t cap -- the build that empties her bay makes her landing
+    cheaper, and the channel may legally certify it. The wall CLASS is
+    re-seeded at ff=0.35 (cap 157.5 t): there 1.5*keep_post = 225.9 t >
+    cap for EVERY candidate (the post-build keep bottoms at the dry-hull
+    share, 1.5*150.6 t > 157.5 t) -- measured, the search returns None
+    and decide() never proposes a build (it may honestly refine toward
+    her OWN fly landing -- the deploy-gate consumer, the §24.2 split)."""
     sim = _sim()
-    mom = _mother(sim, fuel_frac=0.8, hold_kg=350_000.0)
+    mom = _mother(sim, fuel_frac=0.35, hold_kg=350_000.0)
     bot = _bot(sim, mom)
     o = bot._norm(sim._bot_observation(mom))
     d0 = bot._child_design(o)
     _need, keep = bot._endowment_need(o)
     assert 1.5 * keep > mom.fuel_cap_kg
+    keep_post = bot._own_birth_keep_kg(o, d0)
+    assert 1.5 * keep_post > mom.fuel_cap_kg
     assert bot._viable_design(o, d0) is None
     for _ in range(6):
         action = bot.decide(sim._bot_observation(mom))
@@ -310,7 +326,18 @@ def test_uniform_mother_pulse_path_is_byte_identical() -> None:
 
     Night 25: the formula lost its x2 -- the birth endowment is the
     LANDING share now (the child mines its own ascent pool at the depot,
-    the fleet's ISRU doctrine); the k-transfer itself is untouched."""
+    the fleet's ISRU doctrine); the k-transfer itself is untouched.
+
+    [DATED RE-PIN -- N55 (canon 24.3 п.1/п.3), 2026-12-27]: the pulse's
+    k-source is NO LONGER the observation's landing_fuel field -- V-19's
+    F3 moved that field to the FLY book (dry+hold+fuel, the deploy-gate
+    question), and the birth-gate mirrors (pulse + keep + the search
+    ctx) re-based onto the bot's OWN load-form mirror
+    (_own_birth_keep_ticket -- the env birth gate's parent_keep basis,
+    the corner-lemma form). The FORMULA is untouched -- only the k
+    input: k_land = load_ticket/(dry+hold), reproduced in-test from the
+    bot's own mirror; the field itself stays the deploy-gate consumers'
+    question (well gates, rescue refine)."""
     import math
 
     from vnp_sim.units.my_bot import _ue_of
@@ -321,8 +348,9 @@ def test_uniform_mother_pulse_path_is_byte_identical() -> None:
     o = bot._norm(sim._bot_observation(mom))
     need, keep = bot._endowment_need(o)
     d0 = bot._child_design(o)
-    landing = o["ship"]["landing_fuel"]
-    assert landing is not None and landing > 0.0
+    ticket = bot._own_birth_keep_ticket(o)
+    assert ticket is not None and ticket[1] > 0.0
+    landing = ticket[1]
     k_land = landing / (bot.dry + o["ship"]["hold"])
     ue_child = _ue_of(d0["engine"])
     k_child = math.expm1(math.log1p(k_land) * (bot.ue) / ue_child)
