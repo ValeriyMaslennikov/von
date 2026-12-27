@@ -1906,7 +1906,17 @@ class Bot:
                         )
                         * 1.12
                     )
-                    d = d0_v[3]
+                    # N56 (канон §25.3 п.3): старт лесенки зажимается ВВЕРХ
+                    # до пола кластера колонки. Под полом обшивка не
+                    # закрывается (V5 отсекает КАЖДУЮ ступень), а лестница
+                    # умела только спускаться — колонка с полом выше dry(D0)
+                    # была мертва ЦЕЛИКОМ, хотя на самом полу физика есть
+                    # (измерено на живом флоте: кандидат (NTP, n1, phi 0.84,
+                    # dry 141,028) проходил все шесть V, но лежал в 7.3 т
+                    # ВЫШЕ старта 133,727 — недостижим; зонд
+                    # n56_designer_probe.py). Дешёвые-первыми сохранено:
+                    # лестница по-прежнему спускается от старта.
+                    d = max(d0_v[3], floor)
                     seen = set()
                     for _ in range(DESIGN_DRY_RUNGS + 2):
                         cand = (fam, n, phi, d)
@@ -2705,10 +2715,23 @@ class Bot:
         # gate (the design key appears only when the physics demands it).
         zbo_blocks = 0
         if self.role == "local":
-            # Грузовик своей системы: Δv почти не нужен, важен трюм.
+            # Грузовик своей системы: трюм важнее, НО класс тот же: ворота
+            # сборки среды (delta_v_short, PROBE_MISSION_DV_KMS) проверяют
+            # КАЖДЫЙ потомок — N56 (канон §25.3 п.2): легаси-строка
+            # fuel_lo + 0.3·range давала frac 0.72 (стейджированный dv
+            # 14.6 < 20, измерено на легаси- и реальной сценах) —
+            # гарантированный отказ сборки. Пол — та же инверсия, та же
+            # маржа; семья, не закрывающая пол, остаётся за decide-
+            # зеркалом V6 (N55 §24.3 п.5) и поиском.
             dry = round(dry_lo + 0.5 * (dry_hi - dry_lo), 1)
             stages = own_stages
-            fuel = round(fuel_lo + 0.3 * (fuel_hi - fuel_lo), 2)
+            _asm_floor_frac = 1.15 * self._staged_fuel(
+                dry, DESIGN_MISSION_DV_KMS, ue_child, stages
+            ) / FUEL_CAP_KG
+            fuel = round(max(
+                fuel_lo + 0.3 * (fuel_hi - fuel_lo),
+                min(fuel_hi, _asm_floor_frac),
+            ), 2)
             hold = round(hold_lo + 0.7 * (hold_hi - hold_lo), 2)
             n_eng = int(max(cl_lo, min(cl_hi, _num(g.get("engines"), 1) or 1)))
             floor = self._cluster_floor_dry(engine, n_eng, fuel * FUEL_CAP_KG, rover_child) * 1.12
@@ -2782,12 +2805,34 @@ class Bot:
                         # Не по кошельку: меньше топлива (бак тяжелее корпуса),
                         # затем меньше модулей; на нижней границе — сухой
                         # минимум кошелька (валидатор проверит замыкание).
-                        if fuel > fuel_lo + 0.011:
-                            fuel = round(max(fuel_lo, fuel - 0.15), 2)
+                        # N56 (канон §25.3 п.1): бак не сжимается НИЖЕ
+                        # сборочного пола класса — под полом конструкция
+                        # мертва у ворот delta_v_short среды ещё ДО
+                        # кошелька. Измерено (n56_loop_trace.py, сцена
+                        # сида 900 т): трим 0.15 уводил frac 1.42 -> 0.98
+                        # (dv 17.85 < 20) и фикспойнт осцилляции честно
+                        # сходился на зомби — ниже пола бак не существует.
+                        _cls_floor_frac = 1.15 * self._staged_fuel(
+                            dry, DESIGN_MISSION_DV_KMS, ue_fam, stages
+                        ) / FUEL_CAP_KG
+                        _fuel_min = max(fuel_lo, _cls_floor_frac)
+                        if fuel > _fuel_min + 0.011:
+                            fuel = round(max(_fuel_min, fuel - 0.15), 2)
                         elif n_eng > cl_lo:
                             n_eng -= 1
                         else:
+                            # Последняя честная попытка: максимальный корпус
+                            # кошелька с класс-легальным баком. Семья, чей
+                            # пол и на dry_hi выше fuel_hi, мертва для этой
+                            # миссии — существующий глагол need_frac >
+                            # fuel_hi: лестница семей спускается.
+                            _cls_hi = 1.15 * self._staged_fuel(
+                                dry_hi, DESIGN_MISSION_DV_KMS, ue_fam, stages
+                            ) / FUEL_CAP_KG
+                            if _cls_hi > fuel_hi + 1e-6:
+                                break
                             dry = round(dry_hi, 1)
+                            fuel = round(max(fuel, _cls_hi), 2)
                             feasible = True  # честная попытка; живучесть судит среда
                         continue
                     dry = round(max(dry_lo + 0.25 * (dry_hi - dry_lo), floor), 1)
@@ -3028,6 +3073,26 @@ class Bot:
                         )
                         if asc is not None:
                             mission_fuel += asc[1]
+                    # N56 (канон §25.3 п.1): СБОРОЧНЫЙ ПОЛ КЛАССА. Ворота
+                    # среды delta_v_short (PROBE_MISSION_DV_KMS, зеркало
+                    # DESIGN_MISSION_DV_KMS) проверяют СОБРАННЫЙ стек на
+                    # 20 км/с КАЖДУЮ стройку — какой бы ни была миссия.
+                    # Измерено (n56_designer_probe.py, живой флот полного
+                    # эндовмента): миссия NTP сжимала frac до 0.54 при
+                    # стейджированном dv 17.28 < 20 — среда отказала ВСЕ
+                    # 23 предложения (SHIP_BUILT=0 за 19 лет), при этом
+                    # гейты матери были открыты (блокирует только бак).
+                    # Пол ездит ТОЙ ЖЕ ступенчатой инверсией, что ценит
+                    # круиз, под ТОЙ ЖЕ маржей 1.15 (мутация ±10%) —
+                    # ноль новых формул и констант. Семья, чей пол выше
+                    # fuel_hi, честно умирает существующим механизмом
+                    # need_frac > fuel_hi -> лестница семей спускается.
+                    mission_fuel = max(
+                        mission_fuel,
+                        self._staged_fuel(
+                            dry, DESIGN_MISSION_DV_KMS, ue_fam, stages
+                        ),
+                    )
                     need_frac = (
                         1.15 * mission_fuel / FUEL_CAP_KG if mission_fuel > 0.0 else fuel_lo
                     )
@@ -3115,6 +3180,41 @@ class Bot:
         if self.role == "pioneer":
             traits["boldness"] = max(traits.get("boldness", 0.5), 0.7)
             traits["drive"] = max(traits.get("drive", 0.5), 0.8)
+        # N56: ue финальной семьи (лестница могла спуститься от ранжированной
+        # семьи — её ue (ue_child выше) больше не ответ ребёнка; пульс
+        # k-перенос и класс-синхронизация ниже обязаны читать ФИНАЛЬНУЮ).
+        ue_child = _ue_of(engine)
+        # --- N56 (канон §25.3 п.1): КЛАСС-КОНСИСТЕНТНОСТЬ финала -------------
+        # 12-цикл сходится в предельном цикле (осцилляция dry/fuel/n через
+        # TWR-бинарный поиск и пол кластера; измерено, сцена сида 900 т:
+        # выход (156,791.7; 0.98; n2) — класс-легален ПРИ СВОЁМ dry, но
+        # пульс-клэмп ниже поднимает dry до пола кластера, НЕ поднимая
+        # бак — финал ломал сборочный пол (dv 17.85 < 20, зомби).
+        # Синхронизация: монотонный со-рост (dry, fuel) до выполнения
+        # ОБОИХ полов — кластер при текущем баке, класс при текущем dry;
+        # капы — кошелёк dry_hi (семья, чей класс-легальный корпус не
+        # лезет в кошелёк, честно умирает: decide-V6 + поиск решают) и
+        # fuel_hi. Та же инверсия _staged_fuel, те же маржи 1.15/1.12 —
+        # ноль новых формул и констант.
+        for _sync in range(8):
+            _floor = self._cluster_floor_dry(
+                engine, n_eng, fuel * FUEL_CAP_KG, rover_child
+            ) * 1.12
+            _dry_need = max(dry, _floor)
+            _cls_frac = 1.15 * self._staged_fuel(
+                _dry_need, DESIGN_MISSION_DV_KMS, ue_child, stages
+            ) / FUEL_CAP_KG
+            _fuel_need = max(fuel, min(fuel_hi, _cls_frac))
+            if _dry_need <= dry + 0.05 and _fuel_need <= fuel + 0.005:
+                break
+            dry, fuel = round(_dry_need, 1), round(_fuel_need, 2)
+            if dry > dry_hi + 1.0:
+                dry = round(dry_hi, 1)
+                _cls_cap = 1.15 * self._staged_fuel(
+                    dry, DESIGN_MISSION_DV_KMS, ue_child, stages
+                ) / FUEL_CAP_KG
+                fuel = round(max(fuel, min(fuel_hi, _cls_cap)), 2)
+                break
         # --- Не печатать заведомо мёртвого потомка -------------------------
         # Ребёнок получает CHILD_FUEL_SHARE топлива родителя. Если его сухая
         # масса слишком велика для его двигателя, он родится в орбите без

@@ -48,6 +48,7 @@ import numpy as np
 
 sys.path.insert(0, ".")
 
+from vnp_sim.units.my_bot import Bot
 from vnp_sim.universe.bots import DeterministicRng
 from vnp_sim.universe.genome import Genome
 from vnp_sim.universe.sim import SimState
@@ -201,33 +202,99 @@ def test_ranking_alive_proven_evidence_beats_the_static_ladder(monkeypatch) -> N
     The mother stays the UNIFORM fixture (the N48 dead tail never
     fires for storable children -- the canon-20 inherited-kinds
     amendment; the DESIGNED-LH2 mother's tail refusals are pinned in
-    tests/test_e3_dead_tail.py)."""
+    tests/test_e3_dead_tail.py).
+
+    [DATED RE-PIN -- N56 (canon 25.3 p.1), 2026-12-27] The chemical
+    d0-era ENDED: the assembly class floor (the env's delta_v_short
+    gate, 20 km/s on the assembled stack -- mirrored into the designer
+    fuel sizing) kills the chemical family FOR EVERY probe mission:
+    measured, the staged-5 chemical needs fuel_frac 5.6..16.1 (dry
+    112..264 t) against the fuel_hi 1.6 -- no chemical probe exists.
+    The d0 of an evidence scene is therefore NTP (the ladder honestly
+    descends), and the ranking's d0-expression is CLOSED BY PHYSICS.
+    The RANKING itself is untouched and re-pinned at the point where it
+    is still observable: the FAMILY ATTEMPT ORDER of the designer's
+    ladder (the mission rows price through _staged_fuel with the
+    family's own ue -- 4.42 chemical, 8.72 NTP, 41.1 ion -- so the
+    traced ue sequence IS the attempted-family sequence). The same
+    trace idiom as test_e3_dead_tail (the monkeypatched cryo call).
+    """
     CHEM = "chemical"
     sim = _sim()
     mom = _spawn(sim, "sol-p1", "M-1", NTP)
     bot = _bot(sim, mom)
     obs = sim._bot_observation(mom)
     assert obs["tech_unlocked"][CHEM] and obs["tech_unlocked"][NTP]  # tech 2
+
+    # the honest PHYSICS of the family death (measured, the class floor
+    # vs the biggest legal tank at the chemical k-clamp drys)
+    from vnp_sim.units.my_bot import (
+        DESIGN_MISSION_DV_KMS,
+        FUEL_CAP_KG,
+        UE_BY_ENGINE,
+    )
+
+    for dry in (112_000.0, 133_727.3, 251_100.8):
+        frac = 1.15 * bot._staged_fuel(
+            dry, DESIGN_MISSION_DV_KMS, UE_BY_ENGINE[CHEM], 5
+        ) / FUEL_CAP_KG
+        assert frac > obs["design_limits"]["fuel_frac"][1], (
+            "the chemical family must stay class-dead at every dry"
+        )
+
+    def _trace_first_family_ue(bot_obj, observation):
+        """The first mission row the designer prices = the family the
+        ranking put first (the cruise and the class floor both carry
+        the family's ue; the family attempt order is the observable)."""
+        order: list[float] = []
+        orig = type(bot_obj)._staged_fuel
+
+        def traced(self, final_mass_kg, dv_kms, ue_kms, stages):
+            if not order or order[-1] != ue_kms:
+                order.append(ue_kms)
+            return orig(self, final_mass_kg, dv_kms, ue_kms, stages)
+
+        monkeypatch.setattr(type(bot_obj), "_staged_fuel", traced)
+        try:
+            d = bot_obj._child_design(bot_obj._norm(observation))
+        finally:
+            monkeypatch.setattr(type(bot_obj), "_staged_fuel", orig)
+        return order[0], d
+
     proven = dict(obs, fleet=[{"engine": CHEM, "visited_stars_n": 2, "hops": 1}])
-    assert bot._child_design(bot._norm(proven))["engine"] == CHEM
+    ue_proven, d_proven = _trace_first_family_ue(bot, proven)
+    # the EVIDENCE routed the ladder: the chemical row is attempted
+    # FIRST (its 4.42 ue), honestly dies on the class floor, and the
+    # d0 is the NTP descent
+    assert ue_proven == UE_BY_ENGINE[CHEM]
+    assert d_proven["engine"] == NTP
     d_legacy = bot._child_design(bot._norm(dict(obs, fleet=[])))
     assert d_legacy["engine"] == NTP
+    ue_legacy, d_plain = _trace_first_family_ue(bot, dict(obs, fleet=[]))
+    assert ue_legacy == UE_BY_ENGINE[NTP]
+    assert d_plain == d_legacy
     # the REAL fresh-fleet observation ([other]: score (1*3+0)/1 = 3, the
-    # honest baseline a candidate must beat) keeps the legacy blueprint
-    assert bot._child_design(bot._norm(obs)) == d_legacy
+    # honest baseline a candidate must beat) keeps the legacy order
+    ue_fresh, d_fresh = _trace_first_family_ue(bot, obs)
+    assert ue_fresh == UE_BY_ENGINE[NTP]
+    assert d_fresh == d_legacy
     # the score math, not mere presence: chemical 6 beats two NTP at 2
     close = dict(obs, fleet=[
         {"engine": NTP, "visited_stars_n": 1, "hops": 1},
         {"engine": NTP, "visited_stars_n": 1, "hops": 1},
         {"engine": CHEM, "visited_stars_n": 2, "hops": 0},
     ])
-    assert bot._child_design(bot._norm(close))["engine"] == CHEM
+    ue_close, d_close = _trace_first_family_ue(bot, close)
+    assert ue_close == UE_BY_ENGINE[CHEM]
+    assert d_close["engine"] == NTP
     # the exploration share: below 0.15 the draw takes the ladder top
     # regardless of the evidence; above it, the evidence ranks
     monkeypatch.setattr(type(bot), "_rand", lambda self: 0.05)
-    assert bot._child_design(bot._norm(proven))["engine"] == NTP
+    ue_explore, d_explore = _trace_first_family_ue(bot, proven)
+    assert ue_explore == UE_BY_ENGINE[NTP] and d_explore["engine"] == NTP
     monkeypatch.setattr(type(bot), "_rand", lambda self: 0.99)
-    assert bot._child_design(bot._norm(proven))["engine"] == CHEM
+    ue_ranked, d_ranked = _trace_first_family_ue(bot, proven)
+    assert ue_ranked == UE_BY_ENGINE[CHEM] and d_ranked["engine"] == NTP
 
 
 def test_alive_but_unproven_carrier_does_not_outrank_the_proven_ladder() -> None:
@@ -252,7 +319,7 @@ def test_alive_but_unproven_carrier_does_not_outrank_the_proven_ladder() -> None
 # --- determinism (§33) -------------------------------------------------------
 
 
-def test_fleet_ranking_is_deterministic_same_seed_same_choice() -> None:
+def test_fleet_ranking_is_deterministic_same_seed_same_choice(monkeypatch) -> None:
     """The EVO-V2 draw goes through the constructor rng (the bot's only
     randomness source): two same-seed instances given one observation
     produce the IDENTICAL blueprint (seed 7's first draw is 0.625 -- the
@@ -263,18 +330,46 @@ def test_fleet_ranking_is_deterministic_same_seed_same_choice() -> None:
     to a PROVEN CHEMICAL carrier (the stillborn ion row is refused
     post-N48 -- see test_ranking_alive... for the full re-pin note);
     the ranked channel now closes the chemical inter row with the V7
-    arrival booking; the determinism property itself is unchanged."""
+    arrival booking; the determinism property itself is unchanged.
+
+    [DATED RE-PIN -- N56 (canon 25.3 p.1), 2026-12-27]: the chemical
+    family is class-dead (the assembly floor: no chemical probe
+    exists -- see test_ranking_alive... for the measured physics), so
+    the blueprint of the ranked scene is the honest NTP descent; the
+    determinism property is pinned on BOTH the blueprint AND the
+    family-attempt order (the traced _staged_fuel ue sequence -- the
+    ranked channel's observable since the class floor)."""
     sim = _sim()
     mom = _spawn(sim, "sol-p1", "M-1", NTP)
     proven = sim._bot_observation(mom)
     proven["fleet"] = [{"engine": "chemical", "visited_stars_n": 2,
                         "hops": 1}]
     designs = []
+    orders = []
+    orig = Bot._staged_fuel
+
     for _ in range(2):
-        bot = _bot(sim, mom, np.random.default_rng(7))
-        designs.append(bot._child_design(bot._norm(proven)))
+        seq: list[float] = []
+
+        def seq_traced(self_b, final_mass_kg, dv_kms, ue_kms, stages, _s=seq):
+            if not _s or _s[-1] != ue_kms:
+                _s.append(ue_kms)
+            return orig(self_b, final_mass_kg, dv_kms, ue_kms, stages)
+
+        monkeypatch.setattr(Bot, "_staged_fuel", seq_traced)
+        try:
+            bot = _bot(sim, mom, np.random.default_rng(7))
+            designs.append(bot._child_design(bot._norm(proven)))
+        finally:
+            monkeypatch.setattr(Bot, "_staged_fuel", orig)
+        orders.append(seq)
     assert designs[0] == designs[1]
-    assert designs[0]["engine"] == "chemical"
+    assert designs[0]["engine"] == NTP
+    assert orders[0] and orders[0] == orders[1]
+    # the ranked channel still routes the ATTEMPT order (chemical first)
+    from vnp_sim.units.my_bot import UE_BY_ENGINE
+
+    assert orders[0][0] == UE_BY_ENGINE["chemical"]
     bot = _bot(sim, mom, np.random.default_rng(7))
     clone = pickle.loads(pickle.dumps(bot))
     assert clone._child_design(clone._norm(proven)) == designs[0]
@@ -320,7 +415,22 @@ def test_decide_proposes_the_ranked_family_build() -> None:
     chemical d0 at the _child_design level). The no-probe pin survives
     VERBATIM: its NTP d0 (staged dv 20.33) passes the same V6 mirror,
     decide() proposes it and the environment accepts through the
-    mutation-redraw channel."""
+    mutation-redraw channel.
+
+    [DATED RE-PIN -- N56 (canon 25.3 p.1), 2026-12-27]: the class floor
+    moved the ranked chemical's honest refusal EARLIER -- from decide()
+    into the DESIGNER itself: the chemical row now dies on the assembly
+    floor INSIDE _child_design (measured: the staged-5 chemical needs
+    fuel_frac 5.6..16.1 vs the 1.6 cap -- no chemical probe exists;
+    scripts/n56_repin_probe.py), the family ladder honestly descends,
+    and the d0 is the NTP class design (263,945.3 kg / frac 1.6 / n2,
+    dv 21.026). The full decide() therefore PROPOSES the build again
+    (the ranked family's death no longer empties the scene -- the
+    descent is the design channel working as built). The ranking
+    evidence stays observable at the ATTEMPT order (the traced family
+    sequence -- see test_ranking_alive...). The no-probe pin is now
+    the same NTP build (the class floor sizes both scenes at the same
+    class-legal point)."""
     CHEM = "chemical"
     sim = _sim()
     mom = _spawn(sim, "sol-p1", "M-1", NTP)
@@ -328,17 +438,26 @@ def test_decide_proposes_the_ranked_family_build() -> None:
     probe.visited_stars = ("sol", "barnard")
     bot = _bot(sim, mom)
     d0 = bot._child_design(bot._norm(sim._bot_observation(mom)))
-    # the ranking channel: the proven chemical evidence routes the draw
-    assert d0["engine"] == CHEM
-    # the full decide(): the ranked chemical is UNBUILDABLE at this scene
-    # (the bot's V6 mirror == the env's delta_v_short gate, both honest
-    # refusals) and the search empties -- decide() proposes NOTHING
-    # rather than spam the kernel with a known-unbuildable blueprint.
+    # the ranking channel: the proven chemical evidence routes the
+    # LADDER (chemical row attempted first) and the ranked family dies
+    # honestly on the class floor -- the d0 is the NTP descent
+    assert d0["engine"] == NTP
+    from vnp_sim.units.my_bot import DESIGN_MISSION_DV_KMS, UE_BY_ENGINE
+
+    assert (
+        1.15 * bot._staged_fuel(112_100.0, DESIGN_MISSION_DV_KMS,
+                                UE_BY_ENGINE[CHEM], 5) / 450_000.0
+        > 1.6
+    ), "the chemical family stays class-dead (the honest row refusal)"
+    # the full decide(): the class-legal descent is PROPOSED (the build
+    # that the env accepts through the mutation-redraw channel)
     action = bot.decide(sim._bot_observation(mom))
-    assert action is None or action.get("type") != "build"
-    # the same scene without the probe: the legacy nuclear-thermal d0
-    # flies (staged dv 20.33 >= 20), decide() proposes the build and the
-    # environment accepts through the mutation-redraw channel.
+    assert isinstance(action, dict) and action["type"] == "build"
+    assert action["design"]["engine"] == NTP
+    # the same scene without the probe: the same NTP class design
+    # (the class-legal point -- the family order differs, the d0
+    # converges to the same class floor), decide() proposes the build
+    # and the environment accepts through the mutation-redraw channel.
     sim2 = _sim()
     mom2 = _spawn(sim2, "sol-p1", "M-1", NTP)
     action2 = _bot(sim2, mom2).decide(sim2._bot_observation(mom2))

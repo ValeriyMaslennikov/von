@@ -201,7 +201,14 @@ def test_the_bot_finds_a_liftable_design_on_earth(real_env):
     Earth ascent ticket 8.35 km/s / 144.4 t at liftoff T = 2.29; the
     landing ticket 8.57 km/s / 149.6 t; the birth endowment (the LANDING
     share) 187.0 t against a 621 t tank.
-    """
+
+    [DATED RE-PIN -- N56 (canon 25.3), 2026-12-27]: the assembly class
+    floor re-sized the walk's starting d0 and the found candidate moved
+    with it: the class-legal point is now dry 263,945.3 / ff 1.6 (the
+    n2 cluster floor, dv 21.026); the Earth tickets follow the dry:
+    ascent 8,390.3 m/s / 152,862.9 kg at liftoff T = 2.169; landing
+    8,624.6 m/s / 158,692.3 kg. Measured scripts/n56_repin_probe.py
+    P3 (every scene measured BEFORE the pin edit)."""
     sim = SimState.create(seed=42)
     mom = _orbiting_mother(sim)
     from vnp_sim.units.my_bot import Bot
@@ -214,8 +221,8 @@ def test_the_bot_finds_a_liftable_design_on_earth(real_env):
     assert star["engine"] == NTP
     assert star["engines"] == 2
     assert star["stages"] == 5
-    assert star["dry_kg"] == pytest.approx(251_100.8, rel=1e-6)
-    assert star["fuel_frac"] == pytest.approx(1.38, rel=1e-6)
+    assert star["dry_kg"] == pytest.approx(263_945.3, rel=1e-6)
+    assert star["fuel_frac"] == pytest.approx(1.6, rel=1e-6)
     # The honest Earth tickets of the found design (printed from the run).
     from vnp_sim.units.my_bot import ENGINE_THRUST_KN, _ue_of
 
@@ -229,11 +236,11 @@ def test_the_bot_finds_a_liftable_design_on_earth(real_env):
         star["dry_kg"], v_orb, thrust, g, _ue_of(NTP), 5, "ascent"
     )
     assert land is not None and asc is not None
-    assert asc[0] == pytest.approx(8_347.0, abs=10.0)
-    assert asc[1] == pytest.approx(144_400.0, rel=0.02)
+    assert asc[0] == pytest.approx(8_390.3, abs=10.0)
+    assert asc[1] == pytest.approx(152_862.9, rel=0.02)
     # The liftoff T of the ascent stack.
     t_liftoff = thrust / ((star["dry_kg"] + asc[1]) * g)
-    assert t_liftoff == pytest.approx(2.29, abs=0.05)
+    assert t_liftoff == pytest.approx(2.169, abs=0.05)
     # The birth endowment is the LANDING share (the ascent is the child's
     # own ISRU refill), and both burns fit the child's tank.
     tank = star["fuel_frac"] * 450_000.0

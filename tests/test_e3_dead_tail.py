@@ -244,7 +244,16 @@ def test_designed_lh2_mother_pays_the_tail_and_falls_to_the_reserve() -> None:
     assert landed, "the reserve must be able to land at home loaded"
     # the inter pipeline for THIS mother is empty: no family closed it
     # (the design is the reserve -- dry/tank are the intra class numbers)
-    assert d["fuel_frac"] < 1.6
+    # [DATED RE-PIN -- N56 (canon 25.3 p.1), 2026-12-27]: the assembly
+    # class floor sizes the INTRA RESERVE TOO (the env's delta_v_short
+    # gate is class-universal) -- the reserve's tank now runs AT the
+    # fuel_hi cap (measured scripts/n56_repin_probe.py P4: frac 1.6,
+    # the class floor 1.6492 with the 1.15 margin -- the unmargined
+    # floor 1.434 fits, dv 21.026 >= 20, class-legal). The reserve stays
+    # the intra answer: the tank is the class floor's, NOT an inter
+    # booking (the tail-priced inter rows all broke -- the asserts
+    # above carry the megaton-drift evidence).
+    assert d["fuel_frac"] <= 1.6
 
 
 def test_von_cryo_gate_off_keeps_the_pre_party_books() -> None:

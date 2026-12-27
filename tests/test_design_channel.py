@@ -533,14 +533,23 @@ def test_legacy_default_calls_are_byte_identical() -> None:
     # Night 25 re-derivation: need = 1.25 * landing (the endowment; the
     # ascent is the child's own ISRU refill) -- the land+ascend figure
     # 252,136 became 127,132 (the landing share of the same tickets).
-    assert need_exact == pytest.approx(127_132.4, rel=1e-3)
+    # [DATED RE-PIN -- N56 (canon 25.3 p.1), 2026-12-27]: the assembly
+    # class floor re-sized THIS scene's d0 (the child dry 251,100.8 ->
+    # 263,945.3, frac 1.38 -> 1.6 -- the class-legal point at the n2
+    # cluster floor; measured scripts/n56_repin_probe.py P1, dv 21.026
+    # >= 20) -- the child's landing ticket follows its dry: 127,132.4 ->
+    # 132,543.4. The ALGEBRA is byte-identical (the four design=None
+    # asserts above are green): need stays EXACTLY 1.25 * landing.
+    assert need_exact == pytest.approx(132_543.4, rel=1e-3)
     # §9.5 (2026-12-29): the design-branch keep prices the POST-BUILD
     # mass (the build stock becomes the child, not her landing mass;
     # my_bot._endowment_need docstring carries the derivation) -- the
     # old 314,073 was the CURRENT-mass ticket with the full 350 t hold
     # aboard. Here: landing * (dry + hold - cost(d0)) / (dry + hold)
-    # = 314,073 * (260,000 + 32,500) / 610,000 ≈ 150,588.
-    assert keep == pytest.approx(150_587.9, rel=1e-3)
+    # = 313,502.5 * (260,000 + 20,068.4) / 610,000 ~= 144,201.2
+    # ([DATED RE-PIN -- N56]: cost(d0) moved with the d0's dry,
+    # 317,525 -> 329,931.6; the formula byte-identical).
+    assert keep == pytest.approx(144_201.2, rel=1e-3)
 
 
 # --- determinism / replay / no-new-state ------------------------------------
