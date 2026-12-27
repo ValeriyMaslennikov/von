@@ -129,17 +129,43 @@ async def _check(uri: str) -> int:
         # Surface view: open a planet -> true-scale Mercator chart (PNG).
         # N24: the id rides the LIVE snapshot (the real universe has no
         # seeded sol-p1; the check must hold in BOTH universes).
-        view_pid = "sol-p1"
+        # N56: the legacy default "sol-p1" is NOT a real-universe planet --
+        # the gateway answers `unknown planet_id` (an ERROR message the
+        # old loop never checked) and no world_info ever arrives; the
+        # honest pick is the sid's OWN planet from the live snapshot, and
+        # the fallback is a planet that universe_info PROVES exists (the
+        # check must not invent ids the catalog never seeded).
+        known_pids = {p["id"] if isinstance(p, dict) else p
+                      for p in info["planets"]}
+        sol_pids = [p for p in known_pids
+                    if p.startswith("sol-")] or sorted(known_pids)
+        view_pid = None
         for m in reversed(HISTORY):
-            if m.get("type") == "space_snapshot":
-                for s in m["ships"]:
-                    if (not view_pid or view_pid == "sol-p1") \
-                            and s["id"] == sid:
-                        view_pid = s["planet_id"] or view_pid
-                        break
+            if m.get("type") != "space_snapshot":
+                continue
+            for s in m["ships"]:
+                if s["id"] == sid and s.get("planet_id") in known_pids:
+                    view_pid = s["planet_id"]
+                    break
+            if view_pid:
+                break
+        if not view_pid:
+            view_pid = next((s.get("planet_id") for m in reversed(HISTORY)
+                             for s in m.get("ships", [])
+                             if m.get("type") == "space_snapshot"
+                             and s.get("planet_id") in known_pids), None)
+        if not view_pid:
+            view_pid = sol_pids[0]
+        assert view_pid in known_pids, f"view planet {view_pid} not in catalog"
         print("e2e: view_planet ->", view_pid)
         await ws.send(json.dumps({"type": "view_planet", "planet_id": view_pid}))
-        world = await recv_until(ws, lambda m: m["type"] == "world_info")
+        world = await recv_until(
+            ws,
+            lambda m: m["type"] == "world_info"
+            or m.get("type") == "error",
+            timeout=15.0,
+        )
+        assert world.get("type") != "error", f"gateway error: {world.get('detail')}"
         assert world["width"] == 256 and world["height"] == 128
         assert world["map_meta"]["proj"] == "mercator"
         assert len(world["map_png"]) > 100_000  # base64 survey chart
