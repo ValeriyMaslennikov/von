@@ -1939,6 +1939,28 @@ class Bot:
                         d = d_next
         return None
 
+    def _affordable_inter_star(self, o):
+        """N59 (канон §27.2): самый дешёвый ДОСТУПНЫЙ межзвёздный ряд меню
+        к звезде, ОТЛИЧНОЙ от текущей (мёртвой) цели и от дома. Цены —
+        только кэш меню (окружения); None — таких строк нет."""
+        ship = o["ship"]
+        dead = self.target_star
+        best_star, best_fuel = None, None
+        for t in (self.targets or {}).values():
+            if not isinstance(t, dict) or not t.get("inter"):
+                continue
+            star = t.get("star")
+            if not star or star == dead or star == ship["star"]:
+                continue
+            if not t.get("ok") or not t.get("land_ok", True):
+                continue  # только честно доступные строки (меню решает)
+            fuel = t.get("fuel")
+            if fuel is None or fuel == float("inf"):
+                continue
+            if best_fuel is None or fuel < best_fuel:
+                best_star, best_fuel = star, fuel
+        return best_star
+
     def _when_orbiting(self, o):
         self.land_tick, self.stall_ref = None, None
         ship = o["ship"]
@@ -2008,7 +2030,22 @@ class Bot:
                 ):
                     pioneer_stuck = True  # jettison is the only way
                 else:
-                    self.role, pioneer = "local", False  # до другой звезды так не долететь
+                    # N59 (канон §27.2): назначенная цель не помещается в бак
+                    # НИ ПРИ КАКОМ заполнении. Честная альтернатива — ДОСТУПНАЯ
+                    # межзвёздная строка меню ДРУГОЙ звезды (цены меню —
+                    # единственный источник): перебор цели лучше молчаливой
+                    # демотации; если строк нет — та же честная демотация.
+                    _alt = self._affordable_inter_star(o)
+                    if _alt is not None:
+                        self.target_star = _alt
+                        if self._star_flight_possible(o):
+                            if ship["fuel"] + EPS_KG \
+                                    >= self._star_ticket(o) * self.margin:
+                                pass  # новая цель доступна сейчас: шаг 3 выкупит
+                            else:
+                                pioneer_stuck = True  # новая цель: копим
+                    else:
+                        self.role, pioneer = "local", False  # до другой звезды так не долететь
         # 1) стройка: копия — самый быстрый рост флота. Первопроходец перед стартом не
         #    строит (копит топливо), кроме случая, когда руда в трюме мешает старту.
         #    EVO-V1: при каждой стройке предлагается новый чертёж, чтобы
@@ -2213,6 +2250,14 @@ class Bot:
             # «здесь копать бессмысленно»: медленная планета, следующий
             # опрос уйдёт по leave-ходу (не входим — и не стоим вечно).
             if need is None or fuel + hold + EPS_KG < need:
+                self.slow_planet = ship["planet"]
+            elif not self._well_round_trip_ok(o) and hold <= EPS_KG:
+                # N59 (канон §27.2): колодец план не закрывает НИ ПРИ КАКОМ
+                # баке (взвешивание не сходится), а мобилизовать нечего
+                # (трюм пуст — refine-ветка выше не может закрыть дефицит).
+                # Наблюдаемое сравнение, которое стратегический стол обязан
+                # исполнить: вечное ожидание против доступной строки меню.
+                # Тот же honest-leave канал (slow_planet -> leave-ход).
                 self.slow_planet = ship["planet"]
             return None
         # PHYS stage 7b: трюм с рудой и голодный бак — мобилизуем трюм в

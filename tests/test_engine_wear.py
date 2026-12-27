@@ -120,17 +120,20 @@ def test_ship_burn_hours_accumulate_on_every_burn() -> None:
     assert ship.engine_s == 0.0 and ship.ue_ms == pytest.approx(ue_nom)
     stack = ship.dry_kg + ship.hold_kg
     planet = sim.planet(ship.planet_id)
-    # [DATED RE-PIN -- N55 (V-19, canon 23.1 -- the ONE-BOOK calendar),
-    # 2026-12-27]: every executed burn's SECONDS ride the REAL ignition
-    # stack: dv is the gravity-loss requirement of the FULL stack
-    # (surface_burn_ticket_ignition -- the fly form; the pre-V-19 pin
-    # priced the load-form pool stack: dv 6.39 km/s, t 299.1 s) and the
-    # kernel books t = dv * m0/F at its own convention -- the m0 the
-    # booking passes is the stack AFTER the burn's fuel draw (measured
-    # exactly: the landing books dv 11,127.0 m/s, pool 147,943.4 kg,
-    # t 1876.8553 s bit-for-bit on this reconstruction). The rover's
-    # deploy transfer is a FUEL LINE (no hours); its recall boarding
-    # and pump-back both ride the ascent's ignition stack.
+    # [DATED RE-PIN -- N59 (canon §27.1, the hours' ONE-BOOK completion),
+    # 2026-12-57]. History: N55 (2026-12-27) pinned the hours on the
+    # POST-DRAW stack (t = dv*(m0-f)/F, t_land 1876.8553 s bit-exact) --
+    # the honest mirror of what the kernel ACTUALLY banked then, with the
+    # comment/code divergence registered as the N55 leftover. The N58
+    # audit (scripts_n57/n58_burn_audit.py) measured the divergence on
+    # every burn class: the landing under-banked -20.6%, the ascent
+    # -15.3%, the flyby -15.2% against the V-19 doctrine (price ==
+    # booking == debit == execution == hours == calendar on ONE ignition
+    # basis). N59 moved the three diverging sites (deploy/recall/
+    # _book_assist_transit) to capture the ignition mass BEFORE the draw;
+    # the other classes were already ignition-based. The oracle now
+    # reconstructs the DOCTRINE: t = dv * m0_ignition / F (the same m0
+    # the ticket priced).
     ue_sur, thrust_sur, stages_sur = ship.surface_burn_params()
     m0_land = stack + ship.fuel_kg
     land_ticket = surface_burn_ticket_ignition(
@@ -138,7 +141,7 @@ def test_ship_burn_hours_accumulate_on_every_burn() -> None:
         surface_gravity_ms2(planet), ue_sur, stages_sur, phase="landing",
     )
     dv_land, f_land = land_ticket
-    t_land = dv_land * (m0_land - f_land) / ship.thrust_n
+    t_land = dv_land * m0_land / ship.thrust_n
     assert sim.deploy("probe-1") is True  # landing burn
     assert ship.engine_s == pytest.approx(t_land)
     # the rover craft took its transfer at deploy (a fuel line, not hours)
@@ -155,7 +158,7 @@ def test_ship_burn_hours_accumulate_on_every_burn() -> None:
         surface_gravity_ms2(planet), ue_sur, stages_sur, phase="ascent",
     )
     dv_asc, f_asc = asc_ticket
-    t_asc = dv_asc * (m0_asc - f_asc) / ship.thrust_n
+    t_asc = dv_asc * m0_asc / ship.thrust_n  # N59: the ignition form
     assert sim.recall("probe-1") is True  # ascent burn on top
     assert ship.engine_s == pytest.approx(t_land + t_asc)
     assert ship.engine_hours > 0.0

@@ -208,6 +208,13 @@ class FleetMixin:
             and ship.stage_fuel_kg(ship.bus_stage_index) + 1e-9 < fuel_req + leak
         ):
             return self._fail(ship, "not_enough_fuel")
+        # N59 (canon §27.1): the hours' mass basis is captured BEFORE the
+        # draw -- the SAME ignition stack the ticket priced (V-19's one
+        # book: price == booking == debit == execution == hours). The old
+        # call read ship.fuel_kg AFTER the draw and banked the descent on
+        # the POST-LANDING mass (measured: 617.36 s instead of 777.06 s,
+        # -20.6% under-aging -- the N55 comment/code divergence class).
+        _ign_land = ship.dry_kg + ship.hold_kg + ship.fuel_kg
         ship.draw_stage_fuel(ship.bus_stage_index, fuel_req)
         # PHASE 3-T: the throttled electric booking banks the REAL duration
         # (t = dv*m0/F_eff = t_nominal/theta -- the 1/theta engine hours).
@@ -230,9 +237,10 @@ class FleetMixin:
             if theta < 1.0 and ship.stage_family_electric(ship.bus_stage_index)
             else None,
             stage=ship.bus_stage_index,
-            # N51 (V-19): the descent pushed the REAL stack (the whole
-            # tank rode down -- the same m0 the ticket priced).
-            ignition_mass_kg=ship.dry_kg + ship.hold_kg + ship.fuel_kg,
+            # N51 (V-19) + N59 (§27.1): the descent pushed the REAL stack
+            # (the whole tank rode down -- the same m0 the ticket priced,
+            # captured BEFORE the draw).
+            ignition_mass_kg=_ign_land,
         )  # PHYS stage 3: landing-burn hours
         ship.book_burn_draw(theta, draw_demand_w, t_land)
         self._note_engine_service(
@@ -805,6 +813,11 @@ class FleetMixin:
             ship, fuel_kg=fuel_post, bus_fuel_kg=bus_post
         )["stranded"]:
             return self._fail(ship, "ascent_would_strand")
+        # N59 (canon §27.1): the hours' mass basis is captured BEFORE the
+        # phase draws -- the ignition stack the ticket priced (the old
+        # call read the tank after the draws and under-banked the climb's
+        # hours by the ticket/tank ratio; measured -15.3%).
+        _ign_lift = ship.dry_kg + ship.hold_kg + ship.fuel_kg
         if ship.stage_families and basis is not None:
             for k, jj in enumerate(phase_tanks):
                 ship.draw_stage_fuel(jj, fuel_req * phase_shares[k])
@@ -839,9 +852,10 @@ class FleetMixin:
             fuel_req,
             booked_lift,
             stage=ship.bus_stage_index,
-            # N51 (V-19): the climb pushed the REAL stack (the tank the
-            # fuel line left at ignition -- the same m0 the ticket priced).
-            ignition_mass_kg=ship.dry_kg + ship.hold_kg + ship.fuel_kg,
+            # N51 (V-19) + N59 (§27.1): the climb pushed the REAL stack
+            # (captured BEFORE the phase draws -- the same m0 the ticket
+            # priced).
+            ignition_mass_kg=_ign_lift,
         )  # PHYS stage 3: ascent-burn hours
         ship.book_burn_draw(theta, draw_demand_w, t_lift)
         self._note_engine_service(

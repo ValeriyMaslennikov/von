@@ -4471,12 +4471,20 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # value the travel gate used). B-2: thrust/hours/demand read the
         # booking's subset.
         theta_a = self._burn_throttle(ship, None)
+        # N59 (canon §27.1): the hours' mass basis is captured BEFORE the
+        # draw -- the ignition stack the assist ticket priced (the None
+        # default read the POST-DRAW tank and under-banked the flyby burn's
+        # hours; measured on the earth->saturn jupiter-assist route:
+        # 1391.62 s instead of 1641.5 s, -15.2%). The other five burn
+        # classes already pass the explicit ignition mass (V-19).
+        _ign_assist = ship.dry_kg + ship.hold_kg + ship.fuel_kg
         ship.draw_cluster_fuel(fire, theta_a, fuel_req)
         t_dep = ship.burn_time_s(
             route.dv_total_ms,
             fuel_req,
             thrust_eff_dep,
             fire=fire,
+            ignition_mass_kg=_ign_assist,
         )
         ship.book_burn_draw(theta_a, draw_demand_w, t_dep)
         self._note_engine_service(ship)  # Э6: the assist hop flew
