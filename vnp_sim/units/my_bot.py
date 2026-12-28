@@ -896,9 +896,12 @@ class Bot:
         # каждое действие валидирует ядро; живая посадка снимает запрет
         # (N60-A), пред-вылетная проверка пересчитывает своей конструкцией.
         if not getattr(self, "vkl_seeded", False):
-            self.vkl_seeded = True
             _mem = o.get("memory") if isinstance(o, dict) else None
             if isinstance(_mem, dict):
+                # пометка ставится ТОЛЬКО при живом блоке: закрытый гейт
+                # не меняет даже НАБОР АТРИБУТОВ бота (пин design_channel
+                # сравнивает __dict__ до/после decide)
+                self.vkl_seeded = True
                 _scars = _mem.get("world_scars") or {}
                 # (1) долговечные шрамы миров -> bad_targets (существующий
                 # порог пропуска 2; новых констант нет)
