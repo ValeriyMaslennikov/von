@@ -197,6 +197,20 @@ baseline (owner question registered in EXP-H1-PILOT).
 
 ### H2 (verified inheritance helps; excessive inheritance of wrong models degrades)
 
+**[Dated night 58 — platform status, NOT a verdict:]** the VKL machinery
+this axis needs now EXISTS (canon §29: derived verification statuses, the
+P5-T04 policy switch all/verified_only/all_with_mutation, the logged
+inheritance events = the K(g) source, the observation memory block, the
+child's consultation of the inherited ledger — gated, byte-identical when
+closed). The first campaign (EXP-H2-CAMPAIGN1, exploratory per its
+preregistration: no power calculation possible) RUNS on the uniform fleet
+(the designed class measured NOT viable — docs/prereg/PREREG-H1-DESIGNED-
+DIAGNOSTIC). The pilot measured the machinery working end-to-end but the
+four arms' OUTCOMES identical (the inherited dead-well bans are redundant
+with the child's own pre-flight recomputation on the same-family class) —
+disclosed in the prereg BEFORE the campaign. Confirm/refute claims remain
+forbidden outside the preregistered criteria (prereg §10).
+
 > Наследование проверенных инженерных знаний улучшает устойчивость популяции, но чрезмерное
 > наследование ошибочных моделей приводит к систематической деградации поколений.
 
@@ -277,9 +291,12 @@ No conclusions from single runs. For every arm: multiple independent series; ide
 conditions; varied seeds; **full history saved**; means with confidence intervals; outlier
 analysis; cause-of-death analysis; bootstrap for complex statistics; Kaplan–Meier survival
 curves (lifelines). Preregistration *before* each series (template `docs/prereg/TEMPLATE.md`,
-PLAN.md P6-T06; **dated night 57:** the `docs/prereg/` directory does not
-exist yet — it is created by the campaign-preparation batch N60, canon
-§26.4, before any data collection): hypothesis, arms, metrics, confirmation/refutation criteria, N, seeds, budget.
+PLAN.md P6-T06; **dated night 58:** `docs/prereg/` EXISTS — created by the
+N60 campaign-preparation batch before any data collection: the TEMPLATE,
+PREREG-H2-CAMPAIGN1 (running, exploratory), PREREG-H1-DESIGNED-DIAGNOSTIC
+(the fleet-class suitability verdicts), H4-H3-PLANS-AND-GAPS (the owner
+gates: the H4 zoo source, the H3 mutation operators + the mid-run
+environment-shift mechanism)): hypothesis, arms, metrics, confirmation/refutation criteria, N, seeds, budget.
 
 ---
 
