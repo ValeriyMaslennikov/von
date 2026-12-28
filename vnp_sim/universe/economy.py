@@ -2010,14 +2010,26 @@ class EconomyMixin:
         # genome mutation `genome:<child_id>a<n>`, invariant I-3), so the
         # same seed rebuilds byte-identical memories. Gate closed = no
         # ai_memory at all: the fleet path stays byte-identical.
-        from vnp_sim.ai import AI_RUNTIME
-        from vnp_sim.ai.memory import inherit_memory
+        from vnp_sim.ai import AI_RUNTIME, VKL
+        from vnp_sim.ai.memory import inherit_memory, inherit_vkl
 
         if AI_RUNTIME:
             mem_rng = DeterministicRng(
                 generator(stream_seed(self.seed, f"genome:{child_id}mem"))
             )
-            inherit_memory(ship, child, rng=mem_rng)
+            if VKL:
+                # N60-B (canon §29.2): the POLICY-AWARE inheritance (the
+                # H2 axis). The event is LOGGED (P5-T04: "inheritance
+                # events logged") into sim.vkl_log -- the K(g) source.
+                # The gate CLOSED keeps the exact slice-2 call below.
+                event = inherit_vkl(ship, child, rng=mem_rng)
+                log = getattr(self, "vkl_log", None)
+                if not isinstance(log, list):
+                    log = []
+                    self.vkl_log = log
+                log.append(event)
+            else:
+                inherit_memory(ship, child, rng=mem_rng)
         # PHASE 10 slice 2 (TZ-SIM-DEEPENING §1): a SUCCESSFUL designed build
         # is one PROVEN technology experiment -- the world validated the
         # blueprint and the industry paid to produce hardware that passed

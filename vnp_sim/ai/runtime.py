@@ -76,6 +76,14 @@ def record_decision(
     window = counters.setdefault("recent", [])
     window.append(str(last) if last else None)
     del window[: max(0, len(window) - mem.DEGRADATION_STREAK)]
+    # N60-B (canon §29.1): the agent-side scar mirror -- under the VKL
+    # gate the runtime records (a) the bot's learned dead-wells set and
+    # (b) the world binding of a DURABLE mining refusal, into the ship's
+    # own ai_memory (data the agent sees; the kernel never reads it).
+    from vnp_sim.ai import VKL
+
+    if VKL:
+        mem.mirror_world_scars(ship, getattr(ship, "bot", None), last)
     if mem.check_degradation(ship, window):
         push_thought(
             ship,

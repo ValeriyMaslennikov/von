@@ -6071,6 +6071,53 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             "ships_total": len(self.ships),
             "last_result": last_result,
         }
+        # N60-B (canon §29.3): the VKL memory block -- the ship's OWN
+        # ledger (inherited + accumulated), additive and GATED (AI_RUNTIME
+        # and VKL): the gates closed publish NO key (every legacy path
+        # byte-identical). RULE/LLM parity: the same block the LLM
+        # observation family carries; the kernel remains the sole truth
+        # source -- inherited entries are beliefs the kernel still
+        # validates on every action.
+        from vnp_sim.ai import AI_RUNTIME as _AIR
+        from vnp_sim.ai import VKL as _VKL
+
+        if _AIR and _VKL:
+            _mem = getattr(ship, "ai_memory", None)
+            if isinstance(_mem, dict) and _mem:
+                _scars = _mem.get("world_scars") or {}
+                obs[
+                    "memory"
+                ] = {
+                    "visited": [str(x) for x in (_mem.get("visited") or [])],
+                    "refusals": {
+                        str(k): round(float(v), 3)
+                        for k, v in (_mem.get("refusals") or {}).items()
+                    },
+                    "notes": [str(x) for x in (_mem.get("notes") or [])],
+                    "experiments": [
+                        {
+                            "tick": int(e.get("tick", 0)),
+                            "design": dict(e.get("design") or {}),
+                            "verdict": e.get("verdict"),
+                        }
+                        for e in (_mem.get("experiments") or [])
+                    ],
+                    "role": _mem.get("role"),
+                    "degraded": bool(_mem.get("degraded", False)),
+                    "world_scars": {
+                        "dead_wells": [
+                            str(w) for w in (_scars.get("dead_wells") or [])
+                        ],
+                        "refused_at": {
+                            str(w): {
+                                str(k): round(float(v), 3)
+                                for k, v in (reasons or {}).items()
+                            }
+                            for w, reasons in
+                            (_scars.get("refused_at") or {}).items()
+                        },
+                    },
+                }
         # PHASE 7 deeper (production.py, owner gate PROD_CHAIN): the pilot
         # sees its own industrial stock. Gated: the closed-gate observation
         # is byte-identical (the golden slice digests it).

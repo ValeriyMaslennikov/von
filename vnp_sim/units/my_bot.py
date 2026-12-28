@@ -795,7 +795,11 @@ class Bot:
                     proven.get("recycling") if isinstance(proven, dict) else False
                 ),
             }
-        return {
+        # N60-B (канон §29.3): блок памяти VKL проходит насквозь
+        # АДДИТИВНО — ключа нет (гейты закрыты) → normalized-вид его не
+        # содержит → все старые пути байт-идентичны.
+        raw_memory = obs.get("memory") if isinstance(obs, dict) else None
+        out = {
             "tick": int(_num(obs.get("tick"))) if isinstance(obs, dict) else 0,
             "ships_total": max(0, int(_num(obs.get("ships_total"), 1.0))) if isinstance(obs, dict) else 1,
             "last_result": obs.get("last_result") if isinstance(obs, dict) else None,
@@ -803,6 +807,9 @@ class Bot:
             "fleet": fleet,
             "chain": chain,
         }
+        if isinstance(raw_memory, dict):
+            out["memory"] = raw_memory
+        return out
 
     def _assign_role(self, o):
         """Роль по родословной: матка или первопроходец со своей звездой.
@@ -881,6 +888,40 @@ class Bot:
             self._assign_role(o)
         if ship["planet"] and ship["planet"] not in self.visited:
             self.visited.append(ship["planet"])
+        # N60-B (canон §29.4): the VKL consultation — ОДИН раз при первом
+        # опросе: унаследованный леджер (блок obs["memory"], гейтирован
+        # AI_RUNTIME∧VON_VKL) сеет стартовое состояние решений потомка.
+        # Гейт закрыт — ключа нет — пути байт-идентичны. Ядро остаётся
+        # единственным источником истины: унаследованные записи — веры,
+        # каждое действие валидирует ядро; живая посадка снимает запрет
+        # (N60-A), пред-вылетная проверка пересчитывает своей конструкцией.
+        if not getattr(self, "vkl_seeded", False):
+            self.vkl_seeded = True
+            _mem = o.get("memory") if isinstance(o, dict) else None
+            if isinstance(_mem, dict):
+                _scars = _mem.get("world_scars") or {}
+                # (1) долговечные шрамы миров -> bad_targets (существующий
+                # порог пропуска 2; новых констант нет)
+                _seeded = 0
+                for _w, _reasons in (_scars.get("refused_at") or {}).items():
+                    _total = sum(float(v) for v in (_reasons or {}).values())
+                    if _total >= 1.0:
+                        self.bad_targets[str(_w)] = max(
+                            self.bad_targets.get(str(_w), 0), min(2, int(_total))
+                        )
+                        _seeded += 1
+                # (2) выученно-мёртвые колодцы родословной -> навигационный
+                # приор (присутствует только под all/all_with_mutation —
+                # политически различающийся канал оси H2)
+                _wells = [str(x) for x in (_scars.get("dead_wells") or [])]
+                for _w in _wells:
+                    self.dead_wells.add(_w)
+                # (3) наблюдённые миры -> разведочный приор tour-режима
+                for _w in (_mem.get("visited") or []):
+                    _w = str(_w)
+                    if _w not in self.visited:
+                        self.visited.append(_w)
+                self.vkl_consulted = {"scars": _seeded, "wells": len(_wells)}
         if self.slow_planet is not None and self.slow_planet != ship["planet"]:
             self.slow_planet = None
         # N60-A (канон §28.2а): живая посадка сильнее выученного запрета —

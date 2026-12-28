@@ -31,4 +31,18 @@ import os
 # like the other engineering gates; tests may monkeypatch the attribute.
 AI_RUNTIME: bool = os.environ.get("VON_AI_RUNTIME", "0") == "1"
 
-__all__ = ["AI_RUNTIME"]
+# N60-B (canon §29.2): the VKL gate + the inheritance-policy axis of H2
+# (PLAN P5-T04). VON_VKL=1 opens the Verified-Knowledge-Ledger machinery:
+# the world-scars mirror, the policy-aware inheritance, the observation
+# memory block and the bot's consultation of the inherited ledger. The
+# gate CLOSED (default) = every path byte-identical. The policy is one of
+# all | verified_only | all_with_mutation (the default mirrors the slice-2
+# behavior the rng path already implements); the batch platform flips both
+# via setattr-with-undo like the owner gates.
+VKL: bool = os.environ.get("VON_VKL", "0") == "1"
+INHERIT_POLICY: str = os.environ.get(
+    "VON_INHERIT_POLICY", "all_with_mutation"
+)
+WORLD_SCAR_REASONS = ("cell_depleted", "no_yield", "no_ore")
+
+__all__ = ["AI_RUNTIME", "INHERIT_POLICY", "VKL", "WORLD_SCAR_REASONS"]

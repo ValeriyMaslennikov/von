@@ -204,6 +204,185 @@ def inherit_memory(parent: Any, child: Any, rng: Any = None) -> dict[str, Any]:
     return mem
 
 
+def vkl_status(kind: str, entry: Any = None) -> str:
+    """N60-B (canon §29.1): the DERIVED verification status of one memory
+    entry -- a pure classifier over the EXISTING content, nothing new is
+    stored (zero anchor rotations). Kinds:
+
+    - "experiments": verified (the world accepted the design, verdict
+      None) or refuted (a design_invalid:* refusal) -- a WORLD verdict;
+    - "refusals"/"world_scars": verified (the kernel's own refusal
+      reasons, the world said no);
+    - "visited": observed (the craft was there -- ground truth);
+    - "notes"/"role"/"dead_wells": unverified (free-form beliefs and
+      design-relative inferences).
+    """
+    if kind == "experiments":
+        verdict = (entry or {}).get("verdict") if isinstance(entry, dict) else None
+        return "refuted" if verdict else "verified"
+    if kind in ("refusals", "world_scars"):
+        return "verified"
+    if kind == "visited":
+        return "observed"
+    return "unverified"
+
+
+VKL_UNVERIFIED_KINDS = ("notes", "role", "dead_wells")
+
+
+def vkl_composition(mem: dict[str, Any]) -> dict[str, Any]:
+    """N60-B (canon §29.1/§29.5): the K(g) input -- per-kind entry counts
+    by derived status for one ledger (the campaign's per-generation
+    composition record)."""
+    counts: dict[str, int] = {}
+    for st in ("verified", "refuted", "observed", "unverified"):
+        counts[st] = 0
+    counts["verified"] += len(mem.get("refusals", {}) or {})
+    scars = mem.get("world_scars") or {}
+    counts["verified"] += sum(
+        len(v) for v in (scars.get("refused_at") or {}).values()
+    )
+    counts["verified"] += sum(
+        1 for e in mem.get("experiments", []) or []
+        if vkl_status("experiments", e) == "verified"
+    )
+    counts["refuted"] += sum(
+        1 for e in mem.get("experiments", []) or []
+        if vkl_status("experiments", e) == "refuted"
+    )
+    counts["observed"] += len(mem.get("visited", []) or [])
+    counts["unverified"] += (
+        len(mem.get("notes", []) or [])
+        + (1 if mem.get("role") else 0)
+        + len(scars.get("dead_wells") or [])
+    )
+    return counts
+
+
+def inherit_vkl(parent: Any, child: Any, rng: Any = None) -> dict[str, Any]:
+    """N60-B (canon §29.2): the POLICY-AWARE inheritance for the H2 axis.
+
+    Reads vnp_sim.ai.INHERIT_POLICY (the batch platform flips it with
+    setattr+undo). Semantics per PLAN P5-T04 verbatim:
+
+    - ``all``: every kind transfers (the existing caps; the refusal
+      ledger deterministic top-16, no rng mutation);
+    - ``verified_only``: the unverified kinds (notes, role, dead_wells)
+      are DROPPED -- only world verdicts and observations transfer;
+    - ``all_with_mutation``: everything transfers and the UNVERIFIED
+      subset MUTATES on the registered stream (dead_wells entries are
+      wholly forgotten with FORGET_PROB; role rides the existing
+      ROLE_INHERIT_PROB channel; notes keep the existing tail cap);
+      the verified subset transfers intact.
+
+    The world_scars mirror (dead_wells + the per-world durable refusal
+    counts) transfers with the SAME policy discipline: refused_at is a
+    world verdict (verified), dead_wells is a design-relative inference
+    (unverified). Returns the structured inheritance event (the
+    sim.vkl_log record: policy, per-kind counts, the K(g) composition).
+    """
+    from vnp_sim.ai import INHERIT_POLICY
+
+    mem = ensure_memory(child)
+    pmem = getattr(parent, "ai_memory", None)
+    event: dict[str, Any] = {
+        "policy": str(INHERIT_POLICY),
+        "child": str(getattr(child, "id", "?")),
+        "parent": str(getattr(parent, "id", "?")),
+        "gen": int(getattr(child, "gen", 1) or 1),
+    }
+    if not isinstance(pmem, dict):
+        event["kinds"] = {}
+        event["composition"] = vkl_composition(mem)
+        return event
+
+    policy = str(INHERIT_POLICY)
+    keep_unverified = policy != "verified_only"
+    mutate = policy == "all_with_mutation" and rng is not None
+
+    mem["visited"] = [str(p) for p in pmem.get("visited", [])][:GOALS_LIMIT * 4]
+    refusals = dict(pmem.get("refusals", {}) or {})
+    top = sorted(refusals.items(), key=lambda kv: (-float(kv[1]), kv[0]))
+    mem["refusals"] = dict(top[:INHERIT_REFUSALS_LIMIT])
+    mem["experiments"] = [
+        dict(e) for e in (pmem.get("experiments", []) or [])
+    ][-EXPERIMENTS_LIMIT:]
+    # the world-scars mirror: refused_at (verified) always; dead_wells
+    # (unverified) only when the policy keeps unverified kinds
+    pscars = pmem.get("world_scars") or {}
+    refused_at = {
+        str(w): {str(k): float(v) for k, v in (reasons or {}).items()}
+        for w, reasons in (pscars.get("refused_at") or {}).items()
+    }
+    scars: dict[str, Any] = {"refused_at": refused_at}
+    kinds = {
+        "visited": len(mem["visited"]),
+        "refusals": len(mem["refusals"]),
+        "experiments": len(mem["experiments"]),
+        "refused_at": len(refused_at),
+    }
+    if keep_unverified:
+        mem["notes"] = [str(n) for n in pmem.get("notes", [])][-INHERIT_NOTES_LIMIT:]
+        parent_role = pmem.get("role")
+        if isinstance(parent_role, str) and parent_role:
+            if mutate and rng.random() >= ROLE_INHERIT_PROB:
+                from vnp_sim.ai.protocol import ROLES, ship_role
+
+                birth_role = ship_role(child)
+                if birth_role == parent_role:
+                    birth_role = ROLES[(ROLES.index(parent_role) + 1) % len(ROLES)]
+                mem["role"] = birth_role
+                kinds["role_mutated"] = 1
+            else:
+                mem["role"] = parent_role
+        dead = [str(w) for w in (pscars.get("dead_wells") or [])]
+        if mutate:
+            survivors = []
+            for w in dead:
+                if rng.random() < FORGET_PROB:
+                    kinds["dead_wells_forgotten"] = (
+                        kinds.get("dead_wells_forgotten", 0) + 1
+                    )
+                    continue
+                survivors.append(w)
+            dead = survivors
+        scars["dead_wells"] = sorted(set(dead))
+        kinds["notes"] = len(mem["notes"])
+        kinds["role"] = 1 if mem.get("role") else 0
+        kinds["dead_wells"] = len(scars["dead_wells"])
+    else:
+        kinds["dropped_unverified"] = 1
+    mem["world_scars"] = scars
+    mem["goals"] = []  # the child makes its own plans
+    mem.setdefault("degraded", False)
+    event["kinds"] = kinds
+    event["composition"] = vkl_composition(mem)
+    return event
+
+
+def mirror_world_scars(ship: Any, bot: Any, refusal: Any) -> None:
+    """N60-B (canon §29.1): the agent-side scar mirror, called from the
+    runtime under (AI_RUNTIME and VKL). Records (a) the bot's learned
+    dead_wells set (a design-relative inference -- unverified), and (b)
+    the world binding of a durable mining refusal (cell_depleted /
+    no_yield / no_ore -- verified world verdicts). Fuel/mass refusals
+    are tank STATES, never world scars."""
+    from vnp_sim.ai import WORLD_SCAR_REASONS
+
+    mem = ensure_memory(ship)
+    scars = mem.setdefault("world_scars", {})
+    dead = getattr(bot, "dead_wells", None)
+    if isinstance(dead, (set, frozenset, list, tuple)):
+        scars["dead_wells"] = sorted(str(w) for w in dead)
+    reason = str(refusal) if refusal else ""
+    if reason in WORLD_SCAR_REASONS:
+        planet = str(getattr(ship, "planet_id", "") or "")
+        if planet:
+            at = scars.setdefault("refused_at", {})
+            reasons = at.setdefault(planet, {})
+            reasons[reason] = round(float(reasons.get(reason, 0.0)) + 1.0, 4)
+
+
 def check_degradation(ship: Any, recent_results: list[Any]) -> bool:
     """§59.4: flag degradation when the last DEGRADATION_STREAK decided
     actions all came back refused. `recent_results` is the rolling window
@@ -267,6 +446,7 @@ __all__ = [
     "MIN_WEIGHT",
     "NOTES_LIMIT",
     "ROLE_INHERIT_PROB",
+    "VKL_UNVERIFIED_KINDS",
     "WEIGHT_JITTER_SIGMA",
     "add_note",
     "ai_fitness",
@@ -274,8 +454,12 @@ __all__ = [
     "empty_memory",
     "ensure_memory",
     "inherit_memory",
+    "inherit_vkl",
+    "mirror_world_scars",
     "refusal_share",
     "remember_experiment",
     "remember_refusal",
     "remember_visit",
+    "vkl_composition",
+    "vkl_status",
 ]
