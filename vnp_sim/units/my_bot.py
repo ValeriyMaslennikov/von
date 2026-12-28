@@ -298,6 +298,10 @@ class Bot:
         self.visited = []            # планеты, где уже были (список — ради стабильного порядка)
         self.bad_targets = {}        # planet_id -> счётчик отказов (>= 2 — цель пропускается)
         self.slow_planet = None      # планета, где склад не растёт
+        # N60-A (канон §28.2а): выученные МЁРТВЫЕ КОЛОДЦЫ — переживают вылет
+        # (slow_planet сбрасывается при смене планеты, знание «посадочной
+        # программы нет» — нет). Снятие — только живой посадкой.
+        self.dead_wells = set()
         self.margin = 1.0            # множитель к расчётной стоимости перелёта (растёт после not_enough_fuel)
         self.rule = RULE_UNKNOWN     # что заполняет recall раньше: бак или трюм
         self.build_costs_fuel = None # платит ли родитель 40% топлива за стройку
@@ -879,6 +883,11 @@ class Bot:
             self.visited.append(ship["planet"])
         if self.slow_planet is not None and self.slow_planet != ship["planet"]:
             self.slow_planet = None
+        # N60-A (канон §28.2а): живая посадка сильнее выученного запрета —
+        # успешный LANDED на мире снимает его из dead_wells (канал
+        # «обнаруживать и исправлять ошибки»).
+        if ship.get("state") == "LANDED":
+            self.dead_wells.discard(ship["planet"])
         if self.contested is not None and self.contested != ship["planet"]:
             self.contested = None
         if self.drop_planet != ship["planet"]:
@@ -2251,6 +2260,13 @@ class Bot:
             # опрос уйдёт по leave-ходу (не входим — и не стоим вечно).
             if need is None or fuel + hold + EPS_KG < need:
                 self.slow_planet = ship["planet"]
+                # N60-A (канон §28.2а): «посадочной программы НЕТ» —
+                # знание класса колодца, а не состояния бака: помечаем
+                # мир выученно-мёртвым (переживёт вылет; снимет только
+                # живая посадка). Дефицит топлива (need конечен) —
+                # состояние, НЕ мёртвый колодец: не помечаем.
+                if need is None:
+                    self.dead_wells.add(ship["planet"])
             elif not self._well_round_trip_ok(o) and hold <= EPS_KG:
                 # N59 (канон §27.2): колодец план не закрывает НИ ПРИ КАКОМ
                 # баке (взвешивание не сходится), а мобилизовать нечего
@@ -3485,6 +3501,57 @@ class Bot:
             return max(fuel_want, ore_want)
         return fuel_want + ore_want
 
+    def _dest_row_trap(self, o, pid):
+        """N60-A (канон §28.2б): пред-вылетная проверка колодца НАЗНАЧЕНИЯ.
+
+        Строка меню «affordable» гарантирует перелёт + СУХОЙ посадочный
+        резерв, но НЕ посадку на реальной пост-прибытие массе. Сравнение
+        наблюдаемых чисел (порогов нет): post = fuel − строка (консервативно:
+        строка включает перелёт+резерв, post ≤ реальный остаток прибытия);
+        посадочный билет цели — СУЩЕСТВУЮЩЕЕ зеркало _surface_ticket на
+        intel-фактах g/v_orb (тот же load-form фикспойнт, которым меню
+        считает свой резерв; прецедент — F-2/F-3 мира рождения детей).
+        True = строка-ловушка: билета нет ИЛИ он не покрыт остатком.
+        Миры без конечной котировки не проверяются (туман честен).
+        """
+        ship = o["ship"]
+        t = self.targets.get(pid)
+        if t is None or t["fuel"] == float("inf"):
+            return False
+        w = self.by_id.get(pid) or {}
+        g = _num(w.get("g"), 0.0)
+        v_orb = _num(w.get("v_orb"), 0.0)
+        if g <= 0.0 or v_orb <= 0.0:
+            return False  # непосчитанное не запрещаем
+        # N60-A (ревизия после бит-пробы сида 42): бюджет посадки —
+        # (топливо − строка) + ТРЮМ: орбитальный завод буса перегоняет
+        # руду в топливо 1:1 (та же ISRU-доктрина, что у врат колодца
+        # «fuel + hold >= need»); без трюма проба отказала честный хоп
+        # марс→церера (post 6 505,4 + трюм 25 679 ≥ билет ~8,4 т).
+        post = ship["fuel"] - t["fuel"] + max(0.0, ship["hold"])
+        if post <= EPS_KG:
+            return True   # после строки нечем садиться вообще
+        # базис посадки: сухая масса с борт-ровером + трюм (как у врат
+        # текущего мира — _surface_basis; груз едет вниз)
+        rinfo = ship.get("rover_info") or {}
+        rovers_aboard = (
+            1
+            if isinstance(rinfo, dict)
+            and str(rinfo.get("planet_id", "")) == str(ship.get("planet", ""))
+            else 0
+        )
+        d = max(1.0, (_num(self.dry, 0.0) or 0.0)
+                + rovers_aboard * ROVER_BODY_KG + max(0.0, ship["hold"]))
+        ue, thrust, stages = self._design_basis(
+            {"engine": ship.get("engine", DEFAULT_ENGINE),
+             "engines": int(_num(ship.get("modules_mounted"), 1) or 1),
+             "stages": int(_num(self.genome0.get("stages"), 1) or 1)}
+        )
+        if thrust <= 0.0 or ue <= 0.0:
+            return False
+        ticket = self._surface_ticket(d, v_orb, thrust, g, ue, stages, "landing")
+        return ticket is None or ticket[1] > post + EPS_KG
+
     def _hop_candidate(self, o, mine_only=False, leave=False):
         """Куда имеет смысл перелететь внутри системы; None — лучше копать, где стоим.
         mine_only: не разведка, а только поиск более богатого места добычи.
@@ -3499,6 +3566,15 @@ class Bot:
         best, best_key = None, None
         for p in self.by_star.get(ship["star"], []):
             if p["id"] == ship["planet"] or self.bad_targets.get(p["id"], 0) >= 2:
+                continue
+            if not tour and (
+                # N60-A (канон §28.2): мир, чей колодец этот бот уже
+                # выучил как непосадочный (или чья строка — ловушка
+                # назначения), не вариант вылета. Tour-осмотр без посадки
+                # не фильтруется (канон §28.3 п.2).
+                p["id"] in self.dead_wells
+                or self._dest_row_trap(o, p["id"])
+            ):
                 continue
             if leave:
                 # N33: выход должен быть ПОСИЛЬНЫМ. Прежний безусловный ok
