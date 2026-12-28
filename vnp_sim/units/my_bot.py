@@ -3583,10 +3583,16 @@ class Bot:
         )
         d = max(1.0, (_num(self.dry, 0.0) or 0.0)
                 + rovers_aboard * ROVER_BODY_KG + max(0.0, ship["hold"]))
+        # N60-A (ревизия по диагностики пригодности designed-флота): базис
+        # обязан нести stage_engines — ПОСАДКУ designed-стека летит СТОКОВАЯ
+        # (= ШИННАЯ, fams[-1]) семья (Q1 среды, _design_basis), а не
+        # первичная; без этого ионный основатель (первичная electric-ion)
+        # зеркалом отказывал ВСЕ строки и замерзал у колыбели.
         ue, thrust, stages = self._design_basis(
             {"engine": ship.get("engine", DEFAULT_ENGINE),
              "engines": int(_num(ship.get("modules_mounted"), 1) or 1),
-             "stages": int(_num(self.genome0.get("stages"), 1) or 1)}
+             "stages": int(_num(self.genome0.get("stages"), 1) or 1),
+             "stage_engines": self.genome0.get("stage_engines") or ()}
         )
         if thrust <= 0.0 or ue <= 0.0:
             return False
