@@ -638,6 +638,31 @@ manifest; budget report within cap.
 
 ---
 
+### Phase GEO — Planetary geology, mineralogy, deposits, autonomous exploration (TZ-PLANETARY-GEOLOGY; owner directive 2026-12-59, night 59)
+
+General spec: `docs/TZ-PLANETARY-GEOLOGY.md` (single source of the full TZ).
+Baseline audit (GEO-0 deliverable): `reports/PLANETARY-GEOLOGY-BASELINE-AUDIT.md`.
+Execution: large completed batches (§54); the engine is NOT rewritten — levels A–G
+are extensions over existing modules; legacy anchor `VON_SOLAR_LEGACY` stays
+byte-identical; real-body anchors change only with a differential (precedent nights 24/26).
+
+| ID | Ticket | DoD | Size | Deps |
+|----|--------|-----|------|------|
+| GEO-0 | Audit + architecture registration | **[EXECUTED night 59]** baseline audit report exists with the 12 mandated sections; `docs/TZ-PLANETARY-GEOLOGY.md` registered in instructions §3.8; architecture + statuses registered in ARCHITECTURE.md / research program / physics roadmap / fidelity registry / TZ-UNIVERSE-REALISM / RESEARCH / PLAN; geology engine NOT touched | M | — |
+| GEO-1 | Mineralogical & geochemical foundation | element catalog; mineral catalog (exact stoichiometry, formula parser, element mass fractions); rock library (nominal modal assemblages within literature ranges); mass-balance machinery (mineral→elements→oxides, water equivalent free vs structural); `normalize_wt_percent` closure helper; Class-A/B/C markers with sources; NO RNG, no generation rewiring; tests: every mineral/rock balances to 1.0, oxide conversion matches the geochem Earth precedent | L | GEO-0 |
+| GEO-2 | Geological history & provinces | `world/geology.py`: seeded history precompute (own stream `geo:<planet_id>`), causal process set from (age, tectonics, volatiles, impacts), province grid over the existing surface; rocks per province from the GEO-1 catalog; procedural chemistry normalized to 100 wt%; documented time scale per process; no runtime dynamics without a mechanism | L→split | GEO-1 |
+| GEO-3 | Deposits & deep geology | typed deposit model (magmatic/hydrothermal/placer/evaporite/impact/cryogenic/…), host rock + mineral carrier + grade; depth/top thickness with bounded subsurface discretization; reserves (rock kg → mineral share → recoverable share); type legality gated on province+history; `concentration` becomes physical; abundance grid stays the mass carrier (P1-T05) | L→split | GEO-2 |
+| GEO-4 | Instruments & autonomous survey | `world/sensing.py` measurement engine (per-instrument quantity/resolution/depth/error/cost); noisy observations, justified false positives/negatives; `snapshot_for` switches to observations (protocol bump + anchor differential); landing site selection off the raw ore grid; intel fog default — OWNER GATE | L→split | GEO-3 |
+| GEO-5 | Geological memory & hypotheses | agent belief model, hypotheses with confidence, Bayesian-style updates, contradictory evidence handling, exploration planning; VKL-compatible inheritance with applicability checks; knowledge never reads truth | L→split | GEO-4 |
+| GEO-6 | Mining & production integration | mineral-specific processing routes (oxides ≠ sulfides ≠ hydrates), batch composition provenance, beneficiation stages, waste/loss accounting; `production.py`/`economy.py` integration; LOX/LH₂ chain + parcel water provenance UNTOUCHED (TZ §29.1) | L→split | GEO-3 |
+| GEO-7 | Long integration verification | 7 scenario worlds (Fe-rich / icy-water / dry basalt / hydrothermal / barren-surface-deep-ores / multi-province / insufficient-for-reproduction); end-to-end reproducible experiment arrival→survey→mining→processing→industrial use; decisions differ across conditions | L | GEO-1..6 |
+
+**Gate GEO**: the full autonomous geological exploration cycle (TZ §54 scenario, 23 steps)
+runs reproducibly; failure modes (poor deposit, wrong hypothesis, stranded drill) are
+possible and registered.
+
+---
+
 ## 8. Metrics, Data & Experiments (summary)
 
 - **Fitness (config per experiment)**: survival time, reproduction success, resource efficiency,
