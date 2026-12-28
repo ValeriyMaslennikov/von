@@ -590,7 +590,7 @@ documented; replay determinism test green; monthly-cap trip tested (stub provide
 | P5-T01 | Genome schema v1 | models per §4.4; JSON Schema export; mutation-operator registry, each operator unit-tested | M | P3-T01,P4-T02 |
 | P5-T02 | Parent designs child | Engineering API call → child genome proposal; sim validates against catalog/budget; parent pays thought cost | M | T01,P4-T04 |
 | P5-T03 | VKL store | entries per §4.7; Experiment API: declared micro-experiment → env resolves truth → verified entry with evidence_ref; refuted entries possible | L→split (3a store+API, 3b experiment resolution mechanics) | T01 |
-| P5-T04 | Inheritance policies | config switch all / verified_only / all_with_mutation (unverified mutate on transfer); inheritance events logged | M | T03 |
+| P5-T04 | Inheritance policies | **[EXECUTED night 58, canon §29]** config switch all / verified_only / all_with_mutation (unverified mutate on transfer — VERBATIM); inheritance events logged (sim.vkl_log = the K(g) source); the observation memory block + the child's consultation, gated byte-identical | M | T03 |
 | P5-T05 | Birth & knowledge transfer | assembly → qualification → transfer action → child boot on its designed brain (zoo, local CPU) | M | T02,P4-T06 |
 | P5-T06 | Lineage DB | SQLite schema: units, genomes, deaths (+causal trace), defects, VKL diffs; written from P2 data onwards; query pack for decay/defect metrics | M | P2-T05 |
 | P5-T07 | **Ladder ×2 acceptance** | E2E on golden seed + 2 variants: LLM unit A mines → produces parts → assembles B (A chose B's brain) → B qualified → B completes a work cycle; within tick & $ caps; replay deterministic; demo GIF + saved run | L→split (7a parent-side, 7b child-side E2E) | T04,T05,P4-* |
@@ -606,7 +606,7 @@ documented; replay determinism test green; monthly-cap trip tested (stub provide
 | P6-T03 | Run corpus | JSONL archives + parquet aggregates + dataset manifest; **scrubbing check: no keys/secrets**; DOI-ready layout documented | M | T02 |
 | P6-T04 | H1 minimal pair | physical production vs abstract-recipe mode (config axis), N episodes, `reports/EXP-H1.md` + charts | L→split | T01,T02 |
 | P6-T05 | H2 minimal pair | inheritance all vs verified_only; decay curve plots; `reports/EXP-H2.md` | M | T02, P5-T04 |
-| P6-T06 | Preregistration | template `docs/prereg/TEMPLATE.md` + PREREG-H1/H2 filled **before** running P6-T04/05 | S | — |
+| P6-T06 | Preregistration | **[EXECUTED night 58]** `docs/prereg/` EXISTS: TEMPLATE + PREREG-H2-CAMPAIGN1 (running: the first campaign, exploratory label, fixed stats/criteria) + PREREG-H1-DESIGNED-DIAGNOSTIC + H4-H3-PLANS-AND-GAPS, all **before** data | S | — |
 
 **Gate 6**: two experiment reports with pre-registered hypotheses; corpus reproducible from
 manifest; budget report within cap.

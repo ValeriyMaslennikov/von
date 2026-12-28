@@ -1,0 +1,332 @@
+{
+  "arms": {
+    "False": {
+      "births_quartiles": {
+        "median": 7.5,
+        "q25": 1.75,
+        "q75": 13.25
+      },
+      "bot_errors_total": 0,
+      "consultations_total": 0,
+      "dead_wells_learned_total": 18,
+      "death_causes_total": {},
+      "deaths_total": 0,
+      "extinct_runs": 0,
+      "extinct_seeds": [],
+      "first_birth_year_quartiles": {
+        "median": 26.6,
+        "q25": 22.8,
+        "q75": 30.4
+      },
+      "inter_arrivals_total": 0,
+      "kg_table": [],
+      "n": 6,
+      "no_birth_runs": 2,
+      "ships_alive_quartiles": {
+        "median": 10.5,
+        "q25": 4.75,
+        "q75": 16.25
+      }
+    },
+    "all": {
+      "births_quartiles": {
+        "median": 7.5,
+        "q25": 1.75,
+        "q75": 13.25
+      },
+      "bot_errors_total": 0,
+      "consultations_total": 46,
+      "dead_wells_learned_total": 64,
+      "death_causes_total": {},
+      "deaths_total": 0,
+      "extinct_runs": 0,
+      "extinct_seeds": [],
+      "first_birth_year_quartiles": {
+        "median": 26.6,
+        "q25": 22.8,
+        "q75": 30.4
+      },
+      "inter_arrivals_total": 0,
+      "kg_table": [
+        {
+          "gen": 2,
+          "n": 46,
+          "observed": 3.0217391304347827,
+          "refuted": 0.0,
+          "unverified": 1.0,
+          "verified": 1.108695652173913
+        }
+      ],
+      "n": 6,
+      "no_birth_runs": 2,
+      "ships_alive_quartiles": {
+        "median": 10.5,
+        "q25": 4.75,
+        "q75": 16.25
+      }
+    },
+    "all_with_mutation": {
+      "births_quartiles": {
+        "median": 7.5,
+        "q25": 1.75,
+        "q75": 13.25
+      },
+      "bot_errors_total": 0,
+      "consultations_total": 25,
+      "dead_wells_learned_total": 43,
+      "death_causes_total": {},
+      "deaths_total": 0,
+      "extinct_runs": 0,
+      "extinct_seeds": [],
+      "first_birth_year_quartiles": {
+        "median": 26.6,
+        "q25": 22.8,
+        "q75": 30.4
+      },
+      "inter_arrivals_total": 0,
+      "kg_table": [
+        {
+          "gen": 2,
+          "n": 46,
+          "observed": 3.0217391304347827,
+          "refuted": 0.0,
+          "unverified": 0.5434782608695652,
+          "verified": 1.108695652173913
+        }
+      ],
+      "n": 6,
+      "no_birth_runs": 2,
+      "ships_alive_quartiles": {
+        "median": 10.5,
+        "q25": 4.75,
+        "q75": 16.25
+      }
+    },
+    "verified_only": {
+      "births_quartiles": {
+        "median": 7.5,
+        "q25": 1.75,
+        "q75": 13.25
+      },
+      "bot_errors_total": 0,
+      "consultations_total": 0,
+      "dead_wells_learned_total": 18,
+      "death_causes_total": {},
+      "deaths_total": 0,
+      "extinct_runs": 0,
+      "extinct_seeds": [],
+      "first_birth_year_quartiles": {
+        "median": 26.6,
+        "q25": 22.8,
+        "q75": 30.4
+      },
+      "inter_arrivals_total": 0,
+      "kg_table": [
+        {
+          "gen": 2,
+          "n": 46,
+          "observed": 3.0217391304347827,
+          "refuted": 0.0,
+          "unverified": 0.0,
+          "verified": 1.108695652173913
+        }
+      ],
+      "n": 6,
+      "no_birth_runs": 2,
+      "ships_alive_quartiles": {
+        "median": 10.5,
+        "q25": 4.75,
+        "q75": 16.25
+      }
+    }
+  },
+  "n_runs": 24,
+  "paired": [
+    {
+      "False": {
+        "alive": 10,
+        "births": 7,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": 30.4
+      },
+      "all": {
+        "alive": 10,
+        "births": 7,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": 30.4
+      },
+      "all_with_mutation": {
+        "alive": 10,
+        "births": 7,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": 30.4
+      },
+      "seed": 4300,
+      "verified_only": {
+        "alive": 10,
+        "births": 7,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": 30.4
+      }
+    },
+    {
+      "False": {
+        "alive": 19,
+        "births": 16,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": 22.8
+      },
+      "all": {
+        "alive": 19,
+        "births": 16,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": 22.8
+      },
+      "all_with_mutation": {
+        "alive": 19,
+        "births": 16,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": 22.8
+      },
+      "seed": 4301,
+      "verified_only": {
+        "alive": 19,
+        "births": 16,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": 22.8
+      }
+    },
+    {
+      "False": {
+        "alive": 18,
+        "births": 15,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": 22.8
+      },
+      "all": {
+        "alive": 18,
+        "births": 15,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": 22.8
+      },
+      "all_with_mutation": {
+        "alive": 18,
+        "births": 15,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": 22.8
+      },
+      "seed": 4302,
+      "verified_only": {
+        "alive": 18,
+        "births": 15,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": 22.8
+      }
+    },
+    {
+      "False": {
+        "alive": 11,
+        "births": 8,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": 30.4
+      },
+      "all": {
+        "alive": 11,
+        "births": 8,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": 30.4
+      },
+      "all_with_mutation": {
+        "alive": 11,
+        "births": 8,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": 30.4
+      },
+      "seed": 4303,
+      "verified_only": {
+        "alive": 11,
+        "births": 8,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": 30.4
+      }
+    },
+    {
+      "False": {
+        "alive": 3,
+        "births": 0,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": null
+      },
+      "all": {
+        "alive": 3,
+        "births": 0,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": null
+      },
+      "all_with_mutation": {
+        "alive": 3,
+        "births": 0,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": null
+      },
+      "seed": 4304,
+      "verified_only": {
+        "alive": 3,
+        "births": 0,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": null
+      }
+    },
+    {
+      "False": {
+        "alive": 3,
+        "births": 0,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": null
+      },
+      "all": {
+        "alive": 3,
+        "births": 0,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": null
+      },
+      "all_with_mutation": {
+        "alive": 3,
+        "births": 0,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": null
+      },
+      "seed": 4305,
+      "verified_only": {
+        "alive": 3,
+        "births": 0,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": null
+      }
+    }
+  ]
+}
