@@ -1,0 +1,684 @@
+"""GEO-3 pins: typed ore deposits and deep geology (TZ-PLANETARY-GEOLOGY
+sections 12/13/14/15; world/ore_deposits.py + the mineralogy extension,
+night 61).
+
+The batch's completion criterion (TZ section 15, GEO-3): the simulator
+generates deposit TYPES whose composition and parameters match the
+geological conditions -- never an uncaused type (section 13), never a
+decorative concentration (section 14). These pins hold:
+
+* the catalog extension (amorphous phases, smectite/chlorite end members,
+  natrite, opal-CT, ferrihydrite, the glass/breccia/dust/clay rocks)
+  closes to 1.0 at every level and keeps free vs structural water apart;
+* the type registry CLOSES the GEO-2 ``deposit_classes`` forward link
+  (no dangling archetype class, no orphan type);
+* real bodies: the five measured bodies carry pairwise-distinct type SETS
+  that follow their pinned histories (Mercury: dry/dead/airless; Venus:
+  resurfaced basalt plains; Earth: plate-active and wet; Mars: cold with
+  the sulfate era; Ceres: the hydrated briny ice-rock body) -- and the
+  FORBIDDEN types stay forbidden for every episode seed;
+* causality: deposits only in provinces that allow the type and realized
+  the process; hot bodies never grow cryogenic deposits; dry bodies never
+  grow water-worked ones; the surgical fixture pins the rare
+  seafloor-massive-sulfide path (the hydrothermal-district province band
+  is rare by GEO-2 geometry -- registered, not silently skipped);
+* the TZ section 14 mass chain: rock >= ore >= contained >= recoverable,
+  grade computed from stoichiometry and never above the ore share, the
+  Mercury-lean/Mars-rich chemistry channel, free-vs-structural water
+  never merged;
+* layers (section 15.4) and refinement (15.5): deposit centers inside
+  their named layer; ``local_detail`` conserves mass and never rewrites
+  the deposit's own truth;
+* purity: own stream only, no universe imports, the legacy deposit grid
+  byte-identical before/after (the anchor discipline).
+"""
+
+from __future__ import annotations
+
+import inspect
+import math
+
+import numpy as np
+import pytest
+
+from vnp_sim.core.rng import RngRegistry, generator, stream_seed
+from vnp_sim.universe.catalog import Planet, real_sol_planets
+from vnp_sim.world import geochem, geology, mineralogy
+from vnp_sim.world import ore_deposits as od
+from vnp_sim.world import terrain as terrain_mod
+from vnp_sim.world.geology import ProvinceMap, ProvinceModel
+from vnp_sim.world.state import WorldState
+
+EPISODE_SEED = 42
+
+FORBIDDEN = {
+    "sol-mercury": {"hydrothermal-vein", "seafloor-massive-sulfide", "placer",
+                    "sedimentary", "diagenetic", "evaporite", "cryogenic",
+                    "hydrated", "brine-derived", "orogenic-magmatic",
+                    "metamorphic-hosted"},
+    "sol-venus": {"placer", "sedimentary", "diagenetic", "evaporite",
+                  "cryogenic", "hydrated", "brine-derived",
+                  "regolith-concentrate", "impact-reworked",
+                  "metamorphic-hosted"},
+    "sol-earth": {"impact-reworked", "cryogenic", "hydrated",
+                  "brine-derived"},
+    "sol-mars": {"hydrothermal-vein", "seafloor-massive-sulfide", "placer",
+                 "hydrated", "brine-derived", "orogenic-magmatic",
+                 "metamorphic-hosted"},
+    "sol-ceres": {"placer", "sedimentary", "diagenetic", "evaporite",
+                  "cryogenic", "orogenic-magmatic", "volcanic-hosted"},
+}
+
+
+@pytest.fixture(scope="module")
+def sol() -> tuple[Planet, ...]:
+    return real_sol_planets(RngRegistry(stream_seed(42, "universe")))
+
+
+def by_id(planets: tuple[Planet, ...], pid: str) -> Planet:
+    return next(p for p in planets if p.id == pid)
+
+
+def surface_for(planet: Planet, episode_seed: int = EPISODE_SEED) -> WorldState:
+    """Build the body's WorldState exactly the way sim.get_surface does."""
+    rngs = RngRegistry(stream_seed(episode_seed, f"surface:{planet.id}"))
+    return WorldState(
+        rngs,
+        terrain_mod.SurfaceParams(
+            radius_km=planet.radius_km,
+            gravity_ms2=planet.gravity_ms2,
+            temp_c=planet.temp_c,
+            age_gyr=planet.age_gyr,
+            resource_rich=planet.resource_rich,
+            landscape=planet.landscape,
+            tectonics=planet.tectonics,
+            atmosphere=(
+                planet.atmosphere
+                if planet.atmosphere_composition != ""
+                else None
+            ),
+            chemistry=planet.chemistry,
+        ),
+    )
+
+
+def make_planet(pid: str, **kw) -> Planet:
+    base = dict(
+        id=pid, star_id="sol", name=pid, a_au=1.0, period_years=1.0,
+        phase0_rad=0.0, radius_km=6371.0, temp_c=15.0, resource_rich=1.0,
+        density_kg_m3=5514.0, age_gyr=4.0, gravity_ms2=9.81,
+        landscape="rocky", tectonics="plate-active",
+    )
+    base.update(kw)
+    return Planet(**base)
+
+
+def full_stack(planet: Planet, episode_seed: int = EPISODE_SEED):
+    """History + surface + provinces + typed deposits in one call."""
+    h = geology.geological_history(planet, episode_seed)
+    w = surface_for(planet, episode_seed)
+    pm = geology.partition_provinces(
+        planet, h, heights_km=w.heights, mare=w.mare,
+        terrain_classes=w.terrain, episode_seed=episode_seed,
+        craters=tuple(w.craters),
+    )
+    dm = od.generate_typed_deposits(planet, h, pm, episode_seed=episode_seed)
+    return h, w, pm, dm
+
+
+@pytest.fixture(scope="module")
+def real_maps(sol):
+    """The five rocky real bodies, full stack, module-scoped (the builds
+    are the expensive part -- every real-body pin below reuses this)."""
+    out = {}
+    for pid in FORBIDDEN:
+        p = by_id(sol, pid)
+        out[pid] = (p, *full_stack(p))
+    return out
+
+
+def _types_of(entry) -> frozenset[str]:
+    return frozenset(d.dtype for d in entry[4].deposits)
+
+
+def _all_deposits(entry):
+    """All (deposit) of one fixture entry -- the shared iteration helper."""
+    yield from entry[4].deposits
+
+
+# ------------- the catalog extension (mineralogy.py, GEO-3 additive) -------
+
+
+def test_amorphous_phases_close_and_classify_water() -> None:
+    assert set(mineralogy.AMORPHOUS) == {"basaltic_glass", "impact_glass",
+                                         "palagonite"}
+    for aid, phase in mineralogy.AMORPHOUS.items():
+        oxide_total = math.fsum(w for _, w in phase.oxides)
+        assert abs(oxide_total - 1.0) < 1e-12, aid
+        el_total = math.fsum(w for _, w in mineralogy.phase_element_fractions(aid))
+        assert abs(el_total - 1.0) < 1e-9, aid
+        # bound water of glasses/palagonite is STRUCTURAL, never free ice
+        assert phase.water == "structural", aid
+        assert mineralogy.phase_is_ice(aid) is False
+    # the palagonite point carries its documented structural-water share
+    pal = dict(mineralogy.AMORPHOUS["palagonite"].oxides)
+    assert pal["H2O"] == pytest.approx(0.15, abs=1e-9)
+    assert mineralogy.phase_water_equivalent("palagonite") == pytest.approx(
+        0.15, abs=1e-9)
+    # the raw MORB definition is trace-free normalized (97.1 -> 1.0 basis)
+    bas = dict(mineralogy.AMORPHOUS["basaltic_glass"].oxides)
+    assert bas["SiO2"] == pytest.approx(0.49 / 0.971, rel=1e-9)
+
+
+def test_new_minerals_balance_and_the_ferric_rule() -> None:
+    new = ("montmorillonite", "nontronite", "clinochlore", "chamosite",
+           "natrite", "opal", "ferrihydrite")
+    for mid in new:
+        assert mid in mineralogy.MINERALS
+        total = math.fsum(w for _, w in mineralogy.mineral_element_fractions(mid))
+        assert abs(total - 1.0) < 1e-9, mid
+        rep = dict(mineralogy.mineral_oxide_report(mid))
+        assert abs(sum(rep.values()) - 1.0) < 1e-9, mid
+    # the ferric rule: nontronite and ferrihydrite report Fe2O3, never FeO
+    non = dict(mineralogy.mineral_oxide_report("nontronite"))
+    assert "Fe2O3" in non and "FeO" not in non
+    fh = dict(mineralogy.mineral_oxide_report("ferrihydrite"))
+    assert "Fe2O3" in fh and "FeO" not in fh
+    assert fh["H2O"] == pytest.approx(0.1688, abs=1e-3)  # 9H2O of 5Fe2O3*9H2O
+    # the ferrous end member keeps the whole-rock FeO convention
+    ch = dict(mineralogy.mineral_oxide_report("chamosite"))
+    assert "FeO" in ch and "Fe2O3" not in ch
+    # natrite reports the carbonate path (Na2O + CO2), never native Na
+    na = dict(mineralogy.mineral_oxide_report("natrite"))
+    assert "Na" not in na and "Na2O" in na and "CO2" in na
+    # opal-CT: the documented 2.91 wt% structural water point
+    op = dict(mineralogy.mineral_oxide_report("opal"))
+    assert op["H2O"] == pytest.approx(0.0291, abs=1e-3)
+    assert mineralogy.mineral_water_equivalent("opal") > 0.0
+
+
+def test_new_rocks_close_and_carry_glass() -> None:
+    assert mineralogy.assert_catalog_invariants() == []
+    new_rocks = ("volcanic_glass", "impact_melt", "breccia",
+                 "regolith_breccia", "dust_deposit", "mixed_loose",
+                 "smectite_claystone", "chlorite_schist", "argillic_cap")
+    for rid in new_rocks:
+        assert rid in mineralogy.ROCKS
+        rep = dict(mineralogy.rock_oxide_report(rid))
+        assert abs(sum(rep.values()) - 1.0) < 1e-9, rid
+    # the glass-bearing rocks really carry amorphous phases
+    vg = dict(mineralogy.rock_mineral_fractions("volcanic_glass"))
+    assert vg["basaltic_glass"] == pytest.approx(0.88)
+    assert mineralogy.rock_free_water_wt("dust_deposit") == 0.0
+    # palagonite's water is structural: the dust blanket is a hydrated rock
+    assert mineralogy.rock_structural_water_wt("dust_deposit") > 0.05
+    # smectite/chlorite hosts: the solid-solution END MEMBERS carry them
+    sc = dict(mineralogy.rock_mineral_fractions("smectite_claystone"))
+    assert sc["montmorillonite"] + sc["nontronite"] >= 0.5
+    cs = dict(mineralogy.rock_mineral_fractions("chlorite_schist"))
+    assert cs["clinochlore"] + cs["chamosite"] >= 0.5
+
+
+# ------------- the type registry (the GEO-2 forward link closes) -----------
+
+
+def test_type_registry_closes_the_archetype_forward_link() -> None:
+    archetype_classes = set()
+    for arch in geology._ARCHETYPES.values():
+        archetype_classes.update(arch.deposit_classes)
+    assert archetype_classes == set(od.DEPOSIT_TYPES), (
+        "the deposit_classes forward link and the GEO-3 type registry "
+        "must be the same closed vocabulary"
+    )
+    for spec in od.DEPOSIT_TYPES.values():
+        assert spec.carriers
+        total = math.fsum(w for _, w in spec.carriers)
+        assert abs(total - 1.0) < 1e-9, spec.dtype
+        for pid, _ in spec.carriers:
+            assert pid in mineralogy.PHASE_IDS, (spec.dtype, pid)
+        assert spec.hosts or spec.type_hosts
+        for rid in (*spec.hosts, *spec.type_hosts):
+            assert rid in mineralogy.ROCKS, (spec.dtype, rid)
+        # every carrier has a stated target semantics (no silent defaults)
+        for pid, _ in spec.carriers:
+            assert pid in od.PHASE_TARGETS, (spec.dtype, pid)
+        lo, hi = spec.depth_band_m
+        assert 0.0 <= lo < hi
+        assert spec.rate_per_body >= 1.0
+
+
+def test_recovery_routes_are_physical_shares() -> None:
+    for pid, share in od.RECOVERY_ROUTES.items():
+        assert pid in mineralogy.PHASE_IDS, pid
+        assert 0.0 < share <= 1.0, (pid, share)
+
+
+def test_subsurface_columns_are_contiguous_and_pinned(sol) -> None:
+    for column in (od._ROCKY_COLUMN, od._ICE_COLUMN):
+        assert [layer.name for layer in column] == ["cover", "upper-crust",
+                                                    "deep-crust"]
+        for i, layer in enumerate(column):
+            assert layer.thickness_m > 0.0
+            assert layer.note  # documented, not silent
+            if i:
+                prev = column[i - 1]
+                assert layer.top_m == pytest.approx(
+                    prev.top_m + prev.thickness_m)
+    merc = by_id(sol, "sol-mercury")
+    h_merc = geology.geological_history(merc, EPISODE_SEED)
+    ceres = by_id(sol, "sol-ceres")
+    h_ceres = geology.geological_history(ceres, EPISODE_SEED)
+    assert od.subsurface_column(merc, h_merc) == od._ROCKY_COLUMN
+    assert od.subsurface_column(ceres, h_ceres) == od._ICE_COLUMN
+
+
+# ------------- real bodies: the pinned five-body type sets -----------------
+
+
+def test_real_bodies_have_typed_deposits(real_maps) -> None:
+    for pid, (p, h, _w, pm, dm) in real_maps.items():
+        assert dm.planet_id == pid
+        assert len(dm.deposits) > 0, pid
+        assert od.deposit_invariants(p, h, pm, dm) == [], pid
+        ids = [d.did for d in dm.deposits]
+        assert len(set(ids)) == len(ids), pid
+        assert all(did.startswith(f"{pid}#d") for did in ids), pid
+
+
+def test_five_body_type_sets_are_pairwise_distinct(real_maps) -> None:
+    sets = [(_types_of(entry)) for entry in real_maps.values()]
+    assert len(set(sets)) == len(sets)
+
+
+def test_mercury_set_anchor(real_maps) -> None:
+    types = _types_of(real_maps["sol-mercury"])
+    # dry + dead + airless: the impact record and the fines carry the body
+    assert {"impact-reworked", "regolith-concentrate",
+            "primordial-crust"} <= types
+    assert not types & FORBIDDEN["sol-mercury"]
+    # the mean-temperature parameterization cannot express PSR microclimate
+    # cold traps (the registered honesty gap -- GEO-2's caveat, carried)
+
+
+def test_venus_set_anchor(real_maps) -> None:
+    types = _types_of(real_maps["sol-venus"])
+    assert {"magmatic-segregation", "volcanic-hosted"} <= types
+    # no water cycle -> no water-worked types; an atmosphere means chemical
+    # weathering, not gardening -> no regolith-concentrate either
+    assert not types & FORBIDDEN["sol-venus"]
+
+
+def test_earth_set_anchor(real_maps) -> None:
+    types = _types_of(real_maps["sol-earth"])
+    assert {"hydrothermal-vein", "placer", "sedimentary", "diagenetic",
+            "orogenic-magmatic", "metamorphic-hosted"} <= types
+    # the impact record is erased (the GEO-2 pin, carried into deposits)
+    assert "impact-reworked" not in types
+
+
+def test_mars_set_anchor(real_maps) -> None:
+    types = _types_of(real_maps["sol-mars"])
+    # the sulfate era + the polar caps; NO hydrothermal (heat and water
+    # never overlapped -- the causal decoupling pinned in GEO-2)
+    assert {"evaporite", "cryogenic"} <= types
+    assert not types & FORBIDDEN["sol-mars"]
+
+
+def test_ceres_set_anchor(real_maps) -> None:
+    types = _types_of(real_maps["sol-ceres"])
+    # the briny hydrated body: salts + hydrated silicates, NO cold-trap
+    # cryogenic (Ceres' ice is primordial, not atmosphere-deposited)
+    assert {"hydrated", "brine-derived"} <= types
+    assert not types & FORBIDDEN["sol-ceres"]
+
+
+def test_real_forbidden_types_are_seed_free(sol, real_maps) -> None:
+    """Real histories are constants (the GEO-2 pin): the FORBIDDEN type
+    sets follow from gates on those constants, so NO episode seed can ever
+    grow them (the deep-geology analogue of the seed-free histories)."""
+    for pid in ("sol-mercury", "sol-mars", "sol-earth"):
+        p = by_id(sol, pid)
+        for seed in (1, 999999):
+            h = geology.geological_history(p, seed)
+            w = surface_for(p, seed)
+            pm = geology.partition_provinces(
+                p, h, heights_km=w.heights, mare=w.mare,
+                terrain_classes=w.terrain, episode_seed=seed,
+                craters=tuple(w.craters),
+            )
+            dm = od.generate_typed_deposits(p, h, pm, episode_seed=seed)
+            types = frozenset(d.dtype for d in dm.deposits)
+            assert not types & FORBIDDEN[pid], (pid, seed, types)
+
+
+# ------------- causality: no type without its premise (TZ section 13) ------
+
+
+def test_deposits_only_where_province_and_process_allow(real_maps) -> None:
+    for pid, (p, h, _w, pm, dm) in real_maps.items():
+        assert od.deposit_invariants(p, h, pm, dm) == [], pid
+        for d in dm.deposits:
+            prov = pm.provinces[d.province_pid]
+            spec = od.DEPOSIT_TYPES[d.dtype]
+            assert d.dtype in prov.deposit_classes, (pid, d.did)
+            assert d.origin_process in prov.processes, (pid, d.did)
+            assert d.origin_process in spec.required_process
+
+
+def test_hot_body_never_grows_cryogenic_deposits() -> None:
+    hot = make_planet("proc-hot", temp_c=170.0, tectonics="ancient",
+                      age_gyr=4.4, chemistry=())
+    _h, _w, _pm, dm = full_stack(hot)
+    types = frozenset(d.dtype for d in dm.deposits)
+    assert "cryogenic" not in types
+    assert "hydrated" not in types
+    assert "brine-derived" not in types
+
+
+def test_dry_body_never_grows_water_worked_types() -> None:
+    dry = make_planet("proc-dry", temp_c=-10.0, tectonics="ancient",
+                      age_gyr=4.4,
+                      chemistry=geochem.draw_rocky_chemistry(generator(31),
+                                                             False, False))
+    assert (geochem.water_wt(dry.chemistry) or 0) == 0.0
+    h, _w, pm, dm = full_stack(dry)
+    types = frozenset(d.dtype for d in dm.deposits)
+    for dtype in ("placer", "sedimentary", "diagenetic", "evaporite",
+                  "hydrothermal-vein", "seafloor-massive-sulfide",
+                  "hydrated", "brine-derived", "cryogenic"):
+        assert dtype not in types, dtype
+    assert od.deposit_invariants(dry, h, pm, dm) == []
+
+
+def test_cold_icy_body_grows_cryo_types() -> None:
+    # a SMALL cold icy body: thin atmosphere -> the volatile-deposition
+    # episode exists -> polar cold-trap provinces can form (a big warm
+    # body keeps its atmosphere and cold traps are impossible)
+    cold = make_planet("proc-cold-icy", temp_c=-90.0, landscape="icy",
+                       radius_km=1800.0, density_kg_m3=2600.0,
+                       gravity_ms2=1.31,
+                       tectonics="ancient", age_gyr=4.2,
+                       chemistry=geochem.draw_rocky_chemistry(
+                           generator(7005), True, False))
+    h, _w, pm, dm = full_stack(cold)
+    types = frozenset(d.dtype for d in dm.deposits)
+    assert "cryogenic" in types
+    assert "hydrated" in types or "brine-derived" in types
+    assert od.deposit_invariants(cold, h, pm, dm) == []
+    # the icy body gets the ICE column
+    assert dm.column == od._ICE_COLUMN
+
+
+def test_sms_surgical_fixture_pins_the_rare_path(sol) -> None:
+    """The seafloor-massive-sulfide generation path, pinned the GEO-2 way
+    (the h_dead precedent): a hand-built hydrothermal-district province on
+    a body whose history really realized hydrothermal circulation. Natural
+    occurrence is rare by GEO-2 geometry (the mid-mare/elevation band --
+    registered in the journal), so the TYPE is pinned surgically, never by
+    weakening a gate."""
+    wet_chem = geochem.draw_rocky_chemistry(generator(7005), True, False)
+    p = make_planet("proc-sms", tectonics="episodic", temp_c=20.0,
+                    age_gyr=1.5, chemistry=wet_chem)
+    h = geology.geological_history(p, EPISODE_SEED)
+    assert h.has_episode("hydrothermal") and h.has_episode("volcanism")
+    realized = h.processes()
+    prov = ProvinceModel(
+        pid=0, kind="hydrothermal-district", crust_type="altered mafic",
+        processes=tuple(
+            proc for proc in ("hydrothermal", "volcanism") if proc in realized
+        ),
+        rocks=(("basalt", 0.7), ("serpentinite", 0.3)),
+        deposit_classes=("hydrothermal-vein", "seafloor-massive-sulfide"),
+    )
+    pm = ProvinceMap(planet_id=p.id, provinces=(prov,),
+                     grid=np.zeros((64, 32), dtype=np.int16),
+                     block_shape=(8, 4))
+    dm = od.generate_typed_deposits(p, h, pm, episode_seed=EPISODE_SEED)
+    types = frozenset(d.dtype for d in dm.deposits)
+    assert "seafloor-massive-sulfide" in types
+    assert "hydrothermal-vein" in types
+    assert od.deposit_invariants(p, h, pm, dm) == []
+    # the ore is the sulfide assemblage itself (chalcopyrite/pyrite with
+    # their opal cap); the share follows the metal channel -- an icy-hull
+    # chemistry draws the carbonaceous LOW-FeO silicate band, so its
+    # leached sulfides are honestly LEAN (the registered chain, not a bug)
+    for d in dm.deposits:
+        if d.dtype == "seafloor-massive-sulfide":
+            spec = od.DEPOSIT_TYPES[d.dtype]
+            carriers = {c for c, _ in d.carriers}
+            assert carriers <= {c for c, _ in spec.carriers}
+            assert 0.0 < d.ore_share <= 0.995
+            assert d.host_rock in spec.hosts + spec.type_hosts
+            # massive sulfide targets its metals, never free water
+            assert d.target_kind == "element"
+            assert d.target in ("Cu", "S")
+
+
+def test_giants_refuse_loudly(sol) -> None:
+    p = by_id(sol, "sol-jupiter")
+    h = geology.geological_history(p, EPISODE_SEED)
+    with pytest.raises(ValueError, match="no solid surface"):
+        od.generate_typed_deposits(p, h, ProvinceMap(
+            planet_id=p.id, provinces=(),
+            grid=np.zeros((64, 32), dtype=np.int16),
+            block_shape=(8, 4)), episode_seed=EPISODE_SEED)
+
+
+def test_mismatched_inputs_refuse(sol) -> None:
+    p = by_id(sol, "sol-mars")
+    h = geology.geological_history(p, EPISODE_SEED)
+    w = surface_for(p)
+    pm = geology.partition_provinces(
+        p, h, heights_km=w.heights, mare=w.mare, terrain_classes=w.terrain,
+        episode_seed=EPISODE_SEED, craters=tuple(w.craters))
+    other_h = geology.geological_history(by_id(sol, "sol-earth"),
+                                         EPISODE_SEED)
+    with pytest.raises(ValueError, match="history is for"):
+        od.generate_typed_deposits(p, other_h, pm, episode_seed=EPISODE_SEED)
+    with pytest.raises(ValueError, match="province map is for"):
+        od.generate_typed_deposits(p, h, ProvinceMap(
+            planet_id="someone-else", provinces=(),
+            grid=np.zeros((64, 32), dtype=np.int16),
+            block_shape=(8, 4)), episode_seed=EPISODE_SEED)
+
+
+# ------------- the TZ section 14 mass chain (the section 42 firewall) ------
+
+
+def test_mass_chain_monotone_and_exact(real_maps) -> None:
+    for _pid, entry in real_maps.items():
+        for d in _all_deposits(entry):
+            assert d.rock_mass_kg >= d.ore_mass_kg * (1 - 1e-6), d.did
+            assert d.ore_mass_kg >= d.contained_mass_kg * (1 - 1e-6), d.did
+            assert d.contained_mass_kg >= d.recoverable_mass_kg, d.did
+            # the chain is not just monotone -- it is EXACTLY the stated
+            # arithmetic (no hidden multipliers anywhere)
+            assert d.ore_mass_kg == pytest.approx(
+                d.rock_mass_kg * d.ore_share, rel=1e-9), d.did
+            assert d.contained_mass_kg == pytest.approx(
+                d.rock_mass_kg * d.grade_wt, rel=1e-9), d.did
+
+
+def test_grade_is_stoichiometric_and_bounded(real_maps) -> None:
+    for _pid, entry in real_maps.items():
+        for d in _all_deposits(entry):
+            assert 0.0 <= d.grade_wt <= d.ore_share + 1e-12, d.did
+            content = math.fsum(
+                share * od._component_content(carrier, d.target_kind, d.target)
+                for carrier, share in d.carriers)
+            assert d.grade_wt == pytest.approx(
+                d.ore_share * content, rel=1e-9), d.did
+            # the oxide-bucket equivalent is a SEPARATE number (section
+            # 14): never equal by construction to the element grade, and
+            # always within the stoichiometric factor bound of it
+            if d.target_kind == "element":
+                assert 0.0 <= d.grade_oxide_wt <= d.ore_share * 2.5 + 1e-12
+                assert d.grade_oxide_wt != d.grade_wt or d.target == "S"
+
+
+def test_free_vs_structural_water_never_merged(real_maps) -> None:
+    for _pid, entry in real_maps.items():
+        for d in _all_deposits(entry):
+            if d.dtype == "cryogenic":
+                assert d.target_kind == "h2o-free", d.did
+                assert d.volatile_free_wt > 0.5, d.did
+                # the dirt lag is structural, the resource is free ice
+                assert d.volatile_free_wt > d.volatile_structural_wt, d.did
+            if d.dtype == "hydrated":
+                assert d.target_kind == "h2o-structural", d.did
+                assert d.volatile_structural_wt > 0.0, d.did
+                # hydration water is bound: the free share is EXACTLY zero
+                assert d.volatile_free_wt == 0.0, d.did
+
+
+def test_chemistry_channel_lean_mercury_rich_mars(real_maps) -> None:
+    """The TZ section 16 contrast, through the body's OWN measured FeO:
+    Mercury (FeO 0.8 -> scale 0.15) is honestly LEAN, Mars (FeO 20.5 ->
+    scale 2.05) honestly RICH. Never a flat constant, never a bonus."""
+    merc = [d.ore_share for d in real_maps["sol-mercury"][4].deposits
+            if d.dtype == "volcanic-hosted"]
+    mars = [d.ore_share for d in real_maps["sol-mars"][4].deposits
+            if d.dtype == "volcanic-hosted"]
+    assert merc and mars
+    assert max(merc) <= 0.03  # the 0.02-0.18 band x the 0.15 Mercury scale
+    assert min(mars) >= 0.04  # the same band x the 2.05 Mars scale
+
+
+# ------------- spatial truth: layers, geometry, provinces (15.4) -----------
+
+
+def test_deposits_live_inside_their_named_layer(real_maps) -> None:
+    for _pid, entry in real_maps.items():
+        layers = {layer.name: layer for layer in entry[4].column}
+        assert len(layers) == 3
+        for d in _all_deposits(entry):
+            spec = od.DEPOSIT_TYPES[d.dtype]
+            layer = layers[spec.layer_name]
+            assert layer.top_m - 1e-6 <= d.depth_center_m, d.did
+            assert d.depth_center_m <= layer.top_m + layer.thickness_m + 1e-6
+            assert d.depth_top_m >= layer.top_m - 1e-6, d.did
+            assert d.thickness_m > 0.0, d.did
+
+
+def test_cell_area_shrinks_toward_the_poles(sol) -> None:
+    p = by_id(sol, "sol-mars")
+    eq = od._cell_area_km2(p, 256, 128, 64)   # the equatorial row
+    mid = od._cell_area_km2(p, 256, 128, 32)  # ~45 degrees
+    polar = od._cell_area_km2(p, 256, 128, 2)  # ~87 degrees
+    assert eq > mid > polar > 0.0
+
+
+def test_mars_cryogenic_sits_in_polar_provinces(real_maps) -> None:
+    for d in real_maps["sol-mars"][4].deposits:
+        if d.dtype == "cryogenic":
+            assert d.province_kind == "polar-volatiles", d.did
+
+
+# ------------- physical properties and accessibility (section 12) ----------
+
+
+def test_physical_properties_are_derived_not_invented(real_maps) -> None:
+    for _pid, entry in real_maps.items():
+        for d in _all_deposits(entry):
+            host = mineralogy.ROCKS[d.host_rock]
+            ore_density = sum(share * mineralogy.phase_density_kg_m3(c)
+                              for c, share in d.carriers)
+            host_density = host.density_kg_m3
+            # the mix is the mass-weighted interpolation between the ore
+            # assemblage and the host country rock -- nothing else
+            expected = d.ore_share * ore_density \
+                + (1.0 - d.ore_share) * host_density
+            assert d.density_kg_m3 == pytest.approx(expected, rel=1e-9)
+            assert 0.0 <= d.porosity < 1.0
+            por_mid = 0.5 * sum(host.porosity)
+            assert d.porosity == pytest.approx(por_mid, abs=1e-12)
+            assert 0.0 <= d.abrasiveness <= 1.0
+            assert d.wall_stability in ("poor", "fair", "good")
+            assert d.permeability in ("low", "moderate", "high")
+            assert d.access_class in ("surface", "shallow", "deep")
+            assert d.drill_class in ("scoop", "shallow-drill", "deep-drill")
+            assert d.surface_state in ("exposed", "buried")
+            assert d.hazard  # always stated, even when "nominal"
+            assert d.overburden_kg == pytest.approx(
+                d.area_km2 * 1.0e6 * d.depth_top_m * 2400.0, rel=1e-9)
+            # accessibility classes follow the depth, mechanically
+            if d.depth_top_m < 2.0:
+                assert d.access_class == "surface"
+            elif d.depth_top_m < 50.0:
+                assert d.access_class == "shallow"
+            else:
+                assert d.access_class == "deep"
+
+
+# ------------- determinism and section 18.1 differences --------------------
+
+
+def test_generation_replays_byte_identical(real_maps) -> None:
+    for pid, (p, h, _w, pm, dm) in real_maps.items():
+        again = od.generate_typed_deposits(p, h, pm, episode_seed=EPISODE_SEED)
+        assert again == dm, pid
+
+
+def test_same_class_bodies_differ_because_generation_does() -> None:
+    """TZ 18.1 at the deposit level: two same-recipe wet episodic bodies
+    differ BECAUSE their geo:<pid>:deposits streams differ."""
+    out = []
+    for i, chem_seed in enumerate((7005, 7007)):
+        p = make_planet(
+            f"twin-{i}", tectonics="episodic", temp_c=20.0, age_gyr=1.5,
+            chemistry=geochem.draw_rocky_chemistry(
+                generator(chem_seed), True, False),
+        )
+        h, _w, pm, dm = full_stack(p)
+        out.append(dm)
+        assert od.deposit_invariants(p, h, pm, dm) == []
+    assert out[0] != out[1]
+
+
+# ------------- detail on demand (TZ section 15.5) --------------------------
+
+
+def test_local_detail_conserves_mass_and_never_rewrites(real_maps) -> None:
+    d = real_maps["sol-mars"][4].deposits[0]
+    frozen = d
+    shares = od.local_detail(d, EPISODE_SEED, cells=16)
+    assert len(shares) == 16
+    assert math.fsum(shares) == pytest.approx(1.0, abs=1e-12)
+    # replay is byte-identical and the deposit's own truth is untouched
+    assert od.local_detail(d, EPISODE_SEED, cells=16) == shares
+    assert d == frozen
+    assert od.local_detail(d, 999, cells=8) != shares or len(
+        od.local_detail(d, 999, cells=8)) == 8
+    with pytest.raises(ValueError, match="cells"):
+        od.local_detail(d, EPISODE_SEED, cells=0)
+
+
+# ------------- purity: streams, layers, the legacy anchor ------------------
+
+
+def test_module_purity_no_rng_outside_streams() -> None:
+    src = inspect.getsource(od)
+    assert "np.random." not in src.replace("np.random.Generator", "")
+    assert "random.random" not in src
+    assert "time.time" not in src and "datetime" not in src
+    # the layer rule: the world package never imports the universe package
+    assert "vnp_sim.universe" not in src
+
+
+def test_legacy_deposit_grid_stays_byte_identical(sol) -> None:
+    """The typed layer is a pure overlay: the legacy per-cell abundance
+    grid (the P1-T05 mass carrier) is untouched by generation."""
+    p = by_id(sol, "sol-mars")
+    w = surface_for(p)
+    before_state = w._rngs.to_state()
+    before_abundance = w.deposit_abundance.copy()
+    h = geology.geological_history(p, EPISODE_SEED)
+    pm = geology.partition_provinces(
+        p, h, heights_km=w.heights, mare=w.mare, terrain_classes=w.terrain,
+        episode_seed=EPISODE_SEED, craters=tuple(w.craters))
+    dm = od.generate_typed_deposits(p, h, pm, episode_seed=EPISODE_SEED)
+    assert dm.deposits
+    assert w._rngs.to_state() == before_state
+    assert np.array_equal(w.deposit_abundance, before_abundance)
+    fresh = surface_for(p)
+    assert np.array_equal(w.deposit_abundance, fresh.deposit_abundance)

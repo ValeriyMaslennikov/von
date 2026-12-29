@@ -1,0 +1,1249 @@
+"""GEO-3: typed ore deposits and deep geology (TZ-PLANETARY-GEOLOGY 12-15).
+
+This is the GEO-3 batch: audit level D (reports/PLANETARY-GEOLOGY-BASELINE-
+AUDIT.md section 12) -- the physically meaningful deposit model ABOVE the
+GEO-2 provinces (``world/geology.py``, read-only here) and the GEO-1 catalog
+(``world/mineralogy.py``, extended additively this batch with the amorphous
+phases, the smectite/chlorite end members and their rocks).
+
+What the batch closes
+---------------------
+* TZ section 12 -- the full ``DepositModel`` record: identification (type,
+  province, host rock, mineral association, origin), spatial (center, area,
+  shape, thickness, depth, heterogeneity, structure tie), composition (ore
+  assemblage, target grade, impurities, volatiles free-vs-structural),
+  physical (density, hardness, porosity, abrasiveness, stability,
+  permeability), reserves (rock kg -> ore kg -> contained kg -> recoverable
+  kg) and accessibility (depth class, dip, surface state, hazards, drill
+  class, overburden). Every field has a physical interpretation and a unit.
+* TZ section 13 -- causally gated deposit TYPES. The vocabulary is exactly
+  the ``deposit_classes`` forward link the GEO-2 archetypes already carry
+  (16 names); each type states the process that must have acted ON THE
+  PROVINCE (any-of semantics), the body-level gate, its carriers from the
+  catalog, its host rocks, and Class-B literature bands for depth /
+  thickness / area / grade. A type with no premise NEVER appears -- the
+  "random type" of the legacy generator is impossible by construction.
+* TZ section 14 -- the concentration semantics, never mixed: the ORE SHARE
+  (ore assemblage wt-fraction of the rock), the TARGET GRADE (wt-fraction
+  of the useful component IN THE DEPOSIT ROCK, computed from the carriers'
+  exact stoichiometry -- element content, never a decorative number), the
+  oxide-bucket equivalent alongside (never merged with the element grade),
+  and the RECOVERABLE share from the per-carrier route table. The mass
+  chain rock -> ore -> contained -> recoverable is monotone and
+  mass-conserving: high grade NEVER inflates the rock mass (the TZ's own
+  1 Mt / 5 % example is structurally impossible to misreport).
+* TZ section 15.4 -- the bounded subsurface discretization: a documented
+  3-layer column per body class (cover / upper crust / deep), the deposit
+  centers pinned inside their named layer. No 3-D arrays (audit laziness).
+* TZ section 15.5 -- detail-on-demand: ``local_detail`` refines the
+  WITHIN-deposit grade texture deterministically from the deposit id, is
+  mass-conserving by construction, and NEVER rewrites the deposit's own
+  physical parameters (the TZ's "refinement must not change the truth").
+
+Stream discipline
+-----------------
+All draws come from the module's OWN stream, derived exactly the GEO-2 way
+(``weather.py:143`` precedent)::
+
+    generator(stream_seed(episode_seed, f"geo:{planet_id}:deposits"))
+
+No surface stream is received or consumed; the legacy ``world/deposits.py``
+grid (the P1-T05 mass carrier the runtime mines) is untouched byte-for-byte.
+The typed layer is a pure overlay imported only by tests: wiring it into
+``snapshot_for`` / intel / economy is the GEO-4/GEO-6 step with its own
+protocol bump and anchor differential (registered, owner-visible -- never
+done silently here).
+
+Mass-truth statement (two carriers, one truth, stated honestly)
+---------------------------------------------------------------
+The typed model states the GEOLOGICAL endowment of a district-scale body
+(rock kg from geometry: area x thickness x density -- never inflated by
+grade). The legacy per-cell abundance grid remains the EXTRACTABLE-mass
+carrier the current mining loop consumes. The two describe the same ground
+at two resolutions; the reconciliation protocol (typed reserves vs mined
+cells) is the registered GEO-6 seam, priced with its own differential --
+until then no runtime line reads this module (anchors byte-identical).
+
+Reserve epistemics: every deposit is ``inferred`` -- "indicated/confirmed"
+are KNOWLEDGE classes that only instruments (GEO-4) and hypothesis updating
+(GEO-5) can award; the truth layer carries physics, not exploration status.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, replace
+
+import numpy as np
+
+from vnp_sim.core.rng import generator, stream_seed
+from vnp_sim.world import geochem, mineralogy
+from vnp_sim.world.geology import (
+    GeologicalHistory,
+    PlanetFacts,
+    ProvinceMap,
+    ProvinceModel,
+)
+
+# ---------------------------------------------------------------------------
+# Section 1. Subsurface columns (TZ section 15.4: the bounded discretization)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SubsurfaceLayer:
+    """One depth interval of the bounded subsurface discretization.
+
+    ``top_m`` is the depth below the surface where the layer starts; bounds
+    are [top_m, top_m + thickness_m]. Three layers per body class -- enough
+    to place deposits at physically distinct depths, small enough to honour
+    the audit's laziness rule (no 3-D arrays, TZ section 15.4's "limited
+    depth discretization" is explicit).
+    """
+
+    name: str
+    top_m: float
+    thickness_m: float
+    note: str = ""
+
+
+def _icy_body(planet: PlanetFacts, history: GeologicalHistory) -> bool:
+    """The same icy gate the GEO-2 province partition uses (one truth)."""
+    return (
+        planet.landscape == "icy"
+        or history.primary_composition in ("icy", "hydrated")
+        or history.water_history == "ice-dominated"
+    )
+
+
+_ICE_COLUMN: tuple[SubsurfaceLayer, ...] = (
+    SubsurfaceLayer(
+        "cover", 0.0, 500.0,
+        "cold-trap fills, dust blankets, altered regolith and near-surface "
+        "brine residues (the excavational zone)"),
+    SubsurfaceLayer(
+        "upper-crust", 500.0, 2500.0,
+        "ice-dominated crust with hydrated silicate load (the Dawn-era "
+        "Ceres interpretation is brine-fraction Class-B)"),
+    SubsurfaceLayer(
+        "deep-crust", 3000.0, 20000.0,
+        "hydrated silicate mantle; a deep brine reservoir is the "
+        "cryovolcanism-body interpretation, not a measurement"),
+)
+
+_ROCKY_COLUMN: tuple[SubsurfaceLayer, ...] = (
+    SubsurfaceLayer(
+        "cover", 0.0, 500.0,
+        "regolith blanket, crater fill and megaregolith; the sedimentary, "
+        "evaporitic and impact-hosted bodies live here (the excavational "
+        "zone; basin fills reach a few hundred metres)"),
+    SubsurfaceLayer(
+        "upper-crust", 500.0, 3500.0,
+        "competent crust: flow stacks, vein systems, intrusions and their "
+        "thermal haloes"),
+    SubsurfaceLayer(
+        "deep-crust", 4000.0, 36000.0,
+        "lower crust to upper mantle: layered-intrusion cumulates and the "
+        "deep magmatic segregations (deep-drill territory)"),
+)
+
+
+def subsurface_column(
+    planet: PlanetFacts, history: GeologicalHistory
+) -> tuple[SubsurfaceLayer, ...]:
+    """The body's documented layer column (constants, zero draws)."""
+    return _ICE_COLUMN if _icy_body(planet, history) else _ROCKY_COLUMN
+
+
+def _layer_of(column: tuple[SubsurfaceLayer, ...],
+              name: str) -> SubsurfaceLayer:
+    for layer in column:
+        if layer.name == name:
+            return layer
+    raise KeyError(f"no subsurface layer {name!r} in the column")
+
+
+# ---------------------------------------------------------------------------
+# Section 2. Carrier semantics (TZ section 14): targets and recovery routes
+# ---------------------------------------------------------------------------
+
+#: Target-component semantics per carrier phase. ``kind`` is one of
+#: "element" (content from the exact stoichiometry), "h2o-free" (free ice
+#: water), "h2o-structural" (bound water -- costs decomposition energy,
+#: priced in GEO-6). These are the TZ section 14 distinctions; they are
+#: never merged into one number.
+PHASE_TARGETS: dict[str, tuple[str, str]] = {
+    # free water
+    "water_ice": ("h2o-free", "H2O"),
+    # structural-water carriers (the GEO-1 separation carries into grades)
+    "antigorite": ("h2o-structural", "H2O"),
+    "montmorillonite": ("h2o-structural", "H2O"),
+    "nontronite": ("h2o-structural", "H2O"),
+    "clinochlore": ("h2o-structural", "H2O"),
+    "chamosite": ("h2o-structural", "H2O"),
+    "gypsum": ("h2o-structural", "H2O"),
+    "opal": ("h2o-structural", "H2O"),
+    "palagonite": ("h2o-structural", "H2O"),
+    # metals and their ores
+    "ilmenite": ("element", "Ti"),
+    "rutile": ("element", "Ti"),
+    "magnetite": ("element", "Fe"),
+    "hematite": ("element", "Fe"),
+    "ferrihydrite": ("element", "Fe"),
+    "native_iron": ("element", "Fe"),
+    "awaruite": ("element", "Ni"),
+    "chromite": ("element", "Cr"),
+    "spinel": ("element", "Al"),
+    "kaolinite": ("element", "Al"),
+    "almandine": ("element", "Fe"),
+    "anorthite": ("element", "Al"),
+    "orthoclase": ("element", "Al"),
+    "albite": ("element", "Na"),
+    "natrite": ("element", "Na"),
+    "halite": ("element", "Na"),
+    "chalcopyrite": ("element", "Cu"),
+    "native_copper": ("element", "Cu"),
+    "pyrite": ("element", "S"),
+    "troilite": ("element", "S"),
+    "anhydrite": ("element", "S"),
+    "oldhamite": ("element", "Ca"),
+    "calcite": ("element", "Ca"),
+    "quartz": ("element", "Si"),
+    "basaltic_glass": ("element", "Si"),
+    "impact_glass": ("element", "Si"),
+    "hydroxylapatite": ("element", "P"),
+    "enstatite": ("element", "Mg"),
+    "forsterite": ("element", "Mg"),
+    "diopside": ("element", "Mg"),
+}
+
+#: Preliminary per-carrier RECOVERY shares of the ore assemblage (Class-B
+#: route table; GEO-6 prices the routes and stages the losses -- the values
+#: state the demonstrated-route share of the contained component, physical
+#: separation routes high, chemistry-locked phases lower).
+RECOVERY_ROUTES: dict[str, float] = {
+    "water_ice": 0.95,        # melt/sublimate with handling losses
+    "native_iron": 0.95,      # magnetic/physical concentration
+    "native_copper": 0.95,    # physical separation
+    "awaruite": 0.95,         # the no-smelting Ni concept
+    "magnetite": 0.90,        # magnetic separation + reduction
+    "hematite": 0.90,         # beneficiation + reduction
+    "ilmenite": 0.85,         # H2 reduction to Fe + TiO2 slag (lab-demos)
+    "anorthite": 0.80,        # Al needs aggressive leaching routes
+    "chalcopyrite": 0.80,     # flotation + smelting + refining
+    "halite": 0.95,           # water leach
+    "natrite": 0.90,          # water leach of the soluble salt
+    "calcite": 0.85,          # calcination (CO2 byproduct mandatory)
+    "dolomite": 0.85,
+    "gypsum": 0.90,           # mild dehydration for water; rest plaster
+    "anhydrite": 0.85,        # sulfate reduction
+    "hydroxylapatite": 0.85,  # flotation after fine grinding
+    "quartz": 0.90,
+    "opal": 0.80,
+    "rutile": 0.80,           # chlorination routes
+    "chromite": 0.80,         # the only Cr route concept
+    "spinel": 0.80,
+    "antigorite": 0.80,       # dehydration demos release the water
+    "montmorillonite": 0.75,
+    "nontronite": 0.75,
+    "clinochlore": 0.75,
+    "chamosite": 0.75,
+    "palagonite": 0.75,
+    "troilite": 0.75,         # roasting (SO2 handling mandatory)
+    "pyrite": 0.70,           # chemically locked; roasting penalty
+    "basaltic_glass": 0.70,
+    "impact_glass": 0.70,
+    "ferrihydrite": 0.75,
+    "enstatite": 0.70,
+    "forsterite": 0.70,
+    "diopside": 0.70,
+    "albite": 0.70,           # alkali source only after aggressive leaching
+    "orthoclase": 0.70,
+    "almandine": 0.70,
+}
+_DEFAULT_RECOVERY = 0.70  # unknown route: the honest floor, never optimism
+
+
+def _recovery(pid: str) -> float:
+    return RECOVERY_ROUTES.get(pid, _DEFAULT_RECOVERY)
+
+
+#: Relative ABRASIVENESS per phase (the classical "free silica and hard
+#: anhydrous oxides grind the bits" rule, as a documented 0-1 scale).
+_ABRASIVENESS: dict[str, float] = {
+    "quartz": 1.0, "opal": 0.8, "rutile": 0.9, "almandine": 0.9,
+    "spinel": 0.8, "chromite": 0.7, "ilmenite": 0.7, "magnetite": 0.6,
+    "hematite": 0.6, "anorthite": 0.4, "albite": 0.4, "orthoclase": 0.4,
+    "forsterite": 0.5, "enstatite": 0.5, "diopside": 0.5, "antigorite": 0.3,
+    "native_iron": 0.5, "native_copper": 0.4, "awaruite": 0.5,
+    "troilite": 0.4, "pyrite": 0.5, "chalcopyrite": 0.5, "oldhamite": 0.3,
+    "calcite": 0.2, "dolomite": 0.2, "gypsum": 0.1, "anhydrite": 0.3,
+    "halite": 0.1, "natrite": 0.1, "hydroxylapatite": 0.4, "water_ice": 0.0,
+    "basaltic_glass": 0.4, "impact_glass": 0.5, "palagonite": 0.2,
+    "ferrihydrite": 0.3, "montmorillonite": 0.1, "nontronite": 0.2,
+    "clinochlore": 0.2, "chamosite": 0.3, "muscovite": 0.2, "kaolinite": 0.1,
+}
+
+
+def _component_content(pid: str, kind: str, name: str) -> float:
+    """The wt-fraction of one target component inside a carrier phase.
+
+    element: exact stoichiometry (``phase_element_fractions``).
+    h2o-free: free-water share (ice only -- hydration water is NEVER free).
+    h2o-structural: the LOI-style H2O-equivalent of hydrous phases.
+    """
+    if kind == "h2o-free":
+        return 1.0 if mineralogy.phase_is_ice(pid) else 0.0
+    if kind == "h2o-structural":
+        if mineralogy.phase_is_ice(pid):
+            return 0.0  # free water is never counted as structural
+        return mineralogy.phase_water_equivalent(pid)
+    for el, frac in mineralogy.phase_element_fractions(pid):
+        if el == name:
+            return frac
+    return 0.0
+
+
+# ---------------------------------------------------------------------------
+# Section 3. The deposit-type registry (TZ section 13: causal types)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DepositType:
+    """One causally gated deposit type (the GEO-2 ``deposit_classes`` name).
+
+    Bands are Class-B literature ranges (quoted per type in ``note``); the
+    draws inside them are seeded on the body's own ``geo:<pid>:deposits``
+    stream. ``required_process`` uses any-of semantics: the listed process
+    must have acted ON THE HOST PROVINCE (veins form under hydrothermal OR
+    metamorphic fluids -- the orogenic-gold precedent). ``hosts`` are the
+    country rocks of the province ensembles; ``type_hosts`` are the bodies
+    the process ITSELF creates (impact melt/breccia, the salt faculae) and
+    are legal wherever the type is. ``chemistry_channel`` re-grades the ore
+    share with the body's OWN measured channel (the night-26 metal/silicate
+    scales, the crust-H2O share -- Mercury honestly leans, Mars honestly
+    enriches; empty chemistry keeps 1.0, the legacy behaviour).
+    """
+
+    dtype: str
+    tz_genesis: int  # the TZ section 13 list number (0 = the honest extension)
+    genesis_name: str
+    required_process: tuple[str, ...]  # any-of; on the PROVINCE
+    carriers: tuple[tuple[str, float], ...]  # (phase id, nominal ore share)
+    hosts: tuple[str, ...]  # country rocks (province ensembles)
+    type_hosts: tuple[str, ...] = ()  # process-created bodies (always legal)
+    host_preference: str = "country"  # "country" | "type"
+    depth_band_m: tuple[float, float] = (0.0, 100.0)
+    thickness_band_m: tuple[float, float] = (5.0, 50.0)
+    ore_share_band: tuple[float, float] = (0.02, 0.2)
+    area_cells_band: tuple[int, int] = (2, 10)
+    rate_per_body: float = 3.0  # district frequency (Class-B nominal)
+    heterogeneity_band: tuple[float, float] = (0.3, 0.8)
+    uncertainty_band_pct: tuple[float, float] = (30.0, 60.0)
+    layer_name: str = "cover"
+    shape: str = "stratiform"
+    dip: str = "flat"
+    structure: str = ""
+    chemistry_channel: str = "none"  # "metal" | "silicate" | "water" | "none"
+    note: str = ""
+
+
+_DEPOSIT_TYPES: tuple[DepositType, ...] = (
+    DepositType(
+        "magmatic-segregation", 1, "magmatic",
+        ("magmatism",),
+        (("chromite", 0.45), ("ilmenite", 0.30), ("magnetite", 0.15),
+         ("spinel", 0.10)),
+        ("peridotite", "pyroxenite", "gabbro"),
+        depth_band_m=(500.0, 8000.0), thickness_band_m=(20.0, 300.0),
+        ore_share_band=(0.05, 0.45), area_cells_band=(2, 10), rate_per_body=4.0,
+        heterogeneity_band=(0.4, 0.8), uncertainty_band_pct=(35.0, 60.0),
+        layer_name="deep-crust", shape="lens", dip="steep",
+        structure="layered-intrusion cumulate bands (the Bushveld-class "
+                  "chromitite concept)",
+        chemistry_channel="metal",
+        note="cumulate segregations in layered intrusions; depth is the "
+             "emplacement band -- deep-drill territory by construction",
+    ),
+    DepositType(
+        "volcanic-hosted", 1, "magmatic (extrusive)",
+        ("volcanism",),
+        (("ilmenite", 0.45), ("magnetite", 0.35), ("troilite", 0.20)),
+        ("basalt", "gabbro", "volcanic_glass"),
+        depth_band_m=(0.0, 500.0), thickness_band_m=(10.0, 200.0),
+        ore_share_band=(0.02, 0.18), area_cells_band=(4, 20), rate_per_body=8.0,
+        heterogeneity_band=(0.3, 0.7), uncertainty_band_pct=(30.0, 55.0),
+        layer_name="cover", shape="sheet-flows", dip="flat",
+        structure="disseminations through the flow stack (the lunar mare "
+                  "ilmenite concept; ceased volcanism still leaves the "
+                  "fossil-plains record)",
+        chemistry_channel="metal",
+        note="Fe-Ti oxides in lavas: rich on FeO-rich crusts (Mars-class), "
+             "lean on reduced Fe-poor crusts (the Mercury honesty channel)",
+    ),
+    DepositType(
+        "regolith-concentrate", 10, "secondary (gardening residue)",
+        ("space-weathering",),
+        (("native_iron", 0.40), ("troilite", 0.35), ("ilmenite", 0.25)),
+        ("regolith", "dust_deposit", "mixed_loose"),
+        type_hosts=("regolith_breccia",),
+        depth_band_m=(0.0, 3.0), thickness_band_m=(0.3, 3.0),
+        ore_share_band=(0.002, 0.03), area_cells_band=(4, 16), rate_per_body=8.0,
+        heterogeneity_band=(0.5, 0.9), uncertainty_band_pct=(40.0, 70.0),
+        layer_name="cover", shape="blanket", dip="flat",
+        structure="gardening-concentrated fines at the very surface",
+        chemistry_channel="none",
+        note="the meteoritic fines component (lunar/asteroidal precedent: "
+             "a few percent at most) -- always LEAN, never a rich ore",
+    ),
+    DepositType(
+        "primordial-crust", 2, "residual / fractional",
+        ("magmatism",),
+        (("anorthite", 0.90), ("spinel", 0.06), ("ilmenite", 0.04)),
+        ("anorthosite", "gabbro"),
+        depth_band_m=(0.0, 800.0), thickness_band_m=(50.0, 500.0),
+        ore_share_band=(0.80, 0.95), area_cells_band=(10, 40), rate_per_body=3.0,
+        heterogeneity_band=(0.1, 0.4), uncertainty_band_pct=(25.0, 50.0),
+        layer_name="cover", shape="block", dip="flat",
+        structure="primary floatation-crust blocks (the lunar-anorthosite "
+                  "Al-ore concept)",
+        chemistry_channel="silicate",
+        note="the residue IS the resource: the anorthositic highlands "
+             "themselves",
+    ),
+    DepositType(
+        "impact-reworked", 9, "impact",
+        ("impact",),
+        (("impact_glass", 0.55), ("basaltic_glass", 0.20),
+         ("troilite", 0.12), ("native_iron", 0.08), ("ilmenite", 0.05)),
+        ("anorthosite", "basalt", "gabbro"),
+        type_hosts=("impact_melt", "breccia", "regolith_breccia"),
+        host_preference="type",
+        depth_band_m=(0.0, 500.0), thickness_band_m=(10.0, 200.0),
+        ore_share_band=(0.10, 0.60), area_cells_band=(10, 40), rate_per_body=6.0,
+        heterogeneity_band=(0.3, 0.8), uncertainty_band_pct=(35.0, 65.0),
+        layer_name="cover", shape="sheet", dip="flat",
+        structure="crater-floor melt sheets, suevite blankets and ejecta",
+        chemistry_channel="none",
+        note="the melt/breccia bodies the process creates (the GEO-1 gap "
+             "these hosts close); needs the heavy record -- erased-record "
+             "bodies (Earth, Venus) never carry one",
+    ),
+    DepositType(
+        "hydrothermal-vein", 3, "hydrothermal",
+        ("hydrothermal", "metamorphism"),
+        (("quartz", 0.35), ("pyrite", 0.20), ("chalcopyrite", 0.15),
+         ("native_copper", 0.10), ("calcite", 0.10), ("opal", 0.10)),
+        ("basalt", "gabbro", "quartzite", "serpentinite"),
+        type_hosts=("argillic_cap", "chlorite_schist"),
+        depth_band_m=(50.0, 1500.0), thickness_band_m=(1.0, 20.0),
+        ore_share_band=(0.02, 0.25), area_cells_band=(2, 12), rate_per_body=4.0,
+        heterogeneity_band=(0.5, 0.9), uncertainty_band_pct=(40.0, 70.0),
+        layer_name="upper-crust", shape="vein-network", dip="steep",
+        structure="fault-controlled veins (magmatic-hydrothermal or "
+                  "metamorphic-fluid -- the orogenic-gold precedent)",
+        chemistry_channel="metal",
+        note="veins and their alteration haloes; the argillic cap and the "
+             "chlorite schist are the type's own alteration facies",
+    ),
+    DepositType(
+        "seafloor-massive-sulfide", 4, "sulfide (exhalative)",
+        ("hydrothermal",),
+        (("chalcopyrite", 0.45), ("pyrite", 0.35), ("native_copper", 0.10),
+         ("opal", 0.10)),
+        ("basalt", "quartzite"),
+        type_hosts=("chlorite_schist", "argillic_cap"),
+        depth_band_m=(0.0, 50.0), thickness_band_m=(5.0, 50.0),
+        ore_share_band=(0.20, 0.80), area_cells_band=(1, 6), rate_per_body=3.0,
+        heterogeneity_band=(0.4, 0.8), uncertainty_band_pct=(40.0, 70.0),
+        layer_name="cover", shape="mound", dip="flat",
+        structure="vent mounds over fault-controlled upflow zones",
+        chemistry_channel="metal",
+        note="massive sulfide is most of the mound (high ore share); the "
+             " Cyprus/VMS analog",
+    ),
+    DepositType(
+        "placer", 8, "placer",
+        ("sedimentation",),
+        (("rutile", 0.35), ("ilmenite", 0.35), ("magnetite", 0.20),
+         ("native_copper", 0.10)),
+        ("sandstone", "mixed_loose"),
+        type_hosts=("regolith",),
+        depth_band_m=(0.0, 15.0), thickness_band_m=(1.0, 8.0),
+        ore_share_band=(0.01, 0.20), area_cells_band=(2, 10), rate_per_body=3.0,
+        heterogeneity_band=(0.5, 0.9), uncertainty_band_pct=(40.0, 70.0),
+        layer_name="cover", shape="channel", dip="flat",
+        structure="water-winnowed heavy-mineral lags (transport + sorting "
+                  "REQUIRES liquid water -- the body gate)",
+        chemistry_channel="metal",
+        note="heavy resistant minerals concentrated by running water; "
+             "nugget-effect heterogeneity is the honest worst case",
+    ),
+    DepositType(
+        "sedimentary", 6, "sedimentary",
+        ("sedimentation",),
+        (("hematite", 0.55), ("calcite", 0.20), ("kaolinite", 0.15),
+         ("quartz", 0.10)),
+        ("sandstone", "argillite", "limestone", "dolostone"),
+        depth_band_m=(0.0, 200.0), thickness_band_m=(5.0, 50.0),
+        ore_share_band=(0.03, 0.20), area_cells_band=(6, 25), rate_per_body=5.0,
+        heterogeneity_band=(0.2, 0.6), uncertainty_band_pct=(30.0, 60.0),
+        layer_name="cover", shape="stratiform", dip="flat",
+        structure="bedded chemical/clastic units (red-bed ironstones, "
+                  "carbonate beds)",
+        chemistry_channel="metal",
+        note="the ferruginous/carbonate sedimentary members; needs the "
+             "sedimentation episode",
+    ),
+    DepositType(
+        "diagenetic", 6, "sedimentary (diagenetic)",
+        ("sedimentation",),
+        (("hematite", 0.40), ("calcite", 0.25), ("gypsum", 0.20),
+         ("nontronite", 0.15)),
+        ("argillite", "sandstone"),
+        type_hosts=("smectite_claystone",),
+        depth_band_m=(20.0, 300.0), thickness_band_m=(2.0, 20.0),
+        ore_share_band=(0.01, 0.15), area_cells_band=(3, 12), rate_per_body=3.0,
+        heterogeneity_band=(0.3, 0.7), uncertainty_band_pct=(35.0, 65.0),
+        layer_name="cover", shape="concretion-horizons", dip="flat",
+        structure="post-burial concretion and cement horizons",
+        chemistry_channel="metal",
+        note="concretions and cements grown after burial (the Mars "
+             "'blueberry' class); modest grade by nature",
+    ),
+    DepositType(
+        "evaporite", 7, "evaporite",
+        ("sedimentation",),
+        (("halite", 0.40), ("gypsum", 0.25), ("anhydrite", 0.20),
+         ("natrite", 0.10), ("calcite", 0.05)),
+        ("evaporite", "sulfate_bed"),
+        type_hosts=("smectite_claystone",),
+        depth_band_m=(0.0, 300.0), thickness_band_m=(5.0, 100.0),
+        ore_share_band=(0.85, 1.0), area_cells_band=(10, 40), rate_per_body=4.0,
+        heterogeneity_band=(0.1, 0.4), uncertainty_band_pct=(25.0, 50.0),
+        layer_name="cover", shape="basin-fill", dip="flat",
+        structure="closing-basin bedded salts (dissolved load + evaporation "
+                  "-- the Mars sulfate-era gate)",
+        chemistry_channel="none",
+        note="the salt IS the rock: ore share near 1; brine-sourced waters "
+             "of the transient-ancient class only",
+    ),
+    DepositType(
+        "cryogenic", 11, "cryogenic",
+        ("volatile-deposition",),
+        (("water_ice", 0.96), ("montmorillonite", 0.02), ("palagonite", 0.02)),
+        ("ice_deposit", "dust_deposit", "regolith"),
+        depth_band_m=(0.0, 5.0), thickness_band_m=(10.0, 2500.0),
+        ore_share_band=(0.90, 0.995), area_cells_band=(15, 50), rate_per_body=4.0,
+        heterogeneity_band=(0.1, 0.5), uncertainty_band_pct=(20.0, 45.0),
+        layer_name="cover", shape="cap/slab", dip="flat",
+        structure="polar cold-trap accumulation",
+        chemistry_channel="none",
+        note="dirty ice: the thin dust lag is real (Mercury PSR tens of m, "
+             "Neumann et al. 2013; Mars caps 2-3 km, radar Plaut et al. "
+             "2007 -- the honest wide band)",
+    ),
+    DepositType(
+        "hydrated", 10, "secondary (hydrated alteration)",
+        ("cryovolcanism",),
+        (("antigorite", 0.40), ("montmorillonite", 0.20),
+         ("nontronite", 0.15), ("clinochlore", 0.10), ("gypsum", 0.10),
+         ("opal", 0.05)),
+        ("serpentinite", "dust_deposit", "regolith"),
+        type_hosts=("smectite_claystone",),
+        depth_band_m=(0.0, 100.0), thickness_band_m=(5.0, 60.0),
+        ore_share_band=(0.15, 0.60), area_cells_band=(8, 30), rate_per_body=4.0,
+        heterogeneity_band=(0.2, 0.6), uncertainty_band_pct=(30.0, 55.0),
+        layer_name="cover", shape="blanket", dip="flat",
+        structure="aqueously altered crust blankets (the Dawn hydrated "
+                  "Ceres crust class)",
+        chemistry_channel="water",
+        note="the STRUCTURAL-water resource: grade counts h2o-structural, "
+             "never free water -- decomposition energy prices it in GEO-6",
+    ),
+    DepositType(
+        "brine-derived", 11, "cryogenic (brine salts)",
+        ("cryovolcanism",),
+        (("natrite", 0.55), ("halite", 0.20), ("calcite", 0.10),
+         ("gypsum", 0.10), ("anhydrite", 0.05)),
+        (),
+        type_hosts=("evaporite", "sulfate_bed", "smectite_claystone"),
+        host_preference="type",
+        depth_band_m=(0.0, 50.0), thickness_band_m=(1.0, 20.0),
+        ore_share_band=(0.40, 0.95), area_cells_band=(1, 4), rate_per_body=2.0,
+        heterogeneity_band=(0.3, 0.8), uncertainty_band_pct=(40.0, 70.0),
+        layer_name="cover", shape="facula-spots", dip="flat",
+        structure="brine-eruption salt residues (the Occator faculae "
+                  "class, De Sanctis et al. 2016)",
+        chemistry_channel="none",
+        note="small, bright, salt-rich: the cryovolcanic brine endpoint; "
+             "the salt body is type-created within the hydrated terrain",
+    ),
+    DepositType(
+        "metamorphic-hosted", 0, "metamorphic (the TZ-13 honest extension)",
+        ("metamorphism",),
+        (("almandine", 0.35), ("rutile", 0.20), ("magnetite", 0.20),
+         ("hematite", 0.15), ("awaruite", 0.10)),
+        ("gneiss", "schist", "quartzite"),
+        type_hosts=("chlorite_schist",),
+        depth_band_m=(100.0, 2500.0), thickness_band_m=(10.0, 100.0),
+        ore_share_band=(0.02, 0.20), area_cells_band=(2, 10), rate_per_body=3.0,
+        heterogeneity_band=(0.3, 0.8), uncertainty_band_pct=(35.0, 65.0),
+        layer_name="upper-crust", shape="stratiform-lens", dip="variable",
+        structure="metamorphic segregations along the foliation",
+        chemistry_channel="metal",
+        note="TZ section 13 says 'first explore' -- the metamorphic class "
+             "is the registered non-enumerated extension, kept honest with "
+             "its own genesis label",
+    ),
+    DepositType(
+        "orogenic-magmatic", 1, "magmatic (orogenic differentiate)",
+        ("magmatism",),
+        (("orthoclase", 0.35), ("quartz", 0.30), ("rutile", 0.15),
+         ("albite", 0.15), ("hydroxylapatite", 0.05)),
+        ("granite", "gneiss", "diorite"),
+        depth_band_m=(200.0, 3000.0), thickness_band_m=(5.0, 50.0),
+        ore_share_band=(0.10, 0.35), area_cells_band=(1, 6), rate_per_body=3.0,
+        heterogeneity_band=(0.4, 0.9), uncertainty_band_pct=(35.0, 65.0),
+        layer_name="upper-crust", shape="pockets", dip="variable",
+        structure="late-orogenic differentiates (pegmatite-class pockets "
+                  "in the belt)",
+        chemistry_channel="silicate",
+        note="the felsic differentiate itself is the resource (Al/K/P "
+             "channels); small, zoned, honest",
+    ),
+)
+
+DEPOSIT_TYPES: dict[str, DepositType] = {t.dtype: t for t in _DEPOSIT_TYPES}
+
+
+def _body_gates(planet: PlanetFacts,
+                history: GeologicalHistory) -> dict[str, bool]:
+    """Body-level causal gates mirroring the GEO-2 province gates."""
+    return {
+        "water": history.water_history in ("persistent", "transient-ancient"),
+        "evaporite": history.water_history == "transient-ancient",
+        "cold": planet.temp_c < -40.0,
+        "cryovolcanism": history.has_episode("cryovolcanism"),
+        "impact_heavy": history.impact_history in ("saturated", "heavy"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Section 4. The DepositModel record (TZ section 12 -- every property group)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DepositModel:
+    """One typed deposit: the full TZ section 12 property set.
+
+    Identification
+        ``did`` (unique per body), ``dtype`` (the causal type), the host
+        ``province_pid``/``province_kind``, the ``host_rock`` (a GEO-1/3
+        catalog id), the ``carriers`` mineral association (phase ids with
+        shares in the ORE assemblage, sum 1.0) and the ``origin_process``
+        that formed it.
+    Spatial
+        ``center`` (x, y) on the existing grid, ``area_cells``/``area_km2``
+        (the spherical equirectangular cell area at the center latitude --
+        the honest cos(lat) geometry), ``shape``, ``depth_top_m``,
+        ``thickness_m``, ``depth_center_m`` (derived), ``heterogeneity``
+        (the 0-1 nugget proxy GEO-4/5 instruments will widen on),
+        ``structure`` (the faults/layers tie).
+    Composition (TZ section 14 -- never mixed)
+        ``ore_share`` (ore assemblage / rock), ``target_kind`` +
+        ``target`` + ``grade_wt`` (the useful component IN THE DEPOSIT
+        ROCK, computed from stoichiometry), ``grade_oxide_wt`` (the
+        conventional oxide-bucket equivalent, stated separately -- native
+        and sulfide carriers honestly keep their element bucket, never a
+        fake oxide), ``impurities`` (the >=5 % non-target components,
+        with the S/Cl/CO2 penalties flagged), ``volatile_free_wt`` /
+        ``volatile_structural_wt`` (free vs structural water of the ore --
+        the GEO-1 separation carried into grades).
+    Physical
+        ``density_kg_m3`` (ore mix x host), ``mohs_effective``,
+        ``porosity`` (the host band midpoint), ``abrasiveness`` (0-1, the
+        free-silica rule), ``wall_stability``, ``permeability``.
+    Reserves (the monotone mass chain)
+        ``rock_mass_kg`` = area x thickness x density (geometry, NEVER
+        grade-inflated), ``ore_mass_kg`` = rock x ore_share,
+        ``contained_mass_kg`` = rock x grade_wt,
+        ``recoverable_mass_kg`` = contained x the carrier-route recovery.
+        ``reserve_class`` is "inferred" for every deposit until GEO-4/5
+        measurements exist (knowledge, not truth); ``uncertainty_pct``
+        states the honest estimate band.
+    Accessibility
+        ``access_class`` (surface/shallow/deep), ``dip``, ``surface_state``
+        (exposed/buried), ``drill_class`` (scoop/shallow-drill/deep-drill),
+        ``overburden_kg`` (the pre-stripping mass), ``hazard``.
+    """
+
+    did: str
+    dtype: str
+    province_pid: int
+    province_kind: str
+    origin_process: str
+    host_rock: str
+    carriers: tuple[tuple[str, float], ...]
+    ore_share: float
+    target_kind: str
+    target: str
+    grade_wt: float
+    grade_oxide_wt: float
+    impurities: tuple[tuple[str, str], ...]  # (component, wt in ore)
+    volatile_free_wt: float
+    volatile_structural_wt: float
+    center: tuple[int, int]
+    area_cells: int
+    area_km2: float
+    shape: str
+    depth_top_m: float
+    thickness_m: float
+    depth_center_m: float
+    heterogeneity: float
+    structure: str
+    density_kg_m3: float
+    mohs_effective: float
+    porosity: float
+    abrasiveness: float
+    wall_stability: str
+    permeability: str
+    rock_mass_kg: float
+    ore_mass_kg: float
+    contained_mass_kg: float
+    recoverable_mass_kg: float
+    reserve_class: str
+    uncertainty_pct: float
+    access_class: str
+    dip: str
+    surface_state: str
+    drill_class: str
+    overburden_kg: float
+    hazard: str
+    note: str
+
+
+@dataclass(frozen=True)
+class TypedDepositMap:
+    """The typed deposit layer of one body (a pure value; no arrays)."""
+
+    planet_id: str
+    deposits: tuple[DepositModel, ...]
+    column: tuple[SubsurfaceLayer, ...]
+
+
+# ---------------------------------------------------------------------------
+# Section 5. Generation (the geo:<pid>:deposits stream)
+# ---------------------------------------------------------------------------
+
+_DIRICHLET_KAPPA = 20.0  # carrier spread around the type's nominal mix
+_HYDRATED_WATER_REF = 0.05  # 5 wt% crust H2O = the hydrated-crust reference
+
+
+def _chem_scale(channel: str,
+                chem: tuple[tuple[str, float], ...]) -> float:
+    """The body's own measured channel re-grading the ore share (night-26
+    precedent: no chemistry -> 1.0, the legacy behaviour; never a bonus)."""
+    if not chem or channel == "none":
+        return 1.0
+    if channel == "metal":
+        return geochem.metal_scale(chem)
+    if channel == "silicate":
+        return geochem.silicate_scale(chem)
+    if channel == "water":
+        water = geochem.water_wt(chem)
+        if water is None:
+            return 1.0
+        return float(np.clip(water / _HYDRATED_WATER_REF, 0.2, 4.0))
+    raise AssertionError(f"unknown chemistry channel {channel!r}")
+
+
+def _cell_area_km2(planet: PlanetFacts, width: int, height: int,
+                   y: int) -> float:
+    """Spherical cell area at latitude row y (equirectangular, cos(lat)).
+
+    The grid is the whole sphere: cell width shrinks with cos(latitude) --
+    the honest geometry for reserves (a polar cell holds less rock than an
+    equatorial one). Deterministic in (R, W, H, y); no draws.
+    """
+    lat_deg = 90.0 - (y + 0.5) / height * 180.0
+    lat = math.radians(lat_deg)
+    dlon_km = 2.0 * math.pi * planet.radius_km * max(math.cos(lat), 0.01) / width
+    dlat_km = math.pi * planet.radius_km / height
+    return dlon_km * dlat_km
+
+
+def _carrier_mix(spec: DepositType, rng) -> tuple[tuple[str, float], ...]:
+    """Seeded Dirichlet around the type's nominal carrier mix (sum 1.0)."""
+    weights = np.array([nom for _, nom in spec.carriers], dtype=np.float64)
+    shares = rng.dirichlet(_DIRICHLET_KAPPA * weights)
+    shares = shares / shares.sum()
+    return tuple(
+        (pid, float(w))
+        for (pid, _), w in zip(spec.carriers, shares, strict=True)
+    )
+
+
+def _target_of(carriers: tuple[tuple[str, float], ...]) -> tuple[str, str]:
+    """The deposit's target = the DOMINANT carrier's target (stated rule)."""
+    pid = max(carriers, key=lambda kv: (kv[1], -ord(kv[0][0])))[0]
+    kind, name = PHASE_TARGETS[pid]
+    return kind, name
+
+
+def _ore_composition(carriers):
+    """Weighted oxide-report of the ore assemblage (sums to 1.0)."""
+    acc: dict[str, float] = {}
+    for pid, share in carriers:
+        for bucket, wt in mineralogy.phase_oxide_report(pid):
+            acc[bucket] = acc.get(bucket, 0.0) + share * wt
+    return acc
+
+
+def _make_deposit(planet: PlanetFacts, spec: DepositType,
+                  province: ProvinceModel, cells: np.ndarray,
+                  column: tuple[SubsurfaceLayer, ...], rng,
+                  width: int, height: int) -> DepositModel:
+    """One deposit: every parameter drawn from a documented band."""
+    # -- placement: a seeded cell of THIS province --------------------------
+    pick = int(rng.integers(cells.shape[1]))
+    x, y = (int(v) for v in cells[:, pick])
+    # -- geometry (Class-B bands; the district scale is stated honestly) ----
+    area_cells = int(rng.integers(spec.area_cells_band[0],
+                                  spec.area_cells_band[1] + 1))
+    area_km2 = area_cells * _cell_area_km2(planet, width, height, y)
+    layer = _layer_of(column, spec.layer_name)
+    # depth sampling respects BOTH the type's geological band and the named
+    # layer of the bounded column (their intersection; never outside)
+    lo = max(spec.depth_band_m[0], layer.top_m)
+    hi = min(spec.depth_band_m[1], layer.top_m + layer.thickness_m)
+    if hi <= lo:
+        hi = lo + 1.0
+    depth_top = float(rng.uniform(lo, hi))
+    thickness = float(rng.uniform(spec.thickness_band_m[0],
+                                  spec.thickness_band_m[1]))
+    bottom = layer.top_m + layer.thickness_m
+    if depth_top + thickness > bottom:  # still fit inside the named layer
+        thickness = max(1.0, bottom - depth_top)
+    # -- carriers and ore share ---------------------------------------------
+    carriers = _carrier_mix(spec, rng)
+    chem_scale = _chem_scale(spec.chemistry_channel, planet.chemistry)
+    lo, hi = spec.ore_share_band
+    ore_share = float(np.clip(
+        rng.uniform(lo, hi) * chem_scale, 0.001, 0.995))
+    # -- host rock (country rock of the ensemble, or the type's own body) ---
+    ensemble = [rid for rid, _ in province.rocks]
+    if spec.host_preference == "type" and spec.type_hosts:
+        host = str(spec.type_hosts[int(
+            rng.integers(len(spec.type_hosts)))])
+    else:
+        pool = [rid for rid in spec.hosts if rid in ensemble]
+        if not pool:
+            pool = list(spec.type_hosts) or list(spec.hosts)
+        host = pool[int(rng.integers(len(pool)))]
+    # -- grade (TZ section 14: computed, never decorative) -------------------
+    kind, name = _target_of(carriers)
+    content = sum(share * _component_content(pid, kind, name)
+                  for pid, share in carriers)
+    grade_wt = ore_share * content
+    ore_report = _ore_composition(carriers)
+    oxide_key = {"Fe": "FeO", "Ti": "TiO2", "Al": "Al2O3", "Na": "Na2O",
+                 "Cr": "Cr2O3", "Ni": "NiO", "Cu": "CuO", "S": "S",
+                 "Ca": "CaO", "Si": "SiO2", "P": "P2O5", "Mg": "MgO",
+                 }.get(name, "H2O")
+    # The oxide-bucket equivalent: the SINGLE conventional bucket of the
+    # target, plus the element bucket where the carriers are native/sulfide
+    # (they honestly have no oxide form -- never a fake one). Magnetite's
+    # ferric share stays in its Fe2O3 bucket: the split IS the valence
+    # information, folding it back into FeO would erase it.
+    bucket_wt = ore_report.get(oxide_key, 0.0)
+    if oxide_key != name:
+        bucket_wt += ore_report.get(name, 0.0)
+    grade_oxide_wt = ore_share * bucket_wt
+    impurities = tuple(
+        (bucket, round(wt, 4))
+        for bucket, wt in sorted(ore_report.items(),
+                                 key=lambda kv: (-kv[1], kv[0]))
+        if bucket not in (oxide_key, "H2O") and wt >= 0.05
+    )
+    volatile_structural = sum(
+        share * mineralogy.phase_water_equivalent(pid)
+        for pid, share in carriers if not mineralogy.phase_is_ice(pid))
+    volatile_free = sum(share for pid, share in carriers
+                        if mineralogy.phase_is_ice(pid))
+    # -- physical properties (derived from the catalog, not invented) --------
+    ore_density = sum(share * mineralogy.phase_density_kg_m3(pid)
+                      for pid, share in carriers)
+    host_density = mineralogy.ROCKS[host].density_kg_m3
+    density = ore_share * ore_density + (1.0 - ore_share) * host_density
+    host_mohs_mid = 0.5 * sum(mineralogy.ROCKS[host].mohs)  # the band midpoint
+    mohs = ore_share * sum(share * mineralogy.phase_mohs(pid)
+                           for pid, share in carriers) \
+        + (1.0 - ore_share) * host_mohs_mid
+    mohs = round(mohs / 0.25) * 0.25
+    por_lo, por_hi = mineralogy.ROCKS[host].porosity
+    porosity = 0.5 * (por_lo + por_hi)
+    abrasiveness = sum(
+        share * _ABRASIVENESS.get(pid, 0.5) for pid, share in carriers)
+    if volatile_free > 0.1 or porosity > 0.35:
+        stability = "poor"
+    elif porosity > 0.12:
+        stability = "fair"
+    else:
+        stability = "good"
+    if porosity > 0.30:
+        permeability = "high"
+    elif porosity > 0.08:
+        permeability = "moderate"
+    else:
+        permeability = "low"
+    # -- reserves: the monotone mass chain (geometry, never grade-inflated) --
+    rock_mass = area_km2 * 1.0e6 * thickness * density
+    ore_mass = rock_mass * ore_share
+    contained = rock_mass * grade_wt
+    target_carriers = [
+        (pid, share) for pid, share in carriers
+        if _component_content(pid, kind, name) > 0.0
+    ]
+    target_pool = sum(share for _, share in target_carriers) or 1.0
+    recovery = sum(share * _recovery(pid)
+                   for pid, share in target_carriers) / target_pool
+    recoverable = contained * recovery
+    # -- epistemics and accessibility ----------------------------------------
+    uncertainty = float(rng.uniform(*spec.uncertainty_band_pct))
+    het = round(float(rng.uniform(*spec.heterogeneity_band)), 2)
+    if depth_top < 2.0:
+        access = "surface"
+    elif depth_top < 50.0:
+        access = "shallow"
+    else:
+        access = "deep"
+    if access == "surface" and thickness < 3.0:
+        drill = "scoop"
+    elif depth_top < 50.0:
+        drill = "shallow-drill"
+    else:
+        drill = "deep-drill"
+    overburden = area_km2 * 1.0e6 * depth_top * 2400.0  # nominal cover
+    hazard = "nominal"
+    if volatile_free > 0.1:
+        hazard = "sublimation/collapse on breach"
+    elif porosity > 0.35:
+        hazard = "wall collapse (unconsolidated)"
+    elif ore_report.get("S", 0.0) >= 0.10:
+        hazard = "SO2 on roasting (sulfide penalty)"
+    elif ore_report.get("Cl", 0.0) >= 0.10:
+        hazard = "corrosive brines (chloride penalty)"
+    depth_center = depth_top + 0.5 * thickness
+    return DepositModel(
+        did="",  # renumbered by the caller (stable order)
+        dtype=spec.dtype,
+        province_pid=province.pid,
+        province_kind=province.kind,
+        origin_process=next((p for p in spec.required_process
+                             if p in province.processes),
+                            spec.required_process[0]),
+        host_rock=host,
+        carriers=carriers,
+        ore_share=ore_share,
+        target_kind=kind,
+        target=name,
+        grade_wt=grade_wt,
+        grade_oxide_wt=grade_oxide_wt,
+        impurities=impurities,
+        volatile_free_wt=volatile_free,
+        volatile_structural_wt=volatile_structural,
+        center=(x, y),
+        area_cells=area_cells,
+        area_km2=area_km2,
+        shape=spec.shape,
+        depth_top_m=depth_top,
+        thickness_m=thickness,
+        depth_center_m=depth_center,
+        heterogeneity=het,
+        structure=spec.structure,
+        density_kg_m3=density,
+        mohs_effective=mohs,
+        porosity=porosity,
+        abrasiveness=abrasiveness,
+        wall_stability=stability,
+        permeability=permeability,
+        rock_mass_kg=rock_mass,
+        ore_mass_kg=ore_mass,
+        contained_mass_kg=contained,
+        recoverable_mass_kg=recoverable,
+        reserve_class="inferred",
+        uncertainty_pct=uncertainty,
+        access_class=access,
+        dip=spec.dip,
+        surface_state="exposed" if depth_top < 0.5 else "buried",
+        drill_class=drill,
+        overburden_kg=overburden,
+        hazard=hazard,
+        note=(f"{spec.genesis_name} (TZ 13.{spec.tz_genesis}); "
+              f"{spec.note}; district-scale body at the sim's cell "
+              f"resolution"),
+    )
+
+
+# grid dimensions arrive as explicit parameters -- no module state, the
+# generator is a pure function of its arguments.
+
+
+def _largest_remainder(total: int,
+                       shares: list[float]) -> list[int]:
+    """Deterministic proportional split of `total` over `shares` (largest
+    remainder, ties by index) -- the honest apportionment, no rounding drift."""
+    if not shares:
+        return []
+    raw = [total * s for s in shares]
+    counts = [math.floor(v) for v in raw]
+    rest = total - sum(counts)
+    order = sorted(range(len(raw)),
+                   key=lambda i: (-(raw[i] - math.floor(raw[i])), i))
+    for i in range(max(0, rest)):
+        counts[order[i % len(order)]] += 1
+    return counts
+
+
+def generate_typed_deposits(
+    planet: PlanetFacts,
+    history: GeologicalHistory,
+    provinces: ProvinceMap,
+    *,
+    episode_seed: int,
+) -> TypedDepositMap:
+    """Level D entry: the body's typed deposits, deterministic in (id, seed).
+
+    Causality (TZ section 13, impossible to bypass): a deposit of type T
+    exists only where (a) T is in the host province's ``deposit_classes``
+    (the GEO-2 forward link), (b) one of T's required processes acted ON
+    THAT PROVINCE, and (c) the body-level gate holds. The seeded parts draw
+    from ``geo:<planet_id>:deposits`` of the EPISODE seed -- no surface
+    stream is ever consumed; the legacy deposit grid stays byte-identical.
+
+    Refuses loudly on a body with no solid surface (the sim.get_surface
+    contract, TZ section 17) and on mismatched planet/history/provinces.
+    """
+    if not planet.landable or not history.accessible_surface:
+        raise ValueError(
+            f"{planet.name}: no solid surface ({planet.body_class}) -- "
+            "typed deposits are impossible (TZ section 17)"
+        )
+    if history.planet_id != planet.id:
+        raise ValueError(f"history is for {history.planet_id!r}, not {planet.id!r}")
+    if provinces.planet_id != planet.id:
+        raise ValueError(
+            f"province map is for {provinces.planet_id!r}, not {planet.id!r}"
+        )
+    width, height = provinces.grid.shape
+    column = subsurface_column(planet, history)
+    gates = _body_gates(planet, history)
+    rng = generator(stream_seed(int(episode_seed), f"geo:{planet.id}:deposits"))
+
+    area_shares = provinces.area_shares()
+    per_province_cells = {
+        prov.pid: np.stack(np.nonzero(provinces.grid == prov.pid))
+        for prov in provinces.provinces
+    }
+
+    collected: list[DepositModel] = []
+    for spec in _DEPOSIT_TYPES:
+        # body-level gates (the type's own premise; never a per-body bonus)
+        if spec.dtype == "placer" and not gates["water"]:
+            continue
+        if spec.dtype == "evaporite" and not gates["evaporite"]:
+            continue
+        if spec.dtype == "cryogenic" and not gates["cold"]:
+            continue
+        if spec.dtype in ("hydrated", "brine-derived") \
+                and not gates["cryovolcanism"]:
+            continue
+        if spec.dtype == "impact-reworked" and not gates["impact_heavy"]:
+            continue
+        legal = [
+            prov for prov in provinces.provinces
+            if spec.dtype in prov.deposit_classes
+            and any(p in prov.processes for p in spec.required_process)
+        ]
+        if not legal:
+            continue
+        n_total = max(1, round(spec.rate_per_body
+                               * rng.uniform(0.8, 1.25)))
+        shares = [area_shares[prov.pid] for prov in legal]
+        counts = _largest_remainder(n_total, shares)
+        for prov, k in zip(legal, counts, strict=True):
+            cells = per_province_cells[prov.pid]
+            if cells[0].size == 0:
+                continue
+            for _ in range(int(k)):
+                collected.append(
+                    _make_deposit(planet, spec, prov, cells, column, rng,
+                                  width, height)
+                )
+
+    # stable order: type, then center -- ids follow the order (determinism)
+    collected.sort(key=lambda d: (d.dtype, d.center[0], d.center[1],
+                                  d.province_pid))
+    deposits = tuple(
+        replace(d, did=f"{planet.id}#d{i:03d}")
+        for i, d in enumerate(collected)
+    )
+    return TypedDepositMap(
+        planet_id=planet.id, deposits=deposits, column=column
+    )
+
+
+# ---------------------------------------------------------------------------
+# Section 6. Detail on demand (TZ section 15.5: refine, never rewrite)
+# ---------------------------------------------------------------------------
+
+
+def local_detail(deposit: DepositModel, episode_seed: int,
+                 cells: int = 16) -> tuple[float, ...]:
+    """Mass-conserving within-deposit grade texture, deterministic in seed.
+
+    The refinement splits the deposit's contained mass over ``cells``
+    sub-cells (shares sum to 1.0 exactly): the per-cell grade is the
+    deposit's grade x share x cells. It is a PURE view -- the deposit's own
+    rock/ore/contained/recoverable masses, grade and depths are never
+    rewritten (TZ section 15.5: refinement must not change the physical
+    truth). GEO-4/5 consume this for ground-truth sampling.
+    """
+    if cells < 1:
+        raise ValueError(f"cells must be >= 1, got {cells}")
+    rng = generator(stream_seed(int(episode_seed), f"geo:{deposit.did}:detail"))
+    shares = rng.dirichlet(np.full(cells, 5.0))
+    shares = shares / shares.sum()
+    return tuple(float(s) for s in shares)
+
+
+# ---------------------------------------------------------------------------
+# Section 7. The acceptance machinery (mechanical, deterministic)
+# ---------------------------------------------------------------------------
+
+
+def deposit_invariants(
+    planet: PlanetFacts,
+    history: GeologicalHistory,
+    provinces: ProvinceMap,
+    dmap: TypedDepositMap,
+) -> list[str]:
+    """All causal/mass/structure violations (empty == healthy).
+
+    Checks: planet/history/province map agree; the column is contiguous and
+    positive; every deposit's type exists, is legal IN ITS PROVINCE (class
+    link + any-of process) and passes the body gates; the host rock is a
+    catalog rock allowed by the type; carriers are catalog phases summing
+    to 1.0; the mass chain is monotone (rock >= ore >= contained >=
+    recoverable >= 0, 1e-6 relative); grade never exceeds ore share; the
+    center cell belongs to the claimed province; the depth center sits in
+    the named layer; ids are unique.
+    """
+    bad: list[str] = []
+    if dmap.planet_id != planet.id or history.planet_id != planet.id \
+            or provinces.planet_id != planet.id:
+        bad.append("planet/history/province-map disagreement")
+        return bad
+    gates = _body_gates(planet, history)
+    column = dmap.column
+    for i in range(1, len(column)):
+        if abs(column[i].top_m
+               - (column[i - 1].top_m + column[i - 1].thickness_m)) > 1e-6:
+            bad.append(f"column gap/overlap at layer {i}")
+    seen: set[str] = set()
+    for d in dmap.deposits:
+        tag = d.did or d.dtype
+        if d.did in seen:
+            bad.append(f"duplicate deposit id {d.did}")
+        seen.add(d.did)
+        spec = DEPOSIT_TYPES.get(d.dtype)
+        if spec is None:
+            bad.append(f"{tag}: unknown type {d.dtype!r}")
+            continue
+        if not 0 <= d.province_pid < len(provinces.provinces):
+            bad.append(f"{tag}: province index out of range")
+            continue
+        prov = provinces.provinces[d.province_pid]
+        if spec.dtype not in prov.deposit_classes:
+            bad.append(f"{tag}: type not allowed in province {prov.kind}")
+        if not any(p in prov.processes for p in spec.required_process):
+            bad.append(f"{tag}: process premise missing in province")
+        if d.origin_process not in prov.processes:
+            bad.append(f"{tag}: origin process not a province process")
+        if spec.dtype == "placer" and not gates["water"]:
+            bad.append(f"{tag}: placer without the water gate")
+        if spec.dtype == "evaporite" and not gates["evaporite"]:
+            bad.append(f"{tag}: evaporite without the closing-basin gate")
+        if spec.dtype == "cryogenic" and not gates["cold"]:
+            bad.append(f"{tag}: cryogenic on a warm body")
+        if spec.dtype in ("hydrated", "brine-derived") \
+                and not gates["cryovolcanism"]:
+            bad.append(f"{tag}: brine/hydrated without cryovolcanism")
+        if spec.dtype == "impact-reworked" and not gates["impact_heavy"]:
+            bad.append(f"{tag}: impact-reworked without the heavy record")
+        allowed_hosts = set(spec.hosts) | set(spec.type_hosts)
+        if d.host_rock not in mineralogy.ROCKS:
+            bad.append(f"{tag}: host {d.host_rock!r} not a catalog rock")
+        elif d.host_rock not in allowed_hosts:
+            bad.append(f"{tag}: host {d.host_rock!r} not allowed for type")
+        if d.province_kind != prov.kind:
+            bad.append(f"{tag}: province kind mismatch")
+        total = math.fsum(w for _, w in d.carriers)
+        if abs(total - 1.0) > 1e-9:
+            bad.append(f"{tag}: carrier shares sum {total!r}")
+        for pid, _ in d.carriers:
+            if pid not in mineralogy.PHASE_IDS:
+                bad.append(f"{tag}: carrier {pid!r} not a catalog phase")
+        if not 0.0 < d.ore_share <= 1.0:
+            bad.append(f"{tag}: ore share {d.ore_share!r} out of (0, 1]")
+        if d.grade_wt > d.ore_share + 1e-12:
+            bad.append(f"{tag}: grade {d.grade_wt!r} exceeds ore share")
+        if d.grade_wt < 0.0:
+            bad.append(f"{tag}: negative grade")
+        chain = (d.rock_mass_kg, d.ore_mass_kg, d.contained_mass_kg,
+                 d.recoverable_mass_kg)
+        if not all(v >= 0.0 for v in chain):
+            bad.append(f"{tag}: negative mass in the chain")
+        for big, small, label in (
+            (chain[0], chain[1], "ore"),
+            (chain[1], chain[2], "contained"),
+            (chain[2], chain[3], "recoverable"),
+        ):
+            if small > big * (1.0 + 1e-6):
+                bad.append(f"{tag}: {label} mass exceeds its parent")
+        x, y = d.center
+        w, h = provinces.grid.shape
+        if not (0 <= x < w and 0 <= y < h):
+            bad.append(f"{tag}: center out of the grid")
+        elif int(provinces.grid[x, y]) != d.province_pid:
+            bad.append(f"{tag}: center not in the claimed province")
+        if d.area_cells < 1 or d.area_km2 <= 0.0:
+            bad.append(f"{tag}: empty area")
+        if d.depth_top_m < 0.0 or d.thickness_m <= 0.0:
+            bad.append(f"{tag}: bad depth interval")
+        layer = _layer_of(column, spec.layer_name)
+        if not layer.top_m - 1e-6 <= d.depth_center_m <= \
+                layer.top_m + layer.thickness_m + 1e-6:
+            bad.append(f"{tag}: center depth outside the {layer.name} layer")
+        if not 0.0 < d.uncertainty_pct < 100.0:
+            bad.append(f"{tag}: uncertainty out of (0, 100)")
+        if d.reserve_class != "inferred":
+            bad.append(f"{tag}: truth layer awards knowledge classes")
+    return bad
+
+
+__all__ = [
+    "DEPOSIT_TYPES",
+    "PHASE_TARGETS",
+    "RECOVERY_ROUTES",
+    "DepositModel",
+    "DepositType",
+    "SubsurfaceLayer",
+    "TypedDepositMap",
+    "deposit_invariants",
+    "generate_typed_deposits",
+    "local_detail",
+    "subsurface_column",
+]

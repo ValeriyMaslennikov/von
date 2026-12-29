@@ -24,15 +24,17 @@ from vnp_sim.world import mineralogy as mn
 
 
 def test_catalog_sizes_and_groups() -> None:
-    """The catalog is exactly the registered GEO-1 scope (34 minerals, 20 rocks)."""
-    assert len(mn.MINERALS) == 34
-    assert len(mn.ROCKS) == 20
+    """The catalog is exactly the registered scope: 34+7 minerals, 20+9 rocks
+    (GEO-1 scope + the documented GEO-3 extension: smectite/chlorite end
+    members, natrite, opal-CT, ferrihydrite; the glass/breccia/dust/clay
+    rocks). The counts are pinned so silent additions are impossible."""
+    assert len(mn.MINERALS) == 41
+    assert len(mn.ROCKS) == 29
+    assert len(mn.AMORPHOUS) == 3
     rock_groups = {r.group for r in mn.ROCKS.values()}
     assert rock_groups == {"IGNEOUS", "SEDIMENTARY", "METAMORPHIC", "SURFACE"}
-    # every rock group has members; the deferred gap list is explicit, not implicit
-    assert set(mn.ROCK_GAPS) == {
-        "volcanic_glass", "impact_melt", "breccia", "dust_deposit", "mixed_loose"
-    }
+    # the five GEO-1 gaps are CLOSED by GEO-3; what stays open is explicit
+    assert set(mn.ROCK_GAPS) == {"amphibolite", "f_cl_apatite_bearing"}
     # the reporting classes cover the honest paths
     anions = {m.anion for m in mn.MINERALS.values()}
     assert anions == {"oxide", "sulfate", "sulfide", "halide", "native", "ice"}
@@ -303,7 +305,9 @@ def test_host_rocks_derived_view() -> None:
     # ore minerals enter through typed deposits (GEO-3), not nominal rocks
     assert mn.host_rocks("chalcopyrite") == ()
     assert mn.host_rocks("native_copper") == ()
-    # every mineral referenced by a rock resolves
+    # pyrite gained exactly ONE nominal host in GEO-3: the argillic cap
+    assert mn.host_rocks("pyrite") == ("argillic_cap",)
+    # every phase referenced by a rock resolves (mineral OR amorphous)
     for rid in mn.ROCKS:
         for mid, _frac in mn.rock_mineral_fractions(rid):
-            assert mid in mn.MINERALS
+            assert mid in mn.PHASE_IDS

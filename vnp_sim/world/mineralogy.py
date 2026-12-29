@@ -31,15 +31,27 @@ Fidelity classes (TZ-PHYSICS-FIDELITY section 2):
 
 Honest registered gaps (TZ section 3: distinguish measured / approximation /
 unknown):
-- Volcanic glass, impact melt and breccia are NOT modelled: amorphous phases
-  have no stoichiometric mineral formula; they enter the catalog with the
-  GEO-3 deposit-typing work (impact products need a glass model first).
-- Clay minerals beyond kaolinite/muscovite (smectites, chlorite) are deferred
-  to GEO-2 (province weathering); they are solid solutions with variable
-  interlayer water -- a fixed-formula entry would be false precision.
-- Fluorapatite/chlorapatite are deferred: F/Cl reporting needs the classical
-  "O=F equivalence" correction to keep XRF-style mass balance; the catalog
-  carries hydroxylapatite, which decomposes exactly (5 CaO + 1.5 P2O5 + 0.5 H2O).
+- GEO-3 (night 61) CLOSED the amorphous gap: the three oxide-defined glasses
+  (basaltic glass, impact glass, palagonite) enter as `AmorphousPhase`
+  records -- an amorphous phase carries a REPRESENTATIVE oxide composition
+  (Class-B nominal point, cited), not a stoichiometric formula, and the
+  mass-balance machinery dispatches through the same `phase_*` helpers as
+  the minerals. The formula-representable amorphous phases (opal-CT,
+  ferrihydrite) enter as `Mineral` records: geologists write them with
+  fixed formulas ((SiO2)10*H2O, 5Fe2O3*9H2O) and the parser accepts both.
+- GEO-3 (night 61) CLOSED the smectite/chlorite gap the honest way: real
+  smectites/chlorites are solid solutions, so the catalog carries their
+  END MEMBERS with exact integer-normalized formulas (montmorillonite and
+  nontronite: the 0.33-interlayer convention scaled x3; clinochlore and
+  chamosite: the Mg/Fe binaries) and a MIXTURE is expressed as modal shares
+  of end members -- linear mass balance between end members is exact for
+  solid solutions, so no variable-formula entry is ever needed.
+- STILL deferred: fluorapatite/chlorapatite (F/Cl reporting needs the
+  classical "O=F equivalence" correction to keep XRF-style mass balance;
+  the catalog carries hydroxylapatite, which decomposes exactly
+  (5 CaO + 1.5 P2O5 + 0.5 H2O)), and the amphibole family (another
+  solid-solution series; no GEO-3 deposit carrier needs it -- the
+  chlorite schist carries the greenschist alteration instead).
 - Elements N, Co, V, Mn and the REE have no entry: no mineral carrier in the
   catalog and no VON production route consumes them (TZ section 9.1 asks for
   the MINIMAL justified set -- pyroxene trace Mn does not justify a dead
@@ -84,7 +96,7 @@ differential, deliberately NOT done here.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 # ---------------------------------------------------------------------------
 # Level C-0: the element catalog (Class-A: IUPAC CIAAW 2021 abridged weights)
@@ -552,9 +564,201 @@ _MINERALS: tuple[Mineral, ...] = (
         extraction="the ONLY free-water carrier of the catalog",
         note="IMA-recognized mineral; polar/PSR cold traps and icy bodies",
     ),
+    # --- GEO-3 (night 61): clays, their amorphous kin, and the Ceres salt ----
+    # Solid solutions enter as END MEMBERS (see the module docstring): the
+    # smectite interlayer convention Na0.33 is exactly 1/3 charge, so the
+    # idealized unit is scaled x3 to integer stoichiometry -- the composition
+    # is unchanged, only the formula-unit size differs (documented per entry).
+    Mineral(
+        "montmorillonite", "montmorillonite (Na-smectite)",
+        "NaAl6(AlSi11)O30(OH)6", "phyllosilicate",
+        density_kg_m3=2450.0, mohs=1.0,
+        formation=("SEDIMENTARY", "WEATHERING", "HYDROTHERMAL"),
+        diagnostic="swelling on hydration, 2:1 layer, dominant in bentonite",
+        extraction="Al carrier of smectitic clays; structural water by dehydration",
+        note="idealized low-Fe Na-montmorillonite (Na)0.33(Al2)(Al0.33Si3.67)O10(OH)2, "
+             "charge x3-normalized to integers; real smectites are a series with "
+             "nontronite (the GEO-3 solid-solution policy: end members + shares)",
+    ),
+    Mineral(
+        "nontronite", "nontronite (Fe3+-smectite)",
+        "NaFe6(AlSi11)O30(OH)6", "phyllosilicate",
+        density_kg_m3=2700.0, mohs=1.5,
+        formation=("SEDIMENTARY", "HYDROTHERMAL", "WEATHERING"),
+        diagnostic="yellow-brown Fe3+ smectite of altered basalts",
+        extraction="Fe in a clay lattice -- reduction feed, not an oxide ore",
+        note="the ferric smectite of basalt alteration (the Mawrth/Gale Mars "
+             "class); idealized (Na)0.33(Fe3+2)(Al0.33Si3.67)O10(OH)2 x3-normalized; "
+             "reports Fe as Fe2O3 (the ferric rule below)",
+    ),
+    Mineral(
+        "clinochlore", "clinochlore (Mg-chlorite)",
+        "Mg5Al(AlSi3)O10(OH)8", "phyllosilicate",
+        density_kg_m3=2620.0, mohs=2.5,
+        formation=("METAMORPHIC", "HYDROTHERMAL"),
+        diagnostic="green foliated plates, low birefringence",
+        extraction="Mg/Al silicate; structural water by dehydration",
+        note="the Mg end member of the chlorite series (greenschist facies)",
+    ),
+    Mineral(
+        "chamosite", "chamosite (Fe-chlorite)",
+        "Fe5Al(AlSi3)O10(OH)8", "phyllosilicate",
+        density_kg_m3=3210.0, mohs=3.0,
+        formation=("SEDIMENTARY", "METAMORPHIC", "HYDROTHERMAL"),
+        diagnostic="dark green Fe-chlorite of ironstones and altered mafics",
+        extraction="Fe silicate (ironstone-type feed); structural water",
+        note="the Fe2+ end member of the chlorite series; reports Fe as FeO "
+             "(the whole-rock convention -- ferrous end member)",
+    ),
+    Mineral(
+        "natrite", "natrite (sodium carbonate)",
+        "Na2CO3", "carbonate",
+        density_kg_m3=2540.0, mohs=1.25,
+        formation=("CRYO", "EVAPORITE", "SEDIMENTARY"),
+        diagnostic="soft, water-soluble, alkaline taste; hydrates to thermonatrite",
+        extraction="Na carrier; the Ceres Occator bright-facies salt "
+                   "(De Sanctis et al. 2016)",
+        note="the sodium carbonate of brine-derived deposits; reports as "
+             "Na2O + CO2 (the carbonate path), never as native Na",
+    ),
+    Mineral(
+        "opal", "opal-CT (hydrous silica)",
+        "(SiO2)10\u00b7H2O", "amorphous-silica",
+        density_kg_m3=2200.0, mohs=5.5,
+        formation=("HYDROTHERMAL", "SEDIMENTARY", "WEATHERING"),
+        diagnostic="isotropic, conchoidal; distinguishes from quartz optically",
+        extraction="Si source; 2.91 wt% structural water (the opal-CT point "
+                   "-- opal-A runs wetter, 3-13 wt%)",
+        note="amorphous but formula-representable: the opal-CT representative "
+             "(SiO2)10*H2O; silica sinters of hydrothermal vents and altered "
+             "ash (the CheMin amorphous component class)",
+    ),
+    Mineral(
+        "ferrihydrite", "ferrihydrite",
+        "5Fe2O3\u00b79H2O", "oxide",
+        density_kg_m3=3700.0, mohs=3.5,
+        formation=("WEATHERING", "HYDROTHERMAL", "SEDIMENTARY"),
+        diagnostic="reddish-brown, XRD-poor nanophase -- the Mars dust pigment class",
+        extraction="Fe oxyhydroxide; 16.9 wt% structural water; the precursor "
+                   "chemistry of hematite/goethite",
+        note="amorphous but formula-representable (the common idealization "
+             "5Fe2O3*9H2O); reports Fe as Fe2O3 (the ferric rule below)",
+    ),
 )
 
 MINERALS: dict[str, Mineral] = {m.mid: m for m in _MINERALS}
+
+
+# ---------------------------------------------------------------------------
+# Level C-1b: the amorphous phases (GEO-3; representative oxide compositions)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AmorphousPhase:
+    """An amorphous (non-crystalline) phase with a REPRESENTATIVE composition.
+
+    Glasses and palagonite have no stoichiometric formula -- a "formula" for
+    basaltic glass would be false precision. What geochemistry actually has
+    is a measured oxide composition, so that is what the record carries:
+    `oxides` are (oxide bucket, wt%) pairs against the classical rock-analysis
+    vocabulary, normalized to 100 wt% at import (definitions may quote less --
+    the remainder is traces; anything outside the 90-101 sanity band refuses
+    to load -- no silent drift). The
+    `water` field states the H2O bucket's nature: all three catalog glasses
+    carry STRUCTURAL (bound) water, never free ice -- the free-vs-structural
+    separation of the module conventions holds here too.
+
+    Class-B: the points are handbook/compilation mid-ranges, cited per entry
+    in `note`/`source`; they sit INSIDE the published compositional ranges.
+    """
+
+    aid: str
+    name: str
+    oxides: tuple[tuple[str, float], ...]  # (bucket, wt%) -- sums to 100
+    density_kg_m3: float
+    mohs: float
+    water: str  # "structural" | "none" (free water only exists as water_ice)
+    formation: tuple[str, ...] = ()
+    diagnostic: str = ""
+    extraction: str = ""
+    note: str = ""
+    source: str = ""
+
+
+def _normalize_oxides(rows: tuple[tuple[str, float], ...], aid: str
+                       ) -> tuple[tuple[str, float], ...]:
+    """Close a glass definition to exactly 100 wt% (definition check).
+
+    Raw compilations quote the major oxides and drop traces, so a definition
+    may sum below 100 (basaltic glass: 97.1) -- the missing share is traces,
+    and the honest handling is to normalize on the quoted basis, exactly what
+    a rock analysis does. Anything outside the 90-101 sanity band is a
+    definition error and refuses to load.
+    """
+    total = sum(wt for _, wt in rows)
+    if not 90.0 <= total <= 101.0:
+        raise AssertionError(
+            f"amorphous phase {aid}: oxide definition sums to {total!r}, "
+            "outside the 90-101 sanity band"
+        )
+    return tuple((bucket, wt / total) for bucket, wt in rows)
+
+
+_AMORPHOUS_RAW: tuple[AmorphousPhase, ...] = (
+    AmorphousPhase(
+        "basaltic_glass", "basaltic glass (sideromelane)",
+        (("SiO2", 49.0), ("TiO2", 1.5), ("Al2O3", 15.0), ("FeO", 9.5),
+         ("MgO", 7.9), ("CaO", 11.5), ("Na2O", 2.6), ("K2O", 0.1)),
+        density_kg_m3=2800.0, mohs=5.5, water="structural",
+        formation=("MAGMATIC", "IMPACT"),
+        diagnostic="conchoidal, isotropic under the microscope",
+        extraction="the glassy mafic mass: chemically basalt, physically amorphous",
+        note="nominal tholeiitic glass (the MORB compilation median, rounded); "
+             "trace-free normalization; lunar/asteroidal regolith agglutinates "
+             "and hyaloclastite are this composition's carriers",
+        source="global MORB glass compilations (e.g. Gale et al. 2013) -- "
+               "mid-range nominal point",
+    ),
+    AmorphousPhase(
+        "impact_glass", "impact glass (felsic target melt)",
+        (("SiO2", 71.0), ("TiO2", 0.7), ("Al2O3", 14.0), ("FeO", 4.5),
+         ("MgO", 2.5), ("CaO", 3.0), ("Na2O", 1.5), ("K2O", 2.8)),
+        density_kg_m3=2450.0, mohs=5.0, water="structural",
+        formation=("IMPACT",),
+        diagnostic="glass bombs, tektite-like shapes; fused target rock",
+        extraction="Si-rich glass; the melt-sheet and suevite matrix carrier",
+        note="nominal felsic-target melt (tektite-class compositions sit at "
+             "SiO2 68-80 -- Koeberl's compilations); impacts into mafic "
+             "crusts produce the basaltic_glass composition instead",
+        source="tektite/impact-glass compilations (Koeberl 1986 class) -- "
+               "mid-range nominal point",
+    ),
+    AmorphousPhase(
+        "palagonite", "palagonite (altered basaltic glass)",
+        (("SiO2", 44.0), ("TiO2", 1.0), ("Al2O3", 12.0), ("FeO", 14.0),
+         ("MgO", 7.0), ("CaO", 5.0), ("Na2O", 1.0), ("K2O", 1.0),
+         ("H2O", 15.0)),
+        density_kg_m3=2350.0, mohs=2.0, water="structural",
+        formation=("WEATHERING", "HYDROTHERMAL", "SEDIMENTARY"),
+        diagnostic="yellow-orange hydrated rind on basaltic glass; the Mars "
+                   "dust spectral class",
+        extraction="structural water by dehydration; Fe/Ti are lattice-bound",
+        note="nominal palagonitized tephra (published palagonite H2O spans "
+             "~5-25 wt%); THE alteration product of basaltic glass where "
+             "water/ice interacted with tephra -- the Mars dust analog",
+        source="palagonite analyses in the Mars-weathering literature -- "
+               "mid-range nominal point",
+    ),
+)
+
+AMORPHOUS: dict[str, AmorphousPhase] = {
+    a.aid: replace(a, oxides=_normalize_oxides(a.oxides, a.aid))
+    for a in _AMORPHOUS_RAW
+}
+
+#: Every phase id a rock modal point may reference (minerals + amorphous).
+PHASE_IDS: frozenset[str] = frozenset(MINERALS) | frozenset(AMORPHOUS)
 
 
 # ---------------------------------------------------------------------------
@@ -564,14 +768,15 @@ MINERALS: dict[str, Mineral] = {m.mid: m for m in _MINERALS}
 
 @dataclass(frozen=True)
 class Rock:
-    """One rock type: a nominal modal assemblage of catalog minerals.
+    """One rock type: a nominal modal assemblage of catalog phases.
 
     `mineralogy` fractions are MASS fractions summing to 1.0 (tested). They
     are nominal points inside the published modal ranges (Le Maitre 2002 for
     igneous; standard petrology compilations for the rest) -- Class-B, cited
-    per rock in `note`/`source`. Amorphous/glassy phases are excluded (see the
-    module docstring); a real rock's glass fraction is a registered gap, not
-    hidden mass: the modal points are normalized on the crystalline basis.
+    per rock in `note`/`source`. Since GEO-3 (night 61) the entries may name
+    AMORPHOUS phases alongside minerals (the `phase_*` dispatch); the first
+    20 GEO-1 rocks keep their glass-free crystalline basis untouched -- glass
+    enters through the GEO-3 rocks and through typed deposits.
     """
 
     rid: str
@@ -775,19 +980,128 @@ _ROCKS: tuple[Rock, ...] = (
         note="polar/PSR cold-trap deposit; 3 wt% silicate fines is a conservative "
              "dirty-ice point (lab PSR analogs run 1-10 wt%)",
     ),
+    # --- GEO-3 (night 61): the glass/breccia/dust rocks + the clay hosts ----
+    # These close the registered GEO-1 ROCK_GAPS (amorphous phases now exist)
+    # and host the typed deposits of ore_deposits.py. The EXISTING 20 rocks'
+    # modal points are untouched -- the glass-free crystalline basis stands;
+    # glass enters the world through THESE rocks and through typed deposits.
+    Rock(
+        "volcanic_glass", "glassy basalt (tachylite/sideromelane)", "IGNEOUS",
+        (("basaltic_glass", 0.88), ("forsterite", 0.04), ("diopside", 0.04),
+         ("anorthite", 0.03), ("ilmenite", 0.01)),
+        density_kg_m3=2800.0, porosity=(0.05, 0.35), mohs=(5.0, 6.0),
+        grain="glassy, aphanitic; vesicular flows and tephra",
+        note="the glassy lava/tephra member: hyaloclastite-style piles are the "
+             "icy-body and seafloor volcanic product; phenocrysts 5-12%",
+    ),
+    Rock(
+        "impact_melt", "impact melt rock", "IGNEOUS",
+        (("impact_glass", 0.55), ("anorthite", 0.18), ("diopside", 0.12),
+         ("enstatite", 0.07), ("forsterite", 0.03), ("troilite", 0.03),
+         ("native_iron", 0.02)),
+        density_kg_m3=2900.0, porosity=(0.01, 0.08), mohs=(5.5, 6.5),
+        grain="glassy matrix + crystallites (poikilitic melt sheets)",
+        note="the crater-floor melt sheet (lunar analogs: ~glass + "
+             "recrystallized plagioclase/pyroxene); troilite/native_iron "
+             "carry the impactor component",
+    ),
+    Rock(
+        "breccia", "suevite (polymict impact breccia)", "SURFACE",
+        (("impact_glass", 0.32), ("anorthite", 0.22), ("diopside", 0.14),
+         ("enstatite", 0.10), ("basaltic_glass", 0.06), ("forsterite", 0.04),
+         ("troilite", 0.05), ("native_iron", 0.02), ("ilmenite", 0.03),
+         ("hydroxylapatite", 0.02)),
+        density_kg_m3=2400.0, porosity=(0.10, 0.30), mohs=(5.0, 6.5),
+        grain="clast-supported, glass bombs in a fine matrix",
+        note="fallout/inside-crater suevite: glass bombs + country-rock clasts "
+             "+ the meteoritic component (Ries/suevite-class modal analogy)",
+    ),
+    Rock(
+        "regolith_breccia", "glass-cemented regolith breccia", "SURFACE",
+        (("anorthite", 0.27), ("basaltic_glass", 0.14), ("enstatite", 0.10),
+         ("impact_glass", 0.10), ("diopside", 0.08), ("forsterite", 0.05),
+         ("ilmenite", 0.06), ("quartz", 0.04), ("troilite", 0.04),
+         ("magnetite", 0.03), ("orthoclase", 0.03), ("native_iron", 0.02),
+         ("chromite", 0.01), ("hematite", 0.01), ("hydroxylapatite", 0.01),
+         ("rutile", 0.01)),
+        density_kg_m3=2200.0, porosity=(0.15, 0.40), mohs=(4.5, 6.5),
+        grain="fines + clasts, glass-bonded (gardened then lithified)",
+        note="the regolith that gardening welded into rock -- the same fines "
+             "as `regolith` plus the interstitial glasses that bonded them",
+    ),
+    Rock(
+        "dust_deposit", "altered-basalt dust blanket", "SURFACE",
+        (("palagonite", 0.52), ("hematite", 0.22), ("basaltic_glass", 0.06),
+         ("gypsum", 0.06), ("montmorillonite", 0.04), ("anhydrite", 0.04),
+         ("kaolinite", 0.03), ("nontronite", 0.03)),
+        density_kg_m3=1600.0, porosity=(0.40, 0.65), mohs=(2.0, 5.0),
+        grain="silt-clay fines, wind-worked",
+        note="the Mars-type global dust: palagonitized tephra + nanophase "
+             "oxides + sulfates + smectites (the CheMin amorphous+smectite "
+             "finding class); needs an atmosphere to work the fines",
+    ),
+    Rock(
+        "mixed_loose", "polymict talus/colluvium", "SURFACE",
+        (("anorthite", 0.22), ("enstatite", 0.12), ("basaltic_glass", 0.08),
+         ("quartz", 0.10), ("diopside", 0.10), ("forsterite", 0.06),
+         ("orthoclase", 0.06), ("impact_glass", 0.06), ("ilmenite", 0.05),
+         ("magnetite", 0.04), ("hematite", 0.03), ("troilite", 0.03),
+         ("hydroxylapatite", 0.02), ("chromite", 0.02), ("native_iron", 0.01)),
+        density_kg_m3=1800.0, porosity=(0.30, 0.55), mohs=(3.5, 6.5),
+        grain="unsorted angular debris (slope waste, ejecta veneers)",
+        note="gravity-sorted slope waste and ejecta veneers -- the honest "
+             "'mixed loose material' of steep ground",
+    ),
+    Rock(
+        "smectite_claystone", "smectitic claystone (bentonite)", "SEDIMENTARY",
+        (("montmorillonite", 0.50), ("nontronite", 0.12), ("opal", 0.12),
+         ("quartz", 0.10), ("albite", 0.06), ("calcite", 0.06),
+         ("kaolinite", 0.04)),
+        density_kg_m3=2100.0, porosity=(0.10, 0.35), mohs=(1.5, 3.0),
+        grain="clay-grade, bedded; swells on wetting",
+        note="altered volcanic ash -- the dioctahedral smectite carrier "
+             "(bentonite; the Mawrth/Gale Fe-smectite Mars class); opal is "
+             "the diagenetic silica of the same ash pile",
+    ),
+    Rock(
+        "chlorite_schist", "chlorite schist (greenschist altered mafic)",
+        "METAMORPHIC",
+        (("clinochlore", 0.42), ("chamosite", 0.18), ("quartz", 0.14),
+         ("almandine", 0.10), ("diopside", 0.05), ("magnetite", 0.06),
+         ("awaruite", 0.03), ("rutile", 0.02)),
+        density_kg_m3=2900.0, porosity=(0.005, 0.05), mohs=(3.0, 5.5),
+        grain="schistose, flaky; Fe-Mg altered mafic protolith",
+        note="greenschist-facies alteration of mafic rocks -- the Fe-Mg "
+             "metamorphic/hydrothermal carrier; awaruite links the "
+             "serpentinite Ni concept into the metamorphic pile",
+    ),
+    Rock(
+        "argillic_cap", "argillic alteration (lithocap)", "METAMORPHIC",
+        (("kaolinite", 0.32), ("montmorillonite", 0.20), ("opal", 0.20),
+         ("quartz", 0.18), ("pyrite", 0.06), ("hematite", 0.04)),
+        density_kg_m3=2300.0, porosity=(0.10, 0.40), mohs=(2.0, 5.0),
+        grain="pervasively altered, soft; vuggy silica knobs",
+        note="the acid-argillic lithocap over hydrothermal systems "
+             "(kaolinite-smectite-opal + disseminated pyrite) -- the "
+             "hydrothermal clay host the night-60 leftover mandated",
+    ),
 )
 
 ROCKS: dict[str, Rock] = {r.rid: r for r in _ROCKS}
 
-#: Registered rock-library gaps (volcanic glass, impact melt, breccia, dust
-#: drapes, mixed loose material): all need an amorphous-phase model first;
-#: they enter with the GEO-3 deposit-typing stage.
+#: Registered rock-library gaps AFTER GEO-3 (night 61): the five GEO-1 gaps
+#: (volcanic glass, impact melt, breccia, dust, mixed loose) are CLOSED as
+#: rocks above. What stays open, with reasons -- never silently dropped:
+#: - amphibolite: needs the amphibole solid-solution family (still deferred;
+#:   the chlorite schist carries the greenschist alteration role instead);
+#: - f_cl_apatite_bearing: F/Cl apatite needs the O=F XRF equivalence
+#:   correction before it can keep mass balance;
+#: - the polymict `regolith` rock itself stays on the crystalline basis
+#:   (its agglutinate glass fraction is a documented refinement, not hidden
+#:   mass -- regolith_breccia now models the glass-bearing variant).
 ROCK_GAPS: tuple[str, ...] = (
-    "volcanic_glass",
-    "impact_melt",
-    "breccia",
-    "dust_deposit",
-    "mixed_loose",
+    "amphibolite",
+    "f_cl_apatite_bearing",
 )
 
 
@@ -854,6 +1168,10 @@ _CATION_OXIDE: dict[str, str] = {
 
 _SULFATE_ANIONS = ("anhydrite", "gypsum")  # documentation: the sulfate carriers
 
+#: Minerals whose iron is explicitly ferric -- they report Fe2O3, not the
+#: whole-rock FeO convention (the hematite precedent; GEO-3 extension).
+_FE3_MINERALS = frozenset({"hematite", "ferrihydrite", "nontronite"})
+
 
 def mineral_element_fractions(mid: str) -> tuple[tuple[str, float], ...]:
     """Element mass fractions of a catalog mineral (sums to 1.0)."""
@@ -896,8 +1214,14 @@ def mineral_oxide_report(mid: str) -> tuple[tuple[str, float], ...]:
         feo = formula_mass("FeO") / mass
         rows = [("FeO", feo), ("Fe2O3", 1.0 - feo)]
     elif mid == "hematite":
-        rows = [("Fe2O3", 1.0)]
+        rows = [("Fe2O3", 1.0)]  # the literal -- the GEO-1 pin is exact equality
     else:
+        # The FERRIC rule (the hematite precedent, made a general GEO-3
+        # mechanism): minerals whose Fe is explicitly Fe3+ report Fe2O3 --
+        # mineral-specific honesty beats the whole-rock total-Fe-as-FeO
+        # convention, which stays the default for ferrous silicates
+        # (chamosite, fayalite, hedenbergite ...).
+        fe_bucket = "Fe2O3" if mid in _FE3_MINERALS else "FeO"
         rows = []
         water_eq = mineral_water_equivalent(mid)
         if water_eq:
@@ -910,7 +1234,8 @@ def mineral_oxide_report(mid: str) -> tuple[tuple[str, float], ...]:
                 factor = 1.0 if bucket == "S" else ELEMENT_TO_OXIDE_FACTOR["SO3"]["S"]
                 rows.append((bucket, n * ATOMIC_WEIGHTS[el] * factor / mass))
                 continue
-            oxide = _CATION_OXIDE.get(el)
+            oxide = "Fe2O3" if el == "Fe" and fe_bucket == "Fe2O3" \
+                else _CATION_OXIDE.get(el)
             if oxide is None:
                 raise AssertionError(f"unmapped element {el} in {mid} -- extend _CATION_OXIDE")
             factor = ELEMENT_TO_OXIDE_FACTOR[oxide][el]
@@ -927,6 +1252,83 @@ def mineral_oxide_report(mid: str) -> tuple[tuple[str, float], ...]:
     return tuple(out)
 
 
+# ---------------------------------------------------------------------------
+# Phase dispatch (GEO-3, night 61): one vocabulary over minerals + glasses
+# ---------------------------------------------------------------------------
+
+
+def phase_element_fractions(pid: str) -> tuple[tuple[str, float], ...]:
+    """Element mass fractions of ANY catalog phase (sums to 1.0).
+
+    Minerals decompose through their formula (Class-A); amorphous phases
+    decompose through their oxide composition -- each oxide bucket splits
+    into elements via the same stoichiometric factors, entered from the
+    oxide side. One vocabulary, one mass balance (TZ section 14).
+    """
+    if pid in MINERALS:
+        return mineral_element_fractions(pid)
+    phase = AMORPHOUS[pid]
+    merged: dict[str, float] = {}
+    for bucket, wt in phase.oxides:
+        formula = _OXIDE_FORMULAS[bucket]
+        m_ox = formula_mass(formula)
+        for el, n in parse_formula(formula).items():
+            merged[el] = merged.get(el, 0.0) + wt * n * ATOMIC_WEIGHTS[el] / m_ox
+    out = tuple(sorted(merged.items(), key=lambda row: (-row[1], row[0])))
+    total = sum(frac for _, frac in out)
+    if abs(total - 1.0) > 1e-9:
+        raise AssertionError(
+            f"amorphous phase {pid} element fractions sum {total!r} != 1.0"
+        )
+    return out
+
+
+def phase_oxide_report(pid: str) -> tuple[tuple[str, float], ...]:
+    """Reporting buckets of ANY catalog phase (sums to 1.0)."""
+    if pid in MINERALS:
+        return mineral_oxide_report(pid)
+    phase = AMORPHOUS[pid]
+    out = tuple(sorted(phase.oxides, key=lambda row: (-row[1], row[0])))
+    total = sum(frac for _, frac in out)
+    if abs(total - 1.0) > 1e-9:
+        raise AssertionError(
+            f"amorphous phase {pid} oxide report sum {total!r} != 1.0"
+        )
+    return out
+
+
+def phase_water_equivalent(pid: str) -> float:
+    """H2O-equivalent of ANY phase: ice == 1.0, hydrous == structural share.
+
+    Amorphous phases carry STRUCTURAL water only (bound water/OH of the
+    glass/palagonite) -- never free ice; the free-vs-structural separation
+    holds on both sides of the dispatch.
+    """
+    if pid in MINERALS:
+        return mineral_water_equivalent(pid)
+    phase = AMORPHOUS[pid]
+    if phase.water != "structural":
+        return 0.0
+    for bucket, wt in phase.oxides:
+        if bucket == "H2O":
+            return wt
+    return 0.0
+
+
+def phase_is_ice(pid: str) -> bool:
+    """True only for the free-water carrier (the ice anion)."""
+    return pid in MINERALS and MINERALS[pid].anion == "ice"
+
+
+def phase_density_kg_m3(pid: str) -> float:
+    return MINERALS[pid].density_kg_m3 if pid in MINERALS \
+        else AMORPHOUS[pid].density_kg_m3
+
+
+def phase_mohs(pid: str) -> float:
+    return MINERALS[pid].mohs if pid in MINERALS else AMORPHOUS[pid].mohs
+
+
 def rock_mineral_fractions(rid: str) -> tuple[tuple[str, float], ...]:
     """The nominal modal mass fractions of a catalog rock (sums to 1.0)."""
     return ROCKS[rid].mineralogy
@@ -935,13 +1337,14 @@ def rock_mineral_fractions(rid: str) -> tuple[tuple[str, float], ...]:
 def rock_element_fractions(rid: str) -> tuple[tuple[str, float], ...]:
     """Whole-rock element composition from the modal assemblage (sums to 1.0).
 
-    mass(rock, el) = sum_i modal_i * frac_el(mineral_i) -- the mass-balance
-    bridge of the GEO-1 criterion: rock -> minerals -> elements, no mass
-    created or lost between the levels.
+    mass(rock, el) = sum_i modal_i * frac_el(phase_i) -- the mass-balance
+    bridge of the GEO-1 criterion: rock -> phases -> elements, no mass
+    created or lost between the levels. Since GEO-3 the modal points may
+    name amorphous phases; the dispatch is phase_element_fractions.
     """
     merged: dict[str, float] = {}
     for mid, share in ROCKS[rid].mineralogy:
-        for el, frac in mineral_element_fractions(mid):
+        for el, frac in phase_element_fractions(mid):
             merged[el] = merged.get(el, 0.0) + share * frac
     total = sum(merged.values())
     if abs(total - 1.0) > 1e-9:
@@ -955,7 +1358,7 @@ def rock_oxide_report(rid: str) -> tuple[tuple[str, float], ...]:
     """Whole-rock reporting buckets (oxides + honest element buckets), sum 1.0."""
     merged: dict[str, float] = {}
     for mid, share in ROCKS[rid].mineralogy:
-        for bucket, frac in mineral_oxide_report(mid):
+        for bucket, frac in phase_oxide_report(mid):
             merged[bucket] = merged.get(bucket, 0.0) + share * frac
     total = sum(merged.values())
     if abs(total - 1.0) > 1e-9:
@@ -970,16 +1373,16 @@ def rock_free_water_wt(rid: str) -> float:
     return sum(
         share
         for mid, share in ROCKS[rid].mineralogy
-        if MINERALS[mid].anion == "ice"
+        if phase_is_ice(mid)
     )
 
 
 def rock_structural_water_wt(rid: str) -> float:
     """Structural (OH/hydrate) H2O-equivalent fraction -- needs decomposition."""
     return sum(
-        share * mineral_water_equivalent(mid)
+        share * phase_water_equivalent(mid)
         for mid, share in ROCKS[rid].mineralogy
-        if MINERALS[mid].anion != "ice"
+        if not phase_is_ice(mid)
     )
 
 
@@ -1034,15 +1437,19 @@ def assert_catalog_invariants() -> list[str]:
     pins each row of it. Checks:
     1. every mineral's element fractions sum to 1.0 (1e-9);
     2. every mineral's oxide-report buckets sum to 1.0 (1e-9);
-    3. every rock's modal fractions sum to 1.0 (1e-9);
-    4. every rock's element fractions sum to 1.0 (1e-9);
-    5. every rock's oxide report sums to 1.0 (1e-9);
-    6. rock mineralogy references existing minerals;
-    7. ids unique across both catalogs.
+    3. every amorphous phase's oxide definition sums to 1.0 and its element
+       fractions sum to 1.0 (GEO-3 extension, same tolerance);
+    4. every rock's modal fractions sum to 1.0 (1e-9);
+    5. every rock's element fractions sum to 1.0 (1e-9);
+    6. every rock's oxide report sums to 1.0 (1e-9);
+    7. rock mineralogy references existing PHASES (minerals or amorphous);
+    8. ids unique across all three catalogs.
 
     Ore minerals absent from every nominal rock assemblage (chalcopyrite,
-    pyrite, native_copper, oldhamite, ferrosilite) are NOT violations: they
+    native_copper, oldhamite, ferrosilite) are NOT violations: they
     enter the world through typed deposits (GEO-3), not rock modal points.
+    Pyrite gained its first nominal host in GEO-3 (the argillic cap's
+    disseminated sulfide) -- everywhere else it stays a deposit mineral.
     """
     problems: list[str] = []
     for mid in MINERALS:
@@ -1052,8 +1459,15 @@ def assert_catalog_invariants() -> list[str]:
         total = composition_total(mineral_oxide_report(mid))
         if abs(total - 1.0) > 1e-9:
             problems.append(f"mineral {mid}: oxide report sum {total!r}")
+    for aid in AMORPHOUS:
+        total = composition_total(phase_oxide_report(aid))
+        if abs(total - 1.0) > 1e-9:
+            problems.append(f"amorphous {aid}: oxide definition sum {total!r}")
+        total = composition_total(phase_element_fractions(aid))
+        if abs(total - 1.0) > 1e-9:
+            problems.append(f"amorphous {aid}: element fractions sum {total!r}")
     seen_rock_ids: set[str] = set()
-    seen_mineral_ids: set[str] = set()
+    seen_phase_ids: set[str] = set()
     for rid in ROCKS:
         if rid in seen_rock_ids:
             problems.append(f"duplicate rock id {rid}")
@@ -1063,12 +1477,16 @@ def assert_catalog_invariants() -> list[str]:
         if abs(modal_total - 1.0) > 1e-9:
             problems.append(f"rock {rid}: modal fractions sum {modal_total!r}")
         for mid, _frac in modal:
-            if mid not in MINERALS:
-                problems.append(f"rock {rid} references unknown mineral {mid}")
+            if mid not in PHASE_IDS:
+                problems.append(f"rock {rid} references unknown phase {mid}")
     for m in _MINERALS:
-        if m.mid in seen_mineral_ids:
+        if m.mid in seen_phase_ids:
             problems.append(f"duplicate mineral id {m.mid}")
-        seen_mineral_ids.add(m.mid)
+        seen_phase_ids.add(m.mid)
+    for a in _AMORPHOUS_RAW:
+        if a.aid in seen_phase_ids:
+            problems.append(f"duplicate amorphous id {a.aid}")
+        seen_phase_ids.add(a.aid)
     return problems
 
 
