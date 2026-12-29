@@ -192,8 +192,23 @@ def test_observation_publishes_the_memory_block_only_under_gates(
     sim = SimState.create(seed=42)
     ship = sim.spawn_bot_ship(Bot)
     obs = sim._bot_observation(ship)
-    assert "memory" not in obs  # no ai_memory yet: nothing to publish
+    # GEO-5 (night 63): the premise changed honestly -- the ship's
+    # knowledge map is BORN with the ship (the spawn surveys the home
+    # world and records the first-pass belief), so the memory block IS
+    # live at spawn -- carrying exactly the geological record and
+    # nothing else (no invented visited/notes/role).
+    assert "memory" in obs
+    assert obs["memory"]["geo_worlds"]
+    assert ship.planet_id in obs["memory"]["geo_worlds"]
+    # Nothing else is invented: the spawn wrote only the geological record.
+    assert obs["memory"]["visited"] == []
+    assert obs["memory"]["notes"] == []
+    assert obs["memory"].get("role") is None
     ship.ai_memory = _parent_ledger().ai_memory
+    ship.ai_memory.setdefault("geo_worlds", {})[ship.planet_id] = {
+        "rich": 1.0,
+        "tick": 0,
+    }
     obs = sim._bot_observation(ship)
     assert obs["memory"]["visited"] == ["sol-earth", "sol-ceres"]
     assert obs["memory"]["world_scars"]["dead_wells"] == ["sol-venus"]

@@ -44,7 +44,17 @@ def test_observation_packet_carries_the_ai_blocks(ai_sim) -> None:
     assert obs["protocol"] == proto.VON_AI_PROTOCOL == 1
     assert obs["role"] in proto.ROLES
     assert obs["thoughts_recent"] == []
-    assert obs["memory"] == {}
+    # GEO-5 (night 63): the memory is no longer empty at spawn -- the
+    # ship's geological KNOWLEDGE MAP is born with the ship (the spawn
+    # survey recorded the home world's first-pass belief). The packet
+    # carries exactly that record and the empty scaffolding -- nothing
+    # else is invented.
+    assert set(obs["memory"].keys()) == {
+        "visited", "refusals", "notes", "goals", "geo_worlds",
+    }
+    assert ship.planet_id in obs["memory"]["geo_worlds"]
+    assert obs["memory"]["visited"] == []
+    assert obs["memory"]["notes"] == []
     # The packet is built on the Bot contract's public facts, not kernel
     # privacy: the ship block is the SAME dict the bots get.
     base = sim._bot_observation(ship)
@@ -230,7 +240,17 @@ def test_closed_gate_leaves_thoughts_empty() -> None:
     sim.step(sim_mod.DECIDE_EVERY_TICKS * 2)
     assert ship.thoughts == []
     assert ship.ai_counters == {}
-    assert ship.ai_memory == {}
+    # GEO-5 (night 63): the premise changed honestly -- the ship's
+    # geological KNOWLEDGE MAP is born with the ship (the spawn survey
+    # record; gate-independent bookkeeping: the gates govern the AI's
+    # consultation of the ledger, never the ledger's existence). The
+    # closed gate still leaves every AI-RUNTIME structure empty.
+    assert set(ship.ai_memory.keys()) == {
+        "visited", "refusals", "notes", "goals", "geo_worlds",
+    }
+    assert ship.ai_memory["visited"] == []
+    assert ship.ai_memory["goals"] == []
+    assert ship.planet_id in ship.ai_memory["geo_worlds"]
 
 
 def test_open_gate_fills_the_ring_while_the_fleet_flies(ai_sim) -> None:

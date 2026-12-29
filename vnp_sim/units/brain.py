@@ -23,7 +23,13 @@ from vnp_sim.units.actions import (
     Unload,
     Wait,
 )
+from vnp_sim.units.beliefs import (
+    P_COMMIT,
+    BeliefStore,
+    p_usable,
+)
 from vnp_sim.units.unit import MIN_USABLE_ABUNDANCE
+from vnp_sim.world import sensing
 
 if TYPE_CHECKING:
     from vnp_sim.world.state import ObservationSnapshot
@@ -49,6 +55,20 @@ def _explore_points(width: int, height: int, home: tuple[int, int]) -> list[tupl
     return list(dict.fromkeys(points))
 # Action-result failures after which the current target is abandoned (spec 9.2).
 _ABANDON_ON = {"unreachable", "target_out_of_bounds"}
+
+
+def _window_left(tick: int) -> int:
+    """Ticks until the mast's next integration window (GEO-5).
+
+    The recheck arbitration waits EXACTLY this long: one fresh
+    integration re-measures the doubtful cell; a shorter wait would
+    re-poll the same coherent window (no new information), a longer
+    one wastes prospecting time.
+    """
+    w = sensing.SENSE_COHERENCE_TICKS
+    return max(1, w - (int(tick) % w))
+
+
 # Repair policy (PHYS stage 6): a part is sent to the workshop once its wear
 # crosses this threshold (integrity 1 - wear). Critical parts first: a failed
 # power bus kills (spec 10.3), a worn drill slows every op (spec 4.3).
@@ -75,6 +95,7 @@ class ScriptedBrain:
         refuel_dry: bool = False,
         home_blocked: bool = False,
         refuel_mark: float | None = None,
+        beliefs_raw: dict | None = None,
     ) -> None:
         self.known_deposits = set(known_deposits)
         self.explore_index = explore_index
@@ -103,6 +124,16 @@ class ScriptedBrain:
         # keeps the historical epsilon band: the mark degenerates to the
         # legacy `tank not full` semantics bit-identically.
         self.refuel_mark = refuel_mark
+        # GEO-5 (night 63): the geological knowledge map -- beliefs and
+        # hypotheses built ONLY from the craft's own measurements
+        # (beliefs.py; the truth firewall is absolute). Rides the save
+        # additively; an old pickle resumes with the empty map.
+        self.beliefs = BeliefStore.from_dict(beliefs_raw)
+        # The confirmation probe: the world sets last_result ONLY on
+        # refusals (a completed mining op is silent), so "we proposed
+        # Mine and no refusal came back" is the CONTACT success event
+        # -- the drill's own confirmation (spec 9.2 one-shot).
+        self.mine_probe: tuple[int, int] | None = None
         # The movement target of the LAST proposed action ("move" | "home" |
         # None): the unreachable feedback one shot later must blacklist THAT
         # proposal, not whatever self.target holds by then.
@@ -136,6 +167,11 @@ class ScriptedBrain:
             # same dead cell forever (39k refusals in a 60k-tick window).
             self.failed_targets.add(self.target)
             self.known_deposits.discard(self.target)
+            # GEO-5: the CONTACT verdict feeds the knowledge map -- the
+            # cell is refuted, its hypothesis records the world's word
+            # (the wrong-hypothesis cost is the wasted trip already
+            # charged; the map must remember it, never silently forget).
+            self.beliefs.apply_contact(self.target, obs.last_result, obs.tick)
             self.target = None
             self.proposal = None
             self.cool_polls = 1
@@ -163,6 +199,29 @@ class ScriptedBrain:
             for cell in self.known_deposits
             if cell not in visible or visible[cell] >= MIN_USABLE_ABUNDANCE
         }
+        # GEO-5 (night 63): the knowledge map ingests the SAME observation --
+        # measured readings update the cell posteriors, covered-but-silent
+        # cells take the censored fill (the below-detection convention),
+        # contradictions re-check. The recheck wait below arbitrates them
+        # BEFORE any long commitment: the prospector does not walk to noise.
+        # The confirmation probe: no refusal came back from the world after
+        # our own Mine proposal -> the drill's contact SUCCESS (the world is
+        # silent on success, loud on refusal -- spec 9.2 one-shot feedback).
+        if self.mine_probe is not None:
+            probe = self.mine_probe
+            self.mine_probe = None
+            if obs.last_result is None:
+                self.beliefs.apply_contact(probe, "confirmed", obs.tick)
+        in_range_known = [
+            cell
+            for cell in self.beliefs.cells
+            if abs(cell[0] - obs.unit.x) <= 12
+            and abs(cell[1] - obs.unit.y) <= 12
+        ]
+        self.beliefs.ingest_snapshot(
+            obs.visible_deposits, obs.tick, tuple(in_range_known)
+        )
+        self.beliefs.refresh_hypotheses(obs.tick)
         wrecks = {(wx, wy): m for wx, wy, m in obs.visible_wrecks if m > 0}
 
         home = obs.landing_site
@@ -268,15 +327,26 @@ class ScriptedBrain:
         #    while the ground underfoot is sub-grade). The prospector
         #    walks to the anomaly's core instead: branch 4's nearest
         #    candidate is exactly that neighbor.
+        #    GEO-5 (night 63): the COMMIT decision runs through the belief
+        #    posterior -- P(usable) >= P_COMMIT. A marginal reading inside
+        #    the doubt band is re-measured by waiting out the integration
+        #    window instead of burning a doomed op: the prospector does
+        #    not drill noise. Every Mine proposal arms the confirmation
+        #    probe (the world is silent on success, loud on refusal).
+        _belief_here = self.beliefs.cells.get((ux, uy))
         if (
             drill_ok
             and (ux, uy) not in self.failed_targets
             and visible.get((ux, uy), 0.0) >= MIN_USABLE_ABUNDANCE
         ):
-            self.target = (ux, uy)
-            self.refuel_dry = False
-            self.proposal = None
-            return (Mine(x=ux, y=uy),)
+            if _belief_here is None or p_usable(_belief_here) >= P_COMMIT:
+                self.target = (ux, uy)
+                self.refuel_dry = False
+                self.proposal = None
+                self.mine_probe = (ux, uy)
+                return (Mine(x=ux, y=uy),)
+            # Marginal underfoot: wait out the window, re-measure.
+            return (Wait(ticks=_window_left(obs.tick)),)
 
         # 3.5. Standing on a wreck with cargo space -> salvage it (spec 10.4 spirit:
         #      dead units' mass is a resource, and scrapping beats idle travel).
@@ -287,17 +357,47 @@ class ScriptedBrain:
         #    out-of-range remembered, never blacklisted). Ties deterministic.
         #    After a refusal the rover pauses a few polls instead of burning
         #    one dead target per tick in a burst.
+        #    GEO-5 (night 63): the TRAVEL commitment runs through the belief
+        #    posterior too -- a known cell whose P(usable) sits in the doubt
+        #    band is not worth the walk yet: if it is in sensor range the
+        #    next integration window re-measures it for free (the recheck
+        #    arbitration below); out of range it waits for a better reading.
+        #    A contradiction-flagged cell (an expected detection that went
+        #    silent) is ALWAYS re-observed before any new commitment.
         if self.cool_polls > 0:
             self.cool_polls -= 1
             return (Wait(ticks=10),)
+        # 4.0 The recheck arbitration: contradictions first. A flagged cell
+        #     in range is measured again by waiting out the window -- the
+        #     map must arbitrate the conflict before any plan built on it.
+        _recheck_in_range = [
+            c for c in self.beliefs.recheck_cells()
+            if abs(c[0] - ux) <= 12 and abs(c[1] - uy) <= 12
+        ]
+        if _recheck_in_range:
+            return (Wait(ticks=_window_left(obs.tick)),)
         candidates = []
+        marginal_wait = False
         if drill_ok:
             for (x, y) in sorted(self.known_deposits):
                 if (x, y) in self.failed_targets:
                     continue
                 if (x, y) in visible and visible[(x, y)] < MIN_USABLE_ABUNDANCE:
                     continue
+                _cb = self.beliefs.cells.get((x, y))
+                if _cb is not None and not _cb.refuted:
+                    _cp = p_usable(_cb)
+                    if _cp < P_COMMIT:
+                        if _cp >= 0.35 and abs(x - ux) <= 12 and abs(y - uy) <= 12:
+                            # In range + plausible: the next window
+                            # re-measures it -- cheaper than a doomed walk.
+                            marginal_wait = True
+                        continue
                 candidates.append((abs(x - ux) + abs(y - uy), x, y))
+        if marginal_wait and not candidates:
+            # Nothing committed yet, but a marginal cell is observable here:
+            # hold the position for the next integration window.
+            return (Wait(ticks=_window_left(obs.tick)),)
         if candidates:
             candidates.sort()
             _, tx, ty = candidates[0]
@@ -313,6 +413,7 @@ class ScriptedBrain:
                 # way.
                 self.target = (tx, ty)
                 self.proposal = None
+                self.mine_probe = (tx, ty)
                 return (Mine(x=ux, y=uy),)
             self.target = (tx, ty)
             self.proposal = "move"
@@ -389,6 +490,13 @@ class ScriptedBrain:
         self.home_blocked = False  # a new surface may connect anything
         self.proposal = None
         self.cool_polls = 0
+        # GEO-5: the knowledge map is PLANET-LOCAL -- cells, hypotheses,
+        # grades: none of it survives a hop (TZ 43: knowledge about one
+        # planet never transfers to another body; the applicability
+        # check is the reset itself). The ship-level world knowledge
+        # rides the VKL ledger instead (ai.memory.geo_worlds).
+        self.beliefs = BeliefStore()
+        self.mine_probe = None
 
     # --- Save/load ---
     def to_dict(self) -> dict[str, Any]:
@@ -403,6 +511,10 @@ class ScriptedBrain:
             # pickle resumes without it -- the None default re-arms on the
             # first proposal, no invented state).
             "refuel_mark": self.refuel_mark,
+            # GEO-5 (night 63): the geological knowledge map -- beliefs
+            # and hypotheses, additive (a pre-GEO-5 pickle resumes with
+            # the empty map, no invented knowledge).
+            "beliefs": self.beliefs.to_dict(),
         }
 
     @classmethod
@@ -416,4 +528,5 @@ class ScriptedBrain:
             refuel_dry=bool(data.get("refuel_dry", False)),
             home_blocked=bool(data.get("home_blocked", False)),
             refuel_mark=(float(_mark) if _mark is not None else None),
+            beliefs_raw=data.get("beliefs"),
         )

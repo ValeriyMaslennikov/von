@@ -3528,7 +3528,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         out["resource_rich"] = round(max(0.05, true_rich * (1.0 + err)), 3)
         return out
 
-    def _mark_surveyed(self, planet_id: str) -> None:
+    def _mark_surveyed(self, planet_id: str, ship: Any = None) -> None:
         """PHASE 6: a ship reached the planet -- its deposits are mapped.
 
         First survey emits PLANET_SURVEYED (telemetry only, gate-conditional
@@ -3536,6 +3536,11 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         EPOCH starts the sensor suite's convergence clock (PHASE 6
         completion): the reported richness is an estimate that sharpens
         with time in system.
+        GEO-5 (night 63): the arriving ship's KNOWLEDGE MAP records the
+        world -- its own first-pass estimate (an unverified BELIEF for
+        the VKL ledger: the applicability check is the planet-id key;
+        the live converging estimate reaches the pilot through the
+        world_survey observation block, this is the inheritance record).
         """
         if planet_id in self._surveyed:
             return
@@ -3543,6 +3548,25 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         self._survey_at.setdefault(planet_id, self.tick)
         if PLANET_FOG:
             self._emit("PLANET_SURVEYED", planet_id=planet_id)
+        if ship is not None:
+            try:
+                row = next(
+                    r for r in self._intel["planets"] if r["id"] == planet_id
+                )
+            except StopIteration:
+                row = None
+            if row is not None:
+                from vnp_sim.ai import memory as _mem_mod
+
+                mem = _mem_mod.ensure_memory(ship)
+                est_row = self._survey_estimate(row)
+                est = est_row.get("resource_rich", row.get("resource_rich"))
+                if est is not None:
+                    geo = mem.setdefault("geo_worlds", {})
+                    geo[planet_id] = {
+                        "rich": round(float(est), 3),
+                        "tick": int(self.tick),
+                    }
 
     @property
     def years(self) -> float:
@@ -6071,6 +6095,31 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             "ships_total": len(self.ships),
             "last_result": last_result,
         }
+        # GEO-5 (night 63): the FRESH survey block -- the converging
+        # richness estimates for the worlds the fleet has surveyed
+        # (the PHASE-6 sensor convergence finally LIVE for an in-flight
+        # pilot: the construction-time intel was a snapshot; a
+        # belief-driven policy reads THIS block every poll).
+        # FOG-GATED: the legacy verbatim card publishes NO key (every
+        # historical observation byte-identical); under the fog the
+        # rows carry the current estimate and the convergence clock.
+        if PLANET_FOG and self._surveyed:
+            obs["world_survey"] = [
+                {
+                    "id": row["id"],
+                    "resource_rich": row["resource_rich"],
+                    "survey_days": round(
+                        max(
+                            0.0,
+                            (self.tick - self._survey_at.get(row["id"], self.tick))
+                            / 1440.0,
+                        ),
+                        1,
+                    ),
+                }
+                for row in self.intel["planets"]
+                if row["id"] in self._surveyed and "resource_rich" in row
+            ]
         # N60-B (canon §29.3): the VKL memory block -- the ship's OWN
         # ledger (inherited + accumulated), additive and GATED (AI_RUNTIME
         # and VKL): the gates closed publish NO key (every legacy path
@@ -6118,6 +6167,17 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                         },
                     },
                 }
+                # GEO-5 (night 63): the geological knowledge map -- the
+                # worlds this craft measured (unverified beliefs; the
+                # applicability check is the planet-id key). Additive key
+                # inside the gated memory block.
+                if _mem.get("geo_worlds"):
+                    obs["memory"]["geo_worlds"] = {
+                        str(pid): dict(rec)
+                        for pid, rec in sorted(
+                            (_mem.get("geo_worlds") or {}).items()
+                        )
+                    }
         # PHASE 7 deeper (production.py, owner gate PROD_CHAIN): the pilot
         # sees its own industrial stock. Gated: the closed-gate observation
         # is byte-identical (the golden slice digests it).

@@ -20,19 +20,24 @@ The class-B model (what is observable from afar vs what needs a visit):
   neutral prior 1.0, exactly an uncertain estimate.
 
 Determinism (I-3/I-5): no draws anywhere -- the survey set only grows when
-a ship arrives. GEO-4 (night 62) -- the OWNER GATE DECIDED WITH EVIDENCE:
-the shipped default stays the legacy verbatim card; the fog is the
-mechanism-complete OPT-IN (``VON_PLANET_FOG=1``). The flip was EXECUTED
-in-process and produced a decisive evo regression: under the fog the
-fleet bots (point-estimate economics, no belief machinery) never commit
-to landing -- a 20-stride run froze three founders in sol-mercury orbit
-at 134 t (landings 0, gen 1, decide -> None forever; the only rich sol
-world, mars 1.153, was still fogged at the neutral prior 1.0 and every
-well-closure mirror refused), while the same bots under the verbatim
-card landed 72 times and reached gen 2 (night 61). The fog is
-PHYSICALLY correct; the AGENT policy for uncertainty is GEO-5's
-subject (the TZ's own ordering: instruments GEO-4, beliefs GEO-5).
-The flip is registered to land WITH GEO-5's belief-driven policy.
+a ship arrives. GEO-4/5 (nights 62/63) -- THE OWNER GATE DECIDED WITH
+EVIDENCE, AND THE FLIP IS EXECUTED: the shipped default is now THE FOG
+(the honest remote-sensing model this docstring always claimed; the
+baseline audit's doc-vs-default contradiction closes). The arc, in
+full: night 62 executed the flip in-process and REVERTED it on the
+frozen-fleet evo regression (landings 0, gen 1 under the fog vs
+89/gen 2 on the verbatim card -- the point-estimate bots had no policy
+for uncertainty); night 63 built that policy (the GEO-5 belief
+machinery: the fresh survey block makes the convergence live for a
+piloted ship, unknown worlds rank by the survey ticket with a
+round-trip budget, the world knowledge map rides the VKL ledger) and
+the differential flipped: three 550-s windows on the protocol seed 42
+under the fog -- landings 7/9/21, fuel 205->344 t, DEPOT_LOADED
+83->152, zero deaths, zero bot errors, the growth accelerating (the
+freeze is dead; the reproduction timeline honestly stretches -- the
+cost of uncertainty is a RESULT, registered in the night-63 journal).
+The legacy verbatim card stays available per run via
+``VON_PLANET_FOG=0`` (the explicit differential harness).
 
 N27-C (program stage 5, VON-NEUMANN-RESEARCH-PROGRAM §5): the second home
 of this module is the AI-observation VIEW GLUE -- pure read-only helpers
@@ -49,11 +54,13 @@ from __future__ import annotations
 
 import os
 
-# GEO-4 (night 62): the default STAYS the legacy card -- the flip is
-# registered with GEO-5 (the agent belief machinery), decided on the
-# frozen-fleet evo evidence (see the module docstring). Opt in per run:
-# VON_PLANET_FOG=1.
-PLANET_FOG: bool = os.environ.get("VON_PLANET_FOG", "0") == "1"
+# GEO-4/5 (nights 62/63): the shipped default is THE FOG -- the flip
+# landed with GEO-5's belief-driven policy on the three-window evo
+# differential (landings 7/9/21, fuel 205->344 t, zero deaths, growth
+# accelerating; the verbatim card at the same seed: 89 landings/gen 2
+# at y=331 -- the honest cost of uncertainty, registered). The legacy
+# verbatim card stays the explicit per-run opt-out: VON_PLANET_FOG=0.
+PLANET_FOG: bool = os.environ.get("VON_PLANET_FOG", "1") != "0"
 
 # --- PHASE 6 completion: sensors with an effect (survey convergence) ------
 # A survey is a MEASUREMENT, not a snapshot. The onboard sensor suite maps

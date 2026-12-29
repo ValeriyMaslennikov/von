@@ -235,8 +235,9 @@ class ReproductionMixin:
         self.note_star_reached(star_id)
         # PHASE 6 (observability.py): a probe spawned ON a planet has mapped
         # its home world's deposits (fog-conditional event; gate-closed this
-        # is bookkeeping only).
-        self._mark_surveyed(planet_id)
+        # is bookkeeping only). GEO-5: the spawned ship records the home
+        # world in its own knowledge map.
+        self._mark_surveyed(planet_id, ship)
         # Lineage registry (viewer genealogy): record the birth BEFORE the
         # SHIP_SPAWNED event so the tree is never missing a shipped id.
         self.births[ship_id] = {

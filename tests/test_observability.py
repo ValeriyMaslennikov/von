@@ -1,12 +1,14 @@
 """PHASE 6 slice: partial observability (universe/observability.py).
 
-GEO-4 (night 62): the fog is MECHANISM-COMPLETE and opt-in
-(``VON_PLANET_FOG=1``); the shipped default stays the legacy verbatim
-card -- the flip was executed in-process and produced the decisive
-frozen-fleet evo regression (landings 0, gen 1, three founders parked
-in mercury orbit forever; the same bots under the verbatim card land 72
-times and reach gen 2). The flip is registered to land WITH GEO-5's
-belief-driven agent policy -- pinned here as the decision record.
+GEO-4/5 (nights 62/63): the arc is COMPLETE -- the flip was executed
+(night 62), reverted on the frozen-fleet regression, and RE-EXECUTED
+with GEO-5's belief-driven policy on the three-window evo differential
+(landings 7/9/21, fuel 205->344 t, zero deaths, growth accelerating;
+the verbatim card stays the explicit differential harness via
+VON_PLANET_FOG=0). The shipped default is THE FOG: intel hides
+``resource_rich`` for unsurveyed worlds; a visit (arrival or spawn)
+surveys; the estimate converges in-system (the sensors-with-an-effect
+mechanism); bots fall back to the neutral prior via their own .get().
 """
 
 from __future__ import annotations
@@ -26,20 +28,24 @@ def fog(monkeypatch):
 
 @pytest.fixture()
 def nofog(monkeypatch):
-    """The explicit legacy card (the SHIPPED default since the GEO-4
-    evidence-driven owner-gate decision)."""
+    """The explicit LEGACY card (VON_PLANET_FOG=0 for one run) -- the
+    differential harness, no longer the shipped default since the
+    night-63 flip."""
     monkeypatch.setattr(observability, "PLANET_FOG", False)
     monkeypatch.setattr(simmod, "PLANET_FOG", False)
 
 
-def test_gate_defaults_off_with_the_geo4_evidence_record() -> None:
-    """GEO-4 (night 62): the shipped default is the legacy card. The
-    flip to the fog was EXECUTED and REVERTED on evidence: the evo run
-    under the fog froze the fleet (landings 0, gen 1, founders parked
-    in mercury orbit -- point-estimate bots never commit under a
-    neutral-prior world set), while night 61's verbatim card landed 72
-    times and reached gen 2. The flip lands WITH GEO-5's belief-driven
-    policy; the mechanism itself is pinned by the fog tests below."""
+def test_gate_defaults_to_fog_the_flip_landed_with_geo5() -> None:
+    """GEO-5 (night 63): the shipped default is THE FOG. The arc: night 62
+    executed the flip, reverted it on the frozen-fleet regression
+    (point-estimate bots had no policy for uncertainty), and registered
+    the flip to land WITH GEO-5's belief machinery. Night 63 built the
+    machinery (the fresh survey block, the ticket-ranked survey policy
+    with a round-trip budget, the VKL world knowledge map) and the
+    three-window differential flipped the verdict: landings 7/9/21,
+    fuel 205->344 t, DEPOT 83->152, zero deaths, growth accelerating.
+    The cost of uncertainty honestly stretches the reproduction
+    timeline -- a registered RESULT, not a regression."""
     import subprocess
     import sys
 
@@ -51,17 +57,16 @@ def test_gate_defaults_off_with_the_geo4_evidence_record() -> None:
         [sys.executable, "-c", code], capture_output=True, text=True,
         env={"PATH": "/usr/bin:/bin"},
     )
-    assert out.stdout.strip() == "False"
+    assert out.stdout.strip() == "True"
     out2 = subprocess.run(
         [sys.executable, "-c", code], capture_output=True, text=True,
-        env={"VON_PLANET_FOG": "1", "PATH": "/usr/bin:/bin"},
+        env={"VON_PLANET_FOG": "0", "PATH": "/usr/bin:/bin"},
     )
-    assert out2.stdout.strip() == "True"
+    assert out2.stdout.strip() == "False"
 
 
-def test_gate_closed_intel_is_the_static_truth() -> None:
-    """The SHIPPED card: intel is the static truth (the GEO-4 flip is
-    registered with GEO-5 -- see the defaults pin for the evidence)."""
+def test_gate_closed_intel_is_the_static_truth(nofog) -> None:
+    """The LEGACY card (VON_PLANET_FOG=0): intel is the static truth."""
     sim = simmod.SimState.create(seed=2026)
     sim.spawn_ship("O-1", "sol", "sol-p1", is_bot=False)
     rows = sim.intel["planets"]
@@ -111,8 +116,8 @@ def test_survey_event_emitted_once(fog) -> None:
     assert kinds.count("PLANET_SURVEYED") == 1  # home world, once
 
 
-def test_gate_closed_emits_no_survey_events() -> None:
-    """The shipped card: no survey machinery while the gate is off."""
+def test_gate_closed_emits_no_survey_events(nofog) -> None:
+    """The LEGACY card: no survey machinery while the gate is off."""
     sim = simmod.SimState.create(seed=2026)
     sim.spawn_ship("O-6", "sol", "sol-p1", is_bot=False)
     assert all(e["event"] != "PLANET_SURVEYED" for e in sim.drain_events())

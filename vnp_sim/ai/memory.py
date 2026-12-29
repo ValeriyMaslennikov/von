@@ -215,7 +215,13 @@ def vkl_status(kind: str, entry: Any = None) -> str:
       reasons, the world said no);
     - "visited": observed (the craft was there -- ground truth);
     - "notes"/"role"/"dead_wells": unverified (free-form beliefs and
-      design-relative inferences).
+      design-relative inferences);
+    - "geo_worlds" (GEO-5, night 63): unverified -- the worlds'
+      richness beliefs the craft MEASURED itself (first-pass survey
+      estimates, ~30% honest error; a belief, never the world's
+      verdict; the applicability check is the planet-id key itself:
+      knowledge about one planet never transfers as generic knowledge
+      to another body, TZ 43).
     """
     if kind == "experiments":
         verdict = (entry or {}).get("verdict") if isinstance(entry, dict) else None
@@ -227,7 +233,7 @@ def vkl_status(kind: str, entry: Any = None) -> str:
     return "unverified"
 
 
-VKL_UNVERIFIED_KINDS = ("notes", "role", "dead_wells")
+VKL_UNVERIFIED_KINDS = ("notes", "role", "dead_wells", "geo_worlds")
 
 
 def vkl_composition(mem: dict[str, Any]) -> dict[str, Any]:
@@ -255,6 +261,7 @@ def vkl_composition(mem: dict[str, Any]) -> dict[str, Any]:
         len(mem.get("notes", []) or [])
         + (1 if mem.get("role") else 0)
         + len(scars.get("dead_wells") or [])
+        + len(mem.get("geo_worlds") or {})  # GEO-5: the geo knowledge map
     )
     return counts
 
@@ -347,6 +354,26 @@ def inherit_vkl(parent: Any, child: Any, rng: Any = None) -> dict[str, Any]:
                 survivors.append(w)
             dead = survivors
         scars["dead_wells"] = sorted(set(dead))
+        # GEO-5 (night 63): the geological knowledge map -- the parent's
+        # measured richness beliefs per world. verified_only drops it
+        # (an unverified kind); all_with_mutation forgets WHOLE entries
+        # with FORGET_PROB (a world's reading is wholly misremembered,
+        # never silently distorted -- a measurement survives as a
+        # measurement or is lost). Entries carry their planet-id key:
+        # the applicability check IS the key (no generic transfer).
+        geo = pmem.get("geo_worlds") or {}
+        if mutate and geo:
+            survivors = {}
+            for pid, rec in sorted(geo.items()):
+                if rng.random() < FORGET_PROB:
+                    kinds["geo_forgotten"] = kinds.get("geo_forgotten", 0) + 1
+                    continue
+                survivors[str(pid)] = dict(rec)
+            geo = survivors
+        else:
+            geo = {str(pid): dict(rec) for pid, rec in sorted(geo.items())}
+        mem["geo_worlds"] = geo
+        kinds["geo_worlds"] = len(geo)
         kinds["notes"] = len(mem["notes"])
         kinds["role"] = 1 if mem.get("role") else 0
         kinds["dead_wells"] = len(scars["dead_wells"])

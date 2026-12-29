@@ -498,6 +498,12 @@ class Bot:
                 "star": str(p.get("star_id", "")),
                 "a": _num(p.get("a_au"), 0.0),
                 "rich": _num(p.get("resource_rich"), 1.0),
+                # GEO-5 (night 63): was this world's richness MEASURED (the
+                # intel row carries a survey estimate) or is the 1.0 the
+                # neutral PRIOR of an unsurveyed world? Under the legacy
+                # verbatim card every row is measured -- the flag is
+                # always True, every path byte-identical.
+                "rich_measured": "resource_rich" in p,
                 "temp": _num(p.get("temp_c"), 0.0),
                 # PHYS stage 10 (design-for-mission): поверхностная гравитация
                 # и скорость низкой орбиты — открытые факты мира (спека 2.1),
@@ -573,6 +579,21 @@ class Bot:
         """Нормализованное наблюдение: числа приведены, отсутствующие поля не роняют логику."""
         raw = obs.get("ship") if isinstance(obs, dict) else None
         s = raw if isinstance(raw, dict) else {}
+        # GEO-5 (ночь 63): СВЕЖИЙ survey-блок — сходящиеся оценки богатства
+        # миров, которые флот уже обследовал (механизм PHASE-6 «сенсоры с
+        # эффектом» оживает для ЖИВОГО пилота: строительство видело снимок
+        # intel один раз). Ключ публикуется ТОЛЬКО под туманом — легаси
+        # карта не несёт ключа, слияния нет, путь байт-идентичен.
+        _survey = obs.get("world_survey") if isinstance(obs, dict) else None
+        if isinstance(_survey, list):
+            for _row in _survey:
+                if not isinstance(_row, dict):
+                    continue
+                _p = self.by_id.get(str(_row.get("id")))
+                if _p is None:
+                    continue
+                _p["rich"] = max(0.0, _num(_row.get("resource_rich"), _p["rich"]))
+                _p["rich_measured"] = True
         # DRONE-F: ровер — отдельный аппарат. «Вдали» = rover_planet_id непуст
         # и НЕ текущая планета корабля; hop-меню ровера приходит из среды.
         rp = str(s.get("rover_planet_id", ""))
@@ -3611,8 +3632,22 @@ class Bot:
         here_rich = here["rich"] if here else 0.0
         here_a = here["a"] if here else 0.0
         leave = leave or self.slow_planet == ship["planet"] or self.contested == ship["planet"]
-        tour = not mine_only and (o["ships_total"] >= FLEET_LIMIT
-                                  or self.role in ("local", "colonizer"))
+        # GEO-5 (ночь 63): тур по НЕИЗВЕСТНОСТИ — в системе есть миры, чьё
+        # богатство ещё НЕ измерено (туман: строка без resource_rich).
+        # Разведчик не может ранжировать невидимое — единственная честная
+        # политика: ПОЕХАТЬ И ПОСМОТРЕТЬ (прибытие = survey, оценка
+        # сходится в системе, решение меняется — ТЗ §43). Дисъюнкт живёт
+        # ТОЛЬКО при наличии неизмеренных строк: легаси вербатим-карта
+        # измеряет все миры сразу → тур не зажигается, путь байт-идентичен.
+        _unmeasured = any(
+            not p.get("rich_measured", True)
+            for p in self.by_star.get(ship["star"], [])
+        )
+        tour = not mine_only and (
+            o["ships_total"] >= FLEET_LIMIT
+            or self.role in ("local", "colonizer")
+            or _unmeasured
+        )
         best, best_key = None, None
         for p in self.by_star.get(ship["star"], []):
             if p["id"] == ship["planet"] or self.bad_targets.get(p["id"], 0) >= 2:
@@ -3626,6 +3661,16 @@ class Bot:
                 or self._dest_row_trap(o, p["id"])
             ):
                 continue
+            # GEO-5 (ночь 63): карта измеренности. Измеренный мир ранжируется
+            # легаси-ключом (богаче/ближе); НЕИЗМЕРЕННЫЙ — вера 1.0 без
+            # разброса: ранжировать его по богатству НЕЧЕСТНО (все равны —
+            # тай-брейк по расстоянию уводил флот в ближайшую ловушку
+            # Меркурия, ночь 62). Честная политика разведки: неизвестное
+            # опрашивать ДЕШЁВО и с круговым бюджетом (билет туда + такой же
+            # обратно — разведчик не летит в одностороннюю ловушку на
+            # догадке), измеренное — эксплуатировать.
+            _measured = bool(p.get("rich_measured", True))
+            _t = self.targets.get(p["id"])
             if leave:
                 # N33: выход должен быть ПОСИЛЬНЫМ. Прежний безусловный ok
                 # выбирал богатейшую планету — живая проба: probe-01 с
@@ -3633,19 +3678,39 @@ class Bot:
                 # гигант без поверхности), затем в Венеру (308.5 т при
                 # баке 297.7), игнорируя доступный Марс 191.5 т. Кандидат
                 # на выход — только тот, на который бак реально хватает.
-                t = self.targets.get(p["id"])
                 ok = (
-                    t is not None
-                    and t["fuel"] != float("inf")
-                    and ship["fuel"] + EPS_KG >= t["fuel"] * self.margin
+                    _t is not None
+                    and _t["fuel"] != float("inf")
+                    and ship["fuel"] + EPS_KG >= _t["fuel"] * self.margin
                 )
+                if ok and not _measured:
+                    # GEO-5: survey-прыжок держит круговой бюджет.
+                    ok = (
+                        ship["fuel"] + EPS_KG
+                        >= 2.0 * _t["fuel"] * self.margin
+                    )
             elif tour:
                 ok = p["id"] not in self.visited
+                if ok and not _measured:
+                    # GEO-5: неизмеренный тур-кандидат — только с билетом
+                    # И круговым бюджетом (измеренные сохраняют легаси
+                    # «не посещён» без цензуры — байт-идентичный путь).
+                    ok = (
+                        _t is not None
+                        and _t["fuel"] != float("inf")
+                        and ship["fuel"] + EPS_KG
+                        >= 2.0 * _t["fuel"] * self.margin
+                    )
             else:
                 ok = here_rich < POOR_RICH and p["rich"] >= here_rich * RICH_GAIN
             if not ok:
                 continue
-            key = (-p["rich"], abs(p["a"] - here_a), p["id"])
+            if _measured:
+                key = (0, -p["rich"], abs(p["a"] - here_a), p["id"])
+            else:
+                # Неизвестное ранжируется ЦЕНОЙ опроса, не догадкой.
+                _ticket = _t["fuel"] if (_t is not None and _t["fuel"] != float("inf")) else float("inf")
+                key = (1, _ticket, p["id"])
             if best_key is None or key < best_key:
                 best, best_key = p, key
         return best

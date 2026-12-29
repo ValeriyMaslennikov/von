@@ -32,7 +32,7 @@ from vnp_sim.core.si import (
 )
 from vnp_sim.core.si import TICKS_PER_YEAR  # P1-T1 single home; dose priced in sim years (§14)
 from vnp_sim.protocol.models import ObservationSnapshot, UnitView, ViewerSnapshot
-from vnp_sim.units import pathfinding
+from vnp_sim.units import beliefs, pathfinding
 from vnp_sim.units.actions import (
     AnyAction,
     Mine,
@@ -688,11 +688,52 @@ class WorldState:
         uid = unit_id or f"u-{self._spawn_counter:03d}"
         if uid in self.units:
             raise ValueError(f"duplicate unit id: {uid}")
+        # GEO-5 (night 63): the craft's OWN orbital survey rides down
+        # with the lander -- the ship measured the anomalies from orbit
+        # before committing to this site (GEO-4), and the knowledge map
+        # starts SEEDED with that measurement (coarse-to-fine: the 7x7
+        # footprint sees blobs, the mast resolves them on approach).
+        # Grade 'indicated' (a remote detection, never confirmed); wide
+        # honest variance (the sub-footprint spread); the map NEVER
+        # reads the raw grid -- only the same measured pass the landing
+        # site consumed (deterministic: a pure function of the world).
+        _orbital = sensing.orbital_survey_map(
+            self.deposit_abundance, self._rngs.episode_seed
+        )
+        # The DISTILLATION: the orbital pass reports every anomaly above
+        # its detection limit (a rich world: tens of thousands of cells),
+        # but the ship PUBLISHES a catalogue -- the strongest K anomalies
+        # ranked by measured value (a real survey publication, not a
+        # pixel dump; the full map stays in the ship's archive). The
+        # lander carries the catalogue down; the working memory starts
+        # with the actionable beliefs (posterior P(usable) >= P_OPEN).
+        _cand = []
+        for x in range(self.width):
+            for y in range(self.height):
+                v = float(_orbital[x, y])
+                if v <= 0.0:
+                    continue
+                _b = beliefs.seed_orbital(v)
+                if beliefs.p_usable(_b) < beliefs.P_OPEN:
+                    continue
+                _cand.append((v, x, y, _b))
+        _cand.sort(key=lambda r: (-r[0], r[1], r[2]))
+        _seeded: dict[str, dict] = {}
+        for _v, x, y, _b in _cand[: beliefs.ORBITAL_CATALOGUE]:
+            _seeded[f"{x},{y}"] = _b.to_dict()
+        _brain = ScriptedBrain(
+            beliefs_raw={
+                "cells": _seeded,
+                "hypotheses": [],
+                "confirmed_total": 0,
+                "refuted_total": 0,
+            }
+        )
         unit = Unit(
             uid,
             self.landing_site[0],
             self.landing_site[1],
-            ScriptedBrain(),
+            _brain,
             body_mass_kg=body_mass_kg,
             drop_tanks=drop_tanks,
             zbo_coolers=zbo_coolers,
