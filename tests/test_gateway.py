@@ -125,19 +125,27 @@ async def _test_autonomous_fleet_and_views(app) -> None:
     assert probe["fuel_cap_kg"] == 900_000.0
     probe_id = str(probe["id"])
 
-    # 2) bots act on their own: one lands within a couple of decisions.
-    def _any_landed() -> bool:
+    # 2) bots act on their own within a couple of decisions. GEO-4 (night
+    #    62): the milestone accepts the first autonomous COMMITMENT --
+    #    TRANSIT or LANDED -- so it stays honest under BOTH intel cards:
+    #    the shipped verbatim card lands at home (seed 123), and the
+    #    opt-in fog (VON_PLANET_FOG=1) makes prospecting prefer a transit
+    #    over the first world seen (the frozen-fleet evidence lives in
+    #    tests/test_observability.py's defaults pin).
+    def _bots_acting() -> bool:
         return any(
             t["type"] == "space_snapshot"
-            and any(s["state"] == "LANDED" for s in t["ships"])
+            and any(
+                s["state"] in ("TRANSIT", "LANDED") for s in t["ships"]
+            )
             for t in sock.texts()
         )
 
     for _ in range(900):
         await asyncio.sleep(0.05)
-        if _any_landed():
+        if _bots_acting():
             break
-    assert _any_landed(), "bots never landed on their own"
+    assert _bots_acting(), "bots never committed to an autonomous action"
 
     # 3) time scale: the owner's slider drives sim-minutes per step.
     sock.send_frame({"type": "set_time_scale", "multiplier": 200.0})

@@ -25,7 +25,12 @@ from pydantic import BaseModel, ConfigDict
 # -- none here. The client's expected version moves in the SAME commit
 # (LESSONS §7: mirrors never drift); an older gateway still parses -- the
 # client prints the visible drift warning and keeps reading.
-PROTOCOL_VERSION = 4
+# GEO-4 (night 62, the sensing rotation): the rover snapshot's
+# visible_deposits carries INSTRUMENT MEASUREMENTS (footprint-blurred,
+# noisy, censored below the limit of detection, kinds classified with a
+# spectral error) instead of the verbatim truth scan; the landing site
+# derives from the orbital survey map. Rotation history: 4 = substances.
+PROTOCOL_VERSION = 5
 
 
 class _Frozen(BaseModel):

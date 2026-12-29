@@ -63,6 +63,14 @@ class RngRegistry:
     def to_state(self) -> dict[str, dict]:
         """Export full stream positions (JSON-safe ints) for world save files."""
         out: dict[str, dict] = {}
+        # GEO-4 (night 62): the episode seed rides the save as the reserved
+        # "_episode_seed" key. from_state historically rebuilt the registry
+        # with seed 0 -- the restored STREAMS replayed exactly, but any
+        # stream FIRST created after a load derived from seed 0 (a latent
+        # replay divergence the sensing windows exposed: their fields
+        # derive from the registry's own episode seed). Additive: pre-GEO-4
+        # saves carry no key and load exactly as before.
+        out["_episode_seed"] = {"seed": int(self._episode_seed)}
         for stream, gen in self._generators.items():
             state = gen.bit_generator.state
             out[stream] = {
@@ -75,9 +83,19 @@ class RngRegistry:
 
     @classmethod
     def from_state(cls, state: dict[str, dict]) -> RngRegistry:
-        """Restore a registry with exact stream positions (replay-identical)."""
-        registry = cls(0)
+        """Restore a registry with exact stream positions (replay-identical).
+
+        GEO-4 (night 62): the reserved "_episode_seed" key (when present)
+        restores the registry's OWN seed so streams first created after a
+        load derive exactly as they would have pre-save. Pre-GEO-4 saves
+        carry no key and keep the historical seed-0 behavior.
+        """
+        seed_rec = state.get("_episode_seed")
+        seed = int(seed_rec["seed"]) if isinstance(seed_rec, dict) else 0
+        registry = cls(seed)
         for stream, bit_state in state.items():
+            if stream == "_episode_seed" or not isinstance(bit_state, dict):
+                continue
             gen = np.random.default_rng(0)
             gen.bit_generator.state = bit_state
             registry._generators[stream] = gen

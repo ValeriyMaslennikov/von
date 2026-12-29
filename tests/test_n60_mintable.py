@@ -40,9 +40,23 @@ VENUS_TRAP_FUEL = 210_579.0      # the measured revisit/trap tank state
 def real_env(monkeypatch):
     """The REAL universe in-process (the catalog flag is read PER CALL --
     the test_universe_real.py precedent; the battery's conftest default
-    is legacy, these scenes need the real sol worlds)."""
+    is legacy, these scenes need the real sol worlds).
+
+    GEO-4 (night 62): the mintable scenes ALSO pin the bot's world
+    CHOICES (earth dead-well -> venus finite deficit -> the ceres
+    escape), which the shipped intel FOG honestly re-prices (every
+    unsurveyed world reads the neutral prior 1.0). The tank-state
+    mechanics these tests pin are orthogonal to the fog, so the scenes
+    run under the EXPLICIT LEGACY CARD (VON_PLANET_FOG=0, the
+    test_observability nofog precedent): the fog's own behavioral
+    consequences are pinned in test_observability, the gateway fleet
+    milestone and the evo acceptance."""
     monkeypatch.delenv("VON_SOLAR_LEGACY", raising=False)
     monkeypatch.delenv("VON_SOLAR_LEGACY_FROM_CONFTEST", raising=False)
+    import vnp_sim.universe.observability as _obs
+
+    monkeypatch.setattr(_obs, "PLANET_FOG", False)
+    monkeypatch.setattr(simmod, "PLANET_FOG", False)
 
 
 @pytest.fixture()

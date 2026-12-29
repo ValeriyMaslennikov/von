@@ -20,9 +20,19 @@ The class-B model (what is observable from afar vs what needs a visit):
   neutral prior 1.0, exactly an uncertain estimate.
 
 Determinism (I-3/I-5): no draws anywhere -- the survey set only grows when
-a ship arrives. The gate: ``VON_PLANET_FOG=1`` for one run; shipped default
-OFF so the golden slice and today's intel shape are untouched. A permanent
-flip stays a dedicated owner decision.
+a ship arrives. GEO-4 (night 62) -- the OWNER GATE DECIDED WITH EVIDENCE:
+the shipped default stays the legacy verbatim card; the fog is the
+mechanism-complete OPT-IN (``VON_PLANET_FOG=1``). The flip was EXECUTED
+in-process and produced a decisive evo regression: under the fog the
+fleet bots (point-estimate economics, no belief machinery) never commit
+to landing -- a 20-stride run froze three founders in sol-mercury orbit
+at 134 t (landings 0, gen 1, decide -> None forever; the only rich sol
+world, mars 1.153, was still fogged at the neutral prior 1.0 and every
+well-closure mirror refused), while the same bots under the verbatim
+card landed 72 times and reached gen 2 (night 61). The fog is
+PHYSICALLY correct; the AGENT policy for uncertainty is GEO-5's
+subject (the TZ's own ordering: instruments GEO-4, beliefs GEO-5).
+The flip is registered to land WITH GEO-5's belief-driven policy.
 
 N27-C (program stage 5, VON-NEUMANN-RESEARCH-PROGRAM §5): the second home
 of this module is the AI-observation VIEW GLUE -- pure read-only helpers
@@ -39,7 +49,10 @@ from __future__ import annotations
 
 import os
 
-# Owner gate (PHASE 6): flip per run via VON_PLANET_FOG=1.
+# GEO-4 (night 62): the default STAYS the legacy card -- the flip is
+# registered with GEO-5 (the agent belief machinery), decided on the
+# frozen-fleet evo evidence (see the module docstring). Opt in per run:
+# VON_PLANET_FOG=1.
 PLANET_FOG: bool = os.environ.get("VON_PLANET_FOG", "0") == "1"
 
 # --- PHASE 6 completion: sensors with an effect (survey convergence) ------

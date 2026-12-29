@@ -260,8 +260,19 @@ class ScriptedBrain:
                 self.proposal = None
                 return (Repair(part=part),)
 
-        # 3. Standing on a usable deposit cell -> mine it (needs a working drill).
-        if drill_ok and visible.get((ux, uy), 0.0) >= MIN_USABLE_ABUNDANCE:
+        # 3. Standing on a usable deposit cell -> mine it (needs a working
+        #    drill). GEO-4 (night 62): the reading is a MEASUREMENT -- a
+        #    spot the world's own drill verdict already blacklisted is not
+        #    re-drilled while a stale integration window keeps reading it
+        #    usable (the halo of a rich neighbor reads over the threshold
+        #    while the ground underfoot is sub-grade). The prospector
+        #    walks to the anomaly's core instead: branch 4's nearest
+        #    candidate is exactly that neighbor.
+        if (
+            drill_ok
+            and (ux, uy) not in self.failed_targets
+            and visible.get((ux, uy), 0.0) >= MIN_USABLE_ABUNDANCE
+        ):
             self.target = (ux, uy)
             self.refuel_dry = False
             self.proposal = None

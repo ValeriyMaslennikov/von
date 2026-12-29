@@ -536,18 +536,21 @@ def pick_landing_site(
     abundance: np.ndarray | None = None,
 ) -> tuple[int, int]:
     """A plains tile in the largest connected region, preferring low latitudes
-    and PROXIMITY TO ORE (orbital survey, 2026-12-06).
+    and PROXIMITY TO SURVEYED ORE (orbital survey, 2026-12-06).
 
     Lower latitudes get more sun (power) and, on cold worlds, are warmer --
     an honest proxy for the ALHAT-style safe-site selection (spec 12.3).
-    With an abundance map (the ship maps deposits from orbit before
-    committing -- spec 6.1 remote sensing) the score rewards cells near
-    usable ore: a battery rover's walkable radius is finite, and a base
-    130 cells from the nearest deposit cannot mine at all (the frozen-fleet
-    diagnosis 2026-12-06: rovers starved on the road). The resource bonus
-    is CAPPED below the plains penalty: safety dominates, ore only breaks
-    ties among equally safe tiles. Falls back to the lowest-latitude
-    passable tile of the region if the region has no plains.
+    GEO-4 (night 62): with a survey map the score rewards cells near
+    MEASURED anomalies -- the ship's one orbital pass (footprint-averaged,
+    noisy, censored below the detection limit; world.sensing), never the
+    raw seeded grid. A noisy pass may miss a field or chase a halo --
+    the honest cost of prospecting from orbit; a battery rover's walkable
+    radius is finite, and a base 130 cells from the nearest deposit
+    cannot mine at all (the frozen-fleet diagnosis 2026-12-06: rovers
+    starved on the road). The resource bonus is CAPPED below the plains
+    penalty: safety dominates, ore only breaks ties among equally safe
+    tiles. Falls back to the lowest-latitude passable tile of the
+    region if the region has no plains.
     """
     width, height = terrain.shape
     region = largest_component(terrain)

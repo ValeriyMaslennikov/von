@@ -85,7 +85,7 @@ from vnp_sim.units.unit import (
     panel_health_of_dose,
 )
 from vnp_sim.world import deposits as deposits_mod
-from vnp_sim.world import environment, weather
+from vnp_sim.world import environment, sensing, weather
 from vnp_sim.world import terrain as terrain_mod
 from vnp_sim.world.wrecks import Wreck
 
@@ -197,8 +197,20 @@ class WorldState:
                 chemistry=self.params.chemistry,
             )
         )
+        # GEO-4 (night 62): the landing site is chosen off the ORBITAL
+        # SURVEY map -- the ship's one measured pass (footprint averaging,
+        # counting noise, censoring below the detection limit), never the
+        # raw ore grid. The baseline audit's leak (1.6/9: the "orbital
+        # survey" read the seeded truth verbatim) closes here; safety
+        # still dominates the score, the survey only breaks ties.
+        self._sense_cache: tuple | None = None  # per-window derived state
+        self._sense_kinds: np.ndarray | None = None  # derived id->kind table
         self.landing_site = terrain_mod.pick_landing_site(
-            self.terrain, self.heights, self.deposit_abundance
+            self.terrain,
+            self.heights,
+            sensing.orbital_survey_map(
+                self.deposit_abundance, self._rngs.episode_seed
+            ),
         )
         self._graph: nx.Graph = pathfinding.build_graph(self.terrain)
 
@@ -862,18 +874,49 @@ class WorldState:
             ),
         )
 
+    def _sense_window(self) -> tuple[int, np.ndarray, np.ndarray]:
+        """The mast spectrometer's derived state for the current window.
+
+        Cached per coherence window (sensing.SENSE_COHERENCE_TICKS): a
+        pure function of (truth, ids, episode seed, tick). Nothing
+        derived ever rides the save -- a load rebuilds the identical
+        state from the same inputs (the registry's episode seed rides
+        the save since tonight's core.rng fix).
+        """
+        window = sensing.window_of(self.tick)
+        cache = self._sense_cache
+        if cache is not None and cache[0] == window:
+            return cache
+        if self._sense_kinds is None:
+            self._sense_kinds = sensing.id_kind_index_table(self.deposit_fields)
+        state = sensing.mast_window_state(
+            self.deposit_abundance,
+            self.deposit_ids,
+            self._sense_kinds,
+            self._rngs.episode_seed,
+            self.tick,
+        )
+        self._sense_cache = state
+        return state
+
     def snapshot_for(self, unit: Unit) -> ObservationSnapshot:
         """Frozen sensor-bounded observation for one unit (spec 9.1).
 
-        Performance (2026-12-12, instructions.md #35): the per-cell Python
-        scan is vectorized with one numpy window + one nonzero() pass; the
-        emitted (x, y, kind, ab) tuples keep the exact scan order (x
-        ascending with antimeridian wrap, y ascending clamped) and the exact
-        int()/float() conversions, so the observation is byte-identical.
+        GEO-4 (night 62): the mast spectrometer's MEASUREMENT replaces
+        the verbatim truth scan -- the audit's observability leak
+        (1.6/9) closes. The reading is the footprint-blurred truth plus
+        the integration window's counting noise; a cell below MAST_LOD
+        is censored (published as nothing); the kind carries the
+        spectral classification error; a depleted cell reads its fallen
+        signal (spec 6.2 preserved THROUGH the instrument). Same scan
+        order (x ascending with antimeridian wrap, y ascending
+        clamped), same 256-cell cap, same rounding: the wire shape is
+        unchanged; the semantics change rides PROTOCOL_VERSION 5.
         """
         radius = SENSOR_RADIUS
         width = self.width
         height = self.height
+        _window, measured, kind_idx = self._sense_window()
         # x window with the same floor-mod wrap; numpy "%" matches Python's.
         xs = np.arange(unit.x - radius, unit.x + radius + 1) % width
         y0 = unit.y - radius
@@ -882,21 +925,23 @@ class WorldState:
         y1 = unit.y + radius + 1
         if y1 > height:
             y1 = height
-        ids_win = self.deposit_ids[np.ix_(xs, np.arange(y0, y1))]
-        ab_win = self.deposit_abundance[np.ix_(xs, np.arange(y0, y1))]
-        rows, cols = np.nonzero(ids_win >= 0)
-        deposit_fields = self.deposit_fields
+        cols = np.arange(y0, y1)
+        mw = measured[np.ix_(xs, cols)]
+        kw = kind_idx[np.ix_(xs, cols)]
+        rows, c_cols = np.nonzero(mw >= sensing.MAST_LOD)
         visible: list[tuple[int, int, str, float]] = []
         append = visible.append
-        for r_i, c_i in zip(rows.tolist(), cols.tolist(), strict=True):
+        for r_i, c_i in zip(rows.tolist(), c_cols.tolist(), strict=True):
             xw = int(xs[r_i])
             y = y0 + c_i
-            # Depleted cells are REPORTED with their true low abundance:
-            # the agent must be able to observe depletion and update its
-            # beliefs (spec 6.2); hiding them would trap its memory forever.
-            dep_id = int(ids_win[r_i, c_i])
-            ab = float(ab_win[r_i, c_i])
-            append((xw, y, deposit_fields[dep_id].kind, ab))
+            append(
+                (
+                    xw,
+                    y,
+                    sensing.kind_name(int(kw[r_i, c_i])),
+                    round(float(mw[r_i, c_i]), 1),
+                )
+            )
         # np.nonzero is row-major: x ascending, y ascending -- exactly the
         # scan order, so the stable sort below is a no-op as before.
         visible.sort(key=lambda v: (v[0], v[1]))
@@ -2395,6 +2440,11 @@ class WorldState:
             for f in data["deposit_fields"]
         ]
         world.landing_site = (int(data["landing_site"][0]), int(data["landing_site"][1]))
+        # GEO-4 (night 62): the sensing caches are DERIVED state (pure
+        # functions of truth/ids/seed/tick) -- never saved, rebuilt on
+        # the first snapshot after the load, replay-identical.
+        world._sense_cache = None
+        world._sense_kinds = None
         world.stored_kg = dict(data["stored_kg"])
         # B-1 (canon §21.3): the parcel books resume (a pre-slice save
         # reads empty dicts -- the honest no-provenance resume).

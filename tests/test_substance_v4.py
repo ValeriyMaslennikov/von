@@ -373,11 +373,13 @@ def test_to_view_publishes_fuel_kinds_only_on_designed_stacks() -> None:
     assert "fuel_kinds" not in uniform.to_view(sim.tick, sim)
 
 
-def test_the_protocol_is_version_4_and_the_schema_stays_additive() -> None:
-    """PROTOCOL_VERSION 4 (the substances rotation); ShipView pins the
-    wire's per-stage facts with N26-convention defaults -- older payloads
-    and the regression fixtures still construct."""
-    assert PROTOCOL_VERSION == 4
+def test_the_protocol_is_version_5_and_the_schema_stays_additive() -> None:
+    """PROTOCOL_VERSION 5 (GEO-4 night 62, the sensing rotation: the rover
+    snapshot's visible_deposits carries instrument MEASUREMENTS, not the
+    verbatim truth scan; rotation history: 4 = substances). ShipView pins
+    the wire's per-stage facts with N26-convention defaults -- older
+    payloads and the regression fixtures still construct."""
+    assert PROTOCOL_VERSION == 5
     sim = _sim()
     uniform = _uniform(sim)
     view = uniform.to_view(sim.tick, sim)
