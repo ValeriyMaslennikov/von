@@ -64,8 +64,9 @@ single vocabulary) -- a recovered sample is CONTACT evidence.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from vnp_sim.core.rng import generator as _generator
 from vnp_sim.core.rng import stream_seed as _stream_seed
@@ -105,11 +106,17 @@ __all__ = [
     "SampleMaterial",
     "SampleRecord",
     "ScoopSpec",
+    "SurveyContext",
     "analyze_sample",
+    "core_composite_material",
+    "core_interval_from_map",
+    "core_record_from_map",
     "dig_sample",
     "drill_core",
+    "material_from_map",
     "material_from_mineralogy",
     "penetration_rate_m_per_min",
+    "sample_record_from_map",
 ]
 
 
@@ -850,6 +857,8 @@ def drill_core(
     target_depth_m: float,
     tick: int,
     rng,
+    start_depth_m: float = 0.0,
+    bit_life_left: float = 1.0,
 ) -> CoreRecord | str:
     """One coring run at (x, y) down to ``target_depth_m`` (or refusal).
 
@@ -867,6 +876,20 @@ def drill_core(
     consolidation. DEPTH IS CAPPED BY THE EQUIPMENT (TZ 60.5): a target
     beyond ``spec.max_depth_m`` is a REFUSAL -- never a silent clamp.
     The one rng draw is the op's run factor on total time/energy.
+
+    GEO-10 slice 2 (the runtime's progressive-deepening parameters, both
+    additive with historical defaults):
+
+    ``start_depth_m``
+        The depth an existing hole already reaches -- the run advances
+        from HERE instead of the surface (a cased wireline hole deepens
+        over many runs). Defaults to 0.0 (every historical call: a
+        fresh hole from the surface).
+    ``bit_life_left``
+        The FRACTIONAL bit life the rig still holds (1.0 = a fresh bit;
+        the runtime accumulates wear across runs on a persistent
+        borehole). The run stops mid-interval when it is spent, exactly
+        like the historical within-run bit exhaustion. Defaults to 1.0.
     """
     target = float(target_depth_m)
     if not target > 0.0:
@@ -877,6 +900,18 @@ def drill_core(
             f"equipment limit {spec.max_depth_m:.1f} m (TZ 60.5: depth is "
             "bounded by the equipment, not by a code cap)"
         )
+    start = float(start_depth_m)
+    if start < 0.0 or start > column.total_depth_m:
+        return (
+            f"refused: start_depth_m {start:.2f} m is outside the modelled "
+            f"column [0, {column.total_depth_m:.2f}] m"
+        )
+    life = min(1.0, max(0.0, float(bit_life_left)))
+    if target <= start + 1e-9:
+        return (
+            f"refused: the hole already reaches {start:.2f} m -- target "
+            f"{target:.2f} m adds nothing"
+        )
     # The bounded modelled stack: the column closes at its own bottom, and
     # the drill cannot express an opinion below the modelled truth.
     target = min(target, column.total_depth_m)
@@ -885,7 +920,7 @@ def drill_core(
     energy_kj = 0.0
     wear = 0.0
     jammed_at: float | None = None
-    depth = 0.0
+    depth = start
     core_area = math.pi * (spec.core_diameter_m / 2.0) ** 2
     while depth < target - 1e-9:
         layer = column.layer_at(depth)
@@ -896,11 +931,11 @@ def drill_core(
         if span <= 0.0:
             break
         # The bit's remaining life caps how far this run can still go: a
-        # spent bit stops the run MID-interval (wear_consumed >= 1.0 tells
+        # spent bit stops the run MID-interval (wear_consumed >= life tells
         # the runtime why it stopped short of the request).
         wear_factor = _GRANULAR_WEAR_FRAC if layer.strength_mpa is None else 1.0
         wear_per_m = spec.bit_wear_per_m * wear_factor
-        budget = span if wear_per_m <= 0.0 else (1.0 - wear) / wear_per_m
+        budget = span if wear_per_m <= 0.0 else (life - wear) / wear_per_m
         reach = min(span, budget)
         if reach <= 0.0:
             break  # the bit is already spent: no new interval starts
@@ -1401,4 +1436,166 @@ def analyze_sample(
             "processing=truth -> method noise + LOD censoring",
             f"knowledge={CONTACT_KNOWLEDGE_GRADE} (contact sample)",
         ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Section 7. GEO-10 slice 2 -- the runtime injection context + record
+# rebuilds (the state.py verbs' data plumbing; the ops above stay pure)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SurveyContext:
+    """The SUBSURFACE truth the runtime survey verbs run against.
+
+    ``world`` never imports ``universe`` (the layer contract), so the
+    stratigraphic model the operations need ARRIVES BY INJECTION -- the
+    ``set_typed_deposits`` precedent: the sim (universe/sim.py, which
+    owns ``subsurface_for`` and ``_geo_stack_for``) builds the stack and
+    hands it to ``WorldState.set_survey_context`` at the same seam it
+    attaches the typed map. The context is PURE DERIVED TRUTH (the
+    ``geo:<planet_id>:subsurface`` episode stream), so it is NEVER
+    serialized -- a save/load replays it from the seed at the next
+    attach, exactly like the typed map.
+
+    Fields:
+
+    ``planet_id``
+        The body the columns belong to -- it keys the SHA ground hashes
+        (jam/loss/dust) inside the operations, so it MUST be the same
+        body the surface was generated for (the sim guarantees this by
+        construction; a mismatch is a caller bug the ids would expose).
+    ``province_grid``
+        An ``(width, height)`` integer-indexable of PROVINCE pids (the
+        ``geology.ProvinceMap.grid`` object; duck-typed on purpose -- no
+        numpy dependency in this module). The CALLER wraps x and clamps
+        y the way the world grid does before indexing.
+    ``columns``
+        Province pid -> ``SubsurfaceColumn`` (the model's own columns,
+        keyed by ``province_pid``; one column per province by the
+        GEO-9 partition contract).
+    """
+
+    planet_id: str
+    province_grid: Any
+    columns: Mapping[int, SubsurfaceColumn]
+
+    def column_at(self, x: int, y: int) -> SubsurfaceColumn | None:
+        """The stratigraphic column under a (wrapped/clamped) cell.
+
+        None only for a province the model has no column for (a caller
+        inconsistency -- the partition covers every cell); the runtime
+        treats None as the honest 'no subsurface context' refusal, it
+        never invents ground.
+        """
+        pid = int(self.province_grid[int(x), int(y)])
+        return self.columns.get(pid)
+
+    @classmethod
+    def from_stack(cls, model, province_map) -> SurveyContext:
+        """Build the context from the sim's own pair of world objects.
+
+        ``model`` is a ``world.subsurface.SubsurfaceModel`` and
+        ``province_map`` a ``world.geology.ProvinceMap`` -- both WORLD
+        objects, so this factory keeps the layer graph clean (the
+        universe CALLS it; it never imports back). The two planet ids
+        must agree: a cross-planet stack is a caller bug and refuses
+        loudly here, before any SHA ground hash could silently key on
+        the wrong body.
+        """
+        if model.planet_id != province_map.planet_id:
+            raise ValueError(
+                f"survey context stack mismatch: subsurface model is for "
+                f"{model.planet_id!r}, provinces for {province_map.planet_id!r}"
+            )
+        return cls(
+            planet_id=str(model.planet_id),
+            province_grid=province_map.grid,
+            columns={int(col.province_pid): col for col in model.columns},
+        )
+
+
+def material_from_map(d: Mapping[str, Any]) -> SampleMaterial:
+    """Rebuild a ``SampleMaterial`` from its full-precision map.
+
+    The runtime's save/load path (the rack stores JSON-safe record
+    maps; a resumed world rebuilds the records the analysis consumes).
+    Full float precision -- ``dataclasses.asdict`` and Python's JSON
+    both round-trip float64 exactly, so a reloaded record analyzes
+    bit-identically to the in-memory one.
+    """
+    return SampleMaterial(
+        mineralogy=tuple(
+            (str(pid), float(share)) for pid, share in d["mineralogy"]
+        ),
+        grain_density_kg_m3=float(d["grain_density_kg_m3"]),
+        porosity=None if d["porosity"] is None else float(d["porosity"]),
+        free_water_wt=float(d["free_water_wt"]),
+        structural_water_wt=float(d["structural_water_wt"]),
+    )
+
+
+def core_composite_material(core: CoreRecord) -> SampleMaterial:
+    """The recovered-mass-weighted composite of a core (the public seam).
+
+    GEO-10 slice 2: the runtime racks a core as its composite SUB-SAMPLE
+    (a whole core analyzes as what physically sits in the rack -- lost
+    intervals contribute nothing, TZ 60.6's honest boundary). The
+    analysis path uses the same math through ``analyze_sample``; this
+    exposes the composite for the rack record the runtime builds.
+    Raises for an empty core exactly like the analysis refusal does.
+    """
+    return _composite_material(core)
+
+
+def sample_record_from_map(d: Mapping[str, Any]) -> SampleRecord:
+    """Rebuild a racked ``SampleRecord`` from its full-precision map."""
+    return SampleRecord(
+        sample_id=str(d["sample_id"]),
+        collected_by=str(d["collected_by"]),
+        x=int(d["x"]),
+        y=int(d["y"]),
+        depth_m=float(d["depth_m"]),
+        mass_kg=float(d["mass_kg"]),
+        contamination_frac=float(d["contamination_frac"]),
+        energy_kj=float(d["energy_kj"]),
+        time_min=float(d["time_min"]),
+        tick=int(d["tick"]),
+        material=material_from_map(d["material"]),
+        refused=None if d.get("refused") is None else str(d["refused"]),
+    )
+
+
+def core_interval_from_map(d: Mapping[str, Any]) -> CoreInterval:
+    """Rebuild one ``CoreInterval`` from its full-precision map."""
+    return CoreInterval(
+        from_m=float(d["from_m"]),
+        to_m=float(d["to_m"]),
+        recovered_frac=float(d["recovered_frac"]),
+        layer_kind=str(d["layer_kind"]),
+        material=material_from_map(d["material"]),
+        recovered_mass_kg=float(d["recovered_mass_kg"]),
+    )
+
+
+def core_record_from_map(d: Mapping[str, Any]) -> CoreRecord:
+    """Rebuild a ``CoreRecord`` from its full-precision map.
+
+    The driller's-log rebuild (the pending-op stash and the deep rig's
+    retained-composite provenance both serialize as maps; the analysis
+    and the borehole bookkeeping rebuild through here on load).
+    """
+    return CoreRecord(
+        core_id=str(d["core_id"]),
+        x=int(d["x"]),
+        y=int(d["y"]),
+        requested_depth=float(d["requested_depth"]),
+        intervals=tuple(core_interval_from_map(iv) for iv in d["intervals"]),
+        recovered_m=float(d["recovered_m"]),
+        wear_consumed=float(d["wear_consumed"]),
+        jammed_at_m=None if d["jammed_at_m"] is None else float(d["jammed_at_m"]),
+        energy_kj=float(d["energy_kj"]),
+        time_min=float(d["time_min"]),
+        tick=int(d["tick"]),
     )

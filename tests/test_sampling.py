@@ -664,3 +664,139 @@ def test_full_chain_on_real_mars(mars, mars_regolith_column):
     )
     assert isinstance(moisture, sp.Measurement)
     assert moisture.raw["free_adsorbed_water_wt_pct"] is None  # the dry truth
+
+
+# ---------------------------------------------------------------------------
+# GEO-10 slice 2 (night 67): the runtime's progressive-deepening parameters
+# (start_depth_m / bit_life_left -- the state.py deep-rig verbs' seam)
+# ---------------------------------------------------------------------------
+
+
+def test_progressive_deepening_starts_at_the_hole_depth() -> None:
+    """A cased wireline hole deepens over many runs: the second run's
+    intervals start at the hole's own reach, and a target at/below it
+    adds nothing (the honest refusal)."""
+    col = WEAK_COLUMN  # 10 m of 20 MPa sandstone, total 10 m
+    rng = rng_for("deepen")
+    first = sp.drill_core(col, 4, 0, sp.DEEP_RIG, 6.0, 100, rng)
+    assert isinstance(first, sp.CoreRecord)
+    assert first.intervals[0].from_m == pytest.approx(0.0)
+    # the hole now reaches 6 m; the next run continues from there
+    second = sp.drill_core(
+        col, 4, 0, sp.DEEP_RIG, 9.5, 200, rng, start_depth_m=6.0
+    )
+    assert isinstance(second, sp.CoreRecord)
+    assert all(iv.from_m >= 6.0 - 1e-9 for iv in second.intervals)
+    assert second.intervals[0].from_m == pytest.approx(6.0)
+    # a target the hole already reaches refuses (nothing to drill)
+    none = sp.drill_core(col, 4, 0, sp.DEEP_RIG, 6.0, 300, rng, start_depth_m=6.0)
+    assert isinstance(none, str) and "adds nothing" in none
+    # a start outside the modelled column refuses honestly
+    bad = sp.drill_core(
+        col, 4, 0, sp.DEEP_RIG, 9.0, 300, rng, start_depth_m=10.5
+    )
+    assert isinstance(bad, str) and "outside the modelled column" in bad
+
+
+def test_bit_life_left_stops_the_run_mid_interval() -> None:
+    """The rig's REMAINING bit life caps the run exactly like the
+    historical within-run exhaustion: half a bit drills half a metre of
+    the 1.0 wear-per-metre hard rock, and the record shows why it
+    stopped short of the request."""
+    col = STRONG_COLUMN  # 10 m of 300 MPa basalt
+    rng = rng_for("bitlife")
+    # the 2 m rover drill at its own equipment limit: the bit's 1.0 life
+    # budget (1.0 wear/m in this rock) stops the fresh run at ~1 m
+    fresh = sp.drill_core(col, 7, 0, sp.ROVER_DRILL, 2.0, 100, rng)
+    assert isinstance(fresh, sp.CoreRecord)
+    assert fresh.wear_consumed == pytest.approx(1.0, abs=1e-9)
+    assert max(iv.to_m for iv in fresh.intervals) == pytest.approx(1.0, abs=1e-6)
+    half = sp.drill_core(
+        col, 7, 0, sp.ROVER_DRILL, 2.0, 200, rng, bit_life_left=0.5
+    )
+    assert isinstance(half, sp.CoreRecord)
+    assert half.wear_consumed == pytest.approx(0.5, abs=1e-9)
+    assert max(iv.to_m for iv in half.intervals) == pytest.approx(0.5, abs=1e-6)
+    assert half.requested_depth == 2.0  # the request stays visible
+    # a fully spent bit starts no interval at all
+    spent = sp.drill_core(
+        col, 7, 0, sp.ROVER_DRILL, 2.0, 300, rng, bit_life_left=0.0
+    )
+    assert isinstance(spent, sp.CoreRecord)
+    assert spent.intervals == ()
+    assert spent.recovered_m == 0.0
+
+
+def test_deepening_params_default_to_the_historical_calls() -> None:
+    """Every historical call shape is unchanged: the defaults reproduce
+    the fresh-hole runs bit for bit (the additive-parameter pin)."""
+    col = WEAK_COLUMN
+    a = sp.drill_core(col, 2, 0, sp.ROVER_DRILL, 5.0, 10, rng_for("dflt-a"))
+    b = sp.drill_core(
+        col,
+        2,
+        0,
+        sp.ROVER_DRILL,
+        5.0,
+        10,
+        rng_for("dflt-a"),
+        start_depth_m=0.0,
+        bit_life_left=1.0,
+    )
+    assert a == b  # the explicit defaults are the historical behavior
+
+
+def test_survey_context_and_record_rebuilds_round_trip() -> None:
+    """The injection context + the full-precision record maps: the
+    save/load rebuild path reproduces the records bit for bit."""
+    # a tiny province grid + one column: the runtime's exact seam shape
+    import numpy as np
+
+    ctx = sp.SurveyContext(
+        planet_id="p-weak",
+        province_grid=np.zeros((4, 2), dtype=np.int16),
+        columns={0: WEAK_COLUMN},
+    )
+    assert ctx.column_at(3, 1) is WEAK_COLUMN
+    assert ctx.from_stack(
+        type(
+            "M",
+            (),
+            {"planet_id": "p-weak", "columns": (WEAK_COLUMN,)},
+        )(),
+        type("P", (), {"planet_id": "p-weak", "grid": np.zeros((4, 2), dtype=np.int16)})(),
+    ).column_at(0, 0) is WEAK_COLUMN
+    # a cross-planet stack refuses loudly
+    with pytest.raises(ValueError, match="mismatch"):
+        ctx.from_stack(
+            type("M", (), {"planet_id": "OTHER", "columns": ()})(),
+            type("P", (), {"planet_id": "p-weak", "grid": None})(),
+        )
+    # the record maps round-trip at FULL precision (a SCOOPABLE column:
+    # the dig needs a loose surface layer)
+    loose = make_column(
+        "p-loose",
+        (
+            make_layer(
+                "soil", "regolith", 0.0, 3.0, strength_mpa=None, porosity=0.3
+            ),
+            make_layer(
+                "sandstone",
+                "sedimentary",
+                3.0,
+                10.0,
+                strength_mpa=20.0,
+                porosity=0.1,
+            ),
+        ),
+    )
+    rng = rng_for("rebuild")
+    dig = sp.dig_sample(loose, 1, 0, sp.ROVER_SCOOP, 55, rng)
+    assert isinstance(dig, sp.SampleRecord)
+    rebuilt = sp.sample_record_from_map(dataclasses.asdict(dig))
+    assert rebuilt == dig
+    core = sp.drill_core(loose, 1, 0, sp.ROVER_DRILL, 2.0, 56, rng)
+    assert isinstance(core, sp.CoreRecord)
+    assert sp.core_record_from_map(dataclasses.asdict(core)) == core
+    # the public composite seam matches the analysis path's own material
+    assert sp.core_composite_material(core) == sp._composite_material(core)

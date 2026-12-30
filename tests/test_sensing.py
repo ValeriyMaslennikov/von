@@ -24,6 +24,9 @@ direct access to the geological truth.
 
 from __future__ import annotations
 
+import json
+import math
+
 import numpy as np
 import pytest
 
@@ -539,3 +542,138 @@ def test_snapshot_respects_the_sensor_radius_and_order() -> None:
         assert max(dx, abs(y - unit.y)) <= 12
     assert seen == sorted(seen, key=lambda p: (p[0], p[1]))
     assert len(seen) <= 256
+
+
+# ---------------------------------------------------------------------------
+# GEO-10 slice 2 (TZ 60.3, night 67): the honest indirect methods -- the
+# magnetometer and the GPR publish ANOMALIES (contrasts), never a
+# composition; both award at most 'inferred' and censor below their
+# detection floors.
+# ---------------------------------------------------------------------------
+
+
+class _MagBody:
+    """The duck-typed deposit surface magnetometer_reading reads (the
+    full DepositModel carries these same five fields)."""
+
+    def __init__(
+        self,
+        did: str,
+        carriers: tuple[tuple[str, float], ...],
+        ore_share: float,
+        thickness_m: float,
+        depth_center_m: float,
+    ) -> None:
+        self.did = did
+        self.carriers = carriers
+        self.ore_share = ore_share
+        self.thickness_m = thickness_m
+        self.depth_center_m = depth_center_m
+
+
+_MAGNETITE_BODY = _MagBody(
+    "test#m00", (("magnetite", 0.5), ("anorthite", 0.5)), 0.4, 20.0, 35.0
+)
+
+
+def test_magnetometer_reads_the_magnetic_contrast_only() -> None:
+    fact = sensing.magnetometer_reading(42, 0, "u-001", _MAGNETITE_BODY)
+    assert fact is not None
+    assert abs(fact["anomaly_nt"]) >= sensing.MAGNETOMETER_LOD_NT
+    assert fact["grade"] == "inferred"  # knowledge_grade's own vocabulary
+    # NO composition claim: no carrier, no dtype, no target rides the fact
+    payload = json.dumps(fact, sort_keys=True)
+    for forbidden in ("magnetite", "dtype", "target", "did"):
+        assert forbidden not in payload
+    # a NON-magnetic body under the cell reads background: censored
+    quartz = _MagBody(
+        "test#q00", (("quartz", 1.0),), 0.4, 20.0, 35.0
+    )
+    assert sensing.magnetometer_reading(42, 0, "u-001", quartz) is None
+    assert sensing.magnetometer_reading(42, 0, "u-001", None) is None
+    # a TINY deep magnetic body falls below the 3-sigma floor: censored
+    tiny = _MagBody(
+        "test#t00", (("magnetite", 0.05), ("anorthite", 0.95)), 0.02, 2.0, 300.0
+    )
+    assert sensing.magnetometer_reading(42, 0, "u-001", tiny) is None
+
+
+def test_magnetometer_window_coherence_and_determinism() -> None:
+    a = sensing.magnetometer_reading(42, 3, "u-001", _MAGNETITE_BODY)
+    b = sensing.magnetometer_reading(42, 3, "u-001", _MAGNETITE_BODY)
+    assert a == b  # the same window integrates once
+    c = sensing.magnetometer_reading(42, 4, "u-001", _MAGNETITE_BODY)
+    assert c is not None and c != a  # the next window re-integrates
+    # the reading is per-CRAFT: a second rover draws its own noise
+    d = sensing.magnetometer_reading(42, 3, "u-002", _MAGNETITE_BODY)
+    assert d is not None and d["anomaly_nt"] != a["anomaly_nt"]
+    # the SIGN is a ground property of the body: same sign every window
+    assert math.copysign(1, c["anomaly_nt"]) == math.copysign(1, a["anomaly_nt"])
+
+
+def test_gpr_reports_dielectric_contrasts_within_penetration() -> None:
+    from vnp_sim.world.subsurface import (
+        CLASS_C,
+        LayerUncertainty,
+        StratigraphicLayer,
+        SubsurfaceColumn,
+    )
+
+    def _layer(name, kind, top, bottom):
+        return StratigraphicLayer(
+            name=name,
+            kind=kind,
+            top_m=top,
+            bottom_m=bottom,
+            density_kg_m3=1800.0,
+            porosity=0.3,
+            strength_mpa=None,
+            conductivity_w_mk=0.5,
+            volatile_wt=0.0,
+            mineralogy=(("anorthite", 1.0),),
+            grade_hint=(),
+            uncertainty=LayerUncertainty(CLASS_C, 50.0),
+            derived_from=(),
+        )
+
+    col = SubsurfaceColumn(
+        planet_id="gpr-test",
+        province_pid=0,
+        province_kind="basin",
+        layers=(
+            _layer("soil", "regolith", 0.0, 2.0),
+            _layer("ice", "ice", 2.0, 5.0),
+            _layer("rock", "volcanic", 5.0, 300.0),
+        ),
+        total_depth_m=300.0,
+    )
+    fact = sensing.gpr_reading(42, 0, "u-001", col)
+    assert fact is not None
+    # only the boundaries WITHIN the penetration are reported (2 m and
+    # 5 m; the 300 m contact is far beyond the instrument's reach)
+    assert len(fact["reflectors_m"]) == 2
+    assert all(0.0 < d <= sensing.GPR_PENETRATION_M + 1.0 for d in fact["reflectors_m"])
+    assert fact["reflectors_m"][0] == pytest.approx(2.0, abs=0.6)
+    assert fact["reflectors_m"][1] == pytest.approx(5.0, abs=0.6)
+    # the ice table (the shallowest ice layer's top) is flagged -- the
+    # method's own honest information, still NOT a mineralogy claim
+    assert fact["ice_table_m"] == pytest.approx(2.0, abs=0.6)
+    assert fact["grade"] == "inferred"
+    payload = json.dumps(fact, sort_keys=True)
+    for forbidden in ("anorthite", "volcanic", "water_ice", "regolith"):
+        assert forbidden not in payload
+    # window coherence + per-craft noise, the magnetometer's own rules
+    assert sensing.gpr_reading(42, 0, "u-001", col) == fact
+    other = sensing.gpr_reading(42, 0, "u-002", col)
+    assert other is not None and other != fact
+    # homogeneous ground within the penetration censors to nothing: the
+    # only boundary sits at 300 m, far beyond the reach
+    deep = SubsurfaceColumn(
+        planet_id="gpr-test",
+        province_pid=0,
+        province_kind="volcanic-plain",
+        layers=(_layer("rock", "volcanic", 0.0, 300.0),),
+        total_depth_m=300.0,
+    )
+    assert sensing.gpr_reading(42, 0, "u-001", deep) is None
+    assert sensing.gpr_reading(42, 0, "u-001", None) is None  # no context

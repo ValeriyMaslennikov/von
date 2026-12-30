@@ -268,6 +268,24 @@ class ObservationSnapshot(_Frozen):
     visible_deposits: tuple[tuple[int, int, str, float], ...]
     visible_wrecks: tuple[tuple[int, int, float], ...] = ()  # (x, y, mass_kg)
     last_result: str | None = None  # action-result feedback (spec 9.2)
+    # GEO-10 (TZ PART XX 60.4-60.7, night 67): the survey channel --
+    # three ADDITIVE optional blocks under the established additive
+    # convention (PROTOCOL_VERSION unchanged, the PlanetView precedent).
+    # ``lab_results`` -- the bounded log of the unit's LABORATORY
+    #   measurements: method-filtered raw + the labeled interpretation +
+    #   provenance (the measurement facts of world/sampling.py; a raw
+    #   instrument number, never ground truth).
+    # ``survey_state`` -- the unit's OWN operational facts: the sample
+    #   rack listing (provenance only -- id, site, depth, mass, method)
+    #   and the boreholes within sensor radius (depth/wear). No
+    #   composition ever rides it.
+    # ``geophysics`` -- the indirect instruments' anomaly facts
+    #   (magnetometer, GPR: contrasts only, grade 'inferred').
+    # Default-empty tuples / None: every pre-GEO-10 payload and every
+    # legacy client keeps the exact historical shape.
+    lab_results: tuple[dict, ...] = ()
+    survey_state: dict | None = None
+    geophysics: tuple[dict, ...] = ()
 
 
 class ViewerSnapshot(_Frozen):

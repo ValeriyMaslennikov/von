@@ -334,3 +334,156 @@ def id_kind_index_table(deposit_fields) -> np.ndarray:
         i = _KIND_INDEX.get(str(f.kind), -1)
         table[int(f.id)] = i
     return table
+
+
+# --- GEO-10 slice 2 (TZ 60.3): the rover's two honest indirect methods ---------
+# The geophysical instruments are the survey payload's INDIRECT channel:
+# they publish ANOMALIES -- contrasts of a physical property -- and never
+# a composition. A magnetic anomaly says "a susceptible body is down
+# there"; a GPR reflector says "a dielectric contrast is at that depth".
+# WHAT the body is stays the laboratory's question (the raw-vs-interpret
+# provenance split of world/sampling.py). Both award at most 'inferred'
+# (the knowledge_grade vocabulary: an indirect anomaly is weaker than a
+# remote detection -- it neither confirms nor even indicates a deposit).
+
+# The strongly magnetic carrier phases of the catalog (Class-B: massive
+# magnetite carries susceptibility ~1-3 SI and native iron is
+# ferromagnetic; every other catalog phase is orders weaker -- troilite
+# is antiferromagnetic and honestly excluded).
+MAGNETIC_CARRIERS: frozenset[str] = frozenset({"magnetite", "native_iron"})
+
+# The buried-slab anomaly scale (nT): anomaly ~ scale * susceptibility
+# weight * thickness / depth-to-centre. Class-C calibration: a 12 m
+# magnetite band (ore share ~0.3, magnetite ~half the ore -> weight
+# ~0.15) at ~6 m centre depth reads ~1.5 uT -- the documented order of
+# magnetite-skarn aeromagnetic/ground anomalies.
+_MAG_SCALE_NT = 5000.0
+# Fluxgate noise floor and the 3-sigma report threshold (Class-B: rover
+# fluxgate magnetometers resolve a few nT; below 3 x sigma the reading
+# is published as nothing -- a censored anomaly, never a fake zero).
+MAGNETOMETER_SIGMA_NT = 5.0
+MAGNETOMETER_LOD_NT = 15.0
+
+
+def magnetometer_reading(
+    episode_seed: int,
+    window: int,
+    unit_id: str,
+    deposit,
+) -> dict | None:
+    """One integration window's total-field magnetic anomaly at the site.
+
+    The honest physics of a POINT total-field reading at km cell scale:
+    a magnetometer on a rover sees the body directly beneath it (the
+    cell's own footprint truth) -- lateral resolution at tens-of-km
+    cells is the body's own footprint, not a scan radius. The anomaly
+    is the buried-slab expression of the MAGNETIC carriers' weight
+    (carrier share x ore share), falling with depth-to-centre; the sign
+    is a ground property of the body (hashed off the deposit's id --
+    remanence decides it, not the instrument); the noise is the
+    per-(unit, window) SHA sub-stream (the sense:mast coherence
+    precedent). NO composition claim ever rides the fact: the reading
+    says an anomaly is there, not what makes it. ``deposit`` None (no
+    typed truth under the cell) censors to None -- background reads
+    background, published as nothing.
+    """
+    if deposit is None:
+        return None
+    weight = 0.0
+    for pid, share in deposit.carriers:
+        if pid in MAGNETIC_CARRIERS:
+            weight += float(share) * float(deposit.ore_share)
+    if weight <= 0.0:
+        return None  # no susceptibility contrast: background
+    gen = _rng_generator(
+        stream_seed(int(episode_seed), f"sense:mag:{unit_id}:{int(window)}")
+    )
+    noise = MAGNETOMETER_SIGMA_NT * float(gen.standard_normal())
+    sign_gen = _rng_generator(
+        stream_seed(int(episode_seed), f"sense:magsign:{deposit.did}")
+    )
+    sign = 1.0 if sign_gen.random() < 0.5 else -1.0
+    depth_c = max(float(deposit.depth_center_m), 0.5)
+    anomaly = sign * _MAG_SCALE_NT * weight * float(deposit.thickness_m) / depth_c
+    measured = anomaly + noise
+    if abs(measured) < MAGNETOMETER_LOD_NT:
+        return None  # censored below the 3-sigma report threshold
+    return {
+        "instrument": "fluxgate magnetometer",
+        "reading": "magnetic_anomaly",
+        "anomaly_nt": round(float(measured), 1),
+        "grade": knowledge_grade("geophysical"),
+        "note": (
+            "a total-field magnetic anomaly is present at this site "
+            "(susceptibility contrast; NO composition claim)"
+        ),
+    }
+
+
+# The GPR penetration depth (m): a rover-scale ground-penetrating radar
+# under a Class-B dry-regolith blanket resolves reflectors to a few
+# metres (the task's own honest band; Mars analogues span metres to
+# tens in the driest ground).
+GPR_PENETRATION_M = 6.0
+# The two-way-travel depth resolution under low-velocity regolith
+# (Class-C: velocity uncertainty dominates at these depths).
+GPR_DEPTH_SIGMA_M = 0.3
+
+
+def gpr_reading(
+    episode_seed: int,
+    window: int,
+    unit_id: str,
+    column,
+) -> dict | None:
+    """One integration window's GPR section at the rover's cell.
+
+    The honest information content: DIELECTRIC CONTRASTS within the
+    penetration depth -- the stratigraphic boundaries the column carries
+    (each reported at its noised two-way-travel depth) and the ICE TABLE
+    (the top of the shallowest ice layer, the strongest contrast pore
+    ice produces). Boundaries deeper than the penetration do not appear;
+    a column homogeneous within the penetration censors to None (the
+    instrument reads nothing it can resolve); NO mineralogical claim is
+    made -- a reflector is a contrast at a depth, the lithology between
+    reflectors stays the laboratory's question. ``column`` None (no
+    injected subsurface context) censors to None honestly.
+    """
+    if column is None:
+        return None
+    gen = _rng_generator(
+        stream_seed(int(episode_seed), f"sense:gpr:{unit_id}:{int(window)}")
+    )
+    reflectors: list[float] = []
+    ice_table: float | None = None
+    for layer in column.layers:
+        if layer.bottom_m > GPR_PENETRATION_M:
+            # the boundary is beyond the instrument's reach: nothing
+            # deeper can reflect either (the honest stop)
+            break
+        measured = float(layer.bottom_m) + GPR_DEPTH_SIGMA_M * float(
+            gen.standard_normal()
+        )
+        if measured <= 0.0:
+            continue
+        reflectors.append(round(max(measured, 0.05), 2))
+        if layer.kind == "ice" and ice_table is None:
+            ice_top = float(layer.top_m) + GPR_DEPTH_SIGMA_M * float(
+                gen.standard_normal()
+            )
+            ice_table = round(max(ice_top, 0.05), 2)
+    if not reflectors:
+        return None  # homogeneous ground within the penetration
+    fact = {
+        "instrument": "ground-penetrating radar",
+        "reading": "dielectric_reflectors",
+        "reflectors_m": reflectors,
+        "grade": knowledge_grade("geophysical"),
+        "note": (
+            "dielectric contrasts within "
+            f"{GPR_PENETRATION_M:.0f} m penetration (NO mineralogy claim)"
+        ),
+    }
+    if ice_table is not None:
+        fact["ice_table_m"] = ice_table
+    return fact

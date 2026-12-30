@@ -16,6 +16,7 @@ alive-unit bodies is invariant across ticks; `mass_balance_error` must stay ~0.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import heapq
 import json
@@ -34,7 +35,10 @@ from vnp_sim.core.si import TICKS_PER_YEAR  # P1-T1 single home; dose priced in 
 from vnp_sim.protocol.models import ObservationSnapshot, UnitView, ViewerSnapshot
 from vnp_sim.units import beliefs, pathfinding
 from vnp_sim.units.actions import (
+    AnalyzeSample,
     AnyAction,
+    DigSample,
+    DrillCore,
     Mine,
     MoveTo,
     NoOp,
@@ -86,6 +90,7 @@ from vnp_sim.units.unit import (
 )
 from vnp_sim.world import deposits as deposits_mod
 from vnp_sim.world import environment, sensing, weather
+from vnp_sim.world import sampling as survey_mod
 from vnp_sim.world import terrain as terrain_mod
 from vnp_sim.world.wrecks import Wreck
 
@@ -121,6 +126,44 @@ SALVAGE_OP_CAP_KG = 1_200.0
 # the reserve killed rovers outright (energy_starvation) the first night they
 # synthesized fuel -- the fleet lost its miners and froze.
 REFUEL_RESERVE_KWH = 0.25 * BATTERY_KWH
+
+# --- GEO-10 slice 2 (TZ PART XX 60.4-60.6, night 67): the survey runtime ---
+# The sample RACK: the rover's investigation-scale core/sample store.
+# 15 kg -- Class-C honest mid-band of the task's own 10-20 kg Class-B
+# bracket (the Curiosity drill-sample precedent: each drill run
+# delivered ~gram-to-50 g powder aliquots to CHIMRA/SAM; a prospector's
+# core rack holds ~20 full 2 m x 12 mm runs ~0.7 kg each plus scoop
+# bites -- 15 kg is the honest rack, NOT an ore hold; CARGO_CAP_KG is
+# the industrial 12 t cart, a completely different store).
+SAMPLE_RACK_CAP_KG = 15.0
+# The bounded per-unit lab log (the snapshot's lab_results block): the
+# most recent measurements the brain re-interprets (TZ 60.7); old lines
+# fall off the tail -- the EVENTS keep the full history.
+LAB_LOG_CAP = 8
+# The registry stream the survey verbs draw from (the per-op run factor
+# and the lab noise realizations -- one named stream, lazily created:
+# legacy runs never propose a survey verb, so the stream -- and the
+# byte-identity of every historical save -- is untouched by default).
+SURVEY_STREAM = "survey"
+# One world tick = 60 sim-seconds = one minute of wall-clock drilling:
+# the sampling library books time in minutes, so the tick conversion is
+# exact (ceil: a partial minute occupies the next tick).
+_KJ_PER_KWH = 3600.0
+
+# --- GEO-10/12 (TZ PART XX 62.2, night 67): deep mining through boreholes ---
+# The hoisted batch is SMALLER than a surface bite and costs MORE: real
+# vertical-hole extraction runs a winch/crusher cycle against surface
+# scraping. Class-C multipliers on the EXISTING books (no second energy
+# or time balance -- the same MINE_* constants, scaled).
+DEEP_MINE_OP_CAP_KG = 600.0  # the hoisted batch vs the 1500 kg surface bite
+DEEP_MINE_ENERGY_MULT = 2.5  # hoisting + primary crush from depth
+DEEP_MINE_TIME_MULT = 1.8  # the winch cycle vs surface scraping
+DEEP_MINE_DRILL_WEAR = 6e-3  # the drill head chewing hard rock at depth
+DEEP_MINE_MANIP_WEAR = 2e-3  # the handling cycle of a 600 kg batch
+# The deep body's remaining-rock floor: below it the borehole is spent
+# (the honest 'deep body depleted' refusal; Class-C: the last recoverable
+# stretch of a wireline hole).
+_DEEP_MINE_FLOOR_KG = 1000.0
 
 
 class WorldState:
@@ -305,6 +348,38 @@ class WorldState:
         # the grid. The legacy world attaches from the sim's surface seam.
         if self._typed_map is not None:
             self.set_typed_deposits(self._typed_map)
+        # GEO-10 slice 2 (night 67, TZ PART XX 60): the survey runtime's
+        # stores. ALL FOUR are additive and ride the save only when
+        # non-empty (the stored_book_kg idiom) -- a pre-GEO-10 save loads
+        # with the exact historical dict.
+        # The injected SUBSURFACE context (set_survey_context -- the
+        # set_typed_deposits precedent; None = the survey verbs refuse
+        # 'no subsurface context', NEVER inventing ground). NEVER
+        # serialized: pure derived truth, re-attached by the sim.
+        self._survey_context: object | None = None
+        # Per-unit SAMPLE RACKS: unit_id -> [full-precision SampleRecord
+        # maps...]. The rack is INVESTIGATION-SCALE provenance, off the
+        # economic mass ledger BY DESIGN (documented at the verb): the
+        # fuel-tank precedent -- sub-kg bites/cores come from the
+        # stratigraphic column (the geological background the P1-T05 ore
+        # grid does not model), never from the minable tonnage, and they
+        # never enter the cargo/stored cycle. The tonnage path (deep
+        # mining through a borehole) IS fully ledgered.
+        self._sample_racks: dict[str, list[dict[str, Any]]] = {}
+        # Per-unit bounded LAB LOG: unit_id -> [Measurement facts...]
+        # (the snapshot's lab_results block; agent-facing knowledge, so
+        # it rides the save -- a resumed brain keeps its measurements).
+        self._lab_log: dict[str, list[dict[str, Any]]] = {}
+        # Pending survey ops: unit_id -> the stashed outcome map (the
+        # library ran at START with exact books; completion materializes
+        # the stashed record). Full-precision maps -- a mid-op save/load
+        # replays the completion bit-identically.
+        self._survey_ops: dict[str, dict[str, Any]] = {}
+        # Persistent CASED boreholes: (x, y) -> record map (the deep
+        # rig's wireline holes -- progressive deepening, rig wear, the
+        # mined-out book; TZ 62.2). The rover's 2 m auger holes are NOT
+        # here: uncased granular ground closes behind the string.
+        self._boreholes: dict[tuple[int, int], dict[str, Any]] = {}
         self._spawn_counter = 0
         self._wreck_counter = 0
         self._last_draw: dict[str, float] = {}  # per-kind rollback record
@@ -418,6 +493,83 @@ class WorldState:
         if d is not None and d.access_class != "deep":
             return d
         return None
+
+    def _typed_deep_body_at(self, x: int, y: int):
+        """GEO-10/12 (TZ 62.2): the DEEP body under a cell (truth-side read).
+
+        The deep twin of ``_typed_deposit_at``: returns the deposit ONLY
+        when its access class is 'deep' (the surface twin returns only
+        when it is not). Without the typed layer there is no deep truth
+        and the read is None -- deep mining is a TYPED-world feature by
+        construction (the borehole machinery below refuses honestly).
+        """
+        if self._typed_deposits is None:
+            return None
+        did = self._typed_cells.get((int(x) % self.width, int(y)))
+        if did is None:
+            return None
+        d = self._typed_index.get(did)
+        if d is not None and d.access_class == "deep":
+            return d
+        return None
+
+    def _typed_any_deposit_at(self, x: int, y: int):
+        """GEO-10 (60.3): the typed body under a cell, ANY access class.
+
+        The geophysical instruments read the cell's own PHYSICAL truth:
+        the magnetometer's susceptibility contrast belongs to the body
+        whether it expresses at the surface or sits on a deep band (the
+        deep bands are exactly what the indirect method is FOR). Truth-
+        side read -- what the instrument DOES with it is the method's
+        own honest information content (sensing.magnetometer_reading).
+        """
+        if self._typed_deposits is None:
+            return None
+        did = self._typed_cells.get((int(x) % self.width, int(y)))
+        if did is None:
+            return None
+        return self._typed_index.get(did)
+
+    def set_survey_context(self, context) -> None:
+        """GEO-10 slice 2 (night 67): attach the SUBSURFACE survey context.
+
+        THE INJECTION SEAM (the ``set_typed_deposits`` precedent, and the
+        same discipline): ``world`` never imports ``universe``, so the
+        stratigraphic model the survey verbs need ARRIVES here as pure
+        data, attached by the sim's surface seam. The sim side (NOT this
+        module -- the orchestrator welds it at get_surface, right where
+        ``set_typed_deposits`` is called):
+
+            model = self.subsurface_for(planet_id)          # SubsurfaceModel
+            _, provinces, _ = self._geo_stack_for(planet, surface)
+            surface.set_survey_context(
+                sampling.SurveyContext.from_stack(model, provinces)
+            )
+
+        ``context`` is a ``world/sampling.SurveyContext``: the body's
+        planet id (it keys the SHA ground hashes -- jam/loss/dust --
+        inside the operations), the province grid (the ProvinceMap's own
+        (W, H) pid array) and the per-province stratigraphic columns.
+        Pure derived truth (the ``geo:<pid>:subsurface`` episode stream):
+        NEVER serialized -- a save/load replays it from the seed at the
+        next attach, exactly like the typed map. Until the attach, every
+        survey verb refuses with 'no subsurface context' -- the world
+        NEVER invents ground (pinned).
+        """
+        self._survey_context = context
+
+    def _survey_column_at(self, x: int, y: int):
+        """The stratigraphic column under a cell, or None (honest refusal).
+
+        Wraps x the antimeridian way and clamps y to the grid the same
+        way ``_typed_deposit_at`` does; the context's own column_at does
+        the rest. None without a context -- the caller refuses.
+        """
+        ctx = self._survey_context
+        if ctx is None:
+            return None
+        yc = min(max(int(y), 0), self.height - 1)
+        return ctx.column_at(int(x) % self.width, yc)
 
     def depot_struct_frac(self) -> float:
         """GEO-6: the booked water's STRUCTURAL share (the mix read).
@@ -1134,6 +1286,50 @@ class WorldState:
         wrecks.sort(key=lambda v: (v[0], v[1]))
         last_result = unit.last_result
         unit.last_result = None  # one-shot feedback: delivered exactly once
+        # GEO-10 slice 2 (night 67): the survey channel. Three additive
+        # blocks, all built from AGENT-FACING facts only -- the firewall
+        # here is by KEY SET (pinned in tests/test_survey_verbs.py): the
+        # lab block carries the measurement facts (raw + interpretation
+        # + provenance), the rack listing carries the operational
+        # provenance (id/site/depth/mass/method), and the geophysics
+        # block carries anomaly contrasts. NO material, NO mineralogy,
+        # NO truth key ever appears.
+        lab_results = tuple(self._lab_log.get(unit.id, ()))
+        rack_listing = [
+            {
+                "sample_id": e["record"]["sample_id"],
+                "collected_by": e["record"]["collected_by"],
+                "x": int(e["record"]["x"]),
+                "y": int(e["record"]["y"]),
+                "depth_m": round(float(e["record"]["depth_m"]), 3),
+                "mass_kg": round(float(e["record"]["mass_kg"]), 4),
+                "tick": int(e["record"]["tick"]),
+            }
+            for e in self._sample_racks.get(unit.id, ())
+        ]
+        boreholes_visible = [
+            {
+                "x": int(h["x"]),
+                "y": int(h["y"]),
+                "rig": str(h["rig"]),
+                "cased": bool(h["cased"]),
+                "depth_reached_m": round(float(h["depth_reached_m"]), 3),
+                "wear": round(float(h["wear"]), 4),
+            }
+            for (hx, hy), h in sorted(self._boreholes.items())
+            if max(abs(hx - unit.x), abs(hy - unit.y)) <= radius
+        ]
+        survey_state = (
+            {
+                "rack": rack_listing,
+                "rack_kg": round(self._survey_rack_kg(unit), 4),
+                "rack_cap_kg": SAMPLE_RACK_CAP_KG,
+                "boreholes": boreholes_visible,
+            }
+            if (rack_listing or boreholes_visible)
+            else None
+        )
+        geophys = self._geophys_facts(unit)
         return ObservationSnapshot(
             tick=self.tick,
             sun_flux=self.sun_flux,
@@ -1145,7 +1341,42 @@ class WorldState:
             visible_deposits=tuple(visible[:256]),
             visible_wrecks=tuple((x, y, round(m, 3)) for x, y, m in wrecks[:64]),
             last_result=last_result,
+            lab_results=lab_results,
+            survey_state=survey_state,
+            geophysics=geophys,
         )
+
+    def _geophys_facts(self, unit: Unit) -> tuple[dict, ...]:
+        """The indirect instruments' per-window anomaly facts (TZ 60.3).
+
+        Magnetometer: the typed body under the cell (any access class --
+        the deep magnetic bands are the method's whole purpose), through
+        ``sensing.magnetometer_reading``'s contrast model. GPR: the
+        INJECTED column's dielectric reflectors within penetration. Both
+        are per-(unit, window) SHA sub-streams (the sense:mast coherence
+        precedent: the same window returns the same reading, the next
+        window re-integrates) and award at most 'inferred' -- an
+        ANOMALY, never a composition.
+        """
+        window = sensing.window_of(self.tick)
+        facts: list[dict] = []
+        mag = sensing.magnetometer_reading(
+            self._rngs.episode_seed,
+            window,
+            unit.id,
+            self._typed_any_deposit_at(unit.x, unit.y),
+        )
+        if mag is not None:
+            facts.append(mag)
+        gpr = sensing.gpr_reading(
+            self._rngs.episode_seed,
+            window,
+            unit.id,
+            self._survey_column_at(unit.x, unit.y),
+        )
+        if gpr is not None:
+            facts.append(gpr)
+        return tuple(facts)
 
     def full_snapshot(self) -> ViewerSnapshot:
         """Frozen experiment-console view (spec 9.4) — never given to agents."""
@@ -1472,6 +1703,10 @@ class WorldState:
         unit.queue.clear()
         unit.current = None
         unit.path = None
+        # GEO-10 slice 2: a corpse completes no survey op -- the pending
+        # stash drops (the racked samples STAY as the wreck's provenance
+        # archive; they are off-ledger records, so nothing moves).
+        self._survey_ops.pop(unit.id, None)
         wreck = Wreck(
             id=self._wreck_counter,
             unit_id=unit.id,
@@ -1553,6 +1788,12 @@ class WorldState:
             return self._start_refuel(unit, events)
         if isinstance(action, Repair):
             return self._start_repair(unit, action, events)
+        if isinstance(action, DigSample):
+            return self._start_dig_sample(unit, action, events)
+        if isinstance(action, DrillCore):
+            return self._start_drill_core(unit, action, events)
+        if isinstance(action, AnalyzeSample):
+            return self._start_analyze_sample(unit, action, events)
         if isinstance(action, Wait):
             unit.action_ticks_left = max(1, action.ticks)
             unit.state_label = "waiting"
@@ -1632,6 +1873,17 @@ class WorldState:
             self._fail(unit, "not_on_target", local)
             self._stamp_and_extend(events, local, stamp_tick)
             return False
+        # GEO-10/12 (TZ 62.2, night 67): the BOREHOLE dispatch hook. A
+        # cell whose TYPED truth is a DEEP body mines ONLY through a
+        # cased borehole that reaches the body (or refuses with the
+        # pinned reason). Gate-closed worlds (the default corpus) never
+        # enter the branch: the historical body below is verbatim.
+        if self._deep_mine_mode():
+            _deep = self._typed_deep_body_at(x, y)
+            if _deep is not None:
+                return self._mine_op_start_borehole(
+                    unit, x, y, _deep, events, stamp_tick
+                )
         dep_id = int(self.deposit_ids[x, y])
         ab = float(self.deposit_abundance[x, y])
         if dep_id < 0 or ab < MIN_USABLE_ABUNDANCE:
@@ -2093,7 +2345,9 @@ class WorldState:
                     return
                 unit.move_delay_left += self._move_delay_for(unit, nxt)
                 unit.move_delay_total = max(1, int(unit.move_delay_left))
-        elif isinstance(action, (Mine, Salvage)):
+        elif isinstance(
+            action, (Mine, Salvage, DigSample, DrillCore, AnalyzeSample)
+        ):
             if unit.action_ticks_left <= 0:
                 self._complete_action(unit, events)
                 unit.current = None
@@ -2111,6 +2365,12 @@ class WorldState:
         action = unit.current
         if isinstance(action, Mine):
             self._mine_op_complete(unit, action.x, action.y, events)
+        elif isinstance(action, DigSample):
+            self._complete_dig_sample(unit, events)
+        elif isinstance(action, DrillCore):
+            self._complete_drill_core(unit, events)
+        elif isinstance(action, AnalyzeSample):
+            self._complete_analyze_sample(unit, events)
         elif isinstance(action, Salvage):
             wreck = self._wreck_at(action.x, action.y)
             if wreck is None:
@@ -2178,6 +2438,16 @@ class WorldState:
         ``stamp_tick`` stamps every event with the op's exact sim-tick.
         """
         local: list[dict[str, Any]] = []
+        # GEO-10/12 (TZ 62.2): the completion twin of the start hook --
+        # the mode is re-derived from the world state (a pure function:
+        # boreholes never vanish mid-op), so the analytic catch-up path
+        # chains borehole ops identically to the stepwise window.
+        if self._deep_mine_mode():
+            _deep = self._typed_deep_body_at(x, y)
+            if _deep is not None:
+                return self._mine_op_complete_borehole(
+                    unit, x, y, _deep, events, stamp_tick
+                )
         dep_id = int(self.deposit_ids[x, y])
         field = self.deposit_fields[dep_id]
         rng = self._rngs.get("mining")
@@ -2298,6 +2568,646 @@ class WorldState:
             local.append(
                 {"event": "DEPOSIT_CELL_DEPLETED", "unit_id": unit.id, "x": x, "y": y}
             )
+        self._stamp_and_extend(events, local, stamp_tick)
+        return float(yield_kg)
+
+    # ---------------- GEO-10 slice 2: the survey runtime verbs ----------------
+    # (TZ PART XX 60.4-60.7, night 67 -- the state.py wiring over the
+    # world/sampling.py library. Every verb: validate -> run the LIBRARY
+    # op against the injected truth with the 'survey' stream -> pay the
+    # EXACT books the library computed -> stash the outcome -> complete
+    # by materializing the record. Every refusal is an ACTION_FAILED
+    # event with the physical reason -- no silent drops.)
+
+    def _survey_rack_kg(self, unit: Unit) -> float:
+        """The racked sample mass on one unit (the investigation store)."""
+        return sum(
+            float(e["record"]["mass_kg"])
+            for e in self._sample_racks.get(unit.id, ())
+            if float(e["record"]["mass_kg"]) > 0.0
+        )
+
+    def _rack_add(self, unit: Unit, record) -> None:
+        """Rack one composite sample record (full-precision map store)."""
+        entry = {"record": dataclasses.asdict(record)}
+        self._sample_racks.setdefault(unit.id, []).append(entry)
+
+    def _rack_find(self, unit: Unit, sample_id: str) -> dict | None:
+        """The rack entry holding ``sample_id`` (None = not on this rack)."""
+        for entry in self._sample_racks.get(unit.id, ()):
+            if entry["record"]["sample_id"] == sample_id:
+                return entry
+        return None
+
+    def _start_dig_sample(
+        self, unit: Unit, action: DigSample, events: list
+    ) -> bool:
+        """DigSample: validate, run the scoop op, pay its exact books.
+
+        The scoop is the manipulator's blade (the salvage gate's own
+        part); the bite comes from the shallowest layer of the INJECTED
+        column -- no context, no dig (never invented ground). The take
+        caps at the request; the rack must hold it whole; the battery
+        pays the library's exact cycle energy. The run factor draw is
+        the one 'survey' stream consumption of the op.
+        """
+        local: list[dict[str, Any]] = []
+        if unit.parts["manipulator"].failed:
+            self._fail(unit, "part_failed_manipulator", local)
+            events.extend(local)
+            return False
+        if (action.x, action.y) != (unit.x, unit.y):
+            self._fail(unit, "not_on_target", local)
+            events.extend(local)
+            return False
+        column = self._survey_column_at(action.x, action.y)
+        if column is None:
+            self._fail(unit, "no subsurface context", local)
+            events.extend(local)
+            return False
+        if not action.target_kg > 0.0:
+            self._fail(unit, "target_kg must be > 0", local)
+            events.extend(local)
+            return False
+        rng = self._rngs.get(SURVEY_STREAM)
+        outcome = survey_mod.dig_sample(
+            column, action.x, action.y, survey_mod.ROVER_SCOOP, self.tick, rng
+        )
+        if isinstance(outcome, str):
+            self._fail(unit, outcome.removeprefix("refused: "), local)
+            events.extend(local)
+            return False
+        take = min(outcome.mass_kg, float(action.target_kg))
+        free = SAMPLE_RACK_CAP_KG - self._survey_rack_kg(unit)
+        if take > free + 1e-9:
+            self._fail(
+                unit,
+                f"sample_rack_full: {free:.3f} kg free < {take:.3f} kg take",
+                local,
+            )
+            events.extend(local)
+            return False
+        record = dataclasses.replace(outcome, mass_kg=float(take))
+        record = dataclasses.replace(record, sample_id=f"{record.sample_id}:{unit.id}")
+        if not unit.consume(record.energy_kj / _KJ_PER_KWH):
+            self._fail(unit, "brownout", local)
+            events.extend(local)
+            return False
+        unit.action_ticks_left = max(1, math.ceil(record.time_min))
+        unit.state_label = "digging"
+        self._survey_ops[unit.id] = {
+            "kind": "dig",
+            "requested_kg": float(action.target_kg),
+            "record": dataclasses.asdict(record),
+        }
+        events.extend(local)
+        return True
+
+    def _complete_dig_sample(self, unit: Unit, events: list) -> None:
+        """Materialize the stashed scoop bite: rack it, publish the event."""
+        op = self._survey_ops.pop(unit.id, None)
+        if op is None or op.get("kind") != "dig":
+            self._fail(unit, "survey op lost (save/load inconsistency)", events)
+            return
+        record = survey_mod.sample_record_from_map(op["record"])
+        self._rack_add(unit, record)
+        unit.state_label = "idle"
+        events.append(
+            {
+                "event": "SAMPLE_COLLECTED",
+                "unit_id": unit.id,
+                "sample_id": record.sample_id,
+                "collected_by": record.collected_by,
+                "x": record.x,
+                "y": record.y,
+                "depth_m": round(record.depth_m, 3),
+                "mass_kg": round(record.mass_kg, 4),
+                "requested_kg": round(float(op["requested_kg"]), 4),
+                "energy_kj": round(record.energy_kj, 2),
+                "time_min": round(record.time_min, 2),
+                "rack_kg": round(self._survey_rack_kg(unit), 4),
+                "rack_cap_kg": SAMPLE_RACK_CAP_KG,
+            }
+        )
+
+    def _start_drill_core(
+        self, unit: Unit, action: DrillCore, events: list
+    ) -> bool:
+        """DrillCore: the rover drill or the base's deep rig, one run.
+
+        The ROVER rig is the craft's own drill part (2 m equipment
+        limit; a fresh hole from the surface). The DEEP rig is a landed
+        50 m wireline installation AT THE BASE -- the ISRU-plant
+        precedent for kilowatt-class plant (a rover bus cannot feed 3
+        kW): away from the landing site the rig is not there and the op
+        refuses. Deep runs DEEPEN the persistent cased borehole: the
+        start depth is the hole's own reach, the bit life is what the
+        hole's wear book says is left, and the recovered core racks as
+        a representative composite sub-sample (what fits the rack; the
+        shed archives the rest -- the hole is the primary product).
+        """
+        local: list[dict[str, Any]] = []
+        if (action.x, action.y) != (unit.x, unit.y):
+            self._fail(unit, "not_on_target", local)
+            events.extend(local)
+            return False
+        column = self._survey_column_at(action.x, action.y)
+        if column is None:
+            self._fail(unit, "no subsurface context", local)
+            events.extend(local)
+            return False
+        rng = self._rngs.get(SURVEY_STREAM)
+        if action.rig == "rover":
+            if unit.parts["drill"].failed:
+                self._fail(unit, "part_failed_drill", local)
+                events.extend(local)
+                return False
+            outcome = survey_mod.drill_core(
+                column,
+                action.x,
+                action.y,
+                survey_mod.ROVER_DRILL,
+                float(action.target_depth_m),
+                self.tick,
+                rng,
+            )
+        else:
+            if (action.x, action.y) != self.landing_site:
+                self._fail(
+                    unit,
+                    "deep rig is a base installation (the landing site)",
+                    local,
+                )
+                events.extend(local)
+                return False
+            hole = self._boreholes.get(
+                (int(action.x) % self.width, int(action.y))
+            )
+            start_depth = 0.0 if hole is None else float(hole["depth_reached_m"])
+            life_left = 1.0 if hole is None else max(
+                0.0, 1.0 - float(hole["wear"])
+            )
+            if life_left <= 1e-6:
+                self._fail(
+                    unit,
+                    "rig_bit_spent: the deep rig's bit is consumed "
+                    "(replacement is the engineering slice's seam)",
+                    local,
+                )
+                events.extend(local)
+                return False
+            if float(action.target_depth_m) <= start_depth + 1e-9:
+                self._fail(
+                    unit,
+                    f"target_below_current_hole: the borehole already "
+                    f"reaches {start_depth:.2f} m",
+                    local,
+                )
+                events.extend(local)
+                return False
+            outcome = survey_mod.drill_core(
+                column,
+                action.x,
+                action.y,
+                survey_mod.DEEP_RIG,
+                float(action.target_depth_m),
+                self.tick,
+                rng,
+                start_depth_m=start_depth,
+                bit_life_left=life_left,
+            )
+        if isinstance(outcome, str):
+            self._fail(unit, outcome.removeprefix("refused: "), local)
+            events.extend(local)
+            return False
+        recovered_kg = sum(
+            iv.recovered_mass_kg for iv in outcome.intervals
+        )
+        free = SAMPLE_RACK_CAP_KG - self._survey_rack_kg(unit)
+        if action.rig == "rover":
+            if recovered_kg > free + 1e-9:
+                self._fail(
+                    unit,
+                    f"sample_rack_full: {free:.3f} kg free < "
+                    f"{recovered_kg:.3f} kg core",
+                    local,
+                )
+                events.extend(local)
+                return False
+            retained_kg = float(recovered_kg)
+        else:
+            # The deep rig's run racks a REPRESENTATIVE composite: what
+            # fits the rack; the shed archives the rest (the HOLE -- the
+            # mining access -- is the primary product; retained 0 still
+            # drills, the run just yields no lab sample).
+            retained_kg = min(float(recovered_kg), max(0.0, free))
+        if not unit.consume(outcome.energy_kj / _KJ_PER_KWH):
+            self._fail(unit, "brownout", local)
+            events.extend(local)
+            return False
+        unit.action_ticks_left = max(1, math.ceil(outcome.time_min))
+        unit.state_label = "drilling"
+        self._survey_ops[unit.id] = {
+            "kind": "drill",
+            "rig": action.rig,
+            "record": dataclasses.asdict(outcome),
+            "retained_kg": retained_kg,
+        }
+        events.extend(local)
+        return True
+
+    def _complete_drill_core(self, unit: Unit, events: list) -> None:
+        """Materialize the stashed core: rack the composite, log the hole."""
+        op = self._survey_ops.pop(unit.id, None)
+        if op is None or op.get("kind") != "drill":
+            self._fail(unit, "survey op lost (save/load inconsistency)", events)
+            return
+        core = survey_mod.core_record_from_map(op["record"])
+        retained_kg = float(op["retained_kg"])
+        deepest = max(
+            (iv.to_m for iv in core.intervals), default=0.0
+        )
+        if core.jammed_at_m is not None:
+            deepest = max(deepest, core.jammed_at_m)
+        # The composite sub-sample the lab will consume (the recovered-
+        # mass-weighted material; a deep run keeps only the retained part).
+        if retained_kg > 0.0:
+            composite = survey_mod.core_composite_material(core)
+            record = survey_mod.SampleRecord(
+                sample_id=f"{core.core_id}:{unit.id}:retained",
+                collected_by="core",
+                x=core.x,
+                y=core.y,
+                depth_m=deepest,
+                mass_kg=retained_kg,
+                contamination_frac=0.0,
+                energy_kj=core.energy_kj,
+                time_min=core.time_min,
+                tick=core.tick,
+                material=composite,
+                refused=None,
+            )
+            self._rack_add(unit, record)
+        # The driller's log: geometry + recovery + the lithology of the
+        # core ACTUALLY RECOVERED (a lost/jammed interval is drilled but
+        # never seen -- its lithology stays unclaimed, the honest censor).
+        intervals = [
+            {
+                "from_m": round(iv.from_m, 3),
+                "to_m": round(iv.to_m, 3),
+                "recovered_frac": round(iv.recovered_frac, 4),
+                "layer_kind": iv.layer_kind if iv.recovered_frac > 0.0 else None,
+            }
+            for iv in core.intervals
+        ]
+        ev: dict[str, Any] = {
+            "event": "CORE_COMPLETED",
+            "unit_id": unit.id,
+            "core_id": core.core_id,
+            "x": core.x,
+            "y": core.y,
+            "rig": op["rig"],
+            "requested_depth_m": round(core.requested_depth, 3),
+            "intervals": intervals,
+            "recovered_m": round(core.recovered_m, 3),
+            "wear_consumed": round(core.wear_consumed, 4),
+            "jammed_at_m": (
+                None if core.jammed_at_m is None else round(core.jammed_at_m, 3)
+            ),
+            "retained_kg": round(retained_kg, 4),
+            "rack_kg": round(self._survey_rack_kg(unit), 4),
+            "rack_cap_kg": SAMPLE_RACK_CAP_KG,
+        }
+        events.append(ev)
+        if op["rig"] == "rover":
+            # The drill mechanism wears per run (the bit is the library's
+            # own consumable book; the PART is the craft's mechanism).
+            self._apply_wear(unit, "drill", 2e-3, events)
+        else:
+            key = (core.x % self.width, core.y)
+            hole = self._boreholes.get(key)
+            if hole is None:
+                hole = {
+                    "x": key[0],
+                    "y": key[1],
+                    "depth_reached_m": 0.0,
+                    "cased": True,
+                    "rig": "deep",
+                    "wear": 0.0,
+                    "mined_kg": 0.0,
+                    "created_tick": self.tick,
+                }
+                self._boreholes[key] = hole
+            hole["depth_reached_m"] = max(
+                float(hole["depth_reached_m"]), float(deepest)
+            )
+            hole["wear"] = float(hole["wear"]) + float(core.wear_consumed)
+            events.append(
+                {
+                    "event": "BOREHOLE_UPDATED",
+                    "unit_id": unit.id,
+                    "x": key[0],
+                    "y": key[1],
+                    "rig": "deep",
+                    "cased": True,
+                    "depth_reached_m": round(float(hole["depth_reached_m"]), 3),
+                    "wear": round(float(hole["wear"]), 4),
+                    "mined_kg": round(float(hole["mined_kg"]), 3),
+                }
+            )
+        unit.state_label = "idle"
+
+    def _start_analyze_sample(
+        self, unit: Unit, action: AnalyzeSample, events: list
+    ) -> bool:
+        """AnalyzeSample: the lab consumes a racked sample through its method.
+
+        The method is a closed vocabulary (the pydantic Literal already
+        rejects the rest at proposal time); the sample must sit on THIS
+        unit's rack; the library refuses a source below the method's
+        mass requirement. The instrument's noise realization is the
+        'survey' stream; the battery pays the method's exact run energy;
+        completion consumes the mass and publishes the measurement.
+        """
+        local: list[dict[str, Any]] = []
+        if action.method not in survey_mod.LAB_METHODS:
+            self._fail(
+                unit,
+                f"unknown method {action.method!r} "
+                f"(known: {', '.join(survey_mod.LAB_METHODS)})",
+                local,
+            )
+            events.extend(local)
+            return False
+        entry = self._rack_find(unit, action.sample_id)
+        if entry is None:
+            self._fail(
+                unit,
+                f"sample_not_in_rack: {action.sample_id!r} is not on "
+                "this unit's sample rack",
+                local,
+            )
+            events.extend(local)
+            return False
+        source = survey_mod.sample_record_from_map(entry["record"])
+        spec = getattr(survey_mod, action.method)
+        rng = self._rngs.get(SURVEY_STREAM)
+        outcome = survey_mod.analyze_sample(
+            source, action.method, spec, self.tick, rng
+        )
+        if isinstance(outcome, str):
+            self._fail(unit, outcome.removeprefix("refused: "), local)
+            events.extend(local)
+            return False
+        if not unit.consume(spec.energy_kj / _KJ_PER_KWH):
+            self._fail(unit, "brownout", local)
+            events.extend(local)
+            return False
+        unit.action_ticks_left = max(1, math.ceil(spec.time_min))
+        unit.state_label = "analyzing"
+        self._survey_ops[unit.id] = {
+            "kind": "lab",
+            "sample_id": action.sample_id,
+            "consumed_kg": float(spec.sample_mass_kg),
+            "measurement": dataclasses.asdict(outcome),
+        }
+        events.extend(local)
+        return True
+
+    def _complete_analyze_sample(self, unit: Unit, events: list) -> None:
+        """Materialize the stashed measurement: consume mass, publish."""
+        op = self._survey_ops.pop(unit.id, None)
+        if op is None or op.get("kind") != "lab":
+            self._fail(unit, "survey op lost (save/load inconsistency)", events)
+            return
+        measurement = survey_mod.Measurement(**op["measurement"])
+        # The instrument physically consumed its aliquot: the rack's mass
+        # book drops (a spent sample refuses further runs below the
+        # method's requirement -- the library's own honest gate).
+        entry = self._rack_find(unit, op["sample_id"])
+        if entry is not None:
+            entry["record"]["mass_kg"] = max(
+                0.0, float(entry["record"]["mass_kg"]) - float(op["consumed_kg"])
+            )
+        facts = measurement.to_facts()
+        log = self._lab_log.setdefault(unit.id, [])
+        log.append(facts)
+        while len(log) > LAB_LOG_CAP:
+            log.pop(0)
+        unit.state_label = "idle"
+        ev = {"event": "LAB_MEASUREMENT", "unit_id": unit.id}
+        ev.update(facts)
+        events.append(ev)
+
+    # ---------------- GEO-10/12: deep mining through boreholes (TZ 62.2) -------
+
+    def _deep_mine_mode(self) -> bool:
+        """The borehole dispatch's gate: the books' own single predicate.
+
+        Deep bodies exist only in the TYPED truth, and the batch's
+        composition books ride the books_active() machinery -- so the
+        dispatch runs exactly when the typed world is behaviorally
+        active (VON_TYPED_MINING or VON_CAUSAL_GEO: one gate, one
+        world). Gates closed (the default corpus): the mine verb is
+        byte-identical -- the dispatch is one cheap constant read away.
+        """
+        from vnp_sim.engineering.refinery import books_active
+
+        return bool(books_active())
+
+    def _mine_op_start_borehole(
+        self,
+        unit: Unit,
+        x: int,
+        y: int,
+        deep,
+        events: list,
+        stamp_tick: int | None = None,
+    ) -> bool:
+        """Start one deep-borehole mining op (the Mine verb's deep branch).
+
+        The pinned TZ rule: a deep body is reachable ONLY through a
+        cased borehole whose reach meets the body's top -- no borehole,
+        no mining ('deep body requires borehole'); a shallow hole
+        refuses with its numbers; a spent body refuses 'deep body
+        depleted'. Energy/time are the EXISTING mining books scaled by
+        the deep multipliers (no second balance).
+        """
+        local: list[dict[str, Any]] = []
+        hole = self._boreholes.get((int(x) % self.width, int(y)))
+        if hole is None:
+            self._fail(unit, "deep_body_requires_borehole", local)
+            self._stamp_and_extend(events, local, stamp_tick)
+            return False
+        if float(hole["depth_reached_m"]) < float(deep.depth_top_m) - 1e-6:
+            self._fail(
+                unit,
+                f"borehole_too_shallow: hole {float(hole['depth_reached_m']):.1f} m "
+                f"< body top {float(deep.depth_top_m):.1f} m",
+                local,
+            )
+            self._stamp_and_extend(events, local, stamp_tick)
+            return False
+        remaining = float(deep.rock_mass_kg) - float(hole["mined_kg"])
+        if remaining <= _DEEP_MINE_FLOOR_KG:
+            self._fail(unit, "deep body depleted", local)
+            self._stamp_and_extend(events, local, stamp_tick)
+            return False
+        kind = deposits_mod._TARGET_KIND.get(str(deep.target))
+        if kind is None:
+            self._fail(
+                unit,
+                f"deep body target {deep.target!r} is not equipment-mappable",
+                local,
+            )
+            self._stamp_and_extend(events, local, stamp_tick)
+            return False
+        if not unit.consume(MINE_COST_PER_OP * DEEP_MINE_ENERGY_MULT):
+            self._fail(unit, "brownout", local)
+            self._stamp_and_extend(events, local, stamp_tick)
+            return False
+        hardness = deposits_mod.KIND_HARDNESS[kind]
+        duration = MINE_BASE_TICKS + hardness * MINE_TICKS_PER_HARDNESS
+        duration *= 1.0 + 2.0 * unit.parts["drill"].wear
+        duration *= DEEP_MINE_TIME_MULT
+        unit.action_ticks_left = int(duration)
+        unit.state_label = "deep_mining"
+        self._stamp_and_extend(events, local, stamp_tick)
+        return True
+
+    def _mine_op_complete_borehole(
+        self,
+        unit: Unit,
+        x: int,
+        y: int,
+        deep,
+        events: list,
+        stamp_tick: int | None = None,
+    ) -> float:
+        """Resolve one deep-borehole mining op; returns the extracted kg.
+
+        The batch is boxed by the DEEP body's own composition (the B-1 /
+        GEO-6 books machinery -- realized content, parcel water with the
+        structural share -- the same seams the surface typed path uses).
+        The body's rock mass lives OFF the P1-T05 ledger (the typed
+        truth is not the grid), so lifting it INTO the economy books on
+        the IMPORT side of the export ledger -- the same discipline that
+        keeps ISRU's consumed ore honest, and ``mass_balance_error``
+        stays ~0 (pinned).
+        """
+        local: list[dict[str, Any]] = []
+        hole = self._boreholes.get((int(x) % self.width, int(y)))
+        if hole is None or float(hole["depth_reached_m"]) < float(
+            deep.depth_top_m
+        ) - 1e-6:
+            self._fail(unit, "deep_body_requires_borehole", local)
+            self._stamp_and_extend(events, local, stamp_tick)
+            return 0.0
+        kind = deposits_mod._TARGET_KIND.get(str(deep.target))
+        if kind is None:
+            self._fail(
+                unit,
+                f"deep body target {deep.target!r} is not equipment-mappable",
+                local,
+            )
+            self._stamp_and_extend(events, local, stamp_tick)
+            return 0.0
+        rng = self._rngs.get("mining")
+        factor = 0.75 + 0.5 * float(rng.random())
+        remaining = max(
+            0.0, float(deep.rock_mass_kg) - float(hole["mined_kg"])
+        )
+        space = CARGO_CAP_KG - unit.cargo_kg
+        yield_kg = min(
+            remaining * factor, DEEP_MINE_OP_CAP_KG, space, remaining
+        )
+        if yield_kg <= 0.0:
+            self._fail(unit, "no_yield", local)
+            self._stamp_and_extend(events, local, stamp_tick)
+            return 0.0
+        hole["mined_kg"] = float(hole["mined_kg"]) + float(yield_kg)
+        unit.cargo[kind] = unit.cargo.get(kind, 0.0) + yield_kg
+        unit.mined_total_kg += yield_kg
+        # The deep rock ARRIVES into the tracked economy from the
+        # off-ledger geological background: the import book keeps the
+        # conservation identity exact (spec 17.1).
+        self._imported_kg += float(yield_kg)
+        # The B-1/GEO-6 books, boxed by the deep body's own truth.
+        from vnp_sim.world.geochem import parcel_water_wt
+
+        _mean_water: float | None = None
+        _struct_frac = 0.0
+        _vol = float(deep.ore_share) * (
+            float(deep.volatile_free_wt) + float(deep.volatile_structural_wt)
+        )
+        if _vol > 0.0:
+            _mean_water = min(1.0, _vol)
+            if float(deep.volatile_structural_wt) > 0.0:
+                _struct_frac = float(deep.volatile_structural_wt) / (
+                    float(deep.volatile_free_wt)
+                    + float(deep.volatile_structural_wt)
+                )
+        if _mean_water is not None and _mean_water > 0.0:
+            # The parcel jitter keyed on the body's own id hash (the
+            # B-1 machinery needs an int key; the deep did is a string --
+            # a stable sha-derived int, never Python's seeded hash()).
+            _dep_int = int(
+                hashlib.sha256(f"deep:{deep.did}".encode()).hexdigest()[:12], 16
+            )
+            _share = parcel_water_wt(
+                self._rngs.episode_seed, _dep_int, int(x), int(y), _mean_water
+            )
+            unit.cargo_book_kg[kind] = (
+                unit.cargo_book_kg.get(kind, 0.0) + yield_kg
+            )
+            unit.cargo_water_kg[kind] = (
+                unit.cargo_water_kg.get(kind, 0.0) + yield_kg * _share
+            )
+            if _struct_frac > 0.0:
+                unit.cargo_water_struct_kg[kind] = (
+                    unit.cargo_water_struct_kg.get(kind, 0.0)
+                    + yield_kg * _share * _struct_frac
+                )
+        from vnp_sim.world import ore_deposits as _od
+
+        _cont = _od.realized_contained(
+            deep.carriers, float(deep.ore_share), float(yield_kg)
+        )
+        if _cont:
+            from vnp_sim.engineering import refinery as _ref
+
+            _ref.mix_contained(
+                unit.cargo_contained_kg.setdefault(kind, {}), _cont
+            )
+        unit.cargo_typed_kg[kind] = (
+            unit.cargo_typed_kg.get(kind, 0.0) + yield_kg
+        )
+        unit.wear += 0.001
+        self._apply_wear(unit, "drill", DEEP_MINE_DRILL_WEAR, local)
+        self._apply_wear(unit, "manipulator", DEEP_MINE_MANIP_WEAR, local)
+        _ev: dict[str, Any] = {
+            "event": "MINING_COMPLETED",
+            "unit_id": unit.id,
+            "kind": kind,
+            "yield_kg": round(float(yield_kg), 3),
+            "x": int(x),
+            "y": int(y),
+            # The borehole source: the operational facts of the hole the
+            # batch came up (the deep body's dtype/target/booked content
+            # ride the same GEO-6 post-mining convention -- the agent
+            # MINED it; what the ground still hides stays hidden).
+            "source": "borehole",
+            "borehole_depth_m": round(float(hole["depth_reached_m"]), 3),
+            "deposit_dtype": deep.dtype,
+            "deposit_target": deep.target,
+            "booked_content_kg": {
+                m: round(v, 3)
+                for m, v in sorted(
+                    (unit.cargo_contained_kg.get(kind) or {}).items()
+                )
+            },
+        }
+        local.append(_ev)
         self._stamp_and_extend(events, local, stamp_tick)
         return float(yield_kg)
 
@@ -2628,6 +3538,15 @@ class WorldState:
             raise ValueError(f"cannot export a dead unit: {unit_id}")
         cargo_kg = unit.cargo_kg
         self._exported_kg += cargo_kg + unit.body_mass_kg
+        # GEO-10 slice 2: the craft's investigation stores LEAVE with it
+        # (the racked samples are off-ledger provenance records -- they
+        # physically board the ship; the cross-planet rack transfer is
+        # the fleet seam's honest remainder, registered in the commit).
+        # An in-flight survey op is dropped: the op was interrupted by
+        # the boarding and its outcome never materialized.
+        self._sample_racks.pop(unit_id, None)
+        self._lab_log.pop(unit_id, None)
+        self._survey_ops.pop(unit_id, None)
         del self.units[unit_id]
         self._pending.append(
             {
@@ -2827,6 +3746,38 @@ class WorldState:
             d["stored_typed_kg"] = {
                 k: float(v) for k, v in sorted(self.stored_typed_kg.items())
             }
+        # GEO-10 slice 2 (night 67): the survey runtime's additive stores.
+        # Each rides ONLY when non-empty (the stored_book_kg idiom) -- a
+        # pre-GEO-10 save keeps the exact historical dict, and a legacy
+        # run that never proposes a survey verb saves NOTHING here (the
+        # byte-identity of the default corpus, pinned).
+        if self._sample_racks:
+            d["sample_racks"] = {
+                uid: [dict(e["record"]) for e in entries]
+                for uid, entries in sorted(self._sample_racks.items())
+            }
+        if self._lab_log:
+            d["lab_log"] = {
+                uid: list(entries) for uid, entries in sorted(self._lab_log.items())
+            }
+        if self._survey_ops:
+            d["survey_ops"] = {
+                uid: dict(op) for uid, op in sorted(self._survey_ops.items())
+            }
+        if self._boreholes:
+            d["boreholes"] = [
+                {
+                    "x": int(h["x"]),
+                    "y": int(h["y"]),
+                    "depth_reached_m": float(h["depth_reached_m"]),
+                    "cased": bool(h["cased"]),
+                    "rig": str(h["rig"]),
+                    "wear": float(h["wear"]),
+                    "mined_kg": float(h["mined_kg"]),
+                    "created_tick": int(h["created_tick"]),
+                }
+                for _, h in sorted(self._boreholes.items())
+            ]
         return d
 
     @classmethod
@@ -2845,6 +3796,16 @@ class WorldState:
         world.params = terrain_mod.SurfaceParams(**params)
         world.width = int(data["width"])
         world.height = int(data["height"])
+        # GEO-10 slice 2 (night 67, the minimal honest fix a new pin
+        # exposed): the derived cell dimensions were never rebuilt on
+        # load -- a resumed world crashed with AttributeError on the
+        # FIRST MoveTo (_move_delay_for reads cell_km_x). Pure derived
+        # values (params/width/height), identical to __init__'s own
+        # expressions; every existing save loads to the same numbers.
+        world.cell_km_x = (
+            2.0 * math.pi * world.params.radius_km / world.width
+        )
+        world.cell_km_y = math.pi * world.params.radius_km / world.height
         world.mare = np.asarray(data["mare"], dtype=bool)
         world.rough = np.asarray(data["rough"], dtype=np.float32)
         world.craters = [
@@ -2900,6 +3861,37 @@ class WorldState:
         world._typed_deposits = None
         world._typed_index = {}
         world._typed_cells = {}
+        # GEO-10 slice 2 (night 67): the survey runtime's stores resume;
+        # a pre-GEO-10 save reads the honest empty dicts. The SURVEY
+        # CONTEXT resets to None (pure derived truth -- the sim's seam
+        # re-attaches it; until then the survey verbs refuse 'no
+        # subsurface context', never inventing ground).
+        world._survey_context = None
+        world._sample_racks = {
+            str(uid): [{"record": dict(e)} for e in entries]
+            for uid, entries in (data.get("sample_racks") or {}).items()
+        }
+        world._lab_log = {
+            str(uid): [dict(e) for e in entries]
+            for uid, entries in (data.get("lab_log") or {}).items()
+        }
+        world._survey_ops = {
+            str(uid): dict(op)
+            for uid, op in (data.get("survey_ops") or {}).items()
+        }
+        world._boreholes = {
+            (int(h["x"]), int(h["y"])): {
+                "x": int(h["x"]),
+                "y": int(h["y"]),
+                "depth_reached_m": float(h["depth_reached_m"]),
+                "cased": bool(h["cased"]),
+                "rig": str(h["rig"]),
+                "wear": float(h["wear"]),
+                "mined_kg": float(h["mined_kg"]),
+                "created_tick": int(h["created_tick"]),
+            }
+            for h in data.get("boreholes") or []
+        }
         # GEO-8: the derived-world transients (the typed map rebuilds on
         # the next attach; the surface audit book resumes empty -- the
         # grid itself is the persisted truth).
