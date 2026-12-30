@@ -3902,6 +3902,30 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             if surface._typed_deposits is None:
                 surface.set_typed_deposits(self._typed_map_for(planet, surface))
             self.surfaces[planet_id] = surface
+            # GEO-10 slice 2 (night 67): the SURVEY CONTEXT WELD -- the
+            # seam the runtime verbs document (state.set_survey_context
+            # docstring): the sim is the only layer allowed to build the
+            # stack (universe -> world is the legal direction), and the
+            # attach rides the SAME construction path as the typed map
+            # so every surface is survey-capable from birth. PURE
+            # DERIVED TRUTH (the geo:<pid>:subsurface episode stream,
+            # never a surface stream) attached as pure data: NO behavior
+            # until a survey verb is proposed (legacy bots never propose
+            # one -- the default corpus is untouched by construction;
+            # until an attach the verbs refuse 'no subsurface context'
+            # and the world never invents ground, pinned) and NEVER
+            # serialized (a save/load replays it from the seed at the
+            # next attach, exactly like the typed map). Placed AFTER the
+            # surfaces[] assignment: subsurface_for -> get_surface must
+            # find the cached surface, not recurse into construction.
+            from vnp_sim.world import sampling as _sampling
+
+            _h, _pm, _tmap = self._geo_stack_for(planet, surface)
+            surface.set_survey_context(
+                _sampling.SurveyContext.from_stack(
+                    self.subsurface_for(planet_id), _pm
+                )
+            )
         return self.surfaces[planet_id]
 
     def _typed_map_for(self, planet, surface):
