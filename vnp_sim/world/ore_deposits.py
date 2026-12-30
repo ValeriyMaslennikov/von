@@ -777,32 +777,61 @@ GENETIC_FORMS: dict[str, str] = {
 #     honest None, never a convenient constant.  [Class-B for VEIN (steep
 #     lodes) / STRATIFORM (beds lie flat) / PLACER (gentle palaeo-gradients);
 #     Class-C for LENS / PIPE]
+#   boundary -- the a-priori +- band of the LATERAL boundary position
+#     (percent of the mapped half-extent): VEIN 20-40  [Class-C: vein
+#       extents along strike are the honest worst case until a dense
+#       drill net closes them]; STRATIFORM 10-25  [Class-B: bedded units
+#       map best at district scale]; LENS 15-35 and PIPE 20-45  [Class-C:
+#       pods pinch out, conduit widths are guessed from geophysics];
+#       PLACER 15-35  [Class-B: the channel wanders but stays a channel];
+#       DISSEMINATED 25-50  [Class-C: diffuse grade halos have no edge].
+#   thickness_pm -- the a-priori +- band of the PAYABLE THICKNESS
+#     (percent): STRATIFORM 10-25  [Class-B: bed thickness is the
+#       best-constrained parameter of a mapped unit]; VEIN 20-50
+#       [Class-C: pinch-and-swell]; LENS 15-35 / PIPE 25-50 /
+#       DISSEMINATED 15-40  [Class-C]; PLACER 20-40  [Class-B: pay
+#       streaks shuffle with the flow].
+# The depth and grade bands are stated where they are drawn (below).
 FORM_SPECS: dict[str, dict] = {
     "VEIN": {
         "aspect": (3.0, 12.0), "continuity": (0.3, 0.8),
         "dip": (55.0, 90.0),
+        "boundary": (20.0, 40.0), "thickness_pm": (20.0, 50.0),
     },
     "STRATIFORM": {
         "aspect": (1.0, 4.0), "continuity": (0.7, 0.95),
         "dip": (0.0, 15.0),
+        "boundary": (10.0, 25.0), "thickness_pm": (10.0, 25.0),
     },
     "LENS": {
         "aspect": (1.0, 3.0), "continuity": (0.4, 0.8),
         "dip": (20.0, 75.0),
+        "boundary": (15.0, 35.0), "thickness_pm": (15.0, 35.0),
     },
     "PIPE": {
         "aspect": (0.2, 1.5), "continuity": (0.5, 0.9),
         "dip": (70.0, 90.0),
+        "boundary": (20.0, 45.0), "thickness_pm": (25.0, 50.0),
     },
     "PLACER": {
         "aspect": (1.0, 4.0), "continuity": (0.4, 0.85),
         "dip": (0.0, 8.0),
+        "boundary": (15.0, 35.0), "thickness_pm": (20.0, 40.0),
     },
     "DISSEMINATED": {
         "aspect": (0.5, 2.5), "continuity": (0.2, 0.6),
         "dip": None,
+        "boundary": (25.0, 50.0), "thickness_pm": (15.0, 40.0),
     },
 }
+
+# The a-priori DEPTH band of the top boundary: +- 2-8 % of the drawn
+# depth (Class-C: a pre-drilling depth-to-top from orbital geophysics
+# carries a few percent of the depth; an exposed body's top is measured,
+# the band collapses to 0). The GRADE band is NOT redrawn: it is the
+# record's own ``uncertainty_pct`` -- the ONE registered grade-uncertainty
+# system (TZ 57 forbids parallel generators; slice 3 adds no second one).
+_DEPTH_PM_REL = (0.02, 0.08)
 
 # the tables are CLOSED against the type registry: a new type without a
 # genesis form, or a form without bands, is a loud import-time error
@@ -840,6 +869,21 @@ class DepositGeometry:
     (the Class-B/C bands in FORM_SPECS; honest district-scale values, NOT
     post-drilling confidence).
 
+    The boundary-uncertainty quartet (TZ 59.7) -- the A PRIORI GENERATION
+    bands, the prior that GEO-10 sampling/dilling will NARROW (an update
+    of knowledge, never a redraw of the truth: the drawn mass, grade,
+    depth and thickness books stay exactly as drawn):
+    ``boundary_pm_pct`` -- the +- band of the lateral boundary position
+    (per-form Class-B/C bands in FORM_SPECS; veins +-20-40 % along strike
+    until a dense drill net closes them, beds +-10-25 %);
+    ``depth_pm_m`` -- the +- band of the top's depth, 2-8 % of the drawn
+    depth (Class-C orbital-geophysics prior; 0 for an exposed body);
+    ``thickness_pm_pct`` -- the +- band of the payable thickness (per
+    form; stratiform +-10-25 % is the best-constrained case);
+    ``grade_pm_pct`` -- the grade band, REUSED from the record's own
+    ``uncertainty_pct`` (the ONE registered grade-uncertainty system --
+    slice 3 deliberately does not build a second one).
+
     Every parameter is a PURE function of the deposit's identity -- the
     SHA hash of (did, body, 'geom', parameter): NOT ONE draw is taken from
     the ``geo:<pid>:deposits`` stream (the night-61..66 pins stand; the
@@ -853,6 +897,10 @@ class DepositGeometry:
     dip_deg: float | None
     aspect_ratio: float
     continuity: float
+    boundary_pm_pct: float
+    depth_pm_m: float
+    thickness_pm_pct: float
+    grade_pm_pct: float
 
 
 def deposit_geometry(deposit: DepositModel) -> DepositGeometry:
@@ -870,6 +918,10 @@ def deposit_geometry(deposit: DepositModel) -> DepositGeometry:
     a_lo, a_hi = spec["aspect"]
     c_lo, c_hi = spec["continuity"]
     dip_band = spec["dip"]
+    b_lo, b_hi = spec["boundary"]
+    t_lo, t_hi = spec["thickness_pm"]
+    depth_rel = _DEPTH_PM_REL[0] + (_DEPTH_PM_REL[1] - _DEPTH_PM_REL[0]) \
+        * _sha_uniform("geo9", did, pid, "geom", "depthpm")
     return DepositGeometry(
         form=form,
         strike_deg=360.0 * _sha_uniform("geo9", did, pid, "geom", "strike"),
@@ -881,6 +933,15 @@ def deposit_geometry(deposit: DepositModel) -> DepositGeometry:
         * _sha_uniform("geo9", did, pid, "geom", "aspect"),
         continuity=c_lo + (c_hi - c_lo)
         * _sha_uniform("geo9", did, pid, "geom", "continuity"),
+        boundary_pm_pct=b_lo + (b_hi - b_lo)
+        * _sha_uniform("geo9", did, pid, "geom", "boundary"),
+        depth_pm_m=deposit.depth_top_m * depth_rel,
+        thickness_pm_pct=t_lo + (t_hi - t_lo)
+        * _sha_uniform("geo9", did, pid, "geom", "thicknesspm"),
+        # the ONE grade-uncertainty system: the record's own registered
+        # band (drawn on the geo:<pid>:deposits stream at generation) --
+        # no second grade band is invented here
+        grade_pm_pct=deposit.uncertainty_pct,
     )
 
 
@@ -2012,6 +2073,23 @@ def deposit_invariants(
                         <= dip_band[1] + 1e-9:
                     bad.append(f"{tag}: dip {g.dip_deg!r} outside the "
                                f"{g.form} band")
+                bd_lo, bd_hi = FORM_SPECS[g.form]["boundary"]
+                if not bd_lo - 1e-9 <= g.boundary_pm_pct <= bd_hi + 1e-9:
+                    bad.append(f"{tag}: boundary band {g.boundary_pm_pct!r} "
+                               f"outside the {g.form} band")
+                th_lo, th_hi = FORM_SPECS[g.form]["thickness_pm"]
+                if not th_lo - 1e-9 <= g.thickness_pm_pct <= th_hi + 1e-9:
+                    bad.append(f"{tag}: thickness band "
+                               f"{g.thickness_pm_pct!r} outside the "
+                               f"{g.form} band")
+                lo_pm = _DEPTH_PM_REL[0] * d.depth_top_m - 1e-9
+                hi_pm = _DEPTH_PM_REL[1] * d.depth_top_m + 1e-9
+                if not lo_pm <= g.depth_pm_m <= hi_pm:
+                    bad.append(f"{tag}: depth band {g.depth_pm_m!r} outside "
+                               "the 2-8 %-of-depth prior")
+                if abs(g.grade_pm_pct - d.uncertainty_pct) > 1e-9:
+                    bad.append(f"{tag}: the grade band must be the record's "
+                               "own uncertainty_pct (one system, TZ 57)")
     return bad
 
 

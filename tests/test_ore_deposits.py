@@ -981,6 +981,67 @@ def test_ledger_books_mined_and_remaining_honestly(real_maps) -> None:
     assert rebuilt == led0
 
 
+
+# ------------- GEO-9 slice 3: the boundary uncertainty (TZ 59.7) ----------
+
+
+def test_boundary_uncertainty_bands_and_classes(real_maps) -> None:
+    """The a-priori generation quartet sits in its per-form Class-B/C
+    band (veins +-20-40 % along strike, beds +-10-25 % of thickness);
+    the depth band is 2-8 % of the drawn depth (0 for an exposed body);
+    the grade band is the record's OWN uncertainty_pct -- one system."""
+    for _pid, entry in real_maps.items():
+        for d in _all_deposits(entry):
+            g = d.geometry
+            fs = od.FORM_SPECS[g.form]
+            assert fs["boundary"][0] <= g.boundary_pm_pct \
+                <= fs["boundary"][1], d.did
+            assert fs["thickness_pm"][0] <= g.thickness_pm_pct \
+                <= fs["thickness_pm"][1], d.did
+            lo = 0.02 * d.depth_top_m
+            hi = 0.08 * d.depth_top_m
+            assert lo - 1e-9 <= g.depth_pm_m <= hi + 1e-9, d.did
+            if d.depth_top_m == 0.0:
+                assert g.depth_pm_m == 0.0, d.did
+            assert g.grade_pm_pct == pytest.approx(
+                d.uncertainty_pct, rel=1e-12), d.did
+
+
+def test_boundary_uncertainty_replays_and_never_rewrites(real_maps) -> None:
+    """The quartet is identity-derived (rebuild replays bit-identically)
+    and it is a PRIOR, not a redraw: the drawn depth/thickness/mass books
+    are untouched by the uncertainty fields."""
+    for _pid, entry in real_maps.items():
+        for d in _all_deposits(entry):
+            again = od.deposit_geometry(replace(d, geometry=None))
+            assert again == d.geometry, d.did
+            # the prior describes the books; it never moves them: the
+            # drawn depth/thickness/mass/grade are the generation's own,
+            # and the pure rebuild leaves them untouched
+            assert d.geometry.depth_pm_m <= 0.08 * d.depth_top_m + 1e-9
+            books = (d.depth_top_m, d.thickness_m, d.grade_wt,
+                     d.rock_mass_kg, d.uncertainty_pct)
+            od.deposit_geometry(replace(d, geometry=None))  # a pure view
+            assert books == (d.depth_top_m, d.thickness_m, d.grade_wt,
+                             d.rock_mass_kg, d.uncertainty_pct)
+
+
+def test_veins_carry_the_wider_boundary_prior_than_beds(real_maps) -> None:
+    """The honest physics of the bands over the corpus: STRATIFORM bodies
+    (beds map best) never carry a wider boundary prior than the corpus
+    mean, and every observed STRATIFORM boundary band is at or below the
+    VEIN band's floor neighborhood -- the Class-B/C ordering is real."""
+    strat, all_pm = [], []
+    for _pid, entry in real_maps.items():
+        for d in _all_deposits(entry):
+            all_pm.append(d.geometry.boundary_pm_pct)
+            if d.geometry.form == "STRATIFORM":
+                strat.append(d.geometry.boundary_pm_pct)
+    assert strat and all_pm
+    assert max(strat) <= 25.0 + 1e-9  # the bedded ceiling (Class-B band)
+    assert max(strat) <= sum(all_pm) / len(all_pm) + 1e-9
+
+
 def test_module_purity_no_rng_outside_streams() -> None:
     src = inspect.getsource(od)
     assert "np.random." not in src.replace("np.random.Generator", "")
