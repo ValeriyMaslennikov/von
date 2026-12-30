@@ -379,6 +379,34 @@ def realized_contained(
     return out
 
 
+def parcel_carrier_rows(
+    deposit: DepositModel, parcel_kg: float
+) -> tuple[tuple[str, float, dict[str, float]], ...]:
+    """The per-carrier rows of one provenanced parcel share (GEO-12 62.4).
+
+    The WORLD side of the beneficiation seam: given the deposit a mined
+    batch came from (the depot's provenance book names it) and the batch's
+    kilograms, return one row per carrier phase -- the carrier's OWN ore
+    mass in the batch (``parcel_kg * ore_share * carrier_share``) and its
+    realized {VON material: kg} content (the same realized_contained
+    arithmetic priced per carrier -- stoichiometry x the demonstrated
+    route share; the layer rule keeps it world-side). Rows with zero ore
+    mass are dropped; the caller merges rows across deposits before the
+    plan (the CarrierSlice contract forbids duplicate phases).
+    """
+    kg = float(parcel_kg)
+    if kg <= 0.0:
+        return ()
+    rows: list[tuple[str, float, dict[str, float]]] = []
+    for pid, share in deposit.carriers:
+        ore_kg = kg * float(deposit.ore_share) * float(share)
+        if ore_kg <= 0.0:
+            continue
+        content = realized_contained(((pid, 1.0),), 1.0, ore_kg)
+        rows.append((pid, ore_kg, content))
+    return tuple(rows)
+
+
 def route_facts() -> list[dict]:
     """The route table as plain facts (for the AI layer / the docs).
 
@@ -2114,6 +2142,7 @@ __all__ = [
     "deposit_invariants",
     "generate_typed_deposits",
     "local_detail",
+    "parcel_carrier_rows",
     "reserve_ledger",
     "subsurface_column",
 ]

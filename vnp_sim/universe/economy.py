@@ -940,6 +940,263 @@ class EconomyMixin:
         self._emit("MATERIALS_SMELTED", **_payload)
         return True
 
+    def beneficiate_ore(
+        self, ship_id: str, method: str | None = None, kg: float | None = None
+    ) -> bool:
+        """GEO-12 slice 3 (TZ PART XX 62.4): the RUNTIME BENEFICIATION
+        campaign -- one typed depot batch -> CONCENTRATE + a TAILINGS HEAP.
+
+        The mine -> beneficiate -> load_concentrate wiring the slice-2
+        library awaited: the verb draws a batch from the BASE DEPOT (the
+        parcels' provenance book names the typed body every kilogram came
+        from; ``ore_deposits.parcel_carrier_rows`` re-derives the
+        per-carrier rows from that body's own truth -- the CarrierSlice
+        contract, stoichiometry world-side), runs the physical-separation
+        circuit (``beneficiation.beneficiation_plan`` /
+        ``apply_beneficiation`` -- the method EXPLICIT or the honest
+        auto-pick: every applicable method planned, the winner by
+        recovered content, ties by energy then the method order; NEVER a
+        universal coefficient), funds the process water from the depot's
+        FREE parcel moisture (the ISRU precedent's books; the structural
+        share never moves), pays the plant's energy window / wear / the
+        reactor banking exactly like refine_ore, files the heap into the
+        TAILINGS POND (the night-67 store -- re-millable by
+        ``reprocess_tailings``), and loads the concentrate through
+        ``load_concentrate`` into the EXISTING smelt seam (the books ride;
+        the smelt reads the pile's own carrying, never the crust
+        fallback). The dried vapor of the DRY route is a booked
+        off-stream (vented, the slag precedent).
+
+        Refusals: prod_chain_off, not_landed, books_off,
+        nothing_to_beneficiate, 'untyped batch refuses beneficiation'
+        (a legacy/foreign draw with no provenance -- the honest refusal
+        the TZ demands, never a crust-fallback smelt of untyped rock),
+        the plan's own refusal names (unknown_method, carrier_not_amenable,
+        no_amenable_content, no_reagent_circuit), no_water, plant_busy,
+        hold_full. Gates closed: the verb refuses ``books_off`` before
+        one book moves -- the default corpus is byte-identical.
+        """
+        ship = self.ships[ship_id]
+        from vnp_sim.engineering import beneficiation as bf
+        from vnp_sim.engineering.production import (
+            PROD_CHAIN,
+            chain_budget_kg,
+            ensure_stocks,
+            store_tailings_heap,
+        )
+        from vnp_sim.engineering.quality import SMELTER_WEAR_PER_KG
+        from vnp_sim.engineering.refinery import books_active
+        from vnp_sim.world import ore_deposits as _od
+
+        if not PROD_CHAIN:
+            return self._fail(ship, "prod_chain_off")
+        if ship.state != "LANDED":
+            return self._fail(ship, "not_landed")
+        if not books_active():
+            # the circuit is a TYPED-books consumer by construction: the
+            # carrier rows, the parcel water classes and the concentrate
+            # books all ride the typed seams; a closed gate leaves the
+            # verb refusing before one book moves (the reprocess rule).
+            return self._fail(ship, "books_off")
+        surface = self.get_surface(ship.planet_id)
+        depot_ore = sum(
+            sum(tbl.values()) for tbl in surface.stored_parcel_dep_kg.values()
+        )
+        if depot_ore <= 1e-9:
+            return self._fail(ship, "nothing_to_beneficiate")
+        space = ship.hold_cap_kg - ship.hold_kg
+        if space <= 1e-9:
+            return self._fail(ship, "hold_full")
+        want = depot_ore if kg is None else min(float(kg), depot_ore)
+        batch = min(want, space)
+        if batch <= 1e-9 or surface.draw_depot(batch) <= 1e-9:
+            return self._fail(ship, "nothing_to_beneficiate")
+
+        def _refund(reason: str) -> bool:
+            surface.put_depot_exact()
+            return self._fail(ship, reason)
+
+        def _rows_and_water():
+            """The CURRENT draw's carrier rows + water companions (the
+            draw's own books; re-read after any partial return)."""
+            dep_draw = getattr(surface, "_last_draw_dep", None) or {}
+            book_draw = getattr(surface, "_last_draw_book", None) or {}
+            struct_draw = getattr(surface, "_last_draw_struct", None) or {}
+            parcel = sum(sum(t.values()) for t in dep_draw.values())
+            water = sum(w for _, w in book_draw.values())
+            struct = sum(struct_draw.values())
+            merged: dict[str, list] = {}
+            for kind in sorted(dep_draw):
+                for did in sorted(dep_draw[kind]):
+                    dep = surface._typed_index.get(did)
+                    if dep is None:
+                        # a provenance row naming no attached body: the
+                        # typed truth detached (gate flip mid-run) --
+                        # the honest refusal, never invented carriers.
+                        return None, 0.0, 0.0, 0.0
+                    rows = _od.parcel_carrier_rows(
+                        dep, float(dep_draw[kind][did])
+                    )
+                    for pid, ore_kg, content in rows:
+                        row = merged.setdefault(pid, [0.0, {}])
+                        row[0] += ore_kg
+                        for m, v in content.items():
+                            row[1][m] = row[1].get(m, 0.0) + v
+            carriers = tuple(
+                bf.CarrierSlice(pid, row[0], dict(row[1]))
+                for pid, row in sorted(merged.items())
+                if row[0] > 0.0
+            )
+            return carriers, parcel, water, struct
+
+        carriers, drawn, water_kg, struct_kg = _rows_and_water()
+        # every kilogram of the drawn batch must name a typed body (a
+        # legacy/foreign share in the draw is the honest refusal -- the
+        # circuit never runs on untyped rock).
+        if carriers is None or drawn < sum(
+            getattr(surface, "_last_draw", {}).values()
+        ) - 1e-6:
+            return _refund("untyped batch refuses beneficiation")
+        if drawn <= 1e-9 or not carriers:
+            return _refund("no_amenable_content")
+
+        def _plan_for(parcel: float, meth: str) -> bf.BeneficiationPlan:
+            if parcel >= drawn - 1e-12:
+                rows, wfree, wstruct = carriers, water_kg, struct_kg
+            else:
+                f = parcel / drawn
+                rows = tuple(
+                    bf.CarrierSlice(
+                        c.phase, c.ore_kg * f,
+                        {m: v * f for m, v in c.content.items()},
+                    ) for c in carriers
+                )
+                wfree, wstruct = water_kg * f, struct_kg * f
+            return bf.beneficiation_plan(
+                parcel, rows, meth,
+                parcel_water_free_kg=wfree,
+                parcel_water_struct_kg=wstruct,
+                temp_c=surface.temperature_c,
+            )
+
+        # the method: EXPLICIT, or the honest auto-pick over the plan
+        # table (the best recovered content; ties by energy, then order).
+        if method is not None:
+            plan = _plan_for(drawn, str(method))
+            if not plan.applicable:
+                return _refund(plan.refusal)
+        else:
+            best: bf.BeneficiationPlan | None = None
+            best_key: tuple | None = None
+            for i, meth in enumerate(bf.METHODS):
+                cand = _plan_for(drawn, meth)
+                if not cand.applicable:
+                    continue
+                key = (
+                    -sum(cand.concentrate_content.values()),
+                    cand.energy_j,
+                    i,
+                )
+                if best_key is None or key < best_key:
+                    best, best_key = cand, key
+            if best is None:
+                return _refund("carrier_not_amenable")
+            plan = best
+        # the power window paces the batch (the plan's own energy per kg;
+        # the excess draw returns with its books and the remainder
+        # re-plans -- the ISRU put_depot_part precedent).
+        j_per_kg = plan.energy_j / drawn
+        budget = chain_budget_kg(ship, self.tick, j_per_kg, self._chain_flux(ship))
+        if budget <= 1e-9:
+            return _refund("plant_busy")
+        if budget + 1e-9 < drawn:
+            back = surface.put_depot_part(drawn - budget)
+            if back <= 1e-9:
+                return _refund("plant_busy")
+            carriers, drawn, water_kg, struct_kg = _rows_and_water()
+            if not carriers or drawn <= 1e-9:
+                return _refund("nothing_to_beneficiate")
+            plan = _plan_for(drawn, plan.method)
+            if not plan.applicable:
+                return _refund(plan.refusal)
+        # the process water: the depot's FREE parcel moisture funds the
+        # demand (the ISRU precedent's books); the heap books it.
+        avail = surface.free_depot_water_kg()
+        if plan.water_demand_kg > avail + 1e-9:
+            return _refund("no_water")
+        if plan.water_demand_kg > 0.0:
+            surface.draw_depot_water(plan.water_demand_kg)
+        # execute: the concentrate out, the heap left behind (the TZ
+        # 62.6 balance closes inside apply_beneficiation or RAISES).
+        try:
+            outcome = bf.apply_beneficiation(
+                plan,
+                heap_id=f"{ship_id}:{self.tick}:{plan.method}",
+                tick=self.tick,
+                source_id=f"{ship_id}:{self.tick}",
+                water_available_kg=plan.water_demand_kg,
+            )
+        except ValueError as exc:
+            return _refund(f"beneficiation_refused: {exc}")
+        # the concentrate boards the ship through the EXISTING smelt seam
+        # (load_concentrate owns the books; the caller owns the hold
+        # ledger -- the concentrate's mass enters the hold here).
+        if not bf.load_concentrate(ship, outcome.concentrate):
+            return _refund("books_off")
+        stocks = ensure_stocks(ship)
+        ship.hold_kg += outcome.concentrate.mass_kg
+        # the heap files into the pond; the partition IS the store
+        heap_id = store_tailings_heap(ship, outcome.tailings.to_dict())
+        stocks["tailings"] = (
+            max(0.0, float(stocks.get("tailings", 0.0)))
+            + outcome.tailings.tailings_kg
+        )
+        ship.hold_kg += outcome.tailings.tailings_kg
+        # the drawn mass left the surface: the concentrate and the heap
+        # boarded the ship, the DRY route's vapor vented at the plant (the
+        # booked off-stream, the slag precedent -- it never boards, but
+        # it DID leave the surface's tracked mass; the 17.1 ledger closes
+        # exactly: conc + heap + vapor == parcel + process water).
+        surface.export_mass(
+            outcome.concentrate.mass_kg
+            + outcome.tailings.tailings_kg
+            + plan.dried_vapor_kg
+        )
+        ship.plant_wear = min(
+            1.0, ship.plant_wear + plan.parcel_kg * SMELTER_WEAR_PER_KG
+        )
+        # V-9 fix (see refine_ore): bank BEFORE the stamp.
+        self._bank_reactor_chain_work(ship)  # PHASE 3-R: the bus worked
+        ship.chain_tick = self.tick
+        # V-8b (TZ-SIM-DEEPENING §18): the new window starts clean.
+        ship.burn_draw_w_s = 0.0
+        ship.zbo_draw_w_s = 0.0  # N43: the coolers' window closes with it
+        self._record_chain_op("beneficiate")  # the proven-practice ledger
+        self._emit(
+            "ORE_BENEFICIATED",
+            ship_id=ship_id,
+            planet_id=ship.planet_id,
+            method=plan.method,
+            parcel_kg=round(plan.parcel_kg, 1),
+            concentrate_kg=round(outcome.concentrate.mass_kg, 1),
+            concentrate_grade_wt=round(outcome.concentrate.grade_wt, 4),
+            concentrate_content_kg={
+                m: round(v, 3)
+                for m, v in sorted(outcome.concentrate.content.items())
+            },
+            tailings_kg=round(outcome.tailings.tailings_kg, 1),
+            tailings_heap_id=heap_id,
+            tailings_book=outcome.tailings.to_dict(),
+            energy_j=round(plan.energy_j, 1),
+            grind_energy_j=round(plan.grind_energy_j, 1),
+            sep_energy_j=round(plan.sep_energy_j, 1),
+            drying_energy_j=round(plan.drying_energy_j, 1),
+            water_demand_kg=round(plan.water_demand_kg, 1),
+            dried_vapor_kg=round(plan.dried_vapor_kg, 1),
+            wear=round(ship.plant_wear, 4),
+        )
+        return True
+
     def reprocess_tailings(self, ship_id: str, heap_id: str | None = None) -> bool:
         """GEO-12 slice 2 (TZ PART XX 62.7): the RE-MILL campaign -- one
         stored tailings heap -> product + a LEANER second heap.

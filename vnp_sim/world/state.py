@@ -342,6 +342,28 @@ class WorldState:
         self._typed_deposits = None
         self._typed_index: dict[str, Any] = {}
         self._typed_cells: dict[tuple[int, int], str] = {}
+        # GEO-12 slice 3 (TZ PART XX 62.4, night 67 wave 2): the parcel
+        # PROVENANCE books -- per kind, {deposit did: kg}: WHICH typed
+        # body each kilogram of the depot's typed ore came from. The
+        # beneficiation runtime verb re-derives the per-carrier rows from
+        # the deposit's own truth through this book (stoichiometry stays
+        # world-side; the CarrierSlice contract). Empty dicts = the
+        # pre-GEO-12 legacy (the verb then refuses 'untyped batch
+        # refuses beneficiation' -- an unprovenanced pile never invents
+        # carriers). The cart half is keyed by unit id and merges into
+        # the depot half at unload (the whole cart unloads, the B-1 rule).
+        self.stored_parcel_dep_kg: dict[str, dict[str, float]] = {}
+        self._cart_parcel_dep: dict[str, dict[str, dict[str, float]]] = {}
+        # GEO-12 slice 3 (TZ 62.10): the parcel WATER CLASS books -- per
+        # kind, {class: kg} in the refinery's classify vocabulary
+        # (ice|liquid|structural|pore|adsorbed): the SAME free/structural
+        # split the binary books carry, stated as EXPLICIT class rows
+        # through the ONE classify_parcel_water machine (never a second
+        # water machine; pore/adsorbed stay honest zeros today -- the
+        # GEO-3 volatile truth registers no such split, the registered
+        # remainder). Rides the cart/depot chain additively.
+        self.stored_water_class_kg: dict[str, dict[str, float]] = {}
+        self._cart_water_class: dict[str, dict[str, dict[str, float]]] = {}
         # GEO-8: the DERIVED world carries its typed map from construction
         # (the grid was derived FROM it) -- attach immediately so the
         # books' seams (_typed_deposit_at) see the same truth that shaped
@@ -387,6 +409,10 @@ class WorldState:
         self._last_draw_contained: dict[str, dict[str, float]] = {}
         self._last_draw_typed: dict[str, float] = {}
         self._last_draw_struct: dict[str, float] = {}
+        # GEO-12 slice 3: the provenance + water-class drawn companions
+        # (the same rollback rule; drain is proportional inside the kind)
+        self._last_draw_dep: dict[str, dict[str, float]] = {}
+        self._last_draw_class: dict[str, dict[str, float]] = {}
         self._spawned_bodies = 0
         self._spawned_body_mass = 0.0  # mass credited to scripted G0 units
         self._exported_kg = 0.0  # mass that left this surface (e.g. rover boarding)
@@ -1988,6 +2014,26 @@ class WorldState:
                 self.stored_water_struct_kg[kind] = (
                     float(self.stored_water_struct_kg.get(kind, 0.0)) + _ws
                 )
+        # GEO-12 slice 3: the PROVENANCE and WATER CLASS books ride the
+        # same whole-cart move (the deposit table merges did-wise; the
+        # class table merges class-wise -- conservative mixing, the B-1
+        # rule). The cart's halves clear with the rest of the books.
+        for kind, _did_tbl in (
+            self._cart_parcel_dep.get(unit.id) or {}
+        ).items():
+            _dep_tbl = self.stored_parcel_dep_kg.setdefault(kind, {})
+            for _did, _kg in _did_tbl.items():
+                if _kg > 0.0:
+                    _dep_tbl[_did] = _dep_tbl.get(_did, 0.0) + _kg
+        for kind, _cls_tbl in (
+            self._cart_water_class.get(unit.id) or {}
+        ).items():
+            _store_tbl = self.stored_water_class_kg.setdefault(kind, {})
+            for _cls, _kg in _cls_tbl.items():
+                if _kg > 0.0:
+                    _store_tbl[_cls] = _store_tbl.get(_cls, 0.0) + _kg
+        self._cart_parcel_dep.pop(unit.id, None)
+        self._cart_water_class.pop(unit.id, None)
         # B-1: the cart's books unload in full (the cart is empty).
         unit.cargo_book_kg.clear()
         unit.cargo_water_kg.clear()
@@ -2488,10 +2534,12 @@ class WorldState:
 
         _mean_water = self._crust_water_wt
         _struct_frac = 0.0
+        _share = 0.0
         _dep = None
         from vnp_sim.engineering.refinery import books_active
 
-        if books_active():
+        _books_on = books_active()
+        if _books_on:
             _dep = self._typed_deposit_at(x, y)
             if _dep is not None and _mean_water is not None:
                 _vol = float(_dep.ore_share) * (
@@ -2541,6 +2589,40 @@ class WorldState:
             unit.cargo_typed_kg[field.kind] = (
                 unit.cargo_typed_kg.get(field.kind, 0.0) + yield_kg
             )
+            # GEO-12 slice 3 (TZ 62.4): the PROVENANCE book -- the parcel's
+            # kilograms name the typed body they came from; the
+            # beneficiation runtime verb re-derives the per-carrier rows
+            # from that body's own truth (never a second composition
+            # truth; the book is the cart's, the depot's after unload).
+            _cart_dep = self._cart_parcel_dep.setdefault(unit.id, {})
+            _kind_dep = _cart_dep.setdefault(field.kind, {})
+            _kind_dep[_dep.did] = _kind_dep.get(_dep.did, 0.0) + yield_kg
+        if _books_on and _share > 0.0:
+            # GEO-12 slice 3 (TZ 62.10): the WATER CLASS book -- the
+            # parcel's booked water stated as EXPLICIT class rows through
+            # the ONE classify machine (refinery.classify_parcel_water,
+            # the T-gate included: the local temperature decides ice vs
+            # liquid, never a guess). The free/structural split is the
+            # SAME split the binary books booked (the typed carrier
+            # mineralogy set it: ice -> free, the hydrous silicates ->
+            # structural) -- no second water machine, the rows are the
+            # data view of it. Pore/adsorbed stay absent (honest zeros --
+            # the registered remainder: the GEO-3 volatile truth carries
+            # no pore/adsorbed split to view).
+            from vnp_sim.engineering import refinery as _ref
+
+            _w_kg = yield_kg * _share
+            _mix = _ref.classify_parcel_water(
+                _w_kg * (1.0 - _struct_frac),
+                _w_kg * _struct_frac,
+                self.temperature_c,
+            )
+            _tbl = self._cart_water_class.setdefault(unit.id, {}).setdefault(
+                field.kind, {}
+            )
+            for _cls, _v in _mix.items():
+                if _v > 0.0:
+                    _tbl[_cls] = _tbl.get(_cls, 0.0) + _v
         unit.wear += 0.001
         self._apply_wear(unit, "drill", MINE_DRILL_WEAR, local)
         self._apply_wear(unit, "manipulator", MINE_MANIP_WEAR, local)
@@ -3137,6 +3219,7 @@ class WorldState:
 
         _mean_water: float | None = None
         _struct_frac = 0.0
+        _share = 0.0
         _vol = float(deep.ore_share) * (
             float(deep.volatile_free_wt) + float(deep.volatile_structural_wt)
         )
@@ -3182,6 +3265,27 @@ class WorldState:
         unit.cargo_typed_kg[kind] = (
             unit.cargo_typed_kg.get(kind, 0.0) + yield_kg
         )
+        # GEO-12 slice 3: the PROVENANCE + WATER CLASS books, the deep
+        # twin of the surface op's (same contracts, the deep body's own
+        # truth; the borehole parcel rides the same cart->depot chain).
+        _cart_dep = self._cart_parcel_dep.setdefault(unit.id, {})
+        _kind_dep = _cart_dep.setdefault(kind, {})
+        _kind_dep[deep.did] = _kind_dep.get(deep.did, 0.0) + yield_kg
+        if _share > 0.0:
+            from vnp_sim.engineering import refinery as _ref
+
+            _w_kg = float(yield_kg) * _share
+            _mix = _ref.classify_parcel_water(
+                _w_kg * (1.0 - _struct_frac),
+                _w_kg * _struct_frac,
+                self.temperature_c,
+            )
+            _tbl = self._cart_water_class.setdefault(unit.id, {}).setdefault(
+                kind, {}
+            )
+            for _cls, _v in _mix.items():
+                if _v > 0.0:
+                    _tbl[_cls] = _tbl.get(_cls, 0.0) + _v
         unit.wear += 0.001
         self._apply_wear(unit, "drill", DEEP_MINE_DRILL_WEAR, local)
         self._apply_wear(unit, "manipulator", DEEP_MINE_MANIP_WEAR, local)
@@ -3292,6 +3396,8 @@ class WorldState:
             self._last_draw_contained = {}
             self._last_draw_typed = {}
             self._last_draw_struct = {}
+            self._last_draw_dep = {}
+            self._last_draw_class = {}
             return 0.0
         remaining = take
         breakdown: dict[str, float] = {}
@@ -3303,6 +3409,8 @@ class WorldState:
         cont_draw: dict[str, dict[str, float]] = {}
         typed_draw: dict[str, float] = {}
         struct_draw: dict[str, float] = {}
+        dep_draw: dict[str, dict[str, float]] = {}
+        class_draw: dict[str, dict[str, float]] = {}
         from vnp_sim.engineering.refinery import books_active
 
         for kind in sorted(self.stored_kg):
@@ -3361,6 +3469,46 @@ class WorldState:
                             struct_draw[kind] = _ds
                         if self.stored_water_struct_kg.get(kind, 0.0) <= 1e-12:
                             self.stored_water_struct_kg.pop(kind, None)
+                    # GEO-12 slice 3: the provenance + class books drain
+                    # with the SAME proportional fraction (the drawn kg
+                    # names its deposits; the drawn water names its
+                    # classes -- the same shares, the data view).
+                    _dep_tbl = self.stored_parcel_dep_kg.get(kind)
+                    if _dep_tbl:
+                        _frac_d = min(1.0, part / mass_k)
+                        _drawn_dep = {
+                            _did: _kg * _frac_d
+                            for _did, _kg in sorted(_dep_tbl.items())
+                            if _kg * _frac_d > 0.0
+                        }
+                        if _drawn_dep:
+                            dep_draw[kind] = _drawn_dep
+                            for _did in _drawn_dep:
+                                _left = _dep_tbl.get(_did, 0.0) - _drawn_dep[_did]
+                                if _left > 1e-12:
+                                    _dep_tbl[_did] = _left
+                                else:
+                                    _dep_tbl.pop(_did, None)
+                            if not _dep_tbl:
+                                self.stored_parcel_dep_kg.pop(kind, None)
+                    _cls_tbl = self.stored_water_class_kg.get(kind)
+                    if _cls_tbl and d_water > 0.0 and water_k > 0.0:
+                        _cw = min(1.0, d_water / water_k)
+                        _drawn_cls = {
+                            _cls: _kg * _cw
+                            for _cls, _kg in sorted(_cls_tbl.items())
+                            if _kg * _cw > 0.0
+                        }
+                        if _drawn_cls:
+                            class_draw[kind] = _drawn_cls
+                            for _cls in _drawn_cls:
+                                _left = _cls_tbl.get(_cls, 0.0) - _drawn_cls[_cls]
+                                if _left > 1e-12:
+                                    _cls_tbl[_cls] = _left
+                                else:
+                                    _cls_tbl.pop(_cls, None)
+                            if not _cls_tbl:
+                                self.stored_water_class_kg.pop(kind, None)
             self.stored_kg[kind] -= part
             remaining -= part
             if part > 0.0:
@@ -3372,6 +3520,8 @@ class WorldState:
         self._last_draw_contained = cont_draw
         self._last_draw_typed = typed_draw
         self._last_draw_struct = struct_draw
+        self._last_draw_dep = dep_draw
+        self._last_draw_class = class_draw
         return take
 
     def put_depot_exact(self) -> None:
@@ -3403,6 +3553,20 @@ class WorldState:
                 self.stored_water_struct_kg[kind] = (
                     float(self.stored_water_struct_kg.get(kind, 0.0)) + s
                 )
+        # GEO-12 slice 3: the provenance + class books return with it
+        # (the same kinds, the same shares; the depot is the truth owner).
+        for kind, tbl in (getattr(self, "_last_draw_dep", None) or {}).items():
+            if tbl:
+                _dep_tbl = self.stored_parcel_dep_kg.setdefault(kind, {})
+                for _did, _kg in tbl.items():
+                    if _kg > 0.0:
+                        _dep_tbl[_did] = _dep_tbl.get(_did, 0.0) + _kg
+        for kind, tbl in (getattr(self, "_last_draw_class", None) or {}).items():
+            if tbl:
+                _cls_tbl = self.stored_water_class_kg.setdefault(kind, {})
+                for _cls, _kg in tbl.items():
+                    if _kg > 0.0:
+                        _cls_tbl[_cls] = _cls_tbl.get(_cls, 0.0) + _kg
 
     def put_depot_part(self, kg: float) -> float:
         """B-1 (canon §21.3): return PART of the last draw_depot() batch.
@@ -3426,6 +3590,8 @@ class WorldState:
         conts = getattr(self, "_last_draw_contained", None) or {}
         typeds = getattr(self, "_last_draw_typed", None) or {}
         structs = getattr(self, "_last_draw_struct", None) or {}
+        deps = getattr(self, "_last_draw_dep", None) or {}
+        clss = getattr(self, "_last_draw_class", None) or {}
         from vnp_sim.engineering import refinery as _ref
 
         returned = 0.0
@@ -3456,8 +3622,8 @@ class WorldState:
             # its content for a later exact put-back).
             tbl = conts.get(kind)
             t = float(typeds.get(kind, 0.0) or 0.0)
+            fb2 = min(1.0, part / kind_drawn)
             if tbl or t > 0.0:
-                fb2 = min(1.0, part / kind_drawn)
                 if tbl:
                     _ref.mix_contained(
                         self.stored_contained_kg.setdefault(kind, {}),
@@ -3469,10 +3635,80 @@ class WorldState:
                         float(self.stored_typed_kg.get(kind, 0.0)) + t * fb2
                     )
                     typeds[kind] = t * (1.0 - fb2)
+            # GEO-12 slice 3: the provenance + class books return the
+            # same proportional share of THIS kind's drawn batch.
+            dtbl = deps.get(kind)
+            if dtbl:
+                _dep_tbl = self.stored_parcel_dep_kg.setdefault(kind, {})
+                for _did in sorted(dtbl):
+                    _kg = float(dtbl[_did])
+                    if _kg > 0.0:
+                        _dep_tbl[_did] = _dep_tbl.get(_did, 0.0) + _kg * fb2
+                deps[kind] = {_did: v * (1.0 - fb2)
+                              for _did, v in dtbl.items()}
+            ctbl = clss.get(kind)
+            if ctbl:
+                _cls_tbl = self.stored_water_class_kg.setdefault(kind, {})
+                for _cls in sorted(ctbl):
+                    _kg = float(ctbl[_cls])
+                    if _kg > 0.0:
+                        _cls_tbl[_cls] = _cls_tbl.get(_cls, 0.0) + _kg * fb2
+                clss[kind] = {_cls: v * (1.0 - fb2) for _cls, v in ctbl.items()}
             draw[kind] = kind_drawn - part
             left -= part
             returned += part
         return returned
+
+    def free_depot_water_kg(self) -> float:
+        """GEO-12 slice 3 (TZ 62.4): the depot's FREE parcel water (kg).
+
+        The pile's collected moisture MINUS the mineral-bound (structural)
+        share -- the process-water reserve the beneficiation circuit may
+        pump (the ISRU plant reads the same books for its electrolysis).
+        Pure read; no mutation.
+        """
+        total = 0.0
+        for kind in sorted(self.stored_kg):
+            water_k = float(self.stored_water_kg.get(kind, 0.0) or 0.0)
+            struct_k = float(self.stored_water_struct_kg.get(kind, 0.0) or 0.0)
+            total += max(0.0, water_k - struct_k)
+        return total
+
+    def draw_depot_water(self, want_kg: float) -> float:
+        """GEO-12 slice 3 (TZ 62.4): draw FREE parcel moisture as process
+        water (the beneficiation circuit's slurry fund).
+
+        The moisture is MASS of the piles: the drawn kg leaves the kind's
+        mass, its water book and its booked basis together (a pile that
+        gave up pure water runs a LOWER remaining moisture share -- the
+        honest direction, never a renormalization). Proportional over the
+        kinds' free shares; the structural share never moves (mineral-
+        bound water is another machine's business -- the dehydration
+        premium). Returns the mass actually drawn.
+        """
+        take = min(max(0.0, float(want_kg)), self.free_depot_water_kg())
+        if take <= 0.0:
+            return 0.0
+        free: dict[str, float] = {}
+        for kind in sorted(self.stored_kg):
+            water_k = float(self.stored_water_kg.get(kind, 0.0) or 0.0)
+            struct_k = float(self.stored_water_struct_kg.get(kind, 0.0) or 0.0)
+            _f = max(0.0, water_k - struct_k)
+            if _f > 0.0:
+                free[kind] = _f
+        total = sum(free.values())
+        if total <= 0.0:
+            return 0.0
+        for kind, _f in free.items():
+            w = take * (_f / total)
+            self.stored_kg[kind] = max(0.0, float(self.stored_kg[kind]) - w)
+            self.stored_water_kg[kind] = max(
+                0.0, float(self.stored_water_kg.get(kind, 0.0)) - w
+            )
+            self.stored_book_kg[kind] = max(
+                0.0, float(self.stored_book_kg.get(kind, 0.0)) - w
+            )
+        return take
 
     def depot_water_share(self, body_share: float | None) -> float:
         """The whole-depot effective water share (the pre-draw mix read).
@@ -3746,6 +3982,36 @@ class WorldState:
             d["stored_typed_kg"] = {
                 k: float(v) for k, v in sorted(self.stored_typed_kg.items())
             }
+        # GEO-12 slice 3: the provenance + water-class depot books ride
+        # under the same idiom (only when non-empty -- a pre-GEO-12 save
+        # keeps the exact legacy dict; a legacy run that never mines a
+        # typed cell saves NOTHING here).
+        if self.stored_parcel_dep_kg:
+            d["stored_parcel_dep_kg"] = {
+                k: {did: float(x) for did, x in sorted(v.items())}
+                for k, v in sorted(self.stored_parcel_dep_kg.items())
+            }
+        if self.stored_water_class_kg:
+            d["stored_water_class_kg"] = {
+                k: {cls: float(x) for cls, x in sorted(v.items())}
+                for k, v in sorted(self.stored_water_class_kg.items())
+            }
+        if self._cart_parcel_dep:
+            d["cart_parcel_dep_kg"] = {
+                uid: {
+                    k: {did: float(x) for did, x in sorted(v.items())}
+                    for k, v in sorted(kinds.items())
+                }
+                for uid, kinds in sorted(self._cart_parcel_dep.items())
+            }
+        if self._cart_water_class:
+            d["cart_water_class_kg"] = {
+                uid: {
+                    k: {cls: float(x) for cls, x in sorted(v.items())}
+                    for k, v in sorted(kinds.items())
+                }
+                for uid, kinds in sorted(self._cart_water_class.items())
+            }
         # GEO-10 slice 2 (night 67): the survey runtime's additive stores.
         # Each rides ONLY when non-empty (the stored_book_kg idiom) -- a
         # pre-GEO-10 save keeps the exact historical dict, and a legacy
@@ -3857,6 +4123,31 @@ class WorldState:
         }
         world.stored_typed_kg = {
             str(k): float(v) for k, v in (data.get("stored_typed_kg") or {}).items()
+        }
+        # GEO-12 slice 3: the provenance + water-class books (absent on
+        # every pre-slice save -- the additive idiom).
+        world.stored_parcel_dep_kg = {
+            str(k): {str(did): float(x)
+                     for did, x in dict(v).items()}
+            for k, v in (data.get("stored_parcel_dep_kg") or {}).items()
+        }
+        world.stored_water_class_kg = {
+            str(k): {str(cls): float(x) for cls, x in dict(v).items()}
+            for k, v in (data.get("stored_water_class_kg") or {}).items()
+        }
+        world._cart_parcel_dep = {
+            str(uid): {
+                str(k): {str(did): float(x) for did, x in dict(v).items()}
+                for k, v in dict(kinds).items()
+            }
+            for uid, kinds in (data.get("cart_parcel_dep_kg") or {}).items()
+        }
+        world._cart_water_class = {
+            str(uid): {
+                str(k): {str(cls): float(x) for cls, x in dict(v).items()}
+                for k, v in dict(kinds).items()
+            }
+            for uid, kinds in (data.get("cart_water_class_kg") or {}).items()
         }
         world._typed_deposits = None
         world._typed_index = {}
