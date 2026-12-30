@@ -68,6 +68,7 @@ store; to_dict/from_dict are JSON-safe (the save rides the brain).
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass, field
 
 from vnp_sim.units.unit import MIN_USABLE_ABUNDANCE
@@ -338,12 +339,23 @@ def update_from_lab(
         return belief
     lod = float(result.get("detection_limit") or 0.0)
     band = abs(float(result.get("error_band_pct") or 10.0)) / 100.0
+    if component == "bulk":
+        # GEO-11 slice 2: a bulk-properties run (DENSITY: bulk density +
+        # porosity) is REAL contact evidence -- the method's run is
+        # recorded so the revision machinery sees it -- but it carries
+        # NO wt% share claim, so the share conjugate never fires (a
+        # density and a modal share are different measurands, the
+        # mast-vs-lab discipline). The label stays the conservative
+        # 'censored': the map holds no share evidence from it.
+        belief.lab_seen[method] = "censored"
+        return belief
     if component in sight:
         share = belief.lab_share.get(component, (SHARE_PRIOR_MEAN, SHARE_PRIOR_VAR))
         claim = KIND_CLAIM.get(belief.kind)
         if censored:
             fill = 0.5 * lod
-            v_fill = max((fill * band) ** 2, (0.5 * lod) ** 2) * CENSOR_VAR_MULT
+            v_fill = max((fill * band) ** 2, (0.5 * lod) ** 2, 1e-6) \
+                * CENSOR_VAR_MULT
             w_prior = 1.0 / share[1]
             w_fill = 1.0 / v_fill
             mean = (w_prior * share[0] + w_fill * fill) / (w_prior + w_fill)
@@ -358,7 +370,7 @@ def update_from_lab(
             belief.lab_share[component] = (max(0.0, mean), max(1e-6, var))
             belief.lab_seen[method] = "censored"
         else:
-            v_meas = max((reading * band) ** 2, (0.5 * lod) ** 2)
+            v_meas = max((reading * band) ** 2, (0.5 * lod) ** 2, 1e-6)
             w_prior = 1.0 / share[1]
             w_meas = 1.0 / v_meas
             mean = (w_prior * share[0] + w_meas * reading) / (w_prior + w_meas)
@@ -709,6 +721,15 @@ class BeliefStore:
     def _log_append(self, record: dict) -> None:
         """Append one measurement record to the bounded evidence log.
 
+        GATED (VON_SURVEY_BRAIN, the lazy env read -- the canonical
+        helper is survey_brain.survey_brain_active; duplicated here
+        only because survey_brain imports THIS module, and read lazily
+        so tests monkeypatch the env exactly like the gate they
+        already know): the default-off runtime corpus never fills the
+        log, so the legacy saves and trajectories stay byte-identical
+        (the additive to_dict keys ride empty, the slice-1 'declined'/
+        'lab_done' precedent).
+
         The log is the store's OWN memory of what it measured (the
         provenance the structure hypotheses cite and the LLM advice
         seam publishes). Bounded: at the cap the OLDEST 'mast' records
@@ -717,6 +738,8 @@ class BeliefStore:
         anomalies are the scarce decision evidence and survive the
         trim). Deterministic: the trim scans in list order.
         """
+        if os.environ.get("VON_SURVEY_BRAIN", "0") != "1":
+            return  # the default-off corpus never fills the log
         self.log.append(record)
         if len(self.log) <= LOG_CAP:
             return
