@@ -270,3 +270,21 @@ def test_gate_closed_is_the_legacy_world_untouched():
     assert mars.resource_rich != planet_formation.ore_fertility(
         mars, mars.chemistry, 0.0
     )
+
+
+def test_subsurface_accessor_shares_the_typed_stack_truth():
+    # GEO-9 slice 2 wiring: sim.subsurface_for is the process-level
+    # single source of the layer stack, built on the SAME geological
+    # stack (history + provinces) the typed attach and the derived
+    # world consume -- one truth, many representations
+    sim = SimState.create(seed=42)
+    m1 = sim.subsurface_for("sol-mars")
+    surface = sim.get_surface("sol-mars")
+    h, pm, tmap = sim._geo_stacks["sol-mars"]
+    assert surface._typed_deposits is tmap  # the attach shares the stack
+    assert len(m1.columns) > 0
+    # determinism: a fresh process-sim rebuilds the identical model
+    m2 = SimState.create(seed=42).subsurface_for("sol-mars")
+    assert m1.to_facts() == m2.to_facts()
+    # one column per province of the shared partition
+    assert len(m1.columns) == len(pm.provinces)

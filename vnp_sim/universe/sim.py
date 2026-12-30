@@ -3914,9 +3914,27 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         the arrays of the JUST-BUILT surface (heights/mare/terrain/
         craters -- the exact inputs the night-60 convention pinned; the
         surface is NOT regenerated and no surface stream is consumed).
+        GEO-9 (night 66): delegates to the full geological stack cache
+        (_geo_stack_for) -- the history/provinces pair is the shared
+        truth the subsurface model (world/subsurface.py) and every
+        later GEO-10..12 consumer reads.
         """
-        cache: dict = getattr(self, "_typed_maps", None) or {}
-        self._typed_maps = cache
+        return self._geo_stack_for(planet, surface)[2]
+
+    def _geo_stack_for(self, planet, surface):
+        """GEO-9 (night 66): the body's full geological truth stack.
+
+        ``(history, provinces, typed_map)`` cached per process -- pure
+        data derived from the EPISODE seed's geo: streams + the surface
+        arrays, deterministic in (planet, seed), rebuilt identically
+        after any load. The DERIVED world (VON_CAUSAL_GEO) built the
+        same stack at construction (state.py); this cache is the
+        process-level single source for the layer consumers
+        (world/subsurface.py, the GEO-10 survey ops, the GEO-12
+        deep-mining extension).
+        """
+        cache: dict = getattr(self, "_geo_stacks", None) or {}
+        self._geo_stacks = cache
         pid = planet.id
         if pid not in cache:
             from vnp_sim.world import geology as geo_mod
@@ -3932,10 +3950,32 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 episode_seed=self.seed,
                 craters=tuple(surface.craters),
             )
-            cache[pid] = od.generate_typed_deposits(
+            cache[pid] = (h, pm, od.generate_typed_deposits(
+                planet, h, pm, episode_seed=self.seed
+            ))
+        return cache[pid]
+
+    def subsurface_for(self, planet_id: str):
+        """GEO-9 (night 66): the body's stratigraphic subsurface model.
+
+        One column per geological province (world/subsurface.py --
+        the lithological layer stack with the physical properties the
+        GEO-10 drilling/lab ops and the GEO-12 deep-mining extension
+        consume). Pure derived truth, cached per process, deterministic
+        in (planet, seed); NEVER serialized (rebuilt from the seed).
+        """
+        cache: dict = getattr(self, "_subsurfaces", None) or {}
+        self._subsurfaces = cache
+        if planet_id not in cache:
+            from vnp_sim.world import subsurface as ss_mod
+
+            planet = self.planet(planet_id)
+            surface = self.get_surface(planet_id)
+            h, pm, _tmap = self._geo_stack_for(planet, surface)
+            cache[planet_id] = ss_mod.build_subsurface(
                 planet, h, pm, episode_seed=self.seed
             )
-        return cache[pid]
+        return cache[planet_id]
 
     # ---------------- viewer imagery (survey map + local 3D patch) ----------
     def get_map_png(self, planet_id: str) -> tuple[bytes, dict[str, Any]]:
