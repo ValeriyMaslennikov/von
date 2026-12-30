@@ -928,6 +928,17 @@ def _make_deposit(planet: PlanetFacts, spec: DepositType,
     bottom = layer.top_m + layer.thickness_m
     if depth_top + thickness > bottom:  # still fit inside the named layer
         thickness = max(1.0, bottom - depth_top)
+        # GEO-7 (night 65): the 1.0 m thickness FLOOR must not push the
+        # slab's CENTER past the layer's bottom -- a depth drawn in the
+        # layer's last half-metre (the geo7-deep scenario body caught
+        # exactly that: volcanic-hosted at 499.65 m of a 500 m cover ->
+        # center 500.15, an invariant violation the five real bodies'
+        # seeds never drew). The slab rides up so the WHOLE of it
+        # stays inside the named layer; the mass books (area x thickness
+        # x density) are untouched -- only the depth moves, and only
+        # in the degenerate sliver the floor created.
+        if depth_top + 0.5 * thickness > bottom:
+            depth_top = max(layer.top_m, bottom - 0.5 * thickness)
     # -- carriers and ore share ---------------------------------------------
     carriers = _carrier_mix(spec, rng)
     chem_scale = _chem_scale(spec.chemistry_channel, planet.chemistry)

@@ -3272,6 +3272,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         size: int = terrain_mod.DEFAULT_WIDTH,
         galaxy_seed: int | None = None,
         galaxy_stars: int | None = None,
+        universe: tuple[dict[str, Any], dict[str, tuple[Any, ...]]] | None = None,
     ) -> None:
         self.seed = int(seed)
         self.size = int(size)
@@ -3279,9 +3280,20 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         # N26-C (TZ-SIM-MENU): the universe is built by EXPLICIT parameters
         # when given (overriding the VON_GALAXY_* env, never mutating it);
         # None falls through to the env path exactly as before.
-        self.stars, self.planets_by_star = build_universe(
-            seed, galaxy_seed=galaxy_seed, galaxy_stars=galaxy_stars
-        )
+        # GEO-7 (night 65, TZ-PLANETARY-GEOLOGY stage 7): `universe` is the
+        # last stop of the same doctrine -- an EXPLICIT (stars, planets_by_star)
+        # pair REPLACES the generated universe outright (the scenario
+        # experiment worlds of world/geo_scenarios.py: one pinned body per
+        # through experiment, the causal generator's own output). It is a
+        # construction-time override, never a mutation of any env path or
+        # of a live sim; the default None keeps the generated flow
+        # byte-identically (no stream, no rng, no behavior change).
+        if universe is not None:
+            self.stars, self.planets_by_star = universe
+        else:
+            self.stars, self.planets_by_star = build_universe(
+                seed, galaxy_seed=galaxy_seed, galaxy_stars=galaxy_stars
+            )
         self.ships: dict[str, Ship] = {}
         self.surfaces: dict[str, Any] = {}
         # P1-T3: the boundary contract's lease registry. A lease REGISTERS the
@@ -3399,8 +3411,15 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         size: int = terrain_mod.DEFAULT_WIDTH,
         galaxy_seed: int | None = None,
         galaxy_stars: int | None = None,
+        universe: tuple[dict[str, Any], dict[str, tuple[Any, ...]]] | None = None,
     ) -> SimState:
-        return cls(seed, size, galaxy_seed=galaxy_seed, galaxy_stars=galaxy_stars)
+        return cls(
+            seed,
+            size,
+            galaxy_seed=galaxy_seed,
+            galaxy_stars=galaxy_stars,
+            universe=universe,
+        )
 
     # ---------------- intel (the bots' starting scouting data) ----------------
     def _build_intel(self) -> dict[str, Any]:
