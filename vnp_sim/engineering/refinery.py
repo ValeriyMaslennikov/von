@@ -312,6 +312,17 @@ def smelt_mix(
     book: dict[str, float] = getattr(ship, "feed_contained_kg", None) or {}
     typed_kg = float(getattr(ship, "feed_typed_kg", 0.0) or 0.0)
     frac = mix_frac(book, typed_kg, feed_kg, material, fallback_frac)
+    if material == "Glass-borosilicate":
+        # GEO-12 slice 2 (TZ 62.9): the booked B2O3 FLUX row extends the
+        # glass fraction stoichiometrically (1 kg flux -> 1/0.126 kg of
+        # the standard melt), capped by the crustal SILICA ceiling. The
+        # branch engages ONLY when the books carry flux mass -- no row,
+        # and this is the legacy mix_frac VERBATIM (the 0.05 proxy keeps
+        # its registered role, documented Class-C at its definition).
+        flux = max(0.0, float(book.get(B2O3_FLUX_KEY, 0.0) or 0.0))
+        if flux > 0.0 and feed_kg > 0.0:
+            enabled = b2o3_enabled_glass_kg(flux) / float(feed_kg)
+            frac = min(GLASS_SILICA_CEILING_WT, frac + enabled)
     return frac, max(0.0, float(feed_kg)) * frac
 
 
@@ -322,8 +333,20 @@ def smelt_books(
     produced_kg: float,
     material: str,
     slag_kg: float,
+    *,
+    to_tailings_pond: bool = False,
 ) -> None:
     """Post-pass composition books for ONE selective extraction (gated).
+
+    ``to_tailings_pond=False`` (the default) keeps the registered
+    ledger: the drawn share rides the furnace and RETURNS as tailings
+    with its content intact (bitten only by the fused slag share) --
+    every existing pin's shape. ``to_tailings_pond=True`` (GEO-12 slice
+    2: the seam routes a TYPED pass's tails to the tailings POND, never
+    back to the feedstock line) keeps ONLY the undrawn share in the
+    live books -- the drawn share's books left with the heap, where the
+    per-heap TailingsBook (the seam's book_from_smelt facts) is the one
+    authority. Both shapes keep sum(content) <= typed mass EXACTLY.
 
     The mass ledger is the caller's own (the legacy geometry: feed_used
     drawn, slag overboard, tailings returned). The books: the drawn
@@ -356,13 +379,35 @@ def smelt_books(
         return
     d = min(1.0, feed_used / float(feed_kg))
     s = max(0.0, 1.0 - slag / feed_used)
-    decay = 1.0 - d * (1.0 - s)
     prod_booked = min(float(book.get(material, 0.0)) * d, produced)
-    for mat in list(book):
-        book[mat] = max(0.0, float(book[mat]) * decay)
-    if prod_booked > 0.0:
-        book[material] = max(0.0, book.get(material, 0.0) - prod_booked * s)
-    ship.feed_typed_kg = max(0.0, typed_kg * decay - prod_booked * s)
+    if to_tailings_pond:
+        # GEO-12 slice 2: the drawn share LEFT the live books with the
+        # heap (its per-heap book is the authority; the fused bite and
+        # the product's booked contribution both came out of the DRAWN
+        # side) -- only the undrawn share stays live.
+        keep = max(0.0, 1.0 - d)
+        for mat in list(book):
+            book[mat] = max(0.0, float(book[mat]) * keep)
+        ship.feed_typed_kg = max(0.0, typed_kg * keep)
+    else:
+        decay = 1.0 - d * (1.0 - s)
+        for mat in list(book):
+            book[mat] = max(0.0, float(book[mat]) * decay)
+        if prod_booked > 0.0:
+            book[material] = max(0.0, book.get(material, 0.0) - prod_booked * s)
+        ship.feed_typed_kg = max(0.0, typed_kg * decay - prod_booked * s)
+    if material == "Glass-borosilicate":
+        # GEO-12 slice 2 (TZ 62.9): the drawn B2O3 FLUX share is IN the
+        # product -- it leaves the books with the glass (the min-pattern
+        # of prod_booked, the same fused-survive bite). A no-op without
+        # a flux row (the legacy proxy path).
+        flux_used = b2o3_consumed_kg(book, d, produced)
+        if flux_used > 0.0:
+            left = max(0.0, float(book.get(B2O3_FLUX_KEY, 0.0)) - flux_used * s)
+            if left > 1e-12:
+                book[B2O3_FLUX_KEY] = left
+            else:
+                book.pop(B2O3_FLUX_KEY, None)
     # clean the zero rows (the additive-save rule)
     for mat in [m for m, v in book.items() if v <= 1e-12]:
         book.pop(mat, None)
@@ -376,11 +421,323 @@ def structural_premium_j_per_kg_h2o(structural_share: float) -> float:
     MINERAL-BOUND (the companion book); free ice pays nothing extra here
     (its thermal duty is already in the staged chain's S1 refine stage).
     Returns 0.0 for an unknown (negative/NaN) share -- honest floor.
+
+    The WATER-CLASS generalization (TZ 62.10, Section 5 below) REDUCES
+    to this function exactly for the books the sim carries today (free +
+    structural only): ``water_class_premium_j_per_kg_h2o`` over
+    ``classify_parcel_water(free, struct, temp_c)`` == this value at the
+    same structural share -- one mechanism, never two.
     """
     s = float(structural_share)
     if not (0.0 <= s <= 1.0):
         return 0.0
     return s * DEHYDRATION_J_PER_KG_H2O
+
+
+# ---------------------------------------------------------------------------
+# Section 5. The water classes (TZ PART XX 62.10)
+# ---------------------------------------------------------------------------
+#
+# TZ 62.10: "free ice / free liquid / pore water / adsorbed water /
+# structural water ... different sources must have different technological
+# routes and energy costs" (and water must never appear automatically out
+# of the total hydrogen -- the class mix is a FACT the seams read off the
+# B-1 books, never a decomposition of an element table). The CLASSES are
+# ENGINEERING DATA (the process vocabulary, the route-table precedent);
+# the per-parcel CLASS MIX is booked where the water books live:
+#
+# * FREE water (the B-1 ``hold_ore_water_kg`` book) splits ICE vs LIQUID
+#   by the TEMPERATURE gate -- liquid water is claimed ONLY on a measured
+#   fact (``temp_c >= 0``); an unknown temperature never classifies
+#   liquid (the conservative ice route, the honest floor);
+# * STRUCTURAL water (the GEO-6 ``hold_ore_water_struct_kg`` companion)
+#   rides the EXISTING dehydration premium -- Section 4's constant, ONE
+#   mechanism (no duplicate number below);
+# * PORE and ADSORBED water are classes the pre-GEO-12 books never
+#   carried: they enter as ADDITIVE facts (default 0 -- today's seams
+#   stay byte-identical) and pay their OWN routes on top of the staged
+#   chain's flat S2 duty at the seams that draw water.
+
+#: Class-A. The freezing point of pure water at surface pressure (the
+#: T-gate of the liquid class; brines depress it -- a registered
+#: refinement, never silently assumed).
+WATER_FREEZING_POINT_C: float = 0.0
+
+#: Class-B. The ICE-class extraction route (melt + sensible heat to the
+#: melt point + handling): the registered 0.3-1 MJ/kg band; point 0.6
+#: mid-band. NOTE: the VACUUM route (sublimation, 2.6-2.8 MJ/kg at low
+#: temperature -- the NIST latent heats) is priced separately as the
+#: DRYING duty (WATER_DRYING_J_PER_KG_H2O): that is what a DRY process
+#: pays to drive water OFF, not what extraction pays to collect it.
+WATER_CLASS_ICE_J_PER_KG: float = 0.6e6
+
+#: Class-C. The LIQUID-class route: collection/pumping of free liquid
+#: water where the T-gate holds (no phase change is paid).
+WATER_CLASS_LIQUID_J_PER_KG: float = 0.05e6
+
+#: Class-C. The PORE-class route: filtration / mechanical pressing of
+#: grain-bound water (dewatering bands ~0.05-0.3 MJ/kg water).
+WATER_CLASS_PORE_J_PER_KG: float = 0.15e6
+
+#: Class-C. The ADSORBED-class route: mild heating to ~100-150 C to
+#: desorb surface-bound water (the TGA <150 C band GEO-10 registers).
+WATER_CLASS_ADSORBED_J_PER_KG: float = 0.9e6
+
+#: The full class table (J per kg H2O of the class). The STRUCTURAL entry
+#: IS Section 4's dehydration constant -- the single mechanism (the class
+#: table only NAMES the route the premium always priced).
+WATER_CLASS_ENERGY_J_PER_KG: dict[str, float] = {
+    "ice": WATER_CLASS_ICE_J_PER_KG,
+    "liquid": WATER_CLASS_LIQUID_J_PER_KG,
+    "pore": WATER_CLASS_PORE_J_PER_KG,
+    "adsorbed": WATER_CLASS_ADSORBED_J_PER_KG,
+    "structural": DEHYDRATION_J_PER_KG_H2O,
+}
+
+#: Class-A/B. The DRYING duty per kg of water driven OFF a dry-process
+#: feed (the electrostatic separator's precondition -- GEO-12 slice 2's
+#: beneficiation circuit consumes it): evaporation 2.26 MJ/kg at 100 C
+#: (the NIST latent heat) + sensible heat to the boil (~0.42 for cold
+#: feed), or sublimation 2.6-2.8 MJ/kg at Mars-like temperatures -- the
+#: point 2.6 covers both routes.
+WATER_DRYING_J_PER_KG_H2O: float = 2.6e6
+
+
+def liquid_water_feasible(temp_c: float | None) -> bool:
+    """The LIQUID class T-gate (TZ 62.10): free water classifies as
+    LIQUID only on a MEASURED fact (``temp_c >= 0 C``); None/unknown is
+    the honest refusal -- the conservative ice route."""
+    if temp_c is None:
+        return False
+    return float(temp_c) >= WATER_FREEZING_POINT_C
+
+
+def classify_parcel_water(
+    free_kg: float,
+    structural_kg: float,
+    temp_c: float | None,
+    *,
+    pore_kg: float = 0.0,
+    adsorbed_kg: float = 0.0,
+) -> dict[str, float]:
+    """The per-class water masses of ONE parcel (kg, not shares).
+
+    ``free_kg`` splits ICE vs LIQUID by the T-gate (an unknown
+    temperature never claims liquid); ``structural_kg`` is the
+    mineral-bound companion book; ``pore_kg``/``adsorbed_kg`` are the
+    additive finer facts the pre-GEO-12 books never carried (default 0).
+    The result keys are exactly the classes with a POSITIVE mass. All
+    inputs must be finite non-negative (ValueError otherwise) -- a NaN
+    water class never enters the sim.
+    """
+    free = _water_nonneg("free_kg", free_kg)
+    struct = _water_nonneg("structural_kg", structural_kg)
+    pore = _water_nonneg("pore_kg", pore_kg)
+    ads = _water_nonneg("adsorbed_kg", adsorbed_kg)
+    mix: dict[str, float] = {}
+    if free > 0.0:
+        if liquid_water_feasible(temp_c):
+            mix["liquid"] = mix.get("liquid", 0.0) + free
+        else:
+            mix["ice"] = mix.get("ice", 0.0) + free
+    for name, kg in (("pore", pore), ("adsorbed", ads), ("structural", struct)):
+        if kg > 0.0:
+            mix[name] = mix.get(name, 0.0) + kg
+    return mix
+
+
+def water_extraction_energy_j(class_mix: Mapping[str, float]) -> float:
+    """The FULL extraction duty of a class mix (J): the per-class kg x
+    per-class route energy sum. This is the DESIGN number (which route
+    each class pays); the SEAM premium below is the part the staged
+    chain's flat S2 duty does NOT already cover. An unlabelled class key
+    raises (an unknown water class is never silently priced at 0)."""
+    total = 0.0
+    for cls, kg in dict(class_mix or {}).items():
+        if cls not in WATER_CLASS_ENERGY_J_PER_KG:
+            raise ValueError(
+                f"unknown water class {cls!r} -- the class table carries "
+                f"{sorted(WATER_CLASS_ENERGY_J_PER_KG)}"
+            )
+        v = _water_nonneg(f"class_mix[{cls!r}]", kg)
+        total += v * WATER_CLASS_ENERGY_J_PER_KG[cls]
+    return total
+
+
+def water_class_premium_j_per_kg_h2o(class_mix: Mapping[str, float]) -> float:
+    """The SEAM premium of a drawn water share (J per kg of drawn H2O).
+
+    What the staged chain's flat S2 duty does NOT cover, per class:
+    STRUCTURAL pays the dehydration premium (Section 4 -- exactly what
+    the binary seam always priced); PORE and ADSORBED pay their own
+    routes (classes the flat S2 never covered -- they are neither free
+    water nor mineral-bound); ICE and LIQUID pay NOTHING here (the
+    registered canon, TZ 29.1: the free-water melt/collection duty rides
+    the staged chain's own flat S2 band 0.18-0.72 MJ/kg, which sits
+    inside the ice class's own 0.3-1 band -- re-pricing that canon is
+    the owner-gated remainder, never a silent change). For the books the
+    sim carries today (free + structural only) this REDUCES to
+    ``structural_premium_j_per_kg_h2o(struct_share)`` EXACTLY -- the
+    pinned reduction (tests/test_beneficiation.py).
+    """
+    mix = dict(class_mix or {})
+    total_kg = sum(float(v) for v in mix.values())
+    if total_kg <= 0.0:
+        return 0.0
+    prem = 0.0
+    for cls, e in (
+        ("structural", DEHYDRATION_J_PER_KG_H2O),
+        ("pore", WATER_CLASS_PORE_J_PER_KG),
+        ("adsorbed", WATER_CLASS_ADSORBED_J_PER_KG),
+    ):
+        prem += max(0.0, float(mix.get(cls, 0.0))) * e
+    return prem / total_kg
+
+
+def ship_water_class_mix(
+    ship: Any,
+    temp_c: float | None,
+    *,
+    pore_kg: float = 0.0,
+    adsorbed_kg: float = 0.0,
+) -> dict[str, float]:
+    """The ship's BOOKED water classified (the seams' read).
+
+    The water book (``hold_ore_water_kg``) is the parcel's TOTAL booked
+    water; the structural companion (``hold_ore_water_struct_kg``, the
+    ``hold_ore_struct_share`` clamp) is its MINERAL-BOUND part; the FREE
+    (unbound) mass is the difference -- it splits ICE vs LIQUID by the
+    T-gate. The additive pore/adsorbed facts default to 0 (byte-identical
+    seams today; the state-side books that will carry them are the
+    orchestrator's registered seam -- see the commit message). With the
+    pore/adsorbed facts at 0 the seam premium of this mix is EXACTLY the
+    binary structural premium (the pinned reduction)."""
+    total = max(0.0, float(getattr(ship, "hold_ore_water_kg", 0.0) or 0.0))
+    struct = max(0.0, float(getattr(ship, "hold_ore_water_struct_kg", 0.0) or 0.0))
+    struct = min(struct, total)
+    free = max(0.0, total - struct)
+    return classify_parcel_water(
+        free, struct, temp_c, pore_kg=pore_kg, adsorbed_kg=adsorbed_kg
+    )
+
+
+def water_class_facts() -> list[dict[str, Any]]:
+    """The water-class table as plain facts (the AI layer / the docs).
+
+    ENGINEERING KNOWLEDGE, never planet truth: which water class pays
+    which route, at which energy, at which confidence -- the plant's
+    spec sheet (the route_facts precedent)."""
+    routes = {
+        "ice": "melt + sensible heat (the vacuum sublimation route pays "
+        "the separate drying duty)",
+        "liquid": "collect/pump (the T-gate class)",
+        "pore": "filtration / mechanical pressing",
+        "adsorbed": "mild heating to 100-150 C (desorption)",
+        "structural": "mineral decomposition (the dehydration premium)",
+    }
+    classes = {
+        "ice": "B", "liquid": "C", "pore": "C", "adsorbed": "C",
+        "structural": "B",
+    }
+    return [
+        {
+            "class": cls,
+            "route": routes[cls],
+            "extraction_j_per_kg": WATER_CLASS_ENERGY_J_PER_KG[cls],
+            "confidence": classes[cls],
+            "seam_premium": cls in ("structural", "pore", "adsorbed"),
+        }
+        for cls in sorted(WATER_CLASS_ENERGY_J_PER_KG)
+    ]
+
+
+def _water_nonneg(name: str, value: float) -> float:
+    """Coerce one water mass; refuse NaN/inf/negative inputs."""
+    import math
+
+    v = float(value)
+    if not math.isfinite(v) or v < 0.0:
+        raise ValueError(
+            f"{name} must be a finite non-negative mass, got {value!r}"
+        )
+    return v
+
+
+# ---------------------------------------------------------------------------
+# Section 6. The boron flux of the borosilicate melt (TZ PART XX 62.9)
+# ---------------------------------------------------------------------------
+#
+# TZ 62.9: the borosilicate-glass route ran on the Class-C CRUST_FRACTION
+# proxy 0.05 (production.py -- "agglutinates/glass 30-70% in mature soils,
+# kept at 0.05", documented ON THE SPOT as the honest gap: B is ~1 ppm
+# crustal, so the melt's B2O3 flux has NO geologic carrier in the sim
+# today). This section makes the proxy EXTENDABLE without touching it:
+#
+# * a parcel MAY book its realized B2O3 flux mass as an ADDITIVE ROW of
+#   the composition books (``B2O3_FLUX_KEY``) -- it rides the contained
+#   table like any row (mass-honest: it is real mass) through every
+#   container move, for free;
+# * a glass smelt over a booked pile reads the flux row: the B2O3
+#   STOICHIOMETRICALLY enables borosilicate glass (the B2O3 share of the
+#   standard melt is 12.6 wt%), capped by the crustal SILICA ceiling --
+#   the feed physically cannot yield more glass than its silica carries;
+# * the drawn flux share is CONSUMED by the pass (it is IN the product),
+#   never left in the books;
+# * an unbooked share keeps the explicit 0.05 proxy VERBATIM (Class-C,
+#   documented at its definition site in production.py) -- no masking.
+#
+# The GEOLOGIC boron carriers (evaporitic borates -- borax, kurnakovite,
+# colemanite, Class-B terrestrial analogs; tourmaline is dispersed and
+# non-industrial) are the WORLD side's registered remainder: this module
+# owns only the PROCESS vocabulary (the row key, the stoichiometry, the
+# ceiling) and the seam that consumes what the books carry.
+
+
+#: The additive composition-book row of the realized B2O3 flux mass (a
+#: FLUX, not a final material -- it never lands in ELEMENT_MATERIAL's
+#: values; the re-mill's routable gate ignores it honestly).
+B2O3_FLUX_KEY: str = "B2O3-flux"
+
+#: Class-A. The B2O3 share of the standard borosilicate glass 3.3 (the
+#: published Schott Duran / Corning Pyrex datasheets: ~80.6 wt% SiO2,
+#: ~12.6 wt% B2O3). The stoichiometric cap: 1 kg of booked B2O3 fluxes
+#: 1/0.126 kg of glass.
+B2O3_IN_BOROSILICATE_WT: float = 0.126
+
+#: Class-B. The SILICA ceiling of a glass melt over ordinary crust: the
+#: measured crustal SiO2 band is 40-50 wt% (the lunar-regolith analog the
+#: CRUST_FRACTION table itself cites) and the standard melt is ~80 wt%
+#: SiO2 -- the feed physically yields at most ~0.50-0.62 kg glass per kg;
+#: the engineering point 0.60. However much boron the books carry, glass
+#: above this share would mint silica from nothing.
+GLASS_SILICA_CEILING_WT: float = 0.60
+
+
+def b2o3_enabled_glass_kg(b2o3_kg: float) -> float:
+    """The glass mass a booked B2O3 flux mass can stoichiometrically
+    flux (kg of glass per the 12.6 wt% standard composition)."""
+    return max(0.0, float(b2o3_kg)) / B2O3_IN_BOROSILICATE_WT
+
+
+def b2o3_consumed_kg(
+    book: Mapping[str, float] | None,
+    drawn_frac: float,
+    produced_kg: float,
+) -> float:
+    """The B2O3 flux mass CONSUMED by one glass pass (kg).
+
+    The min-pattern of the smelt ledger: the drawn share of the booked
+    flux row, capped by what the produced glass can physically contain
+    (12.6 wt% of the product). Zero when the books carry no flux row --
+    the legacy proxy path, byte-identical.
+    """
+    if not book:
+        return 0.0
+    have = max(0.0, float(book.get(B2O3_FLUX_KEY, 0.0) or 0.0))
+    if have <= 0.0:
+        return 0.0
+    d = min(1.0, max(0.0, float(drawn_frac)))
+    return min(have * d, max(0.0, float(produced_kg)) * B2O3_IN_BOROSILICATE_WT)
 
 
 # ---------------------------------------------------------------------------
@@ -393,18 +750,36 @@ def structural_premium_j_per_kg_h2o(structural_share: float) -> float:
 
 
 __all__ = [
+    "B2O3_FLUX_KEY",
+    "B2O3_IN_BOROSILICATE_WT",
     "CARRIER_VENT",
     "DEHYDRATION_J_PER_KG_H2O",
     "ELEMENT_MATERIAL",
+    "GLASS_SILICA_CEILING_WT",
     "TYPED_MINING",
+    "WATER_CLASS_ADSORBED_J_PER_KG",
+    "WATER_CLASS_ENERGY_J_PER_KG",
+    "WATER_CLASS_ICE_J_PER_KG",
+    "WATER_CLASS_LIQUID_J_PER_KG",
+    "WATER_CLASS_PORE_J_PER_KG",
+    "WATER_DRYING_J_PER_KG_H2O",
+    "WATER_FREEZING_POINT_C",
+    "b2o3_consumed_kg",
+    "b2o3_enabled_glass_kg",
     "books_active",
+    "classify_parcel_water",
     "drain_contained",
     "gangue_of",
+    "liquid_water_feasible",
     "mix_contained",
     "mix_frac",
     "refine_move_contained",
+    "ship_water_class_mix",
     "smelt_books",
     "smelt_mix",
     "structural_premium_j_per_kg_h2o",
     "vented_gas",
+    "water_class_facts",
+    "water_class_premium_j_per_kg_h2o",
+    "water_extraction_energy_j",
 ]

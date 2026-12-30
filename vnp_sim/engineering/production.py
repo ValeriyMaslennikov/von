@@ -58,6 +58,7 @@ randomness in the chain's reach is the pre-existing bench acceptance fire.
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from typing import Any
 
 # Owner gate (PHASE 7 deeper): flip per run via VON_PROD_CHAIN=1.
@@ -130,6 +131,14 @@ SMELT_E_J_PER_KG = {
 #   8-17%; Al2O3 13-26% -> Al 7-14%; SiO2 40-50% -> Si 19-24% (kept
 #   conservative at 0.16); TiO2 2-4% average -> Ti 1.2-2.4%;
 #   agglutinates/glass 30-70% in mature soils (kept at 0.05).
+#   Glass-borosilicate 0.05 is a Class-C PROXY, stated on the spot (TZ
+#   62.9): the value prices the melt's yield from ordinary crust glass
+#   and ASSUMES the borosilicate flux -- B is ~1 ppm crustal and the
+#   sim's geology carries NO boron carrier today. A parcel that BOOKS a
+#   real B2O3 flux mass (the additive composition-book row
+#   refinery.B2O3_FLUX_KEY, GEO-12 slice 2) raises the glass smelt's
+#   fraction stoichiometrically (refinery.smelt_mix); the unbooked share
+#   keeps THIS proxy verbatim -- never masked, never silently re-tuned.
 CRUST_FRACTION = {
     "Steel-304": 0.12,
     "Al-6061-T6": 0.07,
@@ -365,6 +374,7 @@ def partitions_total(stocks: dict[str, Any]) -> float:
         float(stocks.get("ore", 0.0))
         + float(stocks.get("feedstock", 0.0))
         + float(stocks.get("scrap", 0.0))
+        + float(stocks.get("tailings", 0.0))
         + sum(float(v) for v in stocks.get("alloy_scrap", {}).values())
         + sum(float(v) for v in stocks.get("materials", {}).values())
         + sum(float(v) for v in stocks.get("spares", {}).values())
@@ -424,6 +434,17 @@ def rebalance_after_take(ship: Any, taken_kg: float) -> None:
             take = min(have, left)
             tbl[name] = have - take
             left -= take
+    # GEO-12 slice 2: the TAILINGS POND is hold mass too -- it drains
+    # LAST (processed waste: every other partition goes first) and its
+    # per-heap BOOKS scale with the drained share (the drain_ore_book
+    # pattern -- a jettison that reaches the pond takes book mass with
+    # it, never a silent heap drift).
+    pond = float(stocks.get("tailings", 0.0))
+    if left > 1e-12 and pond > 0.0:
+        take = min(pond, left)
+        stocks["tailings"] = pond - take
+        left -= take
+        _drain_tailings_books(ship, take / pond)
     _sanitize(stocks)
 
 
@@ -557,6 +578,91 @@ def hold_ore_struct_share(ship: Any) -> float:
     return min(1.0, max(0.0, struct / book_w))
 
 
+# --- GEO-12 slice 2: the tailings pond (the per-heap book store) ------------
+
+
+def tailings_store(ship: Any) -> dict[str, dict[str, Any]]:
+    """The ship's per-heap TAILINGS BOOK store (the pond's composition
+    authority, TZ 62.7).
+
+    Additive ship attribute (the o2_vented_kg 3-R pattern: pre-slice
+    pickles resume without it -- getattr-safe, first touch creates it).
+    Each entry is one heap's JSON-safe ``TailingsBook.to_dict()`` row;
+    the store's ``tailings_kg`` sum IS the ``tailings`` partition of
+    ``chain_stocks`` (the pinned identity -- the books describe the
+    pond mass exactly, never more)."""
+    store = getattr(ship, "tailings_heaps", None)
+    if not isinstance(store, dict):
+        store = {}
+        ship.tailings_heaps = store
+    return store
+
+
+def store_tailings_heap(ship: Any, book: Mapping[str, Any]) -> str:
+    """File one heap book into the store; returns the heap id.
+
+    A colliding id (two smelts of the same material at the same tick)
+    gets a deterministic ``#n`` suffix -- ids never overwrite."""
+    store = tailings_store(ship)
+    heap_id = str(book["heap_id"])
+    if heap_id in store:
+        n = 2
+        while f"{heap_id}#{n}" in store:
+            n += 1
+        heap_id = f"{heap_id}#{n}"
+        book = dict(book)
+        book["heap_id"] = heap_id
+    store[heap_id] = dict(book)
+    return heap_id
+
+
+def drop_tailings_heap(ship: Any, heap_id: str) -> dict[str, Any] | None:
+    """Remove one heap book from the store (the re-mill consumed it);
+    None when the id is unknown."""
+    store = tailings_store(ship)
+    return store.pop(str(heap_id), None)
+
+
+def _drain_tailings_books(ship: Any, frac: float) -> None:
+    """Scale every heap book by a pond draw's share (the jettison path).
+
+    Linear scaling keeps each book's own balance exact to BALANCE_EPS
+    (every stream field scales by the same factor) and the rebuild goes
+    through ``TailingsBook.from_dict`` -- the same tamper-refusing
+    validation the loads use; a heap that will not balance never
+    re-enters the store. A no-op on an empty store (the legacy paths)."""
+    if not (0.0 < float(frac) < 1.0):
+        return
+    store = tailings_store(ship)
+    if not store:
+        return
+    from vnp_sim.engineering.tailings import BALANCE_EPS, TailingsBook
+
+    scale = 1.0 - float(frac)
+    for heap_id in sorted(store):
+        d = dict(store[heap_id])
+        d["source_batch_kg"] = float(d["source_batch_kg"]) * scale
+        d["first_pass_yield_kg"] = float(d["first_pass_yield_kg"]) * scale
+        d["tailings_kg"] = float(d["tailings_kg"]) * scale
+        d["residual_content"] = {
+            str(m): float(v) * scale for m, v in dict(d["residual_content"]).items()
+        }
+        d["residual_water_kg"] = float(d["residual_water_kg"]) * scale
+        d["gangue_kg"] = float(d["gangue_kg"]) * scale
+        d["grade_residual_wt"] = float(d["grade_residual_wt"])
+        try:
+            book = TailingsBook.from_dict(d)
+        except ValueError:
+            # a scaled book that will not close to 1e-9: refuse the
+            # drain rather than corrupt the store (the honest guard;
+            # linear scaling of finite masses stays far inside eps).
+            continue
+        if book.tailings_kg <= BALANCE_EPS:
+            store.pop(heap_id, None)
+        else:
+            store[heap_id] = book.to_dict()
+
+
 def add_scrap(ship: Any, kg: float) -> None:
     """Book RECYCLED STRUCTURE mass as SCRAP (PHASE 10-3 item 2, fix V-1).
 
@@ -659,7 +765,7 @@ def remelt_prep_j_per_kg(material: str) -> float:
 
 def _sanitize(stocks: dict[str, Any]) -> None:
     """Drop zero entries; keep the dict JSON-stable for the observation."""
-    for key in ("ore", "feedstock", "scrap"):
+    for key in ("ore", "feedstock", "scrap", "tailings"):
         if float(stocks.get(key, 0.0)) < 1e-9:
             stocks[key] = 0.0
     for table in ("alloy_scrap", "materials", "spares"):
@@ -999,6 +1105,7 @@ __all__ = [
     "chain_budget_kg",
     "chain_power_w",
     "consume_materials",
+    "drop_tailings_heap",
     "electronics_proven",
     "ensure_stocks",
     "fab_energy_j",
@@ -1014,4 +1121,6 @@ __all__ = [
     "rover_process_proven",
     "smelt_energy_j",
     "smelt_pass",
+    "store_tailings_heap",
+    "tailings_store",
 ]

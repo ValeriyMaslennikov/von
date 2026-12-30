@@ -490,6 +490,131 @@ def book_from_smelt(
 
 
 # ---------------------------------------------------------------------------
+# Section 4.5. The physical-separation heap (GEO-12 slice 2, TZ 62.4/62.7)
+# ---------------------------------------------------------------------------
+
+
+def book_from_beneficiation(
+    parcel_kg: float,
+    process_water_kg: float,
+    concentrate_kg: float,
+    concentrate_content: Mapping[str, float],
+    residual_content: Mapping[str, float],
+    heap_id: str,
+    tick: int,
+    *,
+    method: str,
+    heap_water_kg: float,
+    off_stream_kg: float = 0.0,
+) -> TailingsBook:
+    """Derive the heap book from a BENEFICIATION campaign's facts.
+
+    The physical-separation sibling of ``book_from_smelt`` (TZ 62.4:
+    the circuit parcel -> concentrate + tailings; TZ 62.7: the tails
+    keep their composition). The stream semantics map onto the
+    TailingsBook fields one-to-one:
+
+    * ``source_batch_kg`` = parcel + process water (everything the
+      campaign took in);
+    * ``first_pass_yield_kg`` = the CONCENTRATE mass (the campaign's
+      product stream);
+    * ``implied_vents_kg`` = source - yield - heap = the OFF-stream
+      (the water a DRY method drove off as vapor -- a booked counter,
+      never a silent discard; 0 for the wet methods);
+    * the heap closes exactly: residual + water + gangue == tailings,
+      with the gangue DERIVED from the identity so an over-drawn fact
+      cannot hide (the same TZ 62.6 gate, the same BALANCE_EPS).
+
+    Parameters (all deterministic facts of the finished campaign):
+      parcel_kg          -- the mined batch the circuit drew.
+      process_water_kg   -- the wet method's drawn process water (0 for
+                            the dry methods); it rides the heap (the
+                            slurry pond -- real tailings leave as pulp).
+      concentrate_kg     -- the concentrate mass out.
+      concentrate_content -- the concentrate's realized content (the
+                            seam loads it into the smelt books); only
+                            validated here for the <= mass invariant.
+      residual_content   -- the heap's residual realized content per VON
+                            material (what the method did NOT recover --
+                            INCLUDING the non-amenable carriers' rows,
+                            never a silent loss).
+      heap_id, tick      -- the new heap's id and the sim tick.
+      method             -- the circuit's method name (provenance).
+      heap_water_kg      -- the water mass riding the heap (the parcel's
+                            own residual water + the process water).
+      off_stream_kg      -- the dried-off vapor mass (electrostatic
+                            campaigns; 0 otherwise).
+
+    Raises ValueError on any violated fact (NaN/negative masses,
+    concentrate content above the concentrate mass, the residual rows
+    above the heap, a campaign that over-draws the parcel). The returned
+    heap is re-processable through the SAME re-mill machinery (the
+    grade/routability gates apply unchanged).
+    """
+    parcel = _nonneg("parcel_kg", parcel_kg)
+    proc_water = _nonneg("process_water_kg", process_water_kg)
+    conc = _nonneg("concentrate_kg", concentrate_kg)
+    off = _nonneg("off_stream_kg", off_stream_kg)
+    heap_water = _nonneg("heap_water_kg", heap_water_kg)
+    if parcel <= 0.0:
+        raise ValueError("a beneficiation heap needs a parcel (parcel_kg > 0)")
+    source = parcel + proc_water
+    conc_rows: dict[str, float] = {}
+    for mat, kg in dict(concentrate_content or {}).items():
+        v = _nonneg(f"concentrate_content[{mat!r}]", kg)
+        if v > 0.0:
+            conc_rows[str(mat)] = conc_rows.get(str(mat), 0.0) + v
+    if conc_rows and sum(conc_rows.values()) > conc + BALANCE_EPS:
+        raise ValueError(
+            f"concentrate content {sum(conc_rows.values()):.6f} kg exceeds "
+            f"the concentrate mass {conc:.6f} kg -- violated B-1 invariant"
+        )
+    residual: dict[str, float] = {}
+    for mat, kg in dict(residual_content or {}).items():
+        v = _nonneg(f"residual_content[{mat!r}]", kg)
+        if v > 0.0:
+            residual[str(mat)] = residual[str(mat)] + v if str(mat) in residual else v
+    heap = source - conc - off
+    if heap < -BALANCE_EPS:
+        raise ValueError(
+            f"campaign {method!r} over-draws the parcel: concentrate "
+            f"{conc:.6f} + off-stream {off:.6f} > parcel+water {source:.6f}"
+        )
+    heap = max(0.0, heap)
+    if sum(residual.values()) + heap_water > heap + BALANCE_EPS:
+        raise ValueError(
+            f"heap {heap_id!r}: residual {sum(residual.values()):.6f} + water "
+            f"{heap_water:.6f} exceed the heap mass {heap:.6f} kg"
+        )
+    gangue = heap - sum(residual.values()) - heap_water
+    if gangue < -BALANCE_EPS:
+        raise ValueError(f"heap {heap_id!r}: the campaign facts over-draw the heap")
+    gangue = max(0.0, gangue)
+    _check_balance(
+        heap_id,
+        sum(residual.values()),
+        heap_water,
+        gangue,
+        conc,
+        off,
+        source,
+    )
+    grade = sum(residual.values()) / heap if heap > 0.0 else 0.0
+    return TailingsBook(
+        heap_id=str(heap_id),
+        source_batch_kg=source,
+        first_pass_yield_kg=conc,
+        tailings_kg=heap,
+        residual_content=residual,
+        residual_water_kg=heap_water,
+        gangue_kg=gangue,
+        grade_residual_wt=grade,
+        created_tick=int(tick),
+        typed=bool(residual),
+    )
+
+
+# ---------------------------------------------------------------------------
 # Section 5. The re-process plan + executor (a process of its own, TZ 62.7)
 # ---------------------------------------------------------------------------
 
@@ -660,6 +785,7 @@ __all__ = [
     "ReprocessPlan",
     "TailingsBook",
     "apply_reprocess",
+    "book_from_beneficiation",
     "book_from_smelt",
     "legacy_residual_estimate",
     "reprocess_plan",

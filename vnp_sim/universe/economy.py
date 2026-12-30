@@ -842,8 +842,67 @@ class EconomyMixin:
         feed_used = produced / (
             CRUST_FRACTION[material] if _frac_eff is None else _frac_eff
         )
-        smelt_books(ship, feed, feed_used, produced, material, slag)
-        stocks["feedstock"] = feed - feed_used + tailings
+        # GEO-12 slice 2 (TZ 62.7, gated): a TYPED pass books its
+        # returned tails as a per-heap TailingsBook and routes the mass
+        # to the TAILINGS POND -- never back to the feedstock line (the
+        # re-mill is the pond's own campaign; the drawn share's books
+        # LEAVE the live feedstock book with the heap, the per-heap book
+        # is the one authority). The heap lands EXACTLY on the pass's
+        # returned tailings mass (book_from_smelt's balance guarantees
+        # it; the fused clinker books inside the heap's gangue -- the
+        # documented slice-1 convention). An untyped pass (no drawn
+        # rows) keeps the historical return VERBATIM -- slice 1's
+        # honest degradation: the re-mill refuses such heaps anyway.
+        _books_on = books_active()
+        _heap_book = None
+        _pond = False
+        if _books_on:
+            from vnp_sim.engineering import tailings as _tl
+            from vnp_sim.engineering.refinery import b2o3_consumed_kg
+
+            _fbook = getattr(ship, "feed_contained_kg", None) or {}
+            _d = min(1.0, feed_used / feed) if feed > 0.0 else 0.0
+            _drawn = {
+                str(m): float(v) * _d
+                for m, v in sorted(_fbook.items())
+                if float(v) * _d > 0.0
+            }
+            if material == "Glass-borosilicate" and _drawn:
+                # TZ 62.9: the drawn B2O3 FLUX share rides the glass
+                # product OUT of the drawn book (the heap never claims
+                # boron that left in the melt).
+                _flux_used = b2o3_consumed_kg(_fbook, _d, produced)
+                if _flux_used > 0.0:
+                    _left = _drawn.get("B2O3-flux", 0.0) - _flux_used
+                    if _left > 1e-12:
+                        _drawn["B2O3-flux"] = _left
+                    else:
+                        _drawn.pop("B2O3-flux", None)
+            _frac_heap = (
+                float(_frac_eff) if _frac_eff is not None
+                else float(CRUST_FRACTION[material])
+            )
+            _heap_book = _tl.book_from_smelt(
+                feed_used - slag, produced, _drawn, _frac_heap, 0.0,
+                f"{ship_id}:{self.tick}:{material}", self.tick,
+                material=material,
+            )
+            _pond = bool(_drawn)
+        smelt_books(
+            ship, feed, feed_used, produced, material, slag,
+            to_tailings_pond=_pond,
+        )
+        _heap_id = ""
+        if _pond:
+            from vnp_sim.engineering.production import store_tailings_heap
+
+            _heap_id = store_tailings_heap(ship, _heap_book.to_dict())
+            stocks["feedstock"] = feed - feed_used
+            stocks["tailings"] = (
+                max(0.0, float(stocks.get("tailings", 0.0))) + tailings
+            )
+        else:
+            stocks["feedstock"] = feed - feed_used + tailings
         stocks.setdefault("materials", {})[material] = (
             float(stocks["materials"].get(material, 0.0)) + produced
         )
@@ -871,7 +930,135 @@ class EconomyMixin:
             # post-processing fact -- what the drawn feed actually
             # carried; never the ground's hidden truth).
             _payload["mix_frac"] = round(_frac_eff, 4)
+        if _pond and _heap_book is not None:
+            # GEO-12 slice 2 additive: the pass's TAILINGS BOOK (the
+            # per-heap record of what the pond received -- JSON-safe;
+            # consumers tolerate the key's absence: every pre-slice
+            # payload loads unchanged, the backward-compatible rule).
+            _payload["tailings_heap_id"] = _heap_id
+            _payload["tailings_book"] = _heap_book.to_dict()
         self._emit("MATERIALS_SMELTED", **_payload)
+        return True
+
+    def reprocess_tailings(self, ship_id: str, heap_id: str | None = None) -> bool:
+        """GEO-12 slice 2 (TZ PART XX 62.7): the RE-MILL campaign -- one
+        stored tailings heap -> product + a LEANER second heap.
+
+        The heap books ride the smelt seam (a TYPED pass's tails route to
+        the pond, never back to the line); this verb is their consumer --
+        re-processing as its OWN process (``tailings.reprocess_plan``:
+        the 0.003 regrade floor, the 1000 kg campaign floor, the
+        routable target; the second-pass recovery shares sit STRICTLY
+        below the first-pass route shares -- the easy grains are gone;
+        the energy is the primary smelt band x the 2.0 regrind
+        multiplier per kg of product). The product lands in the
+        MATERIALS stock -- the SAME stock the smelt seam fills; the
+        fused share (the production ledger's own 2%) leaves the ship;
+        the LEANER second heap replaces the first in the pond (never
+        zero -- the TZ forbids "everything vanished"). One campaign per
+        call, the WHOLE heap (the batch floor is the plan's own gate).
+        Refusals: prod_chain_off, not_in_orbit, books_off, no_tailings,
+        heap_missing, nothing_reprocessable, tailings_consumed,
+        plant_busy.
+        """
+        ship = self.ships[ship_id]
+        from vnp_sim.engineering import tailings as tl
+        from vnp_sim.engineering.production import (
+            PROD_CHAIN,
+            chain_budget_kg,
+            drop_tailings_heap,
+            ensure_stocks,
+            store_tailings_heap,
+            tailings_store,
+        )
+        from vnp_sim.engineering.refinery import books_active
+
+        if not PROD_CHAIN:
+            return self._fail(ship, "prod_chain_off")
+        if ship.state not in ("ORBITING", "LANDED"):
+            return self._fail(ship, "not_in_orbit")
+        if not books_active():
+            # the heaps only ever book under the typed gates; a flipped-
+            # off gate leaves the store dead data -- refuse honestly.
+            return self._fail(ship, "books_off")
+        store = tailings_store(ship)
+        if not store:
+            return self._fail(ship, "no_tailings")
+        plan = None
+        book = None
+        chosen = str(heap_id) if heap_id is not None else None
+        if chosen is not None:
+            row = store.get(chosen)
+            if row is None:
+                return self._fail(ship, "heap_missing")
+            book = tl.TailingsBook.from_dict(row)
+            plan = tl.reprocess_plan(book)
+        else:
+            # the deterministic default: the first re-millable plan in
+            # the store's id order (richest-first is the AI layer's
+            # choice to make, not the verb's)
+            for hid in sorted(store):
+                cand = tl.TailingsBook.from_dict(store[hid])
+                cand_plan = tl.reprocess_plan(cand)
+                if cand_plan is not None:
+                    book, plan, chosen = cand, cand_plan, hid
+                    break
+        if plan is None or book is None or chosen is None:
+            return self._fail(ship, "nothing_reprocessable")
+        stocks = ensure_stocks(ship)
+        pond_kg = max(0.0, float(stocks.get("tailings", 0.0)))
+        if pond_kg + 1e-9 < book.tailings_kg:
+            # the pond no longer holds this heap's mass (a foreign draw
+            # ate the partition) -- the record's campaign cannot run.
+            return self._fail(ship, "tailings_consumed")
+        # the regrind band over the ONE power window, priced per kg of
+        # product exactly the way the plan energy books it
+        budget = chain_budget_kg(
+            ship,
+            self.tick,
+            plan.energy_kj * 1000.0 / max(plan.yield_kg, 1e-9),
+            self._chain_flux(ship),
+        )
+        if budget + 1e-9 < plan.yield_kg:
+            return self._fail(ship, "plant_busy")
+        outcome = tl.apply_reprocess(book, plan)
+        drop_tailings_heap(ship, chosen)
+        new_id = store_tailings_heap(ship, outcome.tailings.to_dict())
+        stocks["tailings"] = max(
+            0.0,
+            pond_kg - book.tailings_kg + outcome.tailings.tailings_kg,
+        )
+        stock_mats = stocks.setdefault("materials", {})
+        stock_mats[plan.target_material] = (
+            float(stock_mats.get(plan.target_material, 0.0))
+            + outcome.produced_kg
+        )
+        ship.hold_kg = max(0.0, ship.hold_kg - outcome.fused_kg)
+        ship.plant_wear = min(1.0, ship.plant_wear + plan.wear)
+        # V-9 fix (see refine_ore): bank BEFORE the stamp.
+        self._bank_reactor_chain_work(ship)  # PHASE 3-R: the bus worked
+        ship.chain_tick = self.tick
+        # V-8b (§18): the new window starts clean (one bookkeeping).
+        ship.burn_draw_w_s = 0.0
+        ship.zbo_draw_w_s = 0.0  # N43: the coolers' window closes with it
+        self._record_chain_op("reprocess")  # the proven-practice ledger
+        # the through balance (TZ 62.6, pinned): heap_before == produced
+        # + fused + heap_after, exact to the books' own 1e-9.
+        self._emit(
+            "TAILINGS_REPROCESSED",
+            ship_id=ship_id,
+            planet_id=ship.planet_id,
+            heap_id=chosen,
+            new_heap_id=new_id,
+            material=plan.target_material,
+            produced_kg=round(outcome.produced_kg, 1),
+            fused_kg=round(outcome.fused_kg, 1),
+            energy_kj=round(outcome.energy_kj, 1),
+            time_min=round(outcome.time_min, 1),
+            wear=round(ship.plant_wear, 4),
+            grade_residual_wt=round(book.grade_residual_wt, 6),
+            tailings_book=outcome.tailings.to_dict(),
+        )
         return True
 
     def fabricate_part(self, ship_id: str, kind: str) -> bool:
@@ -1419,19 +1606,30 @@ class EconomyMixin:
             # VERBATIM -- the premium prices the PARCEL's own structural
             # fact on the seam, TZ 29.1).
             _j_per_kg_product = chain.energy_j_per_kg_product
-            from vnp_sim.engineering.production import hold_ore_struct_share
             from vnp_sim.engineering.refinery import (
                 books_active as _TM,
             )
             from vnp_sim.engineering.refinery import (
-                structural_premium_j_per_kg_h2o as _prem,
+                ship_water_class_mix as _wclasses,
+            )
+            from vnp_sim.engineering.refinery import (
+                water_class_premium_j_per_kg_h2o as _wprem,
             )
 
             if _TM():
-                _sf = hold_ore_struct_share(ship)
-                if _sf > 0.0 and chain.product_per_ore > 0.0:
+                # GEO-12 slice 2 (TZ 62.10): the water-CLASS premium --
+                # the class generalization of the GEO-6 structural
+                # premium. The structural share pays the SAME 2.2 MJ/kg
+                # dehydration band (ONE mechanism, the exact reduction
+                # pinned); the additive PORE/ADSORBED classes pay their
+                # own routes the flat S2 never covered -- zero until the
+                # state-side books carry them (the registered seam).
+                _pl = self.planet(ship.planet_id) if ship.planet_id else None
+                _temp = getattr(_pl, "temp_c", None) if _pl is not None else None
+                _prem_j = _wprem(_wclasses(ship, _temp))
+                if _prem_j > 0.0 and chain.product_per_ore > 0.0:
                     _h2o_per_kg = (1.0 / chain.product_per_ore) * float(water)
-                    _j_per_kg_product += _prem(_sf) * _h2o_per_kg
+                    _j_per_kg_product += _prem_j * _h2o_per_kg
             conv = min(
                 space,
                 ship.hold_kg * chain.product_per_ore,
@@ -2213,22 +2411,29 @@ class EconomyMixin:
             # GEO-6 (gated): the structural-water premium rides the SAME
             # window basis (the mineral-bound share of the booked water;
             # the staged module stays VERBATIM -- TZ 29.1).
-            from vnp_sim.engineering.production import hold_ore_struct_share
             from vnp_sim.engineering.refinery import (
                 books_active as _TM,
             )
             from vnp_sim.engineering.refinery import (
-                structural_premium_j_per_kg_h2o as _prem,
+                ship_water_class_mix as _wclasses,
+            )
+            from vnp_sim.engineering.refinery import (
+                water_class_premium_j_per_kg_h2o as _wprem,
             )
 
             if _TM():
-                _sf = hold_ore_struct_share(ship)
-                if _sf > 0.0 and water > 0.0:
+                # GEO-12 slice 2 (TZ 62.10): the water-CLASS premium
+                # (see refine_propellant -- the exact reduction to the
+                # GEO-6 binary premium for today's books, pinned).
+                _pl = self.planet(ship.planet_id) if ship.planet_id else None
+                _temp = getattr(_pl, "temp_c", None) if _pl is not None else None
+                _prem_j = _wprem(_wclasses(ship, _temp))
+                if _prem_j > 0.0 and water > 0.0:
                     from vnp_sim.engineering.prop_stages import staged_plan
 
                     _ppr = staged_plan(water).product_per_ore
                     if _ppr > 0.0:
-                        synth_j_per_kg += _prem(_sf) * (
+                        synth_j_per_kg += _prem_j * (
                             (1.0 / _ppr) * float(water)
                         )
         else:
