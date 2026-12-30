@@ -36,6 +36,7 @@ decorative concentration (section 14). These pins hold:
 from __future__ import annotations
 
 import inspect
+import itertools
 import math
 from dataclasses import replace
 
@@ -813,6 +814,171 @@ def test_block_panel_spreads_grade_and_refuses_geometryless(real_maps) -> None:
     assert bare is not None
     with pytest.raises(ValueError):
         od.block_panel(bare)
+
+
+
+# ------------- GEO-9 slice 3: the reserve ledger (TZ 59.6) -----------------
+
+_FULL_REACH = od.TechnicalCaps(rig_reach_m=1.0e6)
+_ROVER = od.TechnicalCaps(rig_reach_m=2.0)
+_NO_ECON = od.Economics()
+
+
+def test_ledger_chain_is_monotone_over_the_corpus(real_maps) -> None:
+    """TZ 59.6: every stage <= its parent, for every deposit x every
+    knowledge grade x both equipment states (the chain is the pin)."""
+    for _pid, entry in real_maps.items():
+        for d in _all_deposits(entry):
+            for grade in od.KNOWLEDGE_DRESSING:
+                for caps in (_FULL_REACH, _ROVER):
+                    led = od.reserve_ledger(d, grade, caps, _NO_ECON)
+                    assert led.geological_kg == pytest.approx(
+                        d.rock_mass_kg, rel=1e-12), d.did
+                    assert led.mineral_resource_kg == pytest.approx(
+                        d.rock_mass_kg * d.ore_share, rel=1e-12), d.did
+                    chain = (led.geological_kg, led.mineral_resource_kg,
+                             led.classified_resource_kg,
+                             led.technically_recoverable_kg,
+                             led.economically_extractable_kg)
+                    for big, small in itertools.pairwise(chain):
+                        assert small <= big * (1.0 + 1e-9) + 1e-9, d.did
+
+
+def test_low_knowledge_cuts_the_confident_share_never_invents(
+        real_maps) -> None:
+    """The CRIRSCO/NI 43-101 honesty: inferred < indicated < measured <
+    confirmed on the SAME body, every classified share <= the mineral
+    resource (a low class CUTS the confident share; the geological and
+    resource books stay untouched), and an unknown grade is refused."""
+    for _pid, entry in real_maps.items():
+        for d in _all_deposits(entry):
+            led = {}
+            for grade, want in (("inferred", 0.30), ("indicated", 0.60),
+                                ("measured", 0.90), ("confirmed", 1.00)):
+                one = od.reserve_ledger(d, grade, _FULL_REACH, _NO_ECON)
+                led[grade] = one
+                assert one.classified_resource_kg == pytest.approx(
+                    one.mineral_resource_kg * want, rel=1e-12), d.did
+                assert one.classified_resource_kg \
+                    <= one.mineral_resource_kg * (1.0 + 1e-9), d.did
+                # the resource/geology books do not move with knowledge
+                assert one.geological_kg == pytest.approx(
+                    d.rock_mass_kg, rel=1e-12), d.did
+                assert one.mineral_resource_kg == pytest.approx(
+                    d.rock_mass_kg * d.ore_share, rel=1e-12), d.did
+            assert led["inferred"].classified_resource_kg \
+                < led["indicated"].classified_resource_kg \
+                < led["measured"].classified_resource_kg \
+                < led["confirmed"].classified_resource_kg, d.did
+            with pytest.raises(ValueError):
+                od.reserve_ledger(d, "proven-by-the-simulator",
+                                  _FULL_REACH, _NO_ECON)
+
+
+def test_rig_reach_and_access_slice_the_technical_share(real_maps) -> None:
+    """TZ 59.6: the same body differs by equipment -- a 2 m rover cannot
+    touch a deep body (technical == 0), a full-reach rig recovers the
+    depth fraction EXACTLY, and the access class gate cuts independently
+    of the nominal reach."""
+    for _pid, entry in real_maps.items():
+        for d in _all_deposits(entry):
+            rover = od.reserve_ledger(d, "confirmed", _ROVER, _NO_ECON)
+            full = od.reserve_ledger(d, "confirmed", _FULL_REACH, _NO_ECON)
+            bottom = d.depth_top_m + d.thickness_m
+            if d.depth_top_m >= _ROVER.rig_reach_m:
+                assert rover.technically_recoverable_kg == 0.0, d.did
+            else:
+                want = (min(bottom, _ROVER.rig_reach_m) - d.depth_top_m) \
+                    / d.thickness_m
+                assert rover.technically_recoverable_kg == pytest.approx(
+                    full.classified_resource_kg * want, rel=1e-9), d.did
+            # full reach: the whole classified share is technically there
+            assert full.technically_recoverable_kg == pytest.approx(
+                full.classified_resource_kg, rel=1e-12), d.did
+            # the access gate: a scoop-only rig cannot open a deep body
+            if d.access_class == "deep":
+                scoop = od.TechnicalCaps(rig_reach_m=1.0e6,
+                                         access_classes=("surface",))
+                cut = od.reserve_ledger(d, "confirmed", scoop, _NO_ECON)
+                assert cut.technically_recoverable_kg == 0.0, d.did
+                assert ("access:deep", False) in cut.gates
+
+
+def test_economic_gates_cut_and_none_stays_none(real_maps) -> None:
+    """Every EVALUATED economic cap can zero the economic share; an
+    unpriced (None) cap is never a silent gate -- all-None economics
+    pass the technical share through EXACTLY (unknown stays unknown)."""
+    for _pid, entry in real_maps.items():
+        for d in _all_deposits(entry):
+            base = od.reserve_ledger(d, "confirmed", _FULL_REACH, _NO_ECON)
+            assert base.economically_extractable_kg == pytest.approx(
+                base.technically_recoverable_kg, rel=1e-12), d.did
+            # depth cap below the deposit's top kills the case
+            shallow_econ = od.Economics(max_depth_m=max(0.0, d.depth_top_m - 1.0))
+            led = od.reserve_ledger(d, "confirmed", _FULL_REACH, shallow_econ)
+            assert led.economically_extractable_kg == 0.0, d.did
+            assert ("econ:depth", False) in led.gates
+            # strip-ratio cap just under the body's honest ratio kills it
+            ratio = d.overburden_kg / d.rock_mass_kg
+            tight = od.Economics(max_strip_ratio=ratio * 0.99)
+            led = od.reserve_ledger(d, "confirmed", _FULL_REACH, tight)
+            assert led.economically_extractable_kg == 0.0, d.did
+            assert ("econ:strip-ratio", False) in led.gates
+            loose = od.Economics(max_strip_ratio=ratio * 1.01 + 1e-9)
+            led = od.reserve_ledger(d, "confirmed", _FULL_REACH, loose)
+            assert led.economically_extractable_kg == pytest.approx(
+                led.technically_recoverable_kg, rel=1e-12), d.did
+            # energy: a cap below the caller-priced intensity kills it
+            hot = od.Economics(energy_intensity_kj_per_kg=100.0,
+                               max_energy_kj_per_kg=50.0)
+            led = od.reserve_ledger(d, "confirmed", _FULL_REACH, hot)
+            assert led.economically_extractable_kg == 0.0, d.did
+            assert ("econ:energy", False) in led.gates
+            # a cap without a priced intensity is unevaluable: no gate
+            half = od.Economics(max_energy_kj_per_kg=1.0)
+            led = od.reserve_ledger(d, "confirmed", _FULL_REACH, half)
+            assert led.economically_extractable_kg == pytest.approx(
+                led.technically_recoverable_kg, rel=1e-12), d.did
+            assert not any(name == "econ:energy"
+                           for name, _ in led.gates)
+
+
+def test_ledger_books_mined_and_remaining_honestly(real_maps) -> None:
+    """mined is a FACT: remaining = economic - mined exactly (mined = 0
+    -> remaining == economic); mining past the economic estimate leaves
+    the honest NEGATIVE overshoot -- kept, never clamped; a negative
+    mined mass refuses; the ledger is JSON-safe."""
+    import json
+
+    entry = next(iter(real_maps.values()))
+    d = next(iter(_all_deposits(entry)))
+    led0 = od.reserve_ledger(d, "confirmed", _FULL_REACH, _NO_ECON)
+    assert led0.remaining_kg == pytest.approx(
+        led0.economically_extractable_kg, rel=1e-12)
+    half = 0.5 * led0.economically_extractable_kg
+    led1 = od.reserve_ledger(d, "confirmed", _FULL_REACH, _NO_ECON,
+                             mined_kg=half)
+    assert led1.remaining_kg == pytest.approx(
+        led1.economically_extractable_kg - half, rel=1e-12, abs=1e-6)
+    over = od.reserve_ledger(d, "confirmed", _FULL_REACH, _NO_ECON,
+                             mined_kg=led0.economically_extractable_kg * 2.0)
+    assert over.remaining_kg < 0.0  # the honest overshoot, never clamped
+    with pytest.raises(ValueError):
+        od.reserve_ledger(d, "confirmed", _FULL_REACH, _NO_ECON,
+                          mined_kg=-1.0)
+    facts = json.loads(json.dumps(led0.to_facts()))
+    rebuilt = od.ReserveLedger(
+        did=facts["did"], dtype=facts["dtype"],
+        knowledge_grade=facts["knowledge_grade"],
+        geological_kg=facts["geological_kg"],
+        mineral_resource_kg=facts["mineral_resource_kg"],
+        classified_resource_kg=facts["classified_resource_kg"],
+        technically_recoverable_kg=facts["technically_recoverable_kg"],
+        economically_extractable_kg=facts["economically_extractable_kg"],
+        mined_kg=facts["mined_kg"], remaining_kg=facts["remaining_kg"],
+        gates=tuple((n, bool(ok)) for n, ok in facts["gates"]),
+    )
+    assert rebuilt == led0
 
 
 def test_module_purity_no_rng_outside_streams() -> None:

@@ -1090,6 +1090,212 @@ def block_panel(deposit: DepositModel) -> BlockPanel:
     )
 
 
+
+
+# ---------------------------------------------------------------------------
+# Section 3.7. GEO-9 slice 3: the RESERVE LEDGER (TZ section 59.6)
+# ---------------------------------------------------------------------------
+
+# The knowledge-class dressing of the mineral resource -- the honest
+# Class-C "exploration discount" of CONFIDENCE (never of mass):
+#   inferred 0.30 / indicated 0.60 / measured 0.90 / confirmed 1.00.
+# Terrestrial resource/reserve codes (CRIRSCO family, NI 43-101) classify
+# resources by confidence and FORBID converting Inferred material to
+# reserves without infill drilling -- an Inferred tonne is NOT a Measured
+# tonne. No code publishes a single scalar conversion; these conservative
+# central values dress the CONFIDENT SHARE of the resource for planning
+# and are labelled Class-C for exactly that reason. A low knowledge class
+# CUTS the confident share; it never invents or destroys mass (the
+# geological and mineral-resource books stay untouched).
+# "measured" is the GEO-10 dense-drilling grade (infill between the
+# sensing classes); sensing.contact tops out at "confirmed".
+KNOWLEDGE_DRESSING: dict[str, float] = {
+    "inferred": 0.30,
+    "indicated": 0.60,
+    "measured": 0.90,
+    "confirmed": 1.00,
+}
+
+
+@dataclass(frozen=True)
+class TechnicalCaps:
+    """The PROBE's own reach (a parameter, never a code constant): the TZ
+    59.6 rule that the same body is minable for an industrial complex and
+    out of reach for a small rover. ``rig_reach_m`` -- the honest maximum
+    drilling depth of the equipment on site; ``access_classes`` -- the
+    depth classes the equipment can open at all (a scoop cannot work a
+    "deep" body whatever its nominal reach)."""
+
+    rig_reach_m: float
+    access_classes: tuple[str, ...] = ("surface", "shallow", "deep")
+
+
+@dataclass(frozen=True)
+class Economics:
+    """The caller's economic cutoffs (parameters for the GEO-11
+    classifier; the world layer never invents prices). Every cap is
+    Optional: None means NOT PRICED -- an unpriced constraint is never
+    silently passed or failed (the unknown stays unknown, never a
+    convenient constant).
+
+    ``max_depth_m`` -- the depth beyond which the overburden/haul cost
+    kills the case (compared against the deposit's TOP).  ``max_strip_ratio``
+    -- the waste:ore-rock cap, compared against the deposit's own
+    overburden_kg / rock_mass_kg (the honest stripping ratio of this
+    model's slab geometry).  ``energy_intensity_kj_per_kg`` -- the
+    processing energy per ore kg, PRICED BY THE CALLER from the refinery's
+    own tables (the world layer has no energy book; importing the
+    engineering layer is architecturally illegal); ``max_energy_kj_per_kg``
+    -- the energy budget cap. An energy cap without a priced intensity is
+    an unevaluable gate and is not recorded.
+    """
+
+    max_depth_m: float | None = None
+    max_strip_ratio: float | None = None
+    energy_intensity_kj_per_kg: float | None = None
+    max_energy_kj_per_kg: float | None = None
+
+
+@dataclass(frozen=True)
+class ReserveLedger:
+    """The TZ 59.6 mass chain of ONE deposit under ONE (knowledge,
+    equipment, economics) state -- JSON-safe, every stage in kg of ore
+    rock:
+
+    geological_kg (the drawn rock mass, never re-estimated) >=
+    mineral_resource_kg (= geological x ore_share -- the ore assemblage)
+    >= classified_resource_kg (x the knowledge dressing -- the CONFIDENT
+    share; the low class cuts, never invents) >=
+    technically_recoverable_kg (x the depth fraction inside the rig's
+    honest reach, 0 where the equipment cannot open the access class) >=
+    economically_extractable_kg (x the evaluated economic gates) >=
+    mined_kg (a FACT passed by the caller) ... remaining_kg = economic -
+    mined (a NEGATIVE remainder is the honest overshoot: mining beyond
+    the economic estimate -- the fact is kept, never silently clamped).
+
+    ``gates`` records every evaluated cut as (name, passed) for the
+    GEO-11 classifier. The chain's monotonicity is enforced with a RAISE
+    (1e-9): a ledger that invents mass cannot be constructed.
+    """
+
+    did: str
+    dtype: str
+    knowledge_grade: str
+    geological_kg: float
+    mineral_resource_kg: float
+    classified_resource_kg: float
+    technically_recoverable_kg: float
+    economically_extractable_kg: float
+    mined_kg: float
+    remaining_kg: float
+    gates: tuple[tuple[str, bool], ...]
+
+    def to_facts(self) -> dict:
+        """JSON-safe view (the GEO-11 planning seam)."""
+        return {
+            "did": self.did, "dtype": self.dtype,
+            "knowledge_grade": self.knowledge_grade,
+            "geological_kg": self.geological_kg,
+            "mineral_resource_kg": self.mineral_resource_kg,
+            "classified_resource_kg": self.classified_resource_kg,
+            "technically_recoverable_kg": self.technically_recoverable_kg,
+            "economically_extractable_kg": self.economically_extractable_kg,
+            "mined_kg": self.mined_kg, "remaining_kg": self.remaining_kg,
+            "gates": [[name, ok] for name, ok in self.gates],
+        }
+
+
+def reserve_ledger(
+    deposit: DepositModel,
+    knowledge_grade: str,
+    technical_caps: TechnicalCaps,
+    economics: Economics,
+    *,
+    mined_kg: float = 0.0,
+) -> ReserveLedger:
+    """Dress the deposit's books down the TZ 59.6 chain.
+
+    The knowledge grade, the technical caps and the economics are ALL
+    PARAMETERS -- the truth layer never awards itself a reserve class
+    (``reserve_class`` stays "inferred" for GEO-4/5 measurements to move;
+    the sim-opinion rule of TZ 59.6). Deterministic pure arithmetic on
+    the record -- no draws, no stream, no state.
+    """
+    factor = KNOWLEDGE_DRESSING.get(knowledge_grade)
+    if factor is None:
+        raise ValueError(
+            f"unknown knowledge grade {knowledge_grade!r} -- the ledger "
+            "never guesses a class (known: "
+            f"{sorted(KNOWLEDGE_DRESSING)})"
+        )
+    if mined_kg < 0.0:
+        raise ValueError(f"negative mined mass {mined_kg!r}")
+    if technical_caps.rig_reach_m < 0.0:
+        raise ValueError("a rig cannot have negative reach")
+    geological = deposit.rock_mass_kg
+    resource = geological * deposit.ore_share
+    classified = resource * factor
+    # -- technical: the honest depth fraction inside the rig's reach -----
+    top = deposit.depth_top_m
+    bottom = top + deposit.thickness_m
+    if top >= technical_caps.rig_reach_m:
+        depth_frac = 0.0
+    else:
+        depth_frac = min(1.0, (min(bottom, technical_caps.rig_reach_m) - top)
+                         / deposit.thickness_m)
+    access_ok = deposit.access_class in technical_caps.access_classes
+    technical = classified * depth_frac * (1.0 if access_ok else 0.0)
+    # -- economic: every EVALUATED gate (None = not priced, not recorded) -
+    gates: list[tuple[str, bool]] = [
+        ("rig-reach", depth_frac > 0.0),
+        (f"access:{deposit.access_class}", access_ok),
+    ]
+    econ_ok = True
+    if economics.max_depth_m is not None:
+        ok = deposit.depth_top_m <= economics.max_depth_m
+        gates.append(("econ:depth", ok))
+        econ_ok = econ_ok and ok
+    if economics.max_strip_ratio is not None:
+        strip = deposit.overburden_kg / geological  # waste : ore-rock
+        ok = strip <= economics.max_strip_ratio
+        gates.append(("econ:strip-ratio", ok))
+        econ_ok = econ_ok and ok
+    if economics.energy_intensity_kj_per_kg is not None \
+            and economics.max_energy_kj_per_kg is not None:
+        ok = economics.energy_intensity_kj_per_kg \
+            <= economics.max_energy_kj_per_kg
+        gates.append(("econ:energy", ok))
+        econ_ok = econ_ok and ok
+    economic = technical * (1.0 if econ_ok else 0.0)
+    remaining = economic - mined_kg
+    ledger = ReserveLedger(
+        did=deposit.did, dtype=deposit.dtype,
+        knowledge_grade=knowledge_grade,
+        geological_kg=geological, mineral_resource_kg=resource,
+        classified_resource_kg=classified,
+        technically_recoverable_kg=technical,
+        economically_extractable_kg=economic,
+        mined_kg=mined_kg, remaining_kg=remaining,
+        gates=tuple(gates),
+    )
+    # the monotone chain is a construction invariant: a ledger that
+    # invents mass refuses to exist (the 1e-9 mass rule)
+    chain = ((ledger.geological_kg, ledger.mineral_resource_kg,
+              "resource"), (ledger.mineral_resource_kg,
+                            ledger.classified_resource_kg, "classified"),
+             (ledger.classified_resource_kg,
+              ledger.technically_recoverable_kg, "technical"),
+             (ledger.technically_recoverable_kg,
+              ledger.economically_extractable_kg, "economic"))
+    for big, small, label in chain:
+        if small > big * (1.0 + 1e-9) + 1e-9:
+            raise ValueError(
+                f"{deposit.did}: the {label} stage exceeds its parent "
+                f"({small!r} > {big!r}) -- the ledger must stay monotone"
+            )
+    return ledger
+
+
 @dataclass(frozen=True)
 class DepositModel:
     """One typed deposit: the full TZ section 12 property set.
@@ -1813,18 +2019,23 @@ __all__ = [
     "DEPOSIT_TYPES",
     "FORM_SPECS",
     "GENETIC_FORMS",
+    "KNOWLEDGE_DRESSING",
     "PHASE_TARGETS",
     "RECOVERY_ROUTES",
     "BlockPanel",
     "DepositGeometry",
     "DepositModel",
     "DepositType",
+    "Economics",
+    "ReserveLedger",
     "SubsurfaceLayer",
+    "TechnicalCaps",
     "TypedDepositMap",
     "block_panel",
     "deposit_geometry",
     "deposit_invariants",
     "generate_typed_deposits",
     "local_detail",
+    "reserve_ledger",
     "subsurface_column",
 ]
