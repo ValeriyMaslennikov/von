@@ -903,6 +903,193 @@ def _body_gates(planet: PlanetFacts,
 # ---------------------------------------------------------------------------
 
 
+
+
+# ---------------------------------------------------------------------------
+# Section 3.6. GEO-9 slice 3: the BLOCK PANEL (TZ section 59.3)
+# ---------------------------------------------------------------------------
+
+# The vertical slice scale of the panel: ~25 m -- the mining bench/stope
+# order of magnitude (open pits mine 10-15 m benches, underground lifts
+# run 30-50 m; the honest middle, Class-C). NOT a geological claim: the
+# slice count is capped at 4 regardless of thickness.
+_PANEL_SLICE_M = 25.0
+_PANEL_MAX_SIDE = 4  # the footprint is capped at 4x4 columns, depth <= 4 slices
+
+
+@dataclass(frozen=True)
+class BlockPanel:
+    """The deposit's regular block model (TZ 59.3): up to 4x4 footprint
+    columns x up to 4 vertical slices over [depth_top, depth_top +
+    thickness] -- computationally sane, spatially explicit, and closed on
+    the deposit's own books EXACTLY:
+
+    * ``sum(masses_kg) == rock_mass_kg`` to 1e-9 (a violation RAISES --
+      the mass/chemistry rule; the panel never invents or loses rock);
+    * the mass-weighted mean of ``grade_mult`` is EXACTLY 1.0, so the
+      mass-weighted average block grade equals the deposit's ``grade_wt``
+      to 1e-9 -- the panel TEXTURES the grade, it never re-grades the
+      body (TZ 15.5: refine, never rewrite).
+
+    ``block_at(ix, iz)`` -> (mass_kg, grade_multiplier, useful_fraction):
+    the block's rock mass, its grade multiplier against the deposit mean,
+    and the block's own useful-component fraction (``grade_wt`` x the
+    multiplier). ``slice_range(iz)`` -> the slice's (top_m, bottom_m).
+    Blocks are keyed column-major: b(ix, iz) = ix * n_slices + iz.
+    All block parameters are SHA-derived from the block identity (no
+    stream, no state); two builds of the same deposit are identical.
+    """
+
+    did: str
+    grade_wt: float
+    rock_mass_kg: float
+    top_m: float
+    bottom_m: float
+    nx: int
+    ny: int
+    n_slices: int
+    masses_kg: tuple[float, ...]
+    grade_mult: tuple[float, ...]
+
+    @property
+    def n_columns(self) -> int:
+        return self.nx * self.ny
+
+    def block_at(self, ix: int, iz: int) -> tuple[float, float, float]:
+        """(mass_kg, grade_multiplier, useful fraction) of block (ix, iz)."""
+        if not (0 <= ix < self.n_columns and 0 <= iz < self.n_slices):
+            raise IndexError(
+                f"block ({ix}, {iz}) outside the panel "
+                f"({self.n_columns} columns x {self.n_slices} slices)"
+            )
+        b = ix * self.n_slices + iz
+        m = self.masses_kg[b]
+        mult = self.grade_mult[b]
+        return m, mult, self.grade_wt * mult
+
+    def slice_range(self, iz: int) -> tuple[float, float]:
+        """The (top_m, bottom_m) depth interval of vertical slice iz."""
+        if not 0 <= iz < self.n_slices:
+            raise IndexError(f"slice {iz} outside the panel")
+        dz = (self.bottom_m - self.top_m) / self.n_slices
+        return self.top_m + iz * dz, self.top_m + (iz + 1) * dz
+
+    def to_facts(self) -> dict:
+        """JSON-safe view (the GEO-10/12 consumption seam)."""
+        return {
+            "did": self.did, "grade_wt": self.grade_wt,
+            "rock_mass_kg": self.rock_mass_kg,
+            "top_m": self.top_m, "bottom_m": self.bottom_m,
+            "nx": self.nx, "ny": self.ny, "n_slices": self.n_slices,
+            "masses_kg": list(self.masses_kg),
+            "grade_mult": list(self.grade_mult),
+        }
+
+    def __post_init__(self) -> None:
+        nb = self.nx * self.ny * self.n_slices
+        if not (1 <= self.nx <= _PANEL_MAX_SIDE
+                and 1 <= self.ny <= _PANEL_MAX_SIDE
+                and 1 <= self.n_slices <= _PANEL_MAX_SIDE):
+            raise ValueError(
+                f"panel shape {self.nx}x{self.ny}x{self.n_slices} exceeds "
+                f"the {_PANEL_MAX_SIDE}x{_PANEL_MAX_SIDE}x"
+                f"{_PANEL_MAX_SIDE} cap"
+            )
+        if len(self.masses_kg) != nb or len(self.grade_mult) != nb:
+            raise ValueError(f"panel books must hold {nb} blocks")
+        if self.bottom_m <= self.top_m:
+            raise ValueError("the panel's depth interval is empty")
+        if self.rock_mass_kg <= 0.0:
+            raise ValueError("the panel needs a positive rock mass")
+        total = math.fsum(self.masses_kg)
+        if abs(total - self.rock_mass_kg) \
+                > 1e-9 * max(1.0, abs(self.rock_mass_kg)):
+            raise ValueError(
+                f"the panel must carry the deposit's rock mass EXACTLY: "
+                f"{total!r} vs {self.rock_mass_kg!r}"
+            )
+        weighted = math.fsum(m * t for m, t in zip(self.masses_kg,
+                                                   self.grade_mult,
+                                                   strict=True))
+        if abs(weighted - self.rock_mass_kg) \
+                > 1e-9 * max(1.0, abs(self.rock_mass_kg)):
+            raise ValueError(
+                f"the mass-weighted mean grade multiplier must be EXACTLY "
+                f"1.0: got {weighted / self.rock_mass_kg!r}"
+            )
+        if not all(m > 0.0 for m in self.masses_kg):
+            raise ValueError("every block carries positive rock mass")
+        if not all(t > 0.0 for t in self.grade_mult):
+            raise ValueError("every block's grade multiplier is positive")
+
+
+def block_panel(deposit: DepositModel) -> BlockPanel:
+    """Build the deposit's block panel (TZ 59.3) -- a PURE function.
+
+    The footprint splits into at most 4x4 columns (the column count never
+    exceeds the deposit's own ``area_cells``; the along/across split
+    follows the genetic ``aspect_ratio``), the depth interval into at
+    most 4 slices of ~25 m or coarser (the bench/stope scale, Class-C).
+    Every block's mass share and grade multiplier is the SHA hash of its
+    identity -- NO episode stream is created or consumed. The grade
+    spread scales with the deposit's own ``heterogeneity`` (the GEO-3
+    nugget proxy): multipliers span [1-h, 1+h] around the mean before
+    normalization, so a vein's panel is richer and poorer than its
+    district mean exactly as the nugget effect demands.
+
+    Refuses a record without its genetic geometry (a hand-built deposit
+    must grow one first -- the panel is geometry-derived by construction).
+    """
+    if deposit.geometry is None:
+        raise ValueError(
+            f"{deposit.did}: the block panel is derived from the genetic "
+            "geometry -- build one with deposit_geometry() first"
+        )
+    pid = deposit.did.split("#", 1)[0]
+    # -- the footprint split: coverage first, then the aspect match ------
+    n_col = min(_PANEL_MAX_SIDE * _PANEL_MAX_SIDE,
+                max(1, int(deposit.area_cells)))
+    aspect = max(deposit.geometry.aspect_ratio, 1e-9)
+    best: tuple[int, float, int, int] | None = None
+    for nx in range(1, _PANEL_MAX_SIDE + 1):
+        for ny in range(1, _PANEL_MAX_SIDE + 1):
+            if nx * ny > n_col:
+                continue
+            key = (nx * ny, -abs(math.log(aspect / (nx / ny))))
+            if best is None or key > (best[0], best[1]):
+                best = (nx * ny, key[1], nx, ny)
+    assert best is not None  # (1, 1) always fits
+    nx, ny = best[2], best[3]
+    n_slices = min(_PANEL_MAX_SIDE,
+                   max(1, math.ceil(deposit.thickness_m / _PANEL_SLICE_M)))
+    nb = nx * ny * n_slices
+    # -- the mass book: SHA shares, EXACT closure on the deposit's rock --
+    raw = [0.1 + 0.9 * _sha_uniform("geo9", deposit.did, pid,
+                                    "block", "mass", i)
+           for i in range(nb)]
+    raw_total = math.fsum(raw)
+    masses = [deposit.rock_mass_kg * r / raw_total for r in raw]
+    masses[-1] += deposit.rock_mass_kg - math.fsum(masses)  # the fp residual
+    # -- the grade texture: SHA multipliers, mass-weighted mean EXACTLY 1 -
+    h = min(max(deposit.heterogeneity, 0.0), 0.95)
+    graw = [1.0 + h * (2.0 * _sha_uniform("geo9", deposit.did, pid,
+                                          "block", "grade", i) - 1.0)
+            for i in range(nb)]
+    mean = math.fsum(m * g for m, g in zip(masses, graw, strict=True)) \
+        / deposit.rock_mass_kg
+    mult = [g / mean for g in graw]
+    mult[-1] += (deposit.rock_mass_kg - math.fsum(
+        m * t for m, t in zip(masses, mult, strict=True))) / masses[-1]
+    return BlockPanel(
+        did=deposit.did, grade_wt=deposit.grade_wt,
+        rock_mass_kg=deposit.rock_mass_kg,
+        top_m=deposit.depth_top_m,
+        bottom_m=deposit.depth_top_m + deposit.thickness_m,
+        nx=nx, ny=ny, n_slices=n_slices,
+        masses_kg=tuple(masses), grade_mult=tuple(mult),
+    )
+
+
 @dataclass(frozen=True)
 class DepositModel:
     """One typed deposit: the full TZ section 12 property set.
@@ -1628,11 +1815,13 @@ __all__ = [
     "GENETIC_FORMS",
     "PHASE_TARGETS",
     "RECOVERY_ROUTES",
+    "BlockPanel",
     "DepositGeometry",
     "DepositModel",
     "DepositType",
     "SubsurfaceLayer",
     "TypedDepositMap",
+    "block_panel",
     "deposit_geometry",
     "deposit_invariants",
     "generate_typed_deposits",

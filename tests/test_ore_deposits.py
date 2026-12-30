@@ -717,6 +717,104 @@ def test_geometry_leaves_the_mass_books_untouched(real_maps) -> None:
                 d.rock_mass_kg * d.ore_share, rel=1e-12), d.did
 
 
+
+# ------------- GEO-9 slice 3: the block panel (TZ 59.3) --------------------
+
+
+def test_block_panel_closes_the_mass_book_exactly(real_maps) -> None:
+    """The panel's blocks sum to the deposit's rock mass EXACTLY (the
+    1e-9 mass rule is enforced INSIDE the builder -- and pinned here over
+    the whole corpus: the panel never invents or loses rock)."""
+    for _pid, entry in real_maps.items():
+        for d in _all_deposits(entry):
+            panel = od.block_panel(d)
+            total = math.fsum(panel.masses_kg)
+            assert total == pytest.approx(d.rock_mass_kg, rel=1e-9), d.did
+            assert all(m > 0.0 for m in panel.masses_kg), d.did
+
+
+def test_block_panel_mean_grade_equals_the_deposit_grade(real_maps) -> None:
+    """The mass-weighted mean multiplier is EXACTLY 1.0: the panel
+    TEXTURES the grade (the nugget spread), it never re-grades the body
+    (TZ 15.5 refine-never-rewrite)."""
+    for _pid, entry in real_maps.items():
+        for d in _all_deposits(entry):
+            panel = od.block_panel(d)
+            weighted = math.fsum(
+                m * t for m, t in zip(panel.masses_kg, panel.grade_mult,
+                                      strict=True))
+            assert weighted / d.rock_mass_kg == pytest.approx(
+                1.0, rel=1e-9), d.did
+            mean_grade = math.fsum(
+                m * d.grade_wt * t
+                for m, t in zip(panel.masses_kg, panel.grade_mult,
+                                strict=True)) / d.rock_mass_kg
+            assert mean_grade == pytest.approx(d.grade_wt, rel=1e-9), d.did
+            # every block's useful fraction is grade x its own multiplier
+            for ix in range(panel.n_columns):
+                for iz in range(panel.n_slices):
+                    _m, mult, useful = panel.block_at(ix, iz)
+                    assert useful == pytest.approx(
+                        d.grade_wt * mult, rel=1e-12), (d.did, ix, iz)
+
+
+def test_block_panel_shape_honors_the_caps_and_the_interval(real_maps) -> None:
+    """Footprint <= 4x4 columns (never more columns than the deposit's
+    own area_cells), depth <= 4 slices that tile [top, bottom] EXACTLY."""
+    for _pid, entry in real_maps.items():
+        for d in _all_deposits(entry):
+            panel = od.block_panel(d)
+            assert 1 <= panel.nx <= 4 and 1 <= panel.ny <= 4
+            assert 1 <= panel.n_slices <= 4, d.did
+            assert panel.n_columns <= d.area_cells, d.did
+            assert panel.nx * panel.ny * panel.n_slices == len(panel.masses_kg)
+            edges = [panel.slice_range(iz)[1]
+                     for iz in range(panel.n_slices)]
+            assert panel.slice_range(0)[0] == pytest.approx(
+                d.depth_top_m, abs=1e-9), d.did
+            assert edges[-1] == pytest.approx(
+                d.depth_top_m + d.thickness_m, abs=1e-9), d.did
+            for iz in range(1, panel.n_slices):
+                assert panel.slice_range(iz)[0] == pytest.approx(
+                    edges[iz - 1], abs=1e-9), (d.did, iz)
+
+
+def test_block_panel_is_deterministic_and_stream_free(real_maps) -> None:
+    """Two builds of the same deposit are IDENTICAL (SHA identity keys,
+    no episode stream -- the recorded-replay guarantee), and the block
+    API refuses out-of-panel indices."""
+    fn_src = inspect.getsource(od.block_panel)
+    assert "generator(" not in fn_src and "stream_seed" not in fn_src
+    for _pid, entry in real_maps.items():
+        for d in _all_deposits(entry):
+            assert od.block_panel(d) == od.block_panel(d), d.did
+            panel = od.block_panel(d)
+            with pytest.raises(IndexError):
+                panel.block_at(panel.n_columns, 0)
+            with pytest.raises(IndexError):
+                panel.block_at(0, panel.n_slices)
+
+
+def test_block_panel_spreads_grade_and_refuses_geometryless(real_maps) -> None:
+    """The nugget texture is REAL: a heterogeneous deposit's panel holds
+    blocks richer AND leaner than the district mean; a record without its
+    genetic geometry is refused loudly (never a fabricated panel)."""
+    rich_seen = lean_seen = False
+    for _pid, entry in real_maps.items():
+        for d in _all_deposits(entry):
+            panel = od.block_panel(d)
+            if max(panel.grade_mult) > 1.0 + 1e-9:
+                rich_seen = True
+            if min(panel.grade_mult) < 1.0 - 1e-9:
+                lean_seen = True
+    assert rich_seen and lean_seen  # the corpus carries both textures
+    bare = replace(next(iter(_all_deposits(
+        next(iter(real_maps.values())))), None), geometry=None)
+    assert bare is not None
+    with pytest.raises(ValueError):
+        od.block_panel(bare)
+
+
 def test_module_purity_no_rng_outside_streams() -> None:
     src = inspect.getsource(od)
     assert "np.random." not in src.replace("np.random.Generator", "")
