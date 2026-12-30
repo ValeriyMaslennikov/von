@@ -98,6 +98,18 @@ RECHECK_VAR = 4.0  # the contradiction-widened variance floor
 # Hypothesis bookkeeping caps (the knowledge map stays bounded).
 MAX_HYPOTHESES = 64
 MAX_CELLS = 4096
+# GEO-11 slice 2 (night 67): the bounded MEASUREMENT LOG -- the store's
+# own record of the observations that BUILT it (mast windows on the
+# decision-relevant cells, laboratory runs, contact verdicts, geophysics
+# anomalies), each entry a compact provenance-carrying dict. The log is
+# the EVIDENCE BASE the structure-level hypotheses cite (TZ 61.3: a
+# hypothesis must carry its proof, not just a probability) and the
+# source the LLM advice seam publishes (TZ 61.5).
+LOG_CAP = 128
+#: Evidence records cited per hypothesis (the most recent; bounded).
+EVIDENCE_CAP = 24
+#: Anomaly labels attached per structure (deduped by label; bounded).
+ANOMALY_CAP = 8
 # The orbital survey's PUBLISHED catalogue size: the strongest K
 # anomalies the pass reports (a real survey publishes a ranked catalogue,
 # not every pixel above the detection limit -- the full pixel map stays
@@ -365,13 +377,42 @@ def update_from_lab(
 
 @dataclass
 class Hypothesis:
-    """The prospector's claim: a connected cluster of believed ore."""
+    """The prospector's claim: a connected cluster of believed ore.
+
+    GEO-11 slice 2 (night 67, TZ 61.3) -- the STRUCTURE level, an
+    additive extension of the slice-1 record (the cell-level verdict
+    fields and their semantics are untouched; the slice-1 states
+    open/confirmed/refuted keep their exactly-one meaning, the new
+    partial/contradictory statuses only ever get DERIVED, never
+    overwrite a refutation):
+
+    ``anomalies``
+        The indirect-instrument anomaly labels attached to this
+        structure (magnetometer / GPR at its cells) -- the coherent
+        anomaly evidence that opened or reinforced the claim.
+    ``spent_kj`` / ``spent_ops``
+        The agent's OWN estimated price of the operations the map's
+        record shows were spent on this structure (laboratory runs at
+        their published spec energies + contact verdicts at the
+        conservative ground-op bound). A REFUTED hypothesis keeps this
+        price forever: the wrong-hypothesis cost is the record itself
+        (TZ 61.3 -- wrong hypotheses are never deleted).
+    ``evidence``
+        The measurement records (from the store's bounded log) whose
+        sites lie inside the structure -- the proof base, derived at
+        every hypothesis refresh, capped at EVIDENCE_CAP.
+    """
 
     cells: tuple[tuple[int, int], ...]
     born_window: int
-    state: str = "open"  # open | confirmed | refuted
+    state: str = "open"  # open | confirmed | refuted | partial | contradictory
     confirmed: tuple[tuple[int, int], ...] = ()
     refuted: tuple[tuple[int, int], ...] = ()
+    # GEO-11 slice 2 (additive; old pickles resume with the defaults):
+    anomalies: tuple[str, ...] = ()
+    spent_kj: float = 0.0
+    spent_ops: int = 0
+    evidence: tuple[dict, ...] = ()
 
     def to_dict(self) -> dict:
         return {
@@ -380,6 +421,10 @@ class Hypothesis:
             "state": self.state,
             "confirmed": [list(c) for c in self.confirmed],
             "refuted": [list(c) for c in self.refuted],
+            # GEO-11 slice 2: the structure-level book (additive).
+            "anomalies": list(self.anomalies),
+            "spent_kj": round(self.spent_kj, 3),
+            "spent_ops": int(self.spent_ops),
         }
 
     @classmethod
@@ -390,7 +435,31 @@ class Hypothesis:
             state=str(d.get("state", "open")),
             confirmed=tuple(tuple(c) for c in d.get("confirmed", ())),
             refuted=tuple(tuple(c) for c in d.get("refuted", ())),
+            anomalies=tuple(str(a) for a in d.get("anomalies", ())),
+            spent_kj=max(0.0, float(d.get("spent_kj", 0.0))),
+            spent_ops=max(0, int(d.get("spent_ops", 0))),
         )
+
+
+def contact_energy_bound_kj() -> float:
+    """The CONSERVATIVE energy estimate of one ground-contact op.
+
+    The same published-spec arithmetic the survey brain prices its
+    drill proposals with (the rover drill at the hardest documented
+    crust strength; the estimate over-budgets, never under). The
+    structure book uses it to price the CONTACT verdicts a hypothesis
+    cost the agent -- the wrong-hypothesis price is measured in the
+    operations the map's own record shows were spent on it (TZ 61.3:
+    a refuted hypothesis must stay in the book WITH its cost, never
+    a silent delete). Mast windows are passive and price zero.
+    """
+    from vnp_sim.world import sampling
+
+    rate = sampling.penetration_rate_m_per_min(150.0, sampling.ROVER_DRILL.power_w)
+    if rate <= 1e-9:
+        return float(sampling.ROVER_DRILL.power_w * 60.0)
+    minutes = sampling.ROVER_DRILL.max_depth_m / rate
+    return sampling.ROVER_DRILL.power_w * minutes * 60.0 / 1000.0
 
 
 # ---------------- The statistics (pure functions) ----------------
@@ -524,6 +593,86 @@ def observation_value(belief: CellBelief) -> float:
     return belief.var * p * (1.0 - p)
 
 
+# ---------------- GEO-11 slice 2 (night 67): the closed-form VOI pieces ----------------
+#
+# TZ 61.2: the planner needs the expected uncertainty reduction of ONE
+# MORE observation in decision-relevant terms. Three pure closed forms
+# (no sampling, no RNG -- the same discipline as the rest of the map):
+
+
+def window_resolution(belief: CellBelief) -> float:
+    """The share of the cell's remaining kg-doubt one more mast window resolves.
+
+    The conjugate expectation: one more integration window lands a
+    measurement with variance v = instrument(mean) + neighbor-mixing,
+    collapsing var -> var*v/(var+v); the resolved share is therefore
+    var/(var+v). A fresh wide cell learns almost everything from one
+    window; a cell already tighter than the mast's own noise model is
+    WINDOW-SATURATED (the remote instrument has nothing left to say;
+    only contact evidence can move it). This is the honest FREE
+    alternative every paid survey option must beat (TZ 61.2: the paid
+    measurement is weighed against what the free instrument already
+    resolves -- 'investigate nothing' can be the honest verdict).
+    """
+    v = _instrument_var(belief.mean) + _mix_var(belief.mean)
+    return belief.var / (belief.var + v)
+
+
+def p_above(mean: float, var: float, lod: float) -> float:
+    """P(a Normal quantity sits above the limit) -- the detection probability.
+
+    Used on a component's SHARE posterior against a method's own
+    published LOD: the honest probability the next analysis run
+    DETECTS rather than censors (the two outcomes price differently
+    in the planner's books -- a detection confirms, a censor flags or
+    suspends).
+    """
+    sd = math.sqrt(max(var, 1e-12))
+    z = (mean - lod) / sd
+    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+
+def truncated_mean(mean: float, var: float, lod: float) -> float:
+    """E[quantity | quantity > lod] under the Normal posterior.
+
+    The planner's DETECT-outcome book: conditional on the method
+    seeing something, this is the honest expected reading (the
+    truncated-normal mean; a wide uninformative prior honestly books
+    a wide optimistic band -- the ANALYSIS is what narrows it, which
+    is exactly why the analysis carries value).
+    """
+    sd = math.sqrt(max(var, 1e-12))
+    z = (lod - mean) / sd
+    tail = 0.5 * (1.0 - math.erf(z / math.sqrt(2.0)))
+    if tail < 1e-12:
+        return max(mean, lod)
+    phi = math.exp(-0.5 * z * z) / math.sqrt(2.0 * math.pi)
+    return mean + sd * phi / tail
+
+
+def lab_conflict(belief: CellBelief) -> bool:
+    """The per-cell LABORATORY contradiction (TZ 61.3's 'contradictory
+    measurements').
+
+    The honest one-rule pattern: the claim component has a REAL
+    contact detection (XRF quantified the metal) while the phase that
+    must PHYSICALLY host it came back censored (XRD reports no
+    crystalline carrier -- amorphous-blind, the unreported remainder
+    unclaimed). The metal is seen; its mineral host is not: an
+    internally conflicting composition claim. The map never silently
+    eats it -- the structure book flags the conflict and the revision
+    machinery prices the cheap disambiguating look.
+    """
+    if belief.refuted:
+        return False
+    if KIND_CLAIM.get(belief.kind) != "elements":
+        return False  # the conflict is the elemental-claim/carrier pattern
+    return (
+        belief.lab_seen.get("XRF") == "confirmed"
+        and belief.lab_seen.get("XRD") == "censored"
+    )
+
+
 # ---------------- The knowledge map ----------------
 
 
@@ -541,12 +690,47 @@ class BeliefStore:
     # The contact-verdict counters (the drill's words, VKL-verified).
     confirmed_total: int = 0
     refuted_total: int = 0
+    # GEO-11 slice 2 (night 67, additive; old pickles resume empty):
+    # ``log`` -- the bounded MEASUREMENT LOG (the evidence base, TZ
+    # 61.3/61.5); ``mast_log_window`` / ``geophys_window`` -- the
+    # exactly-once guards for the high-volume passive streams (the
+    # coherence precedent: one record per integration window, never
+    # per poll).
+    log: list[dict] = field(default_factory=list)
+    mast_log_window: int = -1
+    geophys_window: int = -1
     # Set when a real update landed (a new-window measurement, a
     # censoring, a contact verdict) -- refresh_hypotheses only runs
     # when the map actually changed, never per poll.
     dirty: bool = field(default=False, compare=False)
 
     # -- ingestion ---------------------------------------------------
+
+    def _log_append(self, record: dict) -> None:
+        """Append one measurement record to the bounded evidence log.
+
+        The log is the store's OWN memory of what it measured (the
+        provenance the structure hypotheses cite and the LLM advice
+        seam publishes). Bounded: at the cap the OLDEST 'mast' records
+        go first (the passive stream is high-volume and re-derivable
+        from the map; laboratory runs, contact verdicts and geophysics
+        anomalies are the scarce decision evidence and survive the
+        trim). Deterministic: the trim scans in list order.
+        """
+        self.log.append(record)
+        if len(self.log) <= LOG_CAP:
+            return
+        overflow = len(self.log) - LOG_CAP
+        dropped = 0
+        kept: list[dict] = []
+        for rec in self.log:
+            if dropped < overflow and rec.get("kind") == "mast":
+                dropped += 1
+                continue
+            kept.append(rec)
+        # still over (a log of only scarce records): drop the oldest
+        kept = kept[-LOG_CAP:] if len(kept) > LOG_CAP else kept
+        self.log = kept
 
     def _evict_for(self, cell: tuple[int, int]) -> None:
         """Make room for one new cell at the rank cap.
@@ -615,6 +799,30 @@ class BeliefStore:
                         self.dirty = True
         if len(self.cells) != n_before:
             self.dirty = True
+        # GEO-11 slice 2: the DECISION-RELEVANT mast readings ride the
+        # evidence log -- one record per integration window (the
+        # exactly-once guard; a poll inside the same window adds
+        # nothing), only the cells a hypothesis could cite (P(usable)
+        # >= P_OPEN, or a lesson: confirmed / recheck / refuted). The
+        # full pixel stream stays in the map's own posteriors -- the
+        # log is the bounded proof base, not a mirror of the sensor.
+        if window != self.mast_log_window:
+            self.mast_log_window = window
+            for (x, y), c in sorted(self.cells.items()):
+                if not (
+                    p_usable(c) >= P_OPEN
+                    or c.recheck
+                    or c.grade == sensing.KNOWLEDGE_CONFIRMED
+                ):
+                    continue
+                self._log_append({
+                    "kind": "mast",
+                    "window": int(window),
+                    "site": [int(x), int(y)],
+                    "spectral_kind": str(c.kind),
+                    "abundance": round(float(c.mean), 3),
+                    "grade": str(c.grade),
+                })
 
     def ingest_lab(self, lab_results: tuple[dict, ...], tick: int) -> None:
         """Slurp the snapshot's lab_results block into the map (GEO-11).
@@ -646,6 +854,20 @@ class BeliefStore:
             update_from_lab(cell, result, tick)
             if (cell.mean, cell.var, cell.n_meas, cell.grade, cell.recheck) != before:
                 self.dirty = True
+            # GEO-11 slice 2: the laboratory run rides the evidence log
+            # (the structure book's proof: WHICH method, WHAT reading,
+            # from WHICH site -- provenance only, exactly the published
+            # facts the snapshot carried).
+            method = str(result.get("method", ""))
+            _comp, reading, censored = _component_reading(result)
+            self._log_append({
+                "kind": "lab",
+                "tick": int(result.get("tick", tick)),
+                "site": [int(site[0]), int(site[1])],
+                "method": method,
+                "reading_wt_pct": round(float(reading), 4),
+                "censored": bool(censored),
+            })
 
     def apply_contact(
         self, cell: tuple[int, int], verdict: str, tick: int
@@ -686,6 +908,16 @@ class BeliefStore:
             )
             self.cells[cell] = c
             self.dirty = True
+        # GEO-11 slice 2: the world's one-shot contact verdict rides the
+        # evidence log (the heaviest proof a structure can carry -- the
+        # ground itself spoke at this site).
+        self._log_append({
+            "kind": "contact",
+            "tick": int(tick),
+            "site": [int(cell[0]), int(cell[1])],
+            "verdict": ("refuted" if verdict in ("cell_depleted", "no_yield")
+                        else "confirmed"),
+        })
         if verdict in ("cell_depleted", "no_yield"):
             if c.refuted:
                 return
@@ -708,6 +940,86 @@ class BeliefStore:
                     h.confirmed = (*h.confirmed, cell)
                     if h.state == "open":
                         h.state = "confirmed"
+
+    def ingest_geophysics(
+        self,
+        facts: tuple[dict, ...],
+        site: tuple[int, int],
+        tick: int,
+    ) -> None:
+        """The indirect instruments' anomaly facts, attached to the STRUCTURE
+        book (GEO-11 slice 2, TZ 61.3).
+
+        The magnetometer / GPR anomalies are published at the CRAFT'S
+        OWN site (the snapshot's geophysics block carries no x/y --
+        the fact IS the site reading), so the caller passes the site.
+        Coherence: the facts re-ride every snapshot inside one
+        integration window -- one ingest per window (the geophys_window
+        guard). An anomaly whose site lies inside an existing
+        hypothesis ATTACHES to it (the coherent-anomaly reinforcement:
+        a magnetic source under a spectral cluster is one more line of
+        evidence for the SAME structure); an anomaly over unclustered
+        ground OPENS a structure candidate of its own (a magnetic body
+        with no surface expression is a real deposit candidate -- the
+        whole purpose of the deep instruments) with NO invented belief
+        (the probability honestly reads unknown until a measurement
+        lands; the anomaly alone never creates ore).
+        """
+        if not facts:
+            return
+        window = sensing.window_of(tick)
+        if window == self.geophys_window:
+            return
+        self.geophys_window = window
+        for fact in sorted(
+            facts, key=lambda f: (str(f.get("reading")), str(f.get("instrument")))
+        ):
+            reading = str(fact.get("reading"))
+            if reading not in ("magnetic_anomaly", "dielectric_reflectors"):
+                continue  # not an anomaly fact the structure book cites
+            label = f"{reading}@{site[0]},{site[1]}"
+            record = {
+                "kind": "geophys",
+                "window": int(window),
+                "site": [int(site[0]), int(site[1])],
+                "reading": reading,
+            }
+            if fact.get("anomaly_nt") is not None:
+                record["anomaly_nt"] = round(float(fact["anomaly_nt"]), 1)
+            if fact.get("reflectors_m") is not None:
+                record["reflectors_m"] = [
+                    round(float(d), 2) for d in fact["reflectors_m"]
+                ]
+            if fact.get("ice_table_m") is not None:
+                record["ice_table_m"] = round(float(fact["ice_table_m"]), 2)
+            self._log_append(record)
+            covering = sorted(
+                (h for h in self.hypotheses if site in h.cells),
+                key=lambda h: (h.born_window, h.cells),
+            )
+            if covering:
+                target = covering[0]
+                if label not in target.anomalies:
+                    target.anomalies = (*target.anomalies, label)[:ANOMALY_CAP]
+                self.dirty = True
+                continue
+            # an anomaly over unclustered ground: the structure
+            # candidate opens ON THE ANOMALY (no cell belief invented)
+            if len(self.hypotheses) >= MAX_HYPOTHESES:
+                for i, h in enumerate(self.hypotheses):
+                    if h.state == "open":
+                        self.hypotheses.pop(i)
+                        break
+                else:
+                    self.hypotheses.pop(0)
+            self.hypotheses.append(
+                Hypothesis(
+                    cells=(site,),
+                    born_window=int(window),
+                    anomalies=(label,),
+                )
+            )
+            self.dirty = True
 
     def refresh_hypotheses(self, tick: int, force: bool = False) -> None:
         """Re-derive the deposit-extent hypotheses from the cells.
@@ -753,6 +1065,42 @@ class BeliefStore:
             fs = frozenset(comp)
             if fs in known:
                 continue
+            # GEO-11 slice 2: the ABSORPTION -- a spectral cluster that
+            # grows over anomaly-seeded structure candidates merges
+            # them (the magnetic body under the now-measured ground is
+            # the SAME structure, not a duplicate record). The oldest
+            # seed keeps the book: the grown extent, the union of the
+            # anomaly labels and the cell verdicts; the younger seeds
+            # retire (a MERGE, never a delete of a wrong hypothesis --
+            # their evidence rides on in the absorbed record).
+            seeds = sorted(
+                (
+                    h
+                    for h in self.hypotheses
+                    if h.anomalies
+                    and set(h.cells) < set(comp)
+                ),
+                key=lambda h: (h.born_window, h.cells),
+            )
+            if seeds:
+                target = seeds[0]
+                target.cells = tuple(sorted(comp))
+                for other in seeds[1:]:
+                    for label in other.anomalies:
+                        if label not in target.anomalies:
+                            target.anomalies = (
+                                *target.anomalies, label
+                            )[:ANOMALY_CAP]
+                    for cell in other.confirmed:
+                        if cell not in target.confirmed:
+                            target.confirmed = (*target.confirmed, cell)
+                    for cell in other.refuted:
+                        if cell not in target.refuted:
+                            target.refuted = (*target.refuted, cell)
+                    self.hypotheses.remove(other)
+                self.dirty = True
+                known.add(fs)
+                continue
             if len(self.hypotheses) >= MAX_HYPOTHESES:
                 # Bounded book: drop the OLDEST still-open claim.
                 for i, h in enumerate(self.hypotheses):
@@ -783,6 +1131,175 @@ class BeliefStore:
         }
         if len(keep) != len(self.cells):
             self.cells = {cell: self.cells[cell] for cell in keep}
+        # GEO-11 slice 2 (TZ 61.3): the STRUCTURE-level maintenance --
+        # every existing hypothesis gets its derived status refreshed,
+        # its evidence base re-cited from the log and its spent-ops
+        # price re-accounted (the wrong-hypothesis cost stays recorded
+        # even after refutation -- the book never deletes the lesson).
+        for h in self.hypotheses:
+            self._maintain_structure(h)
+
+    # -- the structure book (GEO-11 slice 2, TZ 61.3) -------------------
+
+    def _maintain_structure(self, h: Hypothesis) -> None:
+        """Derive one hypothesis's structure-level fields from the map.
+
+        PURE derivation, idempotent, deterministic (the refresh calls
+        it on every pass): the status from the member cells' own
+        records (never downgrading a slice-1 refutation), the evidence
+        base from the bounded log, the spent-ops price from the map's
+        own operation record. Nothing here invents a belief -- an
+        anomaly-seeded candidate whose cells carry no measurement
+        keeps probability unknown and evidence only its anomalies.
+        """
+        members = set(h.cells)
+        # -- the status (the slice-1 states keep their meaning; the new
+        #    statuses only ever get derived on top) ----------------------
+        all_refuted = bool(h.cells) and members <= set(h.refuted)
+        if all_refuted:
+            h.state = "refuted"
+        elif any(
+            lab_conflict(c) for c in (self.cells.get(m) for m in members) if c
+        ):
+            h.state = "contradictory"
+        elif (
+            h.confirmed
+            and h.refuted
+            and members <= set(h.confirmed) | set(h.refuted)
+        ):
+            h.state = "partial"
+        elif h.confirmed and h.state not in ("refuted",):
+            # slice-1 semantics: the first contact confirm stands while
+            # any member is still open (the confirmed core is real)
+            if h.state == "open":
+                h.state = "confirmed"
+        # -- the evidence base: the log records whose sites lie inside
+        evidence = [
+            dict(rec)
+            for rec in self.log
+            if rec.get("site") in ([m[0], m[1]] for m in members)
+        ]
+        evidence.sort(key=lambda r: (
+            int(r.get("window", r.get("tick", 0))),
+            str(r.get("kind")),
+            r.get("site"),
+        ))
+        h.evidence = tuple(evidence[-EVIDENCE_CAP:])
+        # -- the spent-ops price (the agent's own estimate; the
+        #    wrong-hypothesis cost is this record, kept forever)
+        spent_kj = 0.0
+        spent_ops = 0
+        contact_kj = contact_energy_bound_kj()
+        spent_ops += len(h.confirmed) + len(h.refuted)
+        spent_kj += (len(h.confirmed) + len(h.refuted)) * contact_kj
+        for member in members:
+            c = self.cells.get(member)
+            if c is None:
+                continue
+            from vnp_sim.world import sampling as _sampling
+
+            for method in sorted(c.lab_seen):
+                spec = getattr(_sampling, method, None)
+                if spec is not None:
+                    spent_kj += float(spec.energy_kj)
+                    spent_ops += 1
+        h.spent_kj = round(spent_kj, 3)
+        h.spent_ops = spent_ops
+
+    def structure_probability(self, h: Hypothesis) -> float | None:
+        """The structure's probability from its member cells' evidence.
+
+        The honest scalar for the claim 'this claimed extent is minable
+        ground': the MEAN member term over the MEASURED members (the
+        expected workable fraction of the claimed extent, every member
+        weighted equally -- Class-C aggregate, a cluster is an
+        extent hypothesis, not a single Bernoulli). The per-member
+        term is the EVIDENCE state, not just the mast posterior:
+
+        * a member whose claim is CONTACT-confirmed (grade
+          'confirmed' -- the laboratory ladder or the drill spoke)
+          contributes 1.0: proven ground, the strongest term the map
+          holds (which is why the probability RISES with every
+          confirming laboratory run -- TZ 61.3's 'change of
+          confidence');
+        * a REFUTED member contributes 0.0 (the dead share of the
+          claim is smeared into the number, not hidden in a status);
+        * an open member contributes its own P(usable).
+
+        Members with no map entry (the unmeasured fringe of an
+        anomaly-grown structure) are EXCLUDED from the mean -- an
+        unmeasured cell is unknown, never a convenient zero; None
+        when NO member carries a measurement (an anomaly-only
+        candidate: the map never invents the number the anomaly
+        alone cannot give).
+        """
+        members = set(h.cells)
+        terms: list[float] = []
+        for member in sorted(members):
+            c = self.cells.get(member)
+            if c is None:
+                continue
+            if c.refuted:
+                terms.append(0.0)
+            elif c.grade == sensing.KNOWLEDGE_CONFIRMED:
+                terms.append(1.0)
+            else:
+                terms.append(p_usable(c))
+        if not terms:
+            return None
+        return sum(terms) / len(terms)
+
+    def structure_revision(self, h: Hypothesis) -> str | None:
+        """The CHEAP DISAMBIGUATING method for a contradictory structure.
+
+        TZ 61.3's 'revision priority': the conflict (metal seen, no
+        crystalline carrier) is settled cheapest by the one unsighted
+        bulk-property look -- DENSITY (50 kJ / 40 min, the cheapest
+        bench run): a dense massive-metal carrier and barren amorphous
+        dust sit in different bulk-density bands, so the pycnometer
+        arbitrates without a re-drill. If DENSITY already ran on the
+        conflicting cell the contradiction stands recorded -- the next
+        honest step is a fresh take at depth (the planner's take
+        options, not a lab method). Deterministic: the first
+        conflicting member in sort order decides.
+        """
+        for member in sorted(h.cells):
+            c = self.cells.get(member)
+            if c is None or not lab_conflict(c):
+                continue
+            if c.lab_seen.get("DENSITY") not in ("confirmed", "censored"):
+                return "DENSITY"
+            return None
+        return None
+
+    def structure_rows(self, cap: int = 8) -> list[dict]:
+        """The structure book as JSON-safe rows (the advice seam, TZ 61.5).
+
+        One row per hypothesis (the most recent first, bounded): the
+        claimed extent, the status, the probability (None = honestly
+        unmeasured), the anomaly labels, the spent-ops price and the
+        revision method where the book carries a conflict.
+        """
+        rows = []
+        for h in sorted(
+            self.hypotheses,
+            key=lambda x: (x.born_window, x.cells),
+        )[-cap:]:
+            rows.append({
+                "cells": [list(c) for c in h.cells],
+                "state": str(h.state),
+                "probability": (
+                    round(self.structure_probability(h), 3)
+                    if self.structure_probability(h) is not None
+                    else None
+                ),
+                "anomalies": list(h.anomalies),
+                "spent_kj": round(float(h.spent_kj), 1),
+                "spent_ops": int(h.spent_ops),
+                "evidence_n": len(h.evidence),
+                "revision": self.structure_revision(h),
+            })
+        return rows
 
     # -- queries -----------------------------------------------------
 
@@ -832,6 +1349,11 @@ class BeliefStore:
             "hypotheses": [h.to_dict() for h in self.hypotheses],
             "confirmed_total": self.confirmed_total,
             "refuted_total": self.refuted_total,
+            # GEO-11 slice 2 (additive): the bounded measurement log
+            # (the evidence base) + the exactly-once window guards.
+            "log": [dict(rec) for rec in self.log],
+            "mast_log_window": int(self.mast_log_window),
+            "geophys_window": int(self.geophys_window),
         }
 
     @classmethod
@@ -852,6 +1374,14 @@ class BeliefStore:
                 continue
         store.confirmed_total = int(d.get("confirmed_total", 0))
         store.refuted_total = int(d.get("refuted_total", 0))
+        # GEO-11 slice 2: the log + the window guards resume additively
+        # (an old pickle resumes with the empty log -- the evidence
+        # base re-grows from the next measurements, never invented).
+        for rec in d.get("log") or []:
+            if isinstance(rec, dict):
+                store.log.append(dict(rec))
+        store.mast_log_window = int(d.get("mast_log_window", -1))
+        store.geophys_window = int(d.get("geophys_window", -1))
         # A loaded map re-derives once on the next refresh (the seam for
         # direct-construction paths; the runtime's own ingest marks
         # dirty anyway -- this guarantees the first decide settles it).

@@ -258,6 +258,21 @@ class ScriptedBrain:
                 self.lab_done.add(
                     (str(m.get("sample_id")), str(m.get("method")))
                 )
+        # GEO-11 slice 2 (night 67 wave 2, GATED -- VON_SURVEY_BRAIN):
+        # the indirect instruments' anomaly facts attach to the
+        # STRUCTURE book (beliefs.ingest_geophysics -- TZ 61.3: a
+        # coherent magnetic/GPR anomaly over a deposit candidate is
+        # structure-level evidence; the site is passed by the caller
+        # because the geophysics block carries the CRAFT'S OWN site
+        # readings, no x/y). One ingest per coherence window (the
+        # store's own guard); gate-off stays byte-identical (a legacy
+        # bot's map never reads the block).
+        if obs.geophysics and survey_brain.survey_brain_active():
+            self.beliefs.ingest_geophysics(
+                obs.geophysics,
+                (obs.unit.x, obs.unit.y),
+                obs.tick,
+            )
         self.beliefs.refresh_hypotheses(obs.tick)
         wrecks = {(wx, wy): m for wx, wy, m in obs.visible_wrecks if m > 0}
 

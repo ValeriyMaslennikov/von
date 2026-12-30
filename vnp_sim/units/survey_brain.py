@@ -1,4 +1,8 @@
-"""GEO-11 slice 1 (TZ PART XX 61, night 67): the survey-routing brain.
+"""GEO-11 slice 1 + 2 (TZ PART XX 61, night 67): the survey-routing brain.
+
+GEO-11 SLICE 2 (night 67 wave 2, task N67-F) adds the EV SURVEY
+PLANNING (TZ 61.2), the STRUCTURE-level hypothesis consumption and the
+LLM advice seam (TZ 61.5) -- see the slice-2 sections below.
 
 The PROSPECTOR'S OWN survey loop, wired into ScriptedBrain.decide under
 the VON_SURVEY_BRAIN gate (default 0 = the legacy corpus byte-identical;
@@ -42,6 +46,7 @@ let the drill chase an unrefinable body.
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from vnp_sim.units.actions import (
@@ -55,8 +60,14 @@ from vnp_sim.units.beliefs import (
     KIND_CLAIM,
     LAB_METHOD_SIGHT,
     P_COMMIT,
+    SHARE_PRIOR_MEAN,
+    SHARE_PRIOR_VAR,
     CellBelief,
+    observation_value,
+    p_above,
     p_usable,
+    truncated_mean,
+    window_resolution,
 )
 from vnp_sim.world import sampling, sensing
 from vnp_sim.world.deposits import KIND_HARDNESS
@@ -117,6 +128,63 @@ _KIND_QUESTION: dict[str, str] = {
     "silicates": "mineral_assemblage",
     "regolith": "extractable_water",
 }
+
+
+# ---------------- GEO-11 slice 2 (TZ 61.2): the EV planning policy ----------------
+#
+# The honest value-of-information currency: the agent's OWN booked
+# economically-extractable kg (the reserve ledger the mine decision
+# already reads). Every option's VALUE is the expected absolute swing
+# of that book under the option's outcome distribution (detection vs
+# censoring, with the probabilities from the map's own posteriors) --
+# never a game score, never a universal bonus: a measurement is worth
+# exactly what the decision it serves can lose or gain by it. The
+# COST side is the physical budgets (energy at the published spec
+# sheets, the clock, the jam-risk premium on drilling) plus the
+# opportunity baseline: the FREE mast window already resolves a share
+# of the kg-doubt (beliefs.window_resolution) -- a paid option must
+# beat what the free instrument gives, or the honest verdict is
+# wait/route-on ('there is nothing worth paying for here' is a
+# physical-budget verdict, not a penalty).
+#
+# The Class-C policy constants (the agent's own trade weights, the
+# P_COMMIT/ECON_SHARE_FLOOR precedent -- every one derived from a
+# published spec sheet or an honest band, never tuned to a seed):
+
+#: The clock's opportunity price (kJ/min): the rover's own mean op
+#: draw from the published spec sheets (~50 W: the scoop cycle's own
+#: 90 kJ / 30 min). A preference weight in the cost DENOMINATOR, never
+#: a physical debit (the op's energy_kj already IS its power x time).
+TIME_ENERGY_KJ_PER_MIN = 3.0
+
+#: The contact check's decision relevance: a base half plus the
+#: commit doubt 4*p*(1-p) -- the take is worth the most where the
+#: commit decision is most in doubt (P_COMMIT's own doubt band logic).
+RELEVANCE_BASE = 0.5
+RELEVANCE_DOUBT = 2.0
+
+#: The carrier/route question's share of the book at risk: a confirmed
+#: elemental claim whose carriers are unknown can die whole at the
+#: route verdict ('no processing route') -- ROUTE_RISK is the honest
+#: pre-measurement uncertainty band on the assemblage being routable
+#: (Class-C: unknown mineralogy, no invented optimism).
+ROUTE_RISK = 0.5
+
+#: The structural-split gain (TGA after the free water is confirmed):
+#: the structural band is REAL resource for a crushing/extraction
+#: route, but only reachable at higher cost -- a discounted share of
+#: the current book (Class-C band).
+SPLIT_GAIN = 0.3
+
+#: The cross-check catch value: a re-run/secondary look can only catch
+#: a laboratory error; its catch value decays with the component's
+#: residual uncertainty (a tight confirmed posterior has nothing left
+#: to catch -- the residual factor, below).
+CROSS_GAIN = 0.05
+
+#: The take's viability epsilon (kg of expected book swing): paid
+#: options must clear the FREE window's value by more than this.
+NET_EPS_KG = 1e-6
 
 _LAB_SPECS: dict[str, Any] = {
     "XRF": sampling.XRF,
@@ -207,72 +275,38 @@ def survey_step(
 ) -> Action | None:
     """One poll of the survey cycle; None = 'not my case, route on'.
 
-    Order of business (each step a pure function of the snapshot):
-    1. FREE THE RACK FIRST -- a racked sample with an un-run playbook
-       method is analyzed before anything else: the analysis consumes
-       mass and frees the finite rack, so the bot never buries itself
-       in 'rack full' refusals (the mass cap is physics, the discipline
-       is the routing's).
-    2. The marginal ground UNDERFOOT: P(usable) inside the doubt band
-       -> the contact check. Regolith (the scoopable kind by the
-       published hardness table) gets DigSample; consolidated kinds, a
-       GPR stratigraphic contact inside the drill's reach, or a
-       magnetometer anomaly over a marginal surface reading get
-       DrillCore (depth/lithology is the question). The energy budget
-       gates both: below the survival reserve the craft WAITS -- a
-       proposal that strands the prospector is a physics bug, not a
-       plan.
+    GEO-11 slice 2 (TZ 61.2): the choice is the EV PLAN's, no longer
+    the playbook's fixed order -- survey_step is now a thin mapper:
+    build the candidate list (the ground underfoot), read the physical
+    budgets off the snapshot, run survey_plan (the pure ranking) and
+    translate the verdict:
+
+    * "act" -- the best-ranked paid option (a rack analysis or a
+      contact take; the rack discipline survives INSIDE the ranking:
+      an analysis on a racked sample and a fresh take target the same
+      deficit, and the analysis wins it at strictly lower cost -- the
+      finite rack keeps turning over, never a 'rack full' burial);
+    * "wait_budget" -- a worthwhile op the ENERGY budget refuses:
+      Wait (the tank recharges; a proposal that strands the craft is
+      a physics bug, not a plan);
+    * "route_on" -- nothing clears the net: None (the free mast
+      window and the mine/travel routing own the cell -- 'there is
+      nothing worth paying for here' is the honest verdict).
     """
     here = (obs.unit.x, obs.unit.y)
-    # 1. the rack discipline: analyze before any new take
-    for entry in sorted(_rack_entries(obs), key=lambda e: str(e["sample_id"])):
-        sample_id = str(entry["sample_id"])
-        mass_kg = float(entry.get("mass_kg") or 0.0)
-        site_cell = beliefs.cells.get(
-            (int(entry.get("x", here[0])), int(entry.get("y", here[1])))
-        )
-        methods = sampling.SURVEY_PLAYBOOK.get(
-            _KIND_QUESTION.get(site_cell.kind if site_cell else "unknown", "ore_grade"),
-            ("XRF",),
-        )
-        for method in methods:
-            if (sample_id, method) in lab_done:
-                continue
-            spec = _LAB_SPECS[method]
-            if mass_kg + 1e-9 < float(spec.sample_mass_kg):
-                continue  # this method physically cannot run on the rest
-            if not _energy_ok(obs, float(spec.energy_kj)):
-                return Wait(ticks=30)  # the physical budget: wait, do not dig a hole
-            return AnalyzeSample(sample_id=sample_id, method=method)
-    # 2. the marginal ground underfoot
-    cell = beliefs.cells.get(here)
-    if cell is None or cell.refuted or here in declined:
-        return None
-    p = p_usable(cell)
-    if not (P_DOUBT_FLOOR <= p < P_COMMIT):
-        return None
-    if cell.kind == "unknown":
-        return None  # no spectral claim to check: the mast owes us a window first
-    if cell.kind == "regolith" and not _gpr_contact_here(obs) \
-            and not _mag_anomaly_here(obs):
-        # scoopable ground (the published hardness table's own loose
-        # class): the scoop is the cheap contact check
-        if not _energy_ok(obs, sampling.ROVER_SCOOP.op_energy_kj):
-            return Wait(ticks=30)
-        if _rack_kg(obs) + sampling.ROVER_SCOOP.sample_mass_kg > _rack_cap(obs):
-            return None  # no room: the rack discipline above frees it first
-        return DigSample(x=here[0], y=here[1], target_kg=sampling.ROVER_SCOOP.sample_mass_kg)
-    # consolidated kinds, a stratigraphic contact inside the drill's
-    # reach, or a deep anomaly with a marginal surface reading: the
-    # question is depth/lithology -> the coring run
-    if not _energy_ok(obs, _drill_energy_bound_kj()):
-        return Wait(ticks=30)
-    if _rack_kg(obs) + _CORE_MASS_BOUND_KG > _rack_cap(obs):
-        return None
-    return DrillCore(
-        x=here[0], y=here[1],
-        target_depth_m=sampling.ROVER_DRILL.max_depth_m, rig="rover",
+    plan = survey_plan(
+        beliefs,
+        (here,),
+        obs,
+        SurveyBudget.from_obs(obs),
+        lab_done=lab_done,
+        declined=declined,
     )
+    if plan.verdict == "act" and plan.best is not None:
+        return plan.best.action
+    if plan.verdict == "wait_budget":
+        return Wait(ticks=30)
+    return None
 
 
 #: The rover core's conservative rack take (47 mm... 12 mm dia x 2 m at
@@ -366,6 +400,39 @@ def estimate_deposit(
     )
 
 
+def _agent_caps() -> TechnicalCaps:
+    """The rover's OWN equipment reach (the mine path's one pair)."""
+    return TechnicalCaps(
+        rig_reach_m=sampling.ROVER_DRILL.max_depth_m,
+        access_classes=("surface", "shallow"),
+    )
+
+
+def _agent_econ() -> Economics:
+    """The rover's OWN economic cutoffs (the unpriced honest unknowns)."""
+    return Economics(
+        max_depth_m=sampling.ROVER_DRILL.max_depth_m,
+        max_strip_ratio=None,  # surface mining: stripping unpriced
+        energy_intensity_kj_per_kg=None,  # unpriced: the honest unknown
+        max_energy_kj_per_kg=None,
+    )
+
+
+def _xrd_phases_at(
+    obs: ObservationSnapshot, cell: tuple[int, int]
+) -> set[str]:
+    """The XRD phase names the lab log reports AT one site (published facts)."""
+    seen: set[str] = set()
+    for result in obs.lab_results:
+        if str(result.get("method")) != "XRD":
+            continue
+        prov = " ".join(str(p) for p in result.get("provenance") or ())
+        if f"site=({cell[0]},{cell[1]})" not in prov:
+            continue
+        seen.update((result.get("raw") or {}).get("phases_wt_pct") or {})
+    return seen
+
+
 def mine_or_decline(
     beliefs: BeliefStore,
     cell: tuple[int, int],
@@ -408,21 +475,11 @@ def mine_or_decline(
         # agent's own estimate puts its top at the GPR band's floor --
         # beyond the rover rig by the published numbers themselves
         deep_top = sensing.GPR_PENETRATION_M
-    caps = TechnicalCaps(
-        rig_reach_m=sampling.ROVER_DRILL.max_depth_m,
-        access_classes=("surface", "shallow"),
-    )
-    econ = Economics(
-        max_depth_m=sampling.ROVER_DRILL.max_depth_m,
-        max_strip_ratio=None,  # surface mining: stripping unpriced
-        energy_intensity_kj_per_kg=None,  # unpriced: the honest unknown
-        max_energy_kj_per_kg=None,
-    )
     ledger = reserve_ledger(
         estimate_deposit(cell, belief, deep_top_m=deep_top),
         belief.grade,
-        caps,
-        econ,
+        _agent_caps(),
+        _agent_econ(),
     )
     if ledger.technically_recoverable_kg <= 1e-9:
         return False, "below rig reach"
@@ -432,14 +489,600 @@ def mine_or_decline(
     # route facts: a CONFIRMED carrier assemblage with no processing
     # consumer is unrefinable -- the drill does not chase it
     if belief.lab_seen.get("XRD") == "confirmed":
-        seen: set[str] = set()
-        for result in obs.lab_results:
-            if str(result.get("method")) != "XRD":
-                continue
-            prov = " ".join(str(p) for p in result.get("provenance") or ())
-            if f"site=({cell[0]},{cell[1]})" not in prov:
-                continue
-            seen.update((result.get("raw") or {}).get("phases_wt_pct") or {})
+        seen = _xrd_phases_at(obs, cell)
         if seen and not any(route_material(pid) for pid in seen):
             return False, "no processing route"
     return True, None
+
+
+# ===========================================================================
+# GEO-11 slice 2 (TZ PART XX 61.2, night 67 wave 2, task N67-F):
+# the EV SURVEY PLANNER -- a PURE function of (belief map, candidates,
+# observation snapshot, budget). Firewall: not one symbol of world
+# truth, not one random draw anywhere (the routing is deterministic).
+# ===========================================================================
+
+
+@dataclass(frozen=True)
+class SurveyBudget:
+    """The physical budgets a survey op must fit (parameters, not scores).
+
+    ``energy_kj`` -- the craft's own tank ABOVE the survival/return
+    reserve (the ENERGY_RESERVE_FRAC bar the slice-1 gate already
+    enforces; an op that would breach it strands the craft -- a
+    physics bug, not a plan). ``rack_kg_free`` -- the sample rack's
+    free mass (the finite rack is a physical cap on takes).
+    """
+
+    energy_kj: float
+    rack_kg_free: float
+
+    @classmethod
+    def from_obs(cls, obs: ObservationSnapshot) -> SurveyBudget:
+        reserve = ENERGY_RESERVE_FRAC * obs.unit.battery_kwh
+        energy_kj = max(0.0, (obs.unit.energy_kwh - reserve) * 3600.0)
+        return cls(
+            energy_kj=energy_kj,
+            rack_kg_free=max(0.0, _rack_cap(obs) - _rack_kg(obs)),
+        )
+
+
+def _book_kg(
+    cell: tuple[int, int],
+    belief: CellBelief,
+    *,
+    grade: str | None = None,
+    share_wt_pct: float | None = None,
+) -> float:
+    """The agent's own booked economically-extractable kg -- the VALUE currency.
+
+    The current books by default; a HYPOTHETICAL books under an outcome
+    (the planner's detect/censor scenarios): the grade the map would
+    hold and the claim component's share it would measure. Everything
+    else is the belief as-is -- the estimate never invents a value the
+    agent has no measurement for (the estimate_deposit contract).
+    """
+    b = belief
+    if grade is not None or share_wt_pct is not None:
+        claim = KIND_CLAIM.get(belief.kind, "")
+        lab_share = dict(belief.lab_share)
+        if share_wt_pct is not None:
+            lab_share[claim] = (float(share_wt_pct), 1e-6)
+        b = CellBelief(
+            mean=belief.mean,
+            var=belief.var,
+            n_meas=belief.n_meas,
+            kind=belief.kind,
+            grade=(grade if grade is not None else belief.grade),
+            lab_share=lab_share,
+        )
+    ledger = reserve_ledger(
+        estimate_deposit(cell, b), b.grade, _agent_caps(), _agent_econ()
+    )
+    return max(0.0, ledger.economically_extractable_kg)
+
+
+def _residual(belief: CellBelief, component: str) -> float:
+    """The component's residual uncertainty fraction (1 = never measured).
+
+    share_var / (share_var + SHARE_PRIOR_VAR): the honest decay of a
+    cross-check's catch value -- a wide fresh posterior has everything
+    left to catch, a tight confirmed one nothing (the deficit-driven
+    value: the method is chosen by WHICH component still carries
+    sigma, TZ 61.2's own criterion).
+    """
+    pair = belief.lab_share.get(component)
+    var = float(pair[1]) if pair is not None else SHARE_PRIOR_VAR
+    return var / (var + SHARE_PRIOR_VAR)
+
+
+def _method_value(
+    belief: CellBelief,
+    cell: tuple[int, int],
+    method: str,
+    runnable: tuple[str, ...],
+) -> tuple[float, str]:
+    """(value kg, value class) of one laboratory method on one cell.
+
+    The two-outcome book swing, in the agent's own kg -- the honest
+    'expected value of information weighted by the probability the
+    decision changes' (TZ 61.2):
+
+    * CLAIM -- the first unconfirmed playbook method that sees the
+      kind's claim component: a DETECTION (probability q from the
+      share posterior vs the method's own LOD) books the truncated
+      mean at the confirmed grade; a CENSOR either flags the
+      recheck-suspension (the cell leaves the commit set -- the
+      avoided wrong commit, the same predicate update_from_lab uses)
+      or changes nothing. value = q*|B_detect - B_now| +
+      (1-q)*|B_censor - B_now|.
+    * ROUTE -- the carrier question on a confirmed elemental claim
+      (XRD after XRF): the assemblage can die whole at the route
+      verdict; value = q * ROUTE_RISK * B_now * residual(mineralogy).
+    * SPLIT -- TGA's structural band after the free water is
+      confirmed: real resource at a discounted share.
+    * CROSS -- a re-run/secondary look: the laboratory-error catch,
+      decaying with the component's residual uncertainty.
+
+    The class labels ride the option (the plan's reason strings and
+    the LLM advice publish them -- facts, never scores).
+    """
+    if belief.refuted:
+        return 0.0, "refuted cell"
+    spec = _LAB_SPECS[method]
+    sight = LAB_METHOD_SIGHT.get(method, ())
+    component = sight[0] if sight else "bulk"
+    lod = float(spec.lod_wt_pct or 0.0)
+    b_now = _book_kg(cell, belief)
+    if b_now <= 1e-9:
+        return 0.0, "no book at stake"
+    claim = KIND_CLAIM.get(belief.kind, "")
+    question = _KIND_QUESTION.get(belief.kind, "ore_grade")
+    playbook = sampling.SURVEY_PLAYBOOK.get(question, ("XRF",))
+    claim_sight = tuple(
+        m for m in playbook if claim in LAB_METHOD_SIGHT.get(m, ())
+    )
+    claim_confirmed = any(
+        belief.lab_seen.get(m) == "confirmed" for m in claim_sight
+    )
+    if component == claim and claim in sight:
+        first_unconfirmed = next(
+            (
+                m
+                for m in claim_sight
+                if m in runnable
+                and belief.lab_seen.get(m) != "confirmed"
+            ),
+            None,
+        )
+        if not claim_confirmed and method == first_unconfirmed:
+            pair = belief.lab_share.get(component,
+                                        (SHARE_PRIOR_MEAN, SHARE_PRIOR_VAR))
+            q = p_above(pair[0], pair[1], lod)
+            b_detect = _book_kg(
+                cell, belief,
+                grade="confirmed",
+                share_wt_pct=truncated_mean(pair[0], pair[1], lod),
+            )
+            suspends = (
+                p_usable(belief) >= P_COMMIT
+                and pair[0] >= 2.0 * max(lod, 1.0)
+            )
+            b_censor = 0.0 if suspends else b_now
+            return (
+                q * abs(b_detect - b_now) + (1.0 - q) * abs(b_censor - b_now),
+                "claim deficit",
+            )
+        if claim_confirmed:
+            if method == "TGA":
+                pair = belief.lab_share.get(component,
+                                            (SHARE_PRIOR_MEAN, SHARE_PRIOR_VAR))
+                q = p_above(pair[0], pair[1], lod)
+                return q * SPLIT_GAIN * b_now, "structural split"
+            pair = belief.lab_share.get(component,
+                                        (SHARE_PRIOR_MEAN, SHARE_PRIOR_VAR))
+            q = p_above(pair[0], pair[1], lod)
+            return (
+                q * CROSS_GAIN * b_now * _residual(belief, component),
+                "cross-check",
+            )
+        # a later claim-sight method before the claim is confirmed:
+        # redundant with the first (the claim carrier carries the value)
+        return 0.0, "redundant before the claim method"
+    if component == "mineralogy" and claim == "elements" and claim_confirmed:
+        pair = belief.lab_share.get("mineralogy",
+                                    (SHARE_PRIOR_MEAN, SHARE_PRIOR_VAR))
+        q = p_above(pair[0], pair[1], lod)
+        return (
+            q * ROUTE_RISK * b_now * _residual(belief, "mineralogy"),
+            "carrier/route question",
+        )
+    # bulk properties / an unrelated component: the cross-check class
+    pair = belief.lab_share.get(component,
+                                (SHARE_PRIOR_MEAN, SHARE_PRIOR_VAR))
+    q = p_above(pair[0], pair[1], max(lod, 1e-6))
+    return (
+        q * CROSS_GAIN * b_now * _residual(belief, component),
+        "cross-check",
+    )
+
+
+def _window_value(belief: CellBelief, cell: tuple[int, int]) -> float:
+    """The FREE alternative's value: one more mast window on the cell.
+
+    4*p*(1-p) (the commit doubt, normalized to peak 1) x the current
+    book x beliefs.window_resolution (the share of the remaining
+    kg-doubt one window actually resolves). The paid contact options
+    must beat THIS -- the free instrument's honest baseline.
+    """
+    p = p_usable(belief)
+    return 4.0 * p * (1.0 - p) * _book_kg(cell, belief) * window_resolution(belief)
+
+
+# ---------------- the plan (pure data; the caller maps it to actions) --------
+
+
+@dataclass(frozen=True)
+class SurveyOption:
+    """One ranked candidate investigation (facts + prices, never scores).
+
+    ``value_kg`` -- the expected book swing (the agent's own kg);
+    ``net_kg`` -- the value MINUS the free window alternative on the
+    same target (the honest marginal worth of PAYING for the
+    information); ``energy_kj`` -- the physical debit against the
+    budget; ``cost_kj`` -- the preference denominator (energy + the
+    clock's opportunity weight + the drill's jam premium);
+    ``blocked`` -- None | 'energy' | 'rack' (WHICH physical budget
+    cut the option, when it did).
+    """
+
+    verb: str  # "analyze" | "dig" | "drill"
+    action: Action
+    target: tuple[int, int]
+    method: str | None
+    value_kg: float
+    net_kg: float
+    energy_kj: float
+    cost_kj: float
+    rack_kg: float
+    value_class: str
+    blocked: str | None = None
+
+    @property
+    def score(self) -> float:
+        return self.value_kg / max(self.cost_kj, 1.0)
+
+    def sort_key(self) -> tuple:
+        return (
+            0 if self.blocked is None else 1,
+            -self.score,
+            self.cost_kj,
+            self.verb,
+            self.target,
+            self.method or "",
+        )
+
+
+@dataclass(frozen=True)
+class SurveyPlan:
+    """The ranked survey verdict (one poll of the cycle).
+
+    ``verdict``:
+      * "act" -- a paid option clears its net and its budgets: the
+        best action is proposed;
+      * "wait_budget" -- a paid option would be worth it but the
+        ENERGY budget cannot afford it: wait (the tank recharges; the
+        physics decides when);
+      * "route_on" -- nothing clears the net (every candidate's
+        marginal value over the free instrument is ~zero or negative,
+        or the block is the RACK, which waiting does not free): the
+        survey declines to spend -- the routing (the free window, the
+        mine/travel ladder) takes over. 'There is nothing worth
+        paying for here' is the honest verdict, not a penalty.
+    """
+
+    verdict: str
+    ranked: tuple[SurveyOption, ...]
+    best: SurveyOption | None
+
+
+def _analyze_options(
+    beliefs: BeliefStore,
+    obs: ObservationSnapshot,
+    lab_done: set[tuple[str, str]],
+) -> list[SurveyOption]:
+    """Every runnable laboratory analysis on the racked samples.
+
+    Deterministic: the rack in sample_id order, the methods in the
+    playbook's own order. The mass filter is physics (an instrument
+    cannot run on a sample smaller than its own preparation needs);
+    the (sample, method) exactly-once filter is the brain's lab_done
+    bookkeeping. The analysis consumes rack mass and frees the finite
+    rack -- its rack debit is zero.
+    """
+    here = (obs.unit.x, obs.unit.y)
+    out: list[SurveyOption] = []
+    for entry in sorted(_rack_entries(obs), key=lambda e: str(e["sample_id"])):
+        sample_id = str(entry["sample_id"])
+        mass_kg = float(entry.get("mass_kg") or 0.0)
+        site = (
+            int(entry.get("x", here[0])),
+            int(entry.get("y", here[1])),
+        )
+        belief = beliefs.cells.get(site)
+        kind = belief.kind if belief is not None else "unknown"
+        question = _KIND_QUESTION.get(kind, "ore_grade")
+        playbook = sampling.SURVEY_PLAYBOOK.get(question, ("XRF",))
+        runnable = tuple(
+            m for m in playbook
+            if mass_kg + 1e-9 >= float(_LAB_SPECS[m].sample_mass_kg)
+            and (sample_id, m) not in lab_done
+        )
+        for method in runnable:
+            spec = _LAB_SPECS[method]
+            belief = beliefs.cells.get(site)
+            if belief is None:
+                value, vclass = 0.0, "no map entry"
+            else:
+                value, vclass = _method_value(belief, site, method, runnable)
+            cost = float(spec.energy_kj) + TIME_ENERGY_KJ_PER_MIN * float(
+                spec.time_min
+            )
+            out.append(SurveyOption(
+                verb="analyze",
+                action=AnalyzeSample(sample_id=sample_id, method=method),
+                target=site,
+                method=method,
+                value_kg=value,
+                net_kg=value,  # the mast cannot see the bench: no free alt
+                energy_kj=float(spec.energy_kj),
+                cost_kj=cost,
+                rack_kg=0.0,
+                value_class=vclass,
+            ))
+    return out
+
+
+def _drill_time_bound_min() -> float:
+    """The rover drill's conservative wall-clock bound (competent rock)."""
+    rate = sampling.penetration_rate_m_per_min(150.0, sampling.ROVER_DRILL.power_w)
+    if rate <= 1e-9:
+        return 60.0
+    return sampling.ROVER_DRILL.max_depth_m / rate
+
+
+def _take_options(
+    beliefs: BeliefStore,
+    candidates,
+    obs: ObservationSnapshot,
+    declined: set[tuple[int, int]],
+) -> list[SurveyOption]:
+    """The contact-check options on the doubt-band candidate cells.
+
+    Eligibility is the slice-1 physics: P(usable) inside the doubt
+    band, a spectral kind to check, not declined, not refuted. The
+    VERB is physics too (the scoop on loose ground, the coring run on
+    consolidated kinds / a GPR contact / a magnetic anomaly). The
+    VALUE is the chain the take enables (the deficit analysis the
+    sample makes possible) weighted by the commit-doubt relevance;
+    the COST prices the whole chain up front (the take PLUS the
+    analysis it exists for -- a myopic one-step EV that never lets a
+    take free-ride), plus the drill's published jam-risk premium.
+    The NET subtracts the free window's value on the same cell: the
+    paid contact must teach more than the mast already would.
+    """
+    out: list[SurveyOption] = []
+    for cell in sorted(set(candidates)):
+        belief = beliefs.cells.get(cell)
+        if belief is None or belief.refuted or cell in declined:
+            continue
+        p = p_usable(belief)
+        if not (P_DOUBT_FLOOR <= p < P_COMMIT):
+            continue
+        if belief.kind == "unknown":
+            continue
+        question = _KIND_QUESTION.get(belief.kind, "ore_grade")
+        playbook = sampling.SURVEY_PLAYBOOK.get(question, ("XRF",))
+        chain_method = choose_method(belief)
+        chain_spec = _LAB_SPECS[chain_method]
+        chain_value, vclass = _method_value(belief, cell, chain_method, playbook)
+        relevance = RELEVANCE_BASE + RELEVANCE_DOUBT * p * (1.0 - p)
+        value = chain_value * relevance
+        net = value - _window_value(belief, cell)
+        if belief.kind == "regolith" and not _gpr_contact_here(obs) \
+                and not _mag_anomaly_here(obs):
+            energy = float(sampling.ROVER_SCOOP.op_energy_kj) + float(
+                chain_spec.energy_kj
+            )
+            cost = energy + TIME_ENERGY_KJ_PER_MIN * (
+                float(sampling.ROVER_SCOOP.op_time_min) + float(chain_spec.time_min)
+            )
+            out.append(SurveyOption(
+                verb="dig",
+                action=DigSample(
+                    x=cell[0], y=cell[1],
+                    target_kg=sampling.ROVER_SCOOP.sample_mass_kg,
+                ),
+                target=cell,
+                method=chain_method,
+                value_kg=value,
+                net_kg=net,
+                energy_kj=energy,
+                cost_kj=cost,
+                rack_kg=float(sampling.ROVER_SCOOP.sample_mass_kg),
+                value_class=vclass,
+            ))
+            continue
+        energy = _drill_energy_bound_kj() + float(chain_spec.energy_kj)
+        # the jam-risk premium: the published per-interval base rate x
+        # the op energy (the expected redo share -- a spec-sheet risk,
+        # never a random draw)
+        energy *= 1.0 + sampling.ROVER_DRILL.jam_base_rate
+        cost = energy + TIME_ENERGY_KJ_PER_MIN * (
+            _drill_time_bound_min() + float(chain_spec.time_min)
+        )
+        out.append(SurveyOption(
+            verb="drill",
+            action=DrillCore(
+                x=cell[0], y=cell[1],
+                target_depth_m=sampling.ROVER_DRILL.max_depth_m, rig="rover",
+            ),
+            target=cell,
+            method=chain_method,
+            value_kg=value,
+            net_kg=net,
+            energy_kj=energy,
+            cost_kj=cost,
+            rack_kg=_CORE_MASS_BOUND_KG,
+            value_class=vclass,
+        ))
+    return out
+
+
+def survey_plan(
+    beliefs: BeliefStore,
+    candidates,
+    obs: ObservationSnapshot,
+    budget: SurveyBudget,
+    *,
+    lab_done: set[tuple[str, str]] = frozenset(),
+    declined: set[tuple[int, int]] = frozenset(),
+) -> SurveyPlan:
+    """The EV-ranked choice of the NEXT investigation (TZ 61.2).
+
+    A PURE function of (map, candidates, snapshot, budgets): enumerate
+    every feasible option (analyze the racked samples / take the
+    doubt-band candidates), price each in the agent's own books
+    (expected swing, kg) against its physical cost (energy + clock +
+    risk), subtract the FREE instrument's value from the paid options
+    (the mast window already resolves part of the doubt -- the paid
+    contact must beat it or the honest verdict is to not pay), cut
+    every option the physical budgets refuse (the survival energy
+    reserve, the finite rack), and rank by value per cost.
+
+    Truthfulness: the nets can be ~zero or negative for EVERY
+    candidate -- then the plan says so ('route_on': there is nothing
+    here worth spending physical budget on; the free window and the
+    routing own the cell) or 'wait_budget' (the option is worth it,
+    the tank is not -- the physics decides when, not a penalty). No
+    game score is computed anywhere: every number is a mass, an
+    energy, a time or a probability from the map's own posteriors.
+    """
+    options = _analyze_options(beliefs, obs, set(lab_done))
+    options += _take_options(beliefs, candidates, obs, set(declined))
+    viable: list[SurveyOption] = []
+    for op in options:
+        if op.net_kg <= NET_EPS_KG:
+            continue
+        if op.energy_kj > budget.energy_kj + 1e-9:
+            viable.append(
+                SurveyOption(
+                    verb=op.verb, action=op.action, target=op.target,
+                    method=op.method, value_kg=op.value_kg, net_kg=op.net_kg,
+                    energy_kj=op.energy_kj, cost_kj=op.cost_kj,
+                    rack_kg=op.rack_kg, value_class=op.value_class,
+                    blocked="energy",
+                )
+            )
+            continue
+        if op.rack_kg > budget.rack_kg_free + 1e-9:
+            viable.append(
+                SurveyOption(
+                    verb=op.verb, action=op.action, target=op.target,
+                    method=op.method, value_kg=op.value_kg, net_kg=op.net_kg,
+                    energy_kj=op.energy_kj, cost_kj=op.cost_kj,
+                    rack_kg=op.rack_kg, value_class=op.value_class,
+                    blocked="rack",
+                )
+            )
+            continue
+        viable.append(op)
+    ranked = tuple(sorted(viable, key=SurveyOption.sort_key))
+    if ranked and ranked[0].blocked is None:
+        return SurveyPlan(verdict="act", ranked=ranked, best=ranked[0])
+    if any(op.blocked == "energy" for op in ranked):
+        # the tank recharges: the op is worth it, the physics is not
+        # there yet -- wait, do not dig a hole the craft cannot climb
+        return SurveyPlan(verdict="wait_budget", ranked=ranked, best=None)
+    # nothing worth paying for (or only rack-blocked takes: waiting
+    # does not free a spent rack) -- the survey declines to spend
+    return SurveyPlan(verdict="route_on", ranked=ranked, best=None)
+
+
+# ---------------- the LLM-pilot advice seam (TZ 61.5, GEO-11 slice 2) --------
+
+
+def survey_advice(
+    beliefs: BeliefStore,
+    obs: ObservationSnapshot,
+) -> dict:
+    """The compact factual survey summary for an LLM pilot's context.
+
+    EVERYTHING the pilot needs to consume the route knowledge and the
+    agent's own books, and NOTHING else: the belief rows (the map's
+    own posteriors + lab ladder), the STRUCTURE book (states,
+    probabilities, anomalies, the spent-ops prices, the revision
+    method where a conflict stands), the ledger verdicts on the
+    commit candidates (mine_or_decline's own reasons), the ROUTE
+    verdicts for the confirmed carriers (published engineering
+    knowledge: which phases carry a routable VON material), the
+    physical budgets, and the recent measurement log with its
+    provenance. JSON-safe, deterministic, and TRUTH-FREE by key set
+    (pinned): no world state, no composition, no typed-map accessor
+    ever rides it -- the same public facts the snapshot blocks carry.
+
+    THE SEAM (registered for the orchestrator -- foreign files are
+    NOT touched here): publish exactly where the existing geo blocks
+    ride -- universe/sim.py _bot_observation's rover_info block (the
+    world_survey / memory.geo_worlds precedent, additive key, gated
+    VON_SURVEY_BRAIN so the closed-gate observation stays
+    byte-identical):
+
+        if survey_brain_active() and rover_unit is not None:
+            rover_info["survey_advice"] = survey_brain.survey_advice(
+                rover_unit.brain.beliefs, <the rover's latest snapshot>)
+
+    The snapshot argument is the rover's OWN ObservationSnapshot (the
+    same public blocks survey_step reads); on the ship's observation
+    the rover's snapshot is the poll the surface builds -- the sim's
+    rover telemetry path already touches both ends (the beliefs live
+    on rover_unit.brain, the snapshot on the surface's observation
+    builder), so the wiring is one additive call at that seam.
+    """
+    here = (obs.unit.x, obs.unit.y)
+    # -- the belief rows: the decision-relevant cells (the top by
+    #    observation value -- where the doubt is), the underfoot cell
+    #    always included, bounded to 8 rows.
+    ranked_cells = sorted(
+        beliefs.cells.items(),
+        key=lambda kv: (-observation_value(kv[1]), kv[0]),
+    )[:8]
+    if here in beliefs.cells and here not in [c for c, _ in ranked_cells]:
+        ranked_cells.append((here, beliefs.cells[here]))
+    cells = []
+    for cell, c in sorted(ranked_cells):
+        cells.append({
+            "site": [int(cell[0]), int(cell[1])],
+            "spectral_kind": str(c.kind),
+            "p_usable": round(p_usable(c), 3),
+            "believed_kg": round(float(c.mean), 1),
+            "grade": str(c.grade),
+            "lab_seen": dict(sorted(c.lab_seen.items())),
+            "recheck": bool(c.recheck),
+            "refuted": bool(c.refuted),
+        })
+    # -- the ledger verdicts on the commit candidates (cap 4, sorted)
+    ledger = []
+    for cell in beliefs.commit_candidates()[:4]:
+        ok, reason = mine_or_decline(beliefs, cell, obs)
+        ledger.append({
+            "site": [int(cell[0]), int(cell[1])],
+            "verdict": "mine" if ok else "decline",
+            "reason": reason or "",
+        })
+    # -- the route verdicts: the lab log's confirmed XRD phases and
+    #    the VON material each carries (published engineering facts)
+    phases: dict[str, str] = {}
+    for cell, c in sorted(beliefs.cells.items()):
+        if c.lab_seen.get("XRD") != "confirmed":
+            continue
+        for pid in sorted(_xrd_phases_at(obs, cell)):
+            phases[pid] = route_material(pid) or ""
+    budget = SurveyBudget.from_obs(obs)
+    return {
+        "cells": cells,
+        "structures": beliefs.structure_rows(cap=8),
+        "ledger": ledger,
+        "route": phases,
+        "budget": {
+            "energy_above_reserve_kj": round(budget.energy_kj, 1),
+            "rack_free_kg": round(budget.rack_kg_free, 2),
+        },
+        "measurements": [dict(rec) for rec in beliefs.log[-8:]],
+        "note": (
+            "the prospector's OWN beliefs and books (never ground "
+            "truth); route = which confirmed carriers process to a "
+            "VON material; structures = the hypothesis book with its "
+            "spent-ops price (wrong hypotheses stay recorded)"
+        ),
+    }
