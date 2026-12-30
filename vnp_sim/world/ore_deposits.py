@@ -260,6 +260,14 @@ RECOVERY_ROUTES: dict[str, float] = {
     "albite": 0.70,           # alkali source only after aggressive leaching
     "orthoclase": 0.70,
     "almandine": 0.70,
+    # GEO-12 slice 3 (TZ 62.9): the BORATE routes (Class-B) -- the
+    # sodium borates run the demonstrated dissolution-recrystallization
+    # refinery flowsheet (borax plants recover 80-90% of the B2O3; the
+    # conservative 0.85), colemanite runs gravity concentration of the
+    # bed (the Emet/Death Valley class, 70-80%; the conservative 0.75).
+    "borax": 0.85,
+    "kernite": 0.85,
+    "colemanite": 0.75,
 }
 _DEFAULT_RECOVERY = 0.70  # unknown route: the honest floor, never optimism
 
@@ -405,6 +413,156 @@ def parcel_carrier_rows(
         content = realized_contained(((pid, 1.0),), 1.0, ore_kg)
         rows.append((pid, ore_kg, content))
     return tuple(rows)
+
+
+# ---------------------------------------------------------------------------
+# Section 2.6. GEO-12 slice 3: the BORATE FACIES of the evaporite basins
+# (TZ section 62.9 -- the honest closure of the registered boron gap)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class BorateFacies:
+    """The borate member of one closed evaporite basin (TZ 62.9).
+
+    Real borate deposits are FACIES of nonmarine evaporite sequences:
+    closed arid basins whose feed springs carried volcanogenic boron
+    (the Turkish Kirka/Emet and Californian Kramer/Boron districts all
+    sit in Neogene volcanic terrain; the boron arrives with the hot
+    springs, not the sediment). The simulator models them exactly that
+    way -- NOT as a new deposit type (a new type would re-draw the
+    ``geo:<pid>:deposits`` stream and move every recorded replay): the
+    ``evaporite`` type's bodies carry an ADDITIVE, stream-free,
+    identity-derived facies record, attached under STRICT causal gates
+    (all three, no bypass):
+
+    1. the CLOSED-BASIN premise: the deposit is of the ``evaporite``
+       type -- which the generation already gates on
+       ``water_history == 'transient-ancient'`` (a basin that evaporated
+       a real water body) in an evaporite-class province. A dry body
+       (no water history) never grows an evaporite body at all, hence
+       never a borate -- the pin.
+    2. the BORON SOURCE: the body's history realized a volcanogenic/
+       hydrothermal episode (``volcanism`` or ``hydrothermal`` or
+       ``cryovolcanism``) -- the springs that feed the basin its boron.
+       Without a source episode the basin is honestly barren.
+    3. the RARITY: even with the source, most basins are barren -- the
+       per-basin SHA lottery realizes a borate member in ~30% of the
+       source-fed basins (Class-C honest prior: of the dozens of Neogene
+       closed basins in the western USA/Turkey/Argentina/China only a
+       handful host commercial borates; a modeling prior, never a
+       measured frequency).
+
+    ``phase`` -- the borate carrier (borax | kernite | colemanite,
+    SHA-picked: the sodium vs calcium lake chemistries are mutually
+    exclusive in real basins -- Kirka/Kramer are Na-borate lakes, Emet/
+    Death Valley are Ca-borate). ``member_share`` -- the borate member's
+    share of the ORE assemblage (Class-C band 0.10-0.45: the mined
+    borate bed within the basin's salt/clay unit). ``member_b2o3_wt`` --
+    the member's run-of-mine B2O3 grade (Class-B band 0.15-0.40: Kirka
+    borax ore ~25-30%, Emet colemanite 25-40%, Kramer ~25%; the pure
+    minerals run 36.5-51% -- the clay interbeds dilute the run-of-mine).
+    The DEPOSIT-level B2O3 share is ``ore_share * member_share *
+    member_b2o3_wt`` (honest band ~1.3-18 wt% of the basin rock -- the
+    borate districts' whole-basin average, never the ore-body grade).
+    """
+
+    phase: str
+    member_share: float
+    member_b2o3_wt: float
+
+    def to_facts(self) -> dict:
+        """JSON-safe view (the mining seam / the AI facts)."""
+        return {
+            "phase": self.phase,
+            "member_share": round(self.member_share, 4),
+            "member_b2o3_wt": round(self.member_b2o3_wt, 4),
+        }
+
+
+#: The borate carriers of the facies (the sodium/calcium lake split is
+#: SHA-picked per basin, never mixed -- the real districts' honest
+#: either/or chemistry).
+BORATE_PHASES: tuple[str, ...] = ("borax", "kernite", "colemanite")
+
+#: The per-basin rarity prior (Class-C, see the class docstring).
+BORATE_BASIN_PRIOR: float = 0.30
+
+#: The boron-source episodes (the volcanogenic spring feed; the
+#: cryovolcanic case is the icy-body analog of the same source).
+_BORON_SOURCE_EPISODES: tuple[str, ...] = (
+    "volcanism", "hydrothermal", "cryovolcanism",
+)
+
+#: The member-share and run-of-mine grade bands (Class-B/C, docstring).
+_BORATE_MEMBER_SHARE_BAND: tuple[float, float] = (0.10, 0.45)
+_BORATE_MEMBER_GRADE_BAND: tuple[float, float] = (0.15, 0.40)
+
+
+def borate_facies(
+    deposit: DepositModel, history: GeologicalHistory
+) -> BorateFacies | None:
+    """The deposit's borate facies, or None (the honest barren answer).
+
+    A PURE function of (deposit, history): the causal gates first (the
+    closed-basin premise, the boron-source episode), then the per-basin
+    SHA lottery and the per-basin chemistry picks -- NO stream is
+    created, touched or consumed (the night-61..67 generation replays
+    and every recorded anchor stay byte-identical; the facies is derived
+    data the way the genetic geometry is). Deterministic in the deposit
+    identity alone.
+    """
+    if deposit.dtype != "evaporite":
+        return None
+    if history.water_history != "transient-ancient":
+        # the closed-basin premise of the type itself (belt and braces:
+        # the generation gate already enforces it; a hand-built record
+        # gets the same honest reading)
+        return None
+    if not any(history.has_episode(e) for e in _BORON_SOURCE_EPISODES):
+        return None  # no boron ever reached this basin's springs
+    pid = deposit.did.split("#", 1)[0]
+    if _sha_uniform("geo12", deposit.did, pid, "borate") >= \
+            BORATE_BASIN_PRIOR:
+        return None  # the honest barren majority of source-fed basins
+    lo, hi = _BORATE_MEMBER_SHARE_BAND
+    member_share = lo + (hi - lo) * _sha_uniform(
+        "geo12", deposit.did, pid, "member"
+    )
+    glo, ghi = _BORATE_MEMBER_GRADE_BAND
+    grade = glo + (ghi - glo) * _sha_uniform("geo12", deposit.did, pid, "grade")
+    phase = BORATE_PHASES[
+        int(BORATE_PHASES.__len__()
+            * _sha_uniform("geo12", deposit.did, pid, "phase"))
+        % len(BORATE_PHASES)
+    ]
+    return BorateFacies(
+        phase=phase,
+        member_share=member_share,
+        member_b2o3_wt=grade,
+    )
+
+
+def realized_b2o3_kg(deposit: DepositModel, parcel_kg: float) -> float:
+    """The realized B2O3 FLUX mass of one mined batch (kg; 0 = none).
+
+    The delivery seam of TZ 62.9: the borate member's own mass
+    (``parcel x ore_share x member_share``) at its run-of-mine grade,
+    priced at the carrier's demonstrated route share -- the same
+    realized-content arithmetic the GEO-6 routing uses, stated in the
+    oxide mass the refinery's ``B2O3-flux`` row speaks (never an element
+    book: the flux IS B2O3). The member DISPLACES the salt carriers'
+    share of the assemblage; today nothing routable rides the salt
+    members (halite/gypsum/anhydrite/natrite/calcite all target honest
+    gaps), so no dilution correction is needed -- a future routable
+    evaporite carrier MUST scale by ``(1 - member_share)`` (registered).
+    """
+    facies = getattr(deposit, "borate_facies", None)
+    if facies is None or parcel_kg <= 0.0:
+        return 0.0
+    member_kg = float(parcel_kg) * float(deposit.ore_share) \
+        * float(facies.member_share)
+    return member_kg * float(facies.member_b2o3_wt) * _recovery(facies.phase)
 
 
 def route_facts() -> list[dict]:
@@ -1478,6 +1636,12 @@ class DepositModel:
     # deposits stream); None only for a hand-built record, never after a
     # real generation (deposit_invariants flags it).
     geometry: DepositGeometry | None = None
+    # GEO-12 slice 3 (TZ 62.9): the BORATE FACIES of an evaporite basin.
+    # Pure identity+history-derived data (SHA on (did, body, 'geo12') --
+    # zero draws on the stream); None for every non-evaporite body and
+    # every barren basin (the honest majority). Additive: pre-slice
+    # records and saves keep the exact historical shape.
+    borate_facies: BorateFacies | None = None
 
 
 @dataclass(frozen=True)
@@ -1859,7 +2023,13 @@ def generate_typed_deposits(
     numbered: list[DepositModel] = []
     for i, d in enumerate(collected):
         nd = replace(d, did=f"{planet.id}#d{i:03d}")
-        numbered.append(replace(nd, geometry=deposit_geometry(nd)))
+        nd = replace(nd, geometry=deposit_geometry(nd))
+        # GEO-12 slice 3 (TZ 62.9): the borate facies rides the SAME
+        # renumbering pass, derived from the FINAL identity + the body's
+        # history (the causal gates + the SHA lottery inside
+        # borate_facies) -- NOT ONE stream draw is added; the night-61..67
+        # generation replays and the mass books stand untouched.
+        numbered.append(replace(nd, borate_facies=borate_facies(nd, history)))
     deposits = tuple(numbered)
     return TypedDepositMap(
         planet_id=planet.id, deposits=deposits, column=column
@@ -2067,6 +2237,28 @@ def deposit_invariants(
             bad.append(f"{tag}: uncertainty out of (0, 100)")
         if d.reserve_class != "inferred":
             bad.append(f"{tag}: truth layer awards knowledge classes")
+        # GEO-12 slice 3 (TZ 62.9): the borate facies obeys its causal
+        # gates and its bands -- a facies outside them cannot exist.
+        if d.borate_facies is not None:
+            f = d.borate_facies
+            src_ok = any(history.has_episode(e)
+                         for e in _BORON_SOURCE_EPISODES)
+            if d.dtype != "evaporite" \
+                    or history.water_history != "transient-ancient" \
+                    or not src_ok:
+                bad.append(f"{tag}: borate facies without its causal premise")
+            if f.phase not in BORATE_PHASES:
+                bad.append(f"{tag}: borate phase {f.phase!r} outside the "
+                           "vocabulary")
+            lo, hi = _BORATE_MEMBER_SHARE_BAND
+            if not lo <= f.member_share <= hi:
+                bad.append(f"{tag}: borate member share {f.member_share!r} "
+                           f"outside the ({lo}, {hi}) band")
+            glo, ghi = _BORATE_MEMBER_GRADE_BAND
+            if not glo <= f.member_b2o3_wt <= ghi:
+                bad.append(f"{tag}: borate member grade "
+                           f"{f.member_b2o3_wt!r} outside the "
+                           f"({glo}, {ghi}) band")
         # GEO-9 slice 3 (TZ 59.2): the genetic geometry must exist on every
         # generated record and follow the type's genesis with its bands.
         if d.geometry is None:
@@ -2138,11 +2330,13 @@ __all__ = [
     "TechnicalCaps",
     "TypedDepositMap",
     "block_panel",
+    "borate_facies",
     "deposit_geometry",
     "deposit_invariants",
     "generate_typed_deposits",
     "local_detail",
     "parcel_carrier_rows",
+    "realized_b2o3_kg",
     "reserve_ledger",
     "subsurface_column",
 ]

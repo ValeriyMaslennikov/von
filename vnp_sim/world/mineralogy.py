@@ -122,6 +122,7 @@ ATOMIC_WEIGHTS: dict[str, float] = {
     "Fe": 55.845,
     "Ni": 58.693,
     "Cu": 63.546,
+    "B": 10.81,
 }
 
 #: Elements with no mineral carrier / no production consumer yet (registered
@@ -545,6 +546,77 @@ _MINERALS: tuple[Mineral, ...] = (
         diagnostic="cubic cleavage, salty taste, water-soluble",
         extraction="Na/Cl only via chlor-alkali style chemistry; not an oxide",
         note="the evaporite chloride; reports as ELEMENTS (Na + Cl), never Na2O",
+    ),
+    # --- GEO-12 slice 3 (TZ 62.9): the BORATES -- the evaporitic boron
+    # carriers of the nonmarine closed-basin facies (the Turkey/California
+    # genesis). Formulas are the IMA-accepted species stoichiometries
+    # (borax is IMA Na2[B4O5(OH)4]·8H2O == the classical Na2B4O7·10H2O;
+    # kernite Na2[B4O5(OH)4]·2H2O == Na2B4O7·4H2O; colemanite
+    # Ca[B3O4(OH)3]·H2O). The oxide-report path is the classical borate
+    # analysis: B -> B2O3 (the ONLY industrial reporting bucket of boron),
+    # cations -> their oxides, H -> the H2O-equivalent; the decomposition
+    # is exact (the formula's own O count matches the buckets' -- the
+    # 1e-9 mass-balance battery pins it). Density/Mohs: handbook mids
+    # (Mindat/Klein-Hurlbut).
+    Mineral(
+        "borax", "borax (tincalconite kin)", "Na2B4O7·10H2O", "borate",
+        density_kg_m3=1730.0, mohs=2.5,
+        formation=("EVAPORITE", "SEDIMENTARY", "HYDROTHERMAL"),
+        diagnostic="soft, water-soluble, effloresces to tincalconite",
+        extraction="the premium borate ore: crush/screen + hot-water "
+                   "dissolution-re crystallization (~36.5 wt% B2O3)",
+        note="the sodium-lake borate (Kirka/Boron-class deposits); "
+             "carries 47.2 wt% structural water -- dehydrates to "
+             "tincalconite on drying, kernite on burial",
+    ),
+    Mineral(
+        "kernite", "kernite", "Na2B4O7·4H2O", "borate",
+        density_kg_m3=1900.0, mohs=3.0,
+        formation=("EVAPORITE", "METAMORPHIC"),
+        diagnostic="the dehydrated deep-basin borax; alters to borax",
+        extraction="the high-grade sodium borate (~50.9 wt% B2O3); the "
+                   "Boron deposit's main ore body",
+        note="burial-dehydrated borax (the Kramer/Boron lens concept); "
+             "26.4 wt% structural water",
+    ),
+    Mineral(
+        "colemanite", "colemanite", "CaB3O4(OH)3·H2O", "borate",
+        density_kg_m3=2400.0, mohs=4.5,
+        formation=("EVAPORITE", "SEDIMENTARY"),
+        diagnostic="insoluble (vs borax), monoclinic, harder",
+        extraction="the calcium-lake borate (~50.9 wt% B2O3); gravity "
+                   "concentration of the Emet/Death Valley class",
+        note="the calcium-borate facies (Emet/Kütahya, Death Valley); "
+             "less soluble than the sodium borates -- the honest "
+             "harder-route carrier",
+    ),
+    # The tourmaline GROUP as the trace carrier end members (the GEO-3
+    # solid-solution policy: end members, mixtures as modal shares).
+    # Tourmaline is the crust's principle B HOST at trace grades (~1 ppm
+    # B crustal; tourmaline carries ~8-10 wt% B2O3) but it is REFRACTORY:
+    # no industrial boron route ever extracted it -- it enters the
+    # catalog as the honest scattered non-industrial trace carrier and
+    # deliberately carries NO PHASE_TARGETS route (the registered honest
+    # gap, never a fake route).
+    Mineral(
+        "dravite", "dravite (Mg-tourmaline)",
+        "NaMg3Al6(BO3)3Si6O18(OH)4", "cyclosilicate",
+        density_kg_m3=3050.0, mohs=7.0,
+        formation=("MAGMATIC", "METAMORPHIC", "HYDROTHERMAL"),
+        diagnostic="the Mg end member of the tourmaline group",
+        extraction="NONE industrial: the refractory trace B host -- boron "
+                   "stays locked in the silicate lattice (the honest gap)",
+        note="the scattered crustal boron carrier; never an ore mineral",
+    ),
+    Mineral(
+        "schorl", "schorl (Fe-tourmaline)",
+        "NaFe3Al6(BO3)3Si6O18(OH)4", "cyclosilicate",
+        density_kg_m3=3200.0, mohs=7.0,
+        formation=("MAGMATIC", "METAMORPHIC", "HYDROTHERMAL"),
+        diagnostic="the Fe2+ end member, the commonest tourmaline",
+        extraction="NONE industrial (see dravite); reports FeO not Fe2O3 "
+                   "(the whole-rock ferrous convention)",
+        note="granitic contact aureoles and metasediments; trace B only",
     ),
     Mineral(
         "hydroxylapatite", "hydroxylapatite", "Ca5(PO4)3(OH)", "phosphate",
@@ -1129,6 +1201,7 @@ _OXIDE_FORMULAS: dict[str, str] = {
     "CO2": "CO2",
     "SO3": "SO3",
     "H2O": "H2O",
+    "B2O3": "B2O3",
 }
 
 
@@ -1164,6 +1237,7 @@ _CATION_OXIDE: dict[str, str] = {
     "Ni": "NiO",
     "Cu": "CuO",
     "C": "CO2",
+    "B": "B2O3",
 }
 
 _SULFATE_ANIONS = ("anhydrite", "gypsum")  # documentation: the sulfate carriers

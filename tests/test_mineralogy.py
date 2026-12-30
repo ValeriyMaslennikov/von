@@ -24,11 +24,13 @@ from vnp_sim.world import mineralogy as mn
 
 
 def test_catalog_sizes_and_groups() -> None:
-    """The catalog is exactly the registered scope: 34+7 minerals, 20+9 rocks
-    (GEO-1 scope + the documented GEO-3 extension: smectite/chlorite end
-    members, natrite, opal-CT, ferrihydrite; the glass/breccia/dust/clay
-    rocks). The counts are pinned so silent additions are impossible."""
-    assert len(mn.MINERALS) == 41
+    """The catalog is exactly the registered scope: 34+7+5 minerals, 20+9
+    rocks (GEO-1 scope + the documented GEO-3 extension: smectite/chlorite
+    end members, natrite, opal-CT, ferrihydrite; the glass/breccia/dust/
+    clay rocks; + the GEO-12 boron carriers of TZ 62.9: borax, kernite,
+    colemanite, dravite, schorl). The counts are pinned so silent
+    additions are impossible."""
+    assert len(mn.MINERALS) == 46
     assert len(mn.ROCKS) == 29
     assert len(mn.AMORPHOUS) == 3
     rock_groups = {r.group for r in mn.ROCKS.values()}

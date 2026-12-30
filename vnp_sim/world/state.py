@@ -2542,15 +2542,34 @@ class WorldState:
         if _books_on:
             _dep = self._typed_deposit_at(x, y)
             if _dep is not None and _mean_water is not None:
-                _vol = float(_dep.ore_share) * (
+                # GEO-12 slice 3 (TZ 62.9): a borate-bearing basin's
+                # parcel carries the facies' OWN structural water -- the
+                # member displaces its share of the salt assemblage, the
+                # borate's hydrate water joins the STRUCTURAL side (the
+                # same GEO-6 re-banding arithmetic, one more member).
+                _salt_vol = (
                     float(_dep.volatile_free_wt)
                     + float(_dep.volatile_structural_wt)
                 )
+                _m = 0.0
+                _bw = 0.0
+                _fac = getattr(_dep, "borate_facies", None)
+                if _fac is not None:
+                    from vnp_sim.world import mineralogy as _mn
+
+                    _m = float(_fac.member_share)
+                    _bw = _mn.phase_water_equivalent(_fac.phase)
+                _vol = float(_dep.ore_share) * (
+                    (1.0 - _m) * _salt_vol + _m * _bw
+                )
                 _mean_water = min(1.0, _vol)
                 if _vol > 0.0:
-                    _struct_frac = float(_dep.volatile_structural_wt) / (
-                        float(_dep.volatile_free_wt)
-                        + float(_dep.volatile_structural_wt)
+                    _struct_part = (
+                        (1.0 - _m) * float(_dep.volatile_structural_wt)
+                        + _m * _bw
+                    )
+                    _struct_frac = _struct_part / (
+                        (1.0 - _m) * _salt_vol + _m * _bw
                     )
         if _mean_water is not None and _mean_water > 0.0:
             _share = parcel_water_wt(self._rngs.episode_seed, dep_id, x, y, _mean_water)
@@ -2580,6 +2599,20 @@ class WorldState:
             _cont = _od.realized_contained(
                 _dep.carriers, float(_dep.ore_share), yield_kg
             )
+            # GEO-12 slice 3 (TZ 62.9): the B2O3 FLUX row -- the borate
+            # member's realized oxide mass rides the SAME composition
+            # book as any routable carrier's content (the refinery's
+            # B2O3_FLUX_KEY row: a FLUX, not a final material -- the
+            # glass smelt consumes it stoichiometrically). The delivery
+            # seam the engineering side's B2O3-flux row awaited.
+            _b2o3 = _od.realized_b2o3_kg(_dep, yield_kg)
+            if _b2o3 > 0.0:
+                from vnp_sim.engineering.refinery import B2O3_FLUX_KEY
+
+                _cont = dict(_cont)
+                _cont[B2O3_FLUX_KEY] = (
+                    float(_cont.get(B2O3_FLUX_KEY, 0.0)) + _b2o3
+                )
             if _cont:
                 from vnp_sim.engineering import refinery as _ref
 
@@ -2641,6 +2674,10 @@ class WorldState:
             # reserves, no depth, no impurity table rides the event.
             _ev["deposit_dtype"] = _dep.dtype
             _ev["deposit_target"] = _dep.target
+            if getattr(_dep, "borate_facies", None) is not None:
+                # GEO-12 slice 3: the basin's borate member is a POST-
+                # MINING fact too (the mined parcel carries its B2O3).
+                _ev["borate_facies"] = _dep.borate_facies.to_facts()
             _tbl = unit.cargo_contained_kg.get(field.kind) or {}
             _ev["booked_content_kg"] = {
                 m: round(v, 3) for m, v in sorted(_tbl.items())
@@ -3220,15 +3257,32 @@ class WorldState:
         _mean_water: float | None = None
         _struct_frac = 0.0
         _share = 0.0
+        # GEO-12 slice 3: the deep twin folds the borate member the same
+        # way (a deep evaporite body's parcel carries the facies' own
+        # structural hydrate water on the structural side).
+        _salt_vol = (
+            float(deep.volatile_free_wt)
+            + float(deep.volatile_structural_wt)
+        )
+        _m = 0.0
+        _bw = 0.0
+        _fac = getattr(deep, "borate_facies", None)
+        if _fac is not None:
+            from vnp_sim.world import mineralogy as _mn
+
+            _m = float(_fac.member_share)
+            _bw = _mn.phase_water_equivalent(_fac.phase)
         _vol = float(deep.ore_share) * (
-            float(deep.volatile_free_wt) + float(deep.volatile_structural_wt)
+            (1.0 - _m) * _salt_vol + _m * _bw
         )
         if _vol > 0.0:
             _mean_water = min(1.0, _vol)
-            if float(deep.volatile_structural_wt) > 0.0:
-                _struct_frac = float(deep.volatile_structural_wt) / (
-                    float(deep.volatile_free_wt)
-                    + float(deep.volatile_structural_wt)
+            _struct_part = (
+                (1.0 - _m) * float(deep.volatile_structural_wt) + _m * _bw
+            )
+            if _struct_part > 0.0:
+                _struct_frac = _struct_part / (
+                    (1.0 - _m) * _salt_vol + _m * _bw
                 )
         if _mean_water is not None and _mean_water > 0.0:
             # The parcel jitter keyed on the body's own id hash (the
@@ -3256,6 +3310,16 @@ class WorldState:
         _cont = _od.realized_contained(
             deep.carriers, float(deep.ore_share), float(yield_kg)
         )
+        _b2o3 = _od.realized_b2o3_kg(deep, float(yield_kg))
+        if _b2o3 > 0.0:
+            # GEO-12 slice 3: the deep twin books the borate flux row the
+            # same way (a deep evaporite body's borehole parcel).
+            from vnp_sim.engineering.refinery import B2O3_FLUX_KEY
+
+            _cont = dict(_cont)
+            _cont[B2O3_FLUX_KEY] = (
+                float(_cont.get(B2O3_FLUX_KEY, 0.0)) + _b2o3
+            )
         if _cont:
             from vnp_sim.engineering import refinery as _ref
 
@@ -3311,6 +3375,9 @@ class WorldState:
                 )
             },
         }
+        if getattr(deep, "borate_facies", None) is not None:
+            # GEO-12 slice 3: the deep body's borate member (post-mining).
+            _ev["borate_facies"] = deep.borate_facies.to_facts()
         local.append(_ev)
         self._stamp_and_extend(events, local, stamp_tick)
         return float(yield_kg)
