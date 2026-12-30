@@ -90,6 +90,7 @@ __all__ = [
     "CONTACT_KNOWLEDGE_GRADE",
     "DEEP_RIG",
     "DENSITY",
+    "LAB_PRESETS",
     "MOISTURE",
     "ROVER_DRILL",
     "ROVER_SCOOP",
@@ -100,16 +101,27 @@ __all__ = [
     "CoreInterval",
     "CoreRecord",
     "DrillSpec",
+    "GprBoundary",
+    "GprRecord",
+    "GprSpec",
     "LabSpec",
     "Measurement",
     "SampleMaterial",
     "SampleRecord",
     "ScoopSpec",
+    "SurveyRecord",
+    "SurveySpec",
     "analyze_sample",
+    "core_from_facts",
     "dig_sample",
     "drill_core",
+    "gpr_scan",
+    "material_from_facts",
     "material_from_mineralogy",
     "penetration_rate_m_per_min",
+    "record_from_facts",
+    "sample_from_facts",
+    "survey_site",
 ]
 
 
@@ -1402,3 +1414,668 @@ def analyze_sample(
             f"knowledge={CONTACT_KNOWLEDGE_GRADE} (contact sample)",
         ),
     )
+
+
+# ---------------------------------------------------------------------------
+# Section 7. Operation 4 -- the local contact survey (TZ 60.2)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SurveySpec:
+    """One field-survey station's cost envelope (TZ 60.2).
+
+    ``op_time_min`` / ``op_energy_kj`` -- one imaging + contact survey
+    session at one station.
+    """
+
+    op_time_min: float
+    op_energy_kj: float
+
+
+#: The prospector rover's field-survey station preset.
+#: op_time 90 min -- Class-C: a mast-camera + hand-instrument contact
+#:   survey session at one station (the Curiosity approach-science
+#:   imaging sessions ran ~1-2 h per stop).
+#: op_energy 30 kJ -- Class-C: ~5.5 W mean over the session (cameras,
+#:   a hand spectrometer and the arm's touch contacts).
+ROVER_SURVEY = SurveySpec(
+    op_time_min=90.0,
+    op_energy_kj=30.0,
+)
+
+#: The field strength-class boundaries a geologist's hammer test can
+#: honestly separate (Class-C: field UCS classes -- "granular" is the
+#: model's own no-unconfined-value convention for soils, the rest are
+#: the coarse bands of the hammer/scratch test, never a MPa number).
+_STRENGTH_CLASSES: tuple[tuple[float | None, str], ...] = (
+    (None, "granular"),
+    (10.0, "weak"),
+    (70.0, "moderate"),
+)
+
+
+def _strength_class(strength_mpa: float | None) -> str:
+    """The field class of an unconfined strength (a band, never a number)."""
+    if strength_mpa is None:
+        return "granular"
+    for bound, name in _STRENGTH_CLASSES[1:]:
+        if float(strength_mpa) < bound:
+            return name
+    return "strong"
+
+
+#: The contact-depth pacing error of a field survey (Class-C: a contact
+#: picked across an outcrop face or trench wall lands within ~+/-20%).
+_SURVEY_DEPTH_VARIATION = 0.20
+
+
+@dataclass(frozen=True)
+class SurveyRecord:
+    """One local contact survey's outcome (TZ 60.2 -- spatial facts).
+
+    The survey is a FIELD observation of the cell's surface geology:
+    the surface unit's lithological class and field label, whether the
+    ground is consolidated (an outcrop) or loose cover, the first
+    lithological contact's depth (``None`` -- no contact observed
+    within the survey's reach), and the surface strength as a coarse
+    FIELD CLASS. It carries NO modal assemblage, NO elements and NO
+    abundance -- a survey is the method that tells the agent WHERE to
+    sample and WHICH extraction method can cut the ground, not what
+    the ground is made of (that is the laboratory's job, TZ 60.6).
+    """
+
+    survey_id: str
+    x: int
+    y: int
+    tick: int
+    surface_kind: str
+    surface_layer: str
+    consolidated: bool
+    strength_class: str
+    contact_depth_m: float | None
+    energy_kj: float
+    time_min: float
+
+    def to_facts(self) -> dict:
+        """The JSON-safe snapshot (tuples -> lists, rounded floats)."""
+        return {
+            "survey_id": self.survey_id,
+            "x": self.x,
+            "y": self.y,
+            "tick": self.tick,
+            "surface_kind": self.surface_kind,
+            "surface_layer": self.surface_layer,
+            "consolidated": self.consolidated,
+            "strength_class": self.strength_class,
+            "contact_depth_m": (
+                None if self.contact_depth_m is None
+                else _r(self.contact_depth_m, 3)
+            ),
+            "energy_kj": _r(self.energy_kj, 2),
+            "time_min": _r(self.time_min, 2),
+            "knowledge": CONTACT_KNOWLEDGE_GRADE,
+            "note": (
+                "field contact observations only -- lithological class, "
+                "consolidation and the first contact; no composition"
+            ),
+        }
+
+
+def survey_site(
+    column: SubsurfaceColumn,
+    x: int,
+    y: int,
+    spec: SurveySpec,
+    tick: int,
+    rng,
+) -> SurveyRecord | str:
+    """One contact survey of the cell at (x, y) (TZ 60.2).
+
+    The observable is the SURFACE UNIT: its stratigraphic kind (the
+    field lithological class a walking surveyor maps), its layer name,
+    whether it is consolidated ground (an outcrop -- any layer with a
+    measured unconfined strength) or loose cover, and the depth of the
+    first lithological contact (the layer's base, as picked across a
+    trench/outcrop face -- the one rng draw is the +/-20% pacing error;
+    ``None`` when the column holds no second unit to contact). The
+    strength is reported as the coarse field class only. Deterministic
+    given inputs+rng.
+    """
+    surface = column.layer_at(0.0)
+    if surface is None:
+        return f"refused: no surface layer at ({int(x)}, {int(y)}) to survey"
+    run = _run_factor(rng)
+    if len(column.layers) > 1:
+        # the contact's pacing error: a contact picked across an
+        # outcrop/trench face lands within the +/-20% band (one draw).
+        u_depth = float(rng.random())
+        depth = float(surface.bottom_m) * (
+            1.0 + _SURVEY_DEPTH_VARIATION * (2.0 * u_depth - 1.0)
+        )
+        contact: float | None = max(0.0, depth)
+    else:
+        contact = None  # no second unit anywhere in the modelled stack
+    return SurveyRecord(
+        survey_id=f"{column.planet_id}:survey:{int(x)}:{int(y)}:{int(tick)}",
+        x=int(x),
+        y=int(y),
+        tick=int(tick),
+        surface_kind=str(surface.kind),
+        surface_layer=str(surface.name),
+        consolidated=surface.strength_mpa is not None,
+        strength_class=_strength_class(surface.strength_mpa),
+        contact_depth_m=contact,
+        energy_kj=spec.op_energy_kj * run,
+        time_min=spec.op_time_min * run,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Section 8. Operation 5 -- the ground-penetrating-radar profile (TZ 60.3)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class GprSpec:
+    """One GPR instrument's envelope (TZ 60.3).
+
+    ``instrument`` -- the provenance label; ``frequency_mhz`` -- the
+    centre frequency (reported in provenance; the honest penetration
+    physics is the per-kind loss table below); ``op_time_min`` /
+    ``op_energy_kj`` -- one profile's cost.
+    """
+
+    instrument: str
+    frequency_mhz: float
+    op_time_min: float
+    op_energy_kj: float
+
+
+#: The rover's GPR preset: a wheeled antenna stack dragged along the
+#: traverse, pulser + console.
+#: 250 MHz centre -- Class-B: the mid band of commercial/planetary GPR
+#:   (Chang'e's LPR channel 2 ~250-500 MHz; field geophysics units
+#:   100-400 MHz are the standard shallow-subsurface pick).
+#: op_time 45 min -- Class-C: one stacked profile over a station's
+#:   local transect (tens of traces at 64-128 stacks).
+#: op_energy 25 kJ -- Class-C: ~9 W mean (pulsers are spiky but
+#:   low-average; the console dominates).
+ROVER_GPR = GprSpec(
+    instrument="wheeled 250 MHz GPR antenna stack",
+    frequency_mhz=250.0,
+    op_time_min=45.0,
+    op_energy_kj=25.0,
+)
+
+#: The speed of light in vacuum (m/ns) -- Class-A: the CODATA value the
+#: two-way-time arithmetic needs (the radar's clock unit).
+_C_M_PER_NS = 0.299792458
+
+#: Relative permittivity per layer kind (Class-B dielectric-constant
+#: anchors: dry granular regolith/soil 2.5-3.5, water ice ~3.2 (the
+#: radio-glaciology value), sandstone/shale 4-6, basalt 5.5-8, granite/
+#: gabbro and dry crystalline basement 6-9, hydrated clay-bearing units
+#: toward the water side of the band). The dielectric contrast between
+#: adjacent layers IS the reflector GPR sees -- nothing else.
+_EPS_R_BY_KIND: dict[str, float] = {
+    "regolith": 3.0,
+    "megaregolith": 3.5,
+    "volcanic": 7.0,
+    "intrusive": 8.0,
+    "sedimentary": 5.0,
+    "metamorphic": 7.0,
+    "ice": 3.2,
+    "hydrated": 6.0,
+    "crust": 8.0,
+}
+
+#: One-way power attenuation per layer kind (dB/m at a rover GPR's mid
+#: band). Class-B/C anchors: dry granular ground 0.1-1 dB/m (the reason
+#: GPR penetrates ~tens of metres on dry regolith); cold water ice is
+#: nearly transparent (radio-glaciology images ice sheets at km scales
+#: -- 0.05 is the honest cold-ice floor); wet/clayey/conductive ground
+#: is the classic GPR killer (several dB/m -- collapse to a few m of
+#: penetration); competent rock 1-2.5 dB/m.
+_LOSS_DB_PER_M_BY_KIND: dict[str, float] = {
+    "regolith": 0.3,
+    "megaregolith": 0.5,
+    "volcanic": 1.5,
+    "intrusive": 2.0,
+    "sedimentary": 1.5,
+    "metamorphic": 2.0,
+    "ice": 0.05,
+    "hydrated": 3.0,
+    "crust": 2.5,
+}
+
+#: The water-content loss gain of NON-ICE layers: liquid/adsorbed water
+#: dominates dielectric loss (Class-B: the GPR literature's first
+#:-order rule -- every wt% of water raises attenuation steeply; wet
+#: ground collapses penetration to metres). ICE is exempt: its water is
+#: frozen and cold ice is low-loss.
+_WATER_LOSS_GAIN_PER_WT = 30.0
+
+#: The volatile wt% above which the water-loss gain engages (Class-C:
+#: the few-percent onset of the water-loss regime; drier ground is
+#: honestly "dry" to the instrument).
+_WATER_LOSS_ONSET_WT = 0.02
+
+#: The two-way dynamic range a rover GPR can spend before a reflector
+#: sinks into the noise floor (Class-C: 60 dB recoverable two-way range
+#: at good S/N for a mid-band commercial unit -- the conservative end).
+_GPR_DYNAMIC_RANGE_DB = 60.0
+
+#: The detection floor as a relative echo amplitude: 10^(-range/20).
+_GPR_DETECT_FLOOR = 10.0 ** (-_GPR_DYNAMIC_RANGE_DB / 20.0)
+
+#: The permittivity the instrument ASSUMES when converting two-way time
+#: to depth (Class-B: the dry-regolith mid band 3-4; the true velocity
+#: is unknown to the instrument, which is exactly why the depth carries
+#: the wide band below).
+_GPR_ASSUMED_EPS_R = 3.5
+
+#: The honest velocity-model depth band: +/-35% (Class-C: without a
+#: CMP/walk-away calibration, published GPR depth conversions carry
+#: 10-50% velocity-model error -- the wide honest band).
+_GPR_DEPTH_BAND = 0.35
+
+#: The assumed reflectivity of a massive deep body's echo (Class-C: the
+#: strong dielectric/conductive contrast of a dense massive body vs its
+#: host sits around 0.2-0.5; the method cannot know which -- the value
+#: is the honest mid and the echo is an ANOMALY, not a fact).
+_ANOMALY_REFLECTIVITY = 0.35
+
+#: Reflector-strength classes on the measured amplitude (Class-C
+#: presentation bands, the field convention for picked reflectors).
+_REFLECTOR_BANDS: tuple[tuple[float, str], ...] = (
+    (0.30, "strong"),
+    (0.15, "moderate"),
+)
+
+
+def _loss_db_per_m(layer: StratigraphicLayer) -> float:
+    """The one-way attenuation of one layer (kind base x water gain)."""
+    base = _LOSS_DB_PER_M_BY_KIND.get(str(layer.kind), 1.5)
+    if str(layer.kind) == "ice":
+        return base
+    vol = layer.volatile_wt
+    if vol is not None and float(vol) > _WATER_LOSS_ONSET_WT:
+        base *= 1.0 + _WATER_LOSS_GAIN_PER_WT * min(float(vol), 0.3)
+    return base
+
+
+def _eps_r(layer: StratigraphicLayer) -> float:
+    """The relative permittivity of one layer (the kind's band midpoint)."""
+    return _EPS_R_BY_KIND.get(str(layer.kind), 5.0)
+
+
+def _depth_band(est_m: float) -> tuple[float, float]:
+    """The honest velocity-model band of one depth estimate."""
+    return (max(0.0, est_m * (1.0 - _GPR_DEPTH_BAND)),
+            est_m * (1.0 + _GPR_DEPTH_BAND))
+
+
+@dataclass(frozen=True)
+class GprBoundary:
+    """One detected dielectric interface (a reflector, nothing more).
+
+    ``two_way_time_ns`` is the measured quantity (the instrument's own
+    clock); ``est_depth_m`` the velocity-model conversion of it;
+    ``depth_band_m`` the honest +/-35% band; ``reflector`` the strength
+    class of the measured echo amplitude. NO lithology and NO
+    composition is claimed -- the method sees dielectric contrast.
+    """
+
+    two_way_time_ns: float
+    est_depth_m: float
+    depth_band_m: tuple[float, float]
+    reflector: str
+
+    def to_facts(self) -> dict:
+        """The JSON-safe snapshot."""
+        return {
+            "two_way_time_ns": _r(self.two_way_time_ns, 2),
+            "est_depth_m": _r(self.est_depth_m, 3),
+            "depth_band_m": [_r(self.depth_band_m[0], 3), _r(self.depth_band_m[1], 3)],
+            "reflector": self.reflector,
+        }
+
+
+@dataclass(frozen=True)
+class GprAnomaly:
+    """A discrete deep-body echo: an indirect ANOMALY, not a fact.
+
+    The caller (the runtime, which owns the truth) passes only the TOP
+    DEPTH of a deep body under the site; the radar reports an ECHO --
+    two-way time, the velocity-model depth estimate and its band, and
+    the decaying echo amplitude. It NEVER names or implies the body's
+    composition (TZ 60.3: a geophysical method must not hand out the
+    deposit's unique composition when it only sees an indirect anomaly).
+    """
+
+    two_way_time_ns: float
+    est_depth_m: float
+    depth_band_m: tuple[float, float]
+    echo_amplitude: float
+
+    def to_facts(self) -> dict:
+        """The JSON-safe snapshot."""
+        return {
+            "two_way_time_ns": _r(self.two_way_time_ns, 2),
+            "est_depth_m": _r(self.est_depth_m, 3),
+            "depth_band_m": [_r(self.depth_band_m[0], 3), _r(self.depth_band_m[1], 3)],
+            "echo_amplitude": _r(self.echo_amplitude, 4),
+            "note": (
+                "a discrete reflector ANOMALY -- an echo, not a mapped "
+                "layer boundary; composition unconstrained by the method"
+            ),
+        }
+
+
+@dataclass(frozen=True)
+class GprRecord:
+    """One GPR profile's outcome (TZ 60.3 -- one honest geophysical pick).
+
+    ``penetration_m`` is the depth the stack's cumulative attenuation
+    let the instrument reach AT THIS SITE (dry ground: tens of metres;
+    wet/clayey/cold-ice ground: very different -- the honest
+    site-dependence, never a fixed spec number); ``boundaries`` the
+    detected dielectric interfaces within it; ``anomaly`` the deep-body
+    echo (``None`` when no body was passed or none lay within reach).
+    """
+
+    scan_id: str
+    x: int
+    y: int
+    tick: int
+    instrument: str
+    frequency_mhz: float
+    penetration_m: float
+    boundaries: tuple[GprBoundary, ...]
+    anomaly: GprAnomaly | None
+    energy_kj: float
+    time_min: float
+
+    def to_facts(self) -> dict:
+        """The JSON-safe snapshot (tuples -> lists)."""
+        return {
+            "scan_id": self.scan_id,
+            "x": self.x,
+            "y": self.y,
+            "tick": self.tick,
+            "instrument": self.instrument,
+            "frequency_mhz": _r(self.frequency_mhz, 1),
+            "penetration_m": _r(self.penetration_m, 3),
+            "boundaries": [b.to_facts() for b in self.boundaries],
+            "anomaly": None if self.anomaly is None else self.anomaly.to_facts(),
+            "energy_kj": _r(self.energy_kj, 2),
+            "time_min": _r(self.time_min, 2),
+            "note": (
+                "dielectric echoes only -- boundaries and one anomaly "
+                "depth; NO composition is measured or implied"
+            ),
+        }
+
+
+def _gpr_stack_walk(
+    column: SubsurfaceColumn, stop_depth_m: float
+) -> tuple[float, float, float]:
+    """(two-way loss dB, two-way time ns, depth actually walked) to a depth.
+
+    Pure forward integration through the column: the loss and the
+    travel time accumulate over the layers above ``stop_depth_m``
+    (clipped at the modelled stack's own bottom -- the instrument
+    cannot express an opinion below the modelled truth).
+    """
+    loss_db = 0.0
+    time_ns = 0.0
+    depth = 0.0
+    stop = min(float(stop_depth_m), float(column.total_depth_m))
+    for layer in column.layers:
+        if depth >= stop - 1e-9:
+            break
+        end = min(layer.bottom_m, stop)
+        span = end - depth
+        if span <= 0.0:
+            continue
+        loss_db += 2.0 * _loss_db_per_m(layer) * span
+        v = _C_M_PER_NS / math.sqrt(_eps_r(layer))
+        time_ns += 2.0 * span / v
+        depth = end
+    return loss_db, time_ns, depth
+
+
+def gpr_scan(
+    column: SubsurfaceColumn,
+    x: int,
+    y: int,
+    spec: GprSpec,
+    tick: int,
+    rng,
+    anomaly_top_m: float | None = None,
+) -> GprRecord | str:
+    """One GPR profile at (x, y) (TZ 60.3 -- the honest geophysical pick).
+
+    Dielectric-contrast detection: layer boundaries within the achieved
+    penetration appear as reflectors (measured two-way time -> the
+    velocity-model depth estimate +/-35% -- the instrument's assumed
+    permittivity is NOT the ground's true one, which is the honest
+    uncertainty); boundaries below the cumulative-attenuation floor are
+    NOT reported (a silence, never a guessed reflector). The DEEP-BODY
+    HINT: the caller (the truth-side runtime) may pass the top depth of
+    a massive body under the site; if its echo stands above the noise
+    floor after the stack's attenuation (amplitude decaying with depth
+    and with conductive/water-rich layers), the record carries ONE
+    anomaly echo at that depth -- an INDIRECT ANOMALY whose composition
+    the method cannot know and never claims (TZ 60.3's own clause).
+    ``anomaly_top_m`` is a GEOMETRY fact only; passing it never leaks
+    what the body is. The one rng draw is the op's run factor.
+    """
+    # The honest site penetration: the depth where the two-way loss
+    # spends the instrument's dynamic range (bounded by the modelled
+    # stack -- no opinion below the modelled truth).
+    penetration = float(column.total_depth_m)
+    for layer in column.layers:
+        span = layer.bottom_m - layer.top_m
+        if span <= 0.0:
+            continue
+        loss_m = 2.0 * _loss_db_per_m(layer)
+        if loss_m > 1e-12:
+            reach = _GPR_DYNAMIC_RANGE_DB / loss_m
+        else:
+            reach = span
+        if layer.top_m + reach >= penetration:
+            continue
+        penetration = layer.top_m + reach
+        if reach < span:
+            break
+    boundaries: list[GprBoundary] = []
+    for i in range(len(column.layers) - 1):
+        b = column.layers[i].bottom_m
+        if b > penetration + 1e-9:
+            break
+        loss_db, time_ns, _ = _gpr_stack_walk(column, b)
+        e1 = _eps_r(column.layers[i])
+        e2 = _eps_r(column.layers[i + 1])
+        refl = abs(
+            (math.sqrt(e2) - math.sqrt(e1)) / (math.sqrt(e2) + math.sqrt(e1))
+        )
+        amp = refl * 10.0 ** (-loss_db / 20.0)
+        if amp < _GPR_DETECT_FLOOR:
+            continue
+        est = (_C_M_PER_NS / math.sqrt(_GPR_ASSUMED_EPS_R)) * time_ns / 2.0
+        label = "weak"
+        for bound, name in _REFLECTOR_BANDS:
+            if amp >= bound:
+                label = name
+                break
+        boundaries.append(
+            GprBoundary(
+                two_way_time_ns=float(time_ns),
+                est_depth_m=float(est),
+                depth_band_m=_depth_band(float(est)),
+                reflector=label,
+            )
+        )
+    anomaly: GprAnomaly | None = None
+    if anomaly_top_m is not None and float(anomaly_top_m) > 0.0:
+        top = float(anomaly_top_m)
+        loss_db, time_ns, walked = _gpr_stack_walk(column, top)
+        amp = _ANOMALY_REFLECTIVITY * 10.0 ** (-loss_db / 20.0)
+        if amp >= _GPR_DETECT_FLOOR and walked >= top - 1e-9:
+            est = (_C_M_PER_NS / math.sqrt(_GPR_ASSUMED_EPS_R)) * time_ns / 2.0
+            anomaly = GprAnomaly(
+                two_way_time_ns=float(time_ns),
+                est_depth_m=float(est),
+                depth_band_m=_depth_band(float(est)),
+                echo_amplitude=float(amp),
+            )
+    run = _run_factor(rng)
+    return GprRecord(
+        scan_id=f"{column.planet_id}:gpr:{int(x)}:{int(y)}:{int(tick)}",
+        x=int(x),
+        y=int(y),
+        tick=int(tick),
+        instrument=spec.instrument,
+        frequency_mhz=spec.frequency_mhz,
+        penetration_m=float(penetration),
+        boundaries=tuple(boundaries),
+        anomaly=anomaly,
+        energy_kj=spec.op_energy_kj * run,
+        time_min=spec.op_time_min * run,
+    )
+
+
+#: The closed laboratory-preset dispatch (method -> its own calibrated
+#: instrument; the runtime's validator reads the keys, the analysis reads
+#: the spec -- one source, never restated at the seam).
+LAB_PRESETS: dict[str, LabSpec] = {
+    "XRF": XRF,
+    "XRD": XRD,
+    "TGA": TGA,
+    "MOISTURE": MOISTURE,
+    "DENSITY": DENSITY,
+}
+
+
+# ---------------------------------------------------------------------------
+# Section 9. Save-side reconstructors (the curation store's facts -> records)
+# ---------------------------------------------------------------------------
+
+
+def material_from_facts(facts: dict) -> SampleMaterial:
+    """Rebuild the truth-side material from its JSON-safe facts.
+
+    The runtime's curation store persists ``to_facts()`` snapshots
+    (JSON-safe, save/load-stable); the ANALYZE path needs the record
+    object back. Pure inverse of ``SampleMaterial.to_facts`` -- raises
+    loudly on junk (the store is the world's own book, never agent
+    input; a malformed entry must not pass silently).
+    """
+    try:
+        mineralogy = tuple(
+            (str(pid), float(share)) for pid, share in facts["mineralogy"]
+        )
+        return SampleMaterial(
+            mineralogy=mineralogy,
+            grain_density_kg_m3=float(facts["grain_density_kg_m3"]),
+            porosity=(
+                None if facts.get("porosity") is None
+                else float(facts["porosity"])
+            ),
+            free_water_wt=float(facts["free_water_wt"]),
+            structural_water_wt=float(facts["structural_water_wt"]),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"material_from_facts: malformed facts: {exc}") from exc
+
+
+def _interval_from_facts(facts: dict) -> CoreInterval:
+    return CoreInterval(
+        from_m=float(facts["from_m"]),
+        to_m=float(facts["to_m"]),
+        recovered_frac=float(facts["recovered_frac"]),
+        layer_kind=str(facts["layer_kind"]),
+        material=material_from_facts(facts["material"]),
+        recovered_mass_kg=float(facts["recovered_mass_kg"]),
+    )
+
+
+def sample_from_facts(facts: dict) -> SampleRecord:
+    """Rebuild a SampleRecord from its curation-store facts (the inverse
+    of ``SampleRecord.to_facts``; raises loudly on junk)."""
+    try:
+        return SampleRecord(
+            sample_id=str(facts["sample_id"]),
+            collected_by=str(facts["collected_by"]),
+            x=int(facts["x"]),
+            y=int(facts["y"]),
+            depth_m=float(facts["depth_m"]),
+            mass_kg=float(facts["mass_kg"]),
+            contamination_frac=float(facts["contamination_frac"]),
+            energy_kj=float(facts["energy_kj"]),
+            time_min=float(facts["time_min"]),
+            tick=int(facts["tick"]),
+            material=material_from_facts(facts["material"]),
+            refused=facts.get("refused"),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"sample_from_facts: malformed facts: {exc}") from exc
+
+
+def core_from_facts(facts: dict) -> CoreRecord:
+    """Rebuild a CoreRecord from its curation-store facts (the inverse of
+    ``CoreRecord.to_facts``; raises loudly on junk)."""
+    try:
+        jam = facts.get("jammed_at_m")
+        return CoreRecord(
+            core_id=str(facts["core_id"]),
+            x=int(facts["x"]),
+            y=int(facts["y"]),
+            requested_depth=float(facts["requested_depth"]),
+            intervals=tuple(
+                _interval_from_facts(iv) for iv in facts["intervals"]
+            ),
+            recovered_m=float(facts["recovered_m"]),
+            wear_consumed=float(facts["wear_consumed"]),
+            jammed_at_m=None if jam is None else float(jam),
+            energy_kj=float(facts["energy_kj"]),
+            time_min=float(facts["time_min"]),
+            tick=int(facts["tick"]),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"core_from_facts: malformed facts: {exc}") from exc
+
+
+def record_from_facts(facts: dict) -> SampleRecord | CoreRecord:
+    """Dispatch one curation-store entry back to its record type.
+
+    The store's entries are untyped dicts by design (JSON-safe, one
+    vocabulary); the sample/core distinction is carried by the entry's
+    own keys (``sample_id`` vs ``core_id``) -- the library's shapes, not
+    a tag invented at the seam.
+    """
+    if "core_id" in facts:
+        return core_from_facts(facts)
+    return sample_from_facts(facts)
+
+
+def facts_remaining_mass(entry: dict) -> float:
+    """The REMAINING physical mass of one curation-store entry (kg).
+
+    The take's own mass (a scoop's ``mass_kg``; a core's summed
+    recovered intervals) minus the aliquots laboratory analyses have
+    consumed (``consumed_mass_kg``, the ADDITIVE consumption book the
+    runtime writes -- the record's own mass fields stay the provenance
+    of the take and are never mutated). One source for the runtime's
+    feasibility gate, the unit's rack-mass read and the mass ledger.
+    """
+    if "core_id" in entry:
+        base = sum(
+            float(iv.get("recovered_mass_kg", 0.0))
+            for iv in entry.get("intervals") or ()
+        )
+    else:
+        base = float(entry.get("mass_kg", 0.0))
+    return max(0.0, base - float(entry.get("consumed_mass_kg", 0.0)))

@@ -34,7 +34,11 @@ from vnp_sim.core.si import TICKS_PER_YEAR  # P1-T1 single home; dose priced in 
 from vnp_sim.protocol.models import ObservationSnapshot, UnitView, ViewerSnapshot
 from vnp_sim.units import beliefs, pathfinding
 from vnp_sim.units.actions import (
+    Analyze,
     AnyAction,
+    Dig,
+    Drill,
+    GprScan,
     Mine,
     MoveTo,
     NoOp,
@@ -42,6 +46,7 @@ from vnp_sim.units.actions import (
     Repair,
     ReturnHome,
     Salvage,
+    Survey,
     Unload,
     Wait,
 )
@@ -86,6 +91,7 @@ from vnp_sim.units.unit import (
 )
 from vnp_sim.world import deposits as deposits_mod
 from vnp_sim.world import environment, sensing, weather
+from vnp_sim.world import sampling as sampling_mod
 from vnp_sim.world import terrain as terrain_mod
 from vnp_sim.world.wrecks import Wreck
 
@@ -107,6 +113,23 @@ MOVE_WEAR_BY_TERRAIN = {0: 1e-5, 1: 5e-5, 2: 2e-4, 4: 3e-6}  # chassis per tile 
 MINE_DRILL_WEAR = 3e-3  # drill per completed mining op
 MINE_MANIP_WEAR = 1e-3  # manipulator per mining op
 SALVAGE_MANIP_WEAR = 1e-3  # manipulator per salvage op
+
+# --- GEO-10 slice 2 (night 67): the survey-operations runtime books ---
+# The curated-material capacity of the craft's sample rack: 40 kg
+# (Class-C: a 6-ton-class prospector rover caches ~40 kg of curated
+# geological material -- real lander sample-return allocations are tens
+# of kg; beyond this the rover must deliver, and the sample-delivery
+# seam is a registered later slice).
+SAMPLE_STORE_CAP_KG = 40.0
+# The manipulator wear of one scoop bite (Class-C: a 0.5 kg dig-and-dump
+# arm cycle strains the manipulator an order below the tonne-scale
+# salvage pull -- the existing SALVAGE_MANIP_WEAR book is the anchor).
+DIG_MANIP_WEAR = 2e-4
+# The registry stream the GEO-10 survey operations draw their per-run
+# factors and lab noise from (a NEW named stream -- lazily created from
+# the episode seed the first time a survey op runs, so every legacy
+# run's existing stream positions are untouched, I-3).
+_GEO_RNG_STREAM = "geo_survey"
 
 # --- Salvage (P2-T05) ---
 # 2026-12-04: the manipulator is industrial-scale (6 t craft): one
@@ -299,6 +322,23 @@ class WorldState:
         self._typed_deposits = None
         self._typed_index: dict[str, Any] = {}
         self._typed_cells: dict[tuple[int, int], str] = {}
+        # GEO-10 slice 2 (night 67): the stratigraphic truth attach (the
+        # set_typed_deposits idiom -- pure data, NEVER serialized, the
+        # sim re-attaches from the seed at the next get_surface; None =
+        # no subsurface truth -> every survey verb refuses
+        # `no_subsurface_model` honestly). The cell->column resolver
+        # (the province grid) rides with it.
+        self._subsurface: Any = None
+        self._subsurface_grid: Any = None
+        # GEO-10 slice 2: the curated-geology mass books. The material
+        # the scoop/drill recovers comes from the UNTRACKED geological
+        # column (the ore GRID is the extractable-mass carrier the Mine
+        # op consumes; a science bite is background geology), so the
+        # ledger needs the same credit the spawned-unit bodies use:
+        # curated kg booked IN at the take, lab-consumed kg booked OUT at
+        # the analysis. Both 0.0 on every legacy path (float-exact).
+        self._curated_geology_kg = 0.0
+        self._lab_consumed_kg = 0.0
         # GEO-8: the DERIVED world carries its typed map from construction
         # (the grid was derived FROM it) -- attach immediately so the
         # books' seams (_typed_deposit_at) see the same truth that shaped
@@ -398,6 +438,38 @@ class WorldState:
         self._typed_deposits = tmap
         self._typed_index = {d.did: d for d in tmap.deposits}
         self._typed_cells = od.deposit_footprints(tmap, self.width, self.height)
+
+    def set_subsurface(self, model, province_grid=None) -> None:
+        """GEO-10 slice 2 (night 67): attach the body's stratigraphic model.
+
+        The set_typed_deposits idiom: PURE DATA -- the sim's
+        ``subsurface_for`` derives the model from the EPISODE seed's
+        ``geo:`` streams plus the geo-stack cache (no surface stream
+        ever consumed), so the attach itself changes nothing else; it is
+        NEVER serialized (a save/load world keeps the honest None until
+        the next attach, exactly like the typed layer). ``model=None``
+        detaches (every survey verb then refuses
+        ``no_subsurface_model`` -- the honest no-truth answer).
+
+        ``province_grid`` is the cell->column resolver: the
+        ``geology.ProvinceMap.grid`` array of the SAME partition the
+        model's columns were built from (a column's ``province_pid`` IS
+        that grid's value); without it the model cannot be resolved
+        per cell and the verbs refuse just as honestly.
+        """
+        self._subsurface = model
+        self._subsurface_grid = (
+            None if province_grid is None else np.asarray(province_grid)
+        )
+
+    def _geo_column(self, x: int, y: int):
+        """The stratigraphic column under a cell (None = no model attached)."""
+        if self._subsurface is None or self._subsurface_grid is None:
+            return None
+        grid = self._subsurface_grid
+        return self._subsurface.column_at(
+            int(grid[int(x) % self.width, int(y)])
+        )
 
     def _typed_deposit_at(self, x: int, y: int):
         """The typed deposit EXPRESSING at a cell (truth-side read; None = background).
@@ -1477,13 +1549,25 @@ class WorldState:
             unit_id=unit.id,
             x=unit.x,
             y=unit.y,
-            mass_kg=unit.cargo_kg + unit.body_mass_kg,
+            # GEO-10 slice 2: the curated sample rack rides the wreck's
+            # mass too (the rack is part of the craft's body; the corpse's
+            # store is cleared below so the ledger never double-counts).
+            mass_kg=unit.cargo_kg + unit.body_mass_kg + unit.samples_mass_kg,
             died_tick=self.tick,
             cause=cause,
         )
         # The cargo physically transfers into the wreck: clear it on the corpse
         # so mass accounting cannot double-count (spec 17.1, 23).
         unit.cargo.clear()
+        # GEO-10 slice 2: the curated rack transferred with the wreck; a
+        # dead craft's samples are scrap mass to salvage, not a curation
+        # store anymore (the in-flight op book dies with the action).
+        _samples = getattr(unit, "samples", None)
+        if _samples is not None:
+            _samples.clear()
+        _job = getattr(unit, "geo_job", None)
+        if _job is not None:
+            unit.geo_job = None
         self._wreck_counter += 1
         self.wrecks[wreck.id] = wreck
         events.append(
@@ -1553,6 +1637,16 @@ class WorldState:
             return self._start_refuel(unit, events)
         if isinstance(action, Repair):
             return self._start_repair(unit, action, events)
+        if isinstance(action, Survey):
+            return self._start_survey(unit, action, events)
+        if isinstance(action, Dig):
+            return self._start_dig(unit, action, events)
+        if isinstance(action, Drill):
+            return self._start_drill(unit, action, events)
+        if isinstance(action, GprScan):
+            return self._start_gpr(unit, action, events)
+        if isinstance(action, Analyze):
+            return self._start_analyze(unit, action, events)
         if isinstance(action, Wait):
             unit.action_ticks_left = max(1, action.ticks)
             unit.state_label = "waiting"
@@ -1564,9 +1658,21 @@ class WorldState:
         self._fail(unit, "unknown_action", events)
         return False
 
-    def _fail(self, unit: Unit, reason: str, events: list[dict[str, Any]]) -> None:
-        """Rejected proposal: corpus event + one-shot result feedback (spec 9.2)."""
-        events.append({"event": "ACTION_FAILED", "unit_id": unit.id, "reason": reason})
+    def _fail(
+        self, unit: Unit, reason: str, events: list[dict[str, Any]],
+        detail: str | None = None,
+    ) -> None:
+        """Rejected proposal: corpus event + one-shot result feedback (spec 9.2).
+
+        GEO-10 slice 2: ``detail`` (optional, never used by the legacy
+        refusals) carries the honest full sentence a library refusal
+        already wrote -- the short reason stays the one-shot feedback
+        vocabulary, the detail rides the corpus event for the log.
+        """
+        ev: dict[str, Any] = {"event": "ACTION_FAILED", "unit_id": unit.id, "reason": reason}
+        if detail is not None:
+            ev["detail"] = detail
+        events.append(ev)
         unit.last_result = reason
 
     def _move_delay_for(self, unit: Unit, nxt: tuple[int, int] | list[int]) -> int:
@@ -2064,6 +2170,435 @@ class WorldState:
                 }
             )
 
+    # ---------------- GEO-10 slice 2: the survey-operations actions ----------------
+    # The runtime verbs over the pure survey-operations library
+    # (world/sampling.py, built night 66): validate -> compute the
+    # record AT START through the library (the per-tick energy draw then
+    # matches the record the op will book) -> consume per tick -> fire
+    # the honest event with the library's to_facts() at completion.
+    # Legacy brains never propose these, so every legacy run is
+    # byte-identical (no draws, no events, no state moves).
+
+    def _geo_op_plan(
+        self, unit: Unit, kind: str, record: dict, events: list, label: str
+    ) -> bool:
+        """Book one validated survey op's duration/draw and start it.
+
+        Ticks come from the record's own ``time_min`` (1 tick = 1 sim
+        minute); the energy draw is the record's ``energy_kj`` spread
+        evenly over the op's ticks -- the completed op's books equal the
+        library record exactly. The upfront feasibility gate refuses
+        when the battery cannot cover the whole op. The booked figures
+        stay RAW (no rounding): the completion event's kwh equals the
+        in-flight ticket EXACTLY (a mid-op save replays the same book;
+        the per-tick consume ledger is the same raw stream everywhere).
+        """
+        ticks = max(1, math.ceil(float(record["time_min"])))
+        total_kwh = float(record["energy_kj"]) / 3600.0
+        if unit.energy_kwh < total_kwh:
+            self._fail(unit, "insufficient_energy_reserve", events)
+            return False
+        unit.geo_job = {
+            "kind": kind,
+            "record": record,
+            "ticks": ticks,
+            "kwh_per_tick": total_kwh / ticks,
+            "total_kwh": total_kwh,
+        }
+        unit.action_ticks_left = ticks
+        unit.state_label = label
+        return True
+
+    def _start_survey(self, unit: Unit, action: Survey, events: list) -> bool:
+        """Validate and start one contact-survey station (TZ 60.2)."""
+        if (action.x, action.y) != (unit.x, unit.y):
+            self._fail(unit, "not_on_target", events)
+            return False
+        column = self._geo_column(action.x, action.y)
+        if column is None:
+            self._fail(unit, "no_subsurface_model", events)
+            return False
+        rec = sampling_mod.survey_site(
+            column,
+            action.x,
+            action.y,
+            sampling_mod.ROVER_SURVEY,
+            self.tick,
+            self._rngs.get(_GEO_RNG_STREAM),
+        )
+        if isinstance(rec, str):  # defensive: the column always has a surface
+            self._fail(unit, "survey_refused", events, detail=rec)
+            return False
+        return self._geo_op_plan(unit, "survey", rec.to_facts(), events, "surveying")
+
+    def _start_dig(self, unit: Unit, action: Dig, events: list) -> bool:
+        """Validate and start one scoop bite (TZ 60.4)."""
+        if unit.parts["manipulator"].failed:
+            self._fail(unit, "part_failed_manipulator", events)
+            return False
+        if (action.x, action.y) != (unit.x, unit.y):
+            self._fail(unit, "not_on_target", events)
+            return False
+        column = self._geo_column(action.x, action.y)
+        if column is None:
+            self._fail(unit, "no_subsurface_model", events)
+            return False
+        if (
+            unit.samples_mass_kg + sampling_mod.ROVER_SCOOP.sample_mass_kg
+            > SAMPLE_STORE_CAP_KG
+        ):
+            # the honest worst-case gate: the nominal full bite is the
+            # upper bound of what the op can put on the rack.
+            self._fail(unit, "sample_store_full", events)
+            return False
+        rec = sampling_mod.dig_sample(
+            column,
+            action.x,
+            action.y,
+            sampling_mod.ROVER_SCOOP,
+            self.tick,
+            self._rngs.get(_GEO_RNG_STREAM),
+        )
+        if isinstance(rec, str):
+            # the library's honest refusal (consolidated ground beyond
+            # the blade's cutting limit) surfaces as the runtime event.
+            self._fail(unit, "scoop_cannot_cut", events, detail=rec)
+            return False
+        return self._geo_op_plan(unit, "dig", rec.to_facts(), events, "digging")
+
+    def _start_drill(self, unit: Unit, action: Drill, events: list) -> bool:
+        """Validate and start one coring run (TZ 60.5)."""
+        if unit.parts["drill"].failed:
+            self._fail(unit, "part_failed_drill", events)
+            return False
+        if (action.x, action.y) != (unit.x, unit.y):
+            self._fail(unit, "not_on_target", events)
+            return False
+        column = self._geo_column(action.x, action.y)
+        if column is None:
+            self._fail(unit, "no_subsurface_model", events)
+            return False
+        depth = float(action.depth_m)
+        if not depth > 0.0:
+            self._fail(unit, "bad_depth", events)
+            return False
+        if depth > sampling_mod.ROVER_DRILL.max_depth_m:
+            # the EQUIPMENT's own cap (TZ 60.5) -- a refusal, never a
+            # silent clamp; the library's own cap (pinned in the
+            # sampling battery) holds the same line.
+            self._fail(
+                unit,
+                "depth_beyond_equipment",
+                events,
+                detail=(
+                    f"requested depth {depth:.1f} m exceeds the drill's "
+                    f"equipment limit {sampling_mod.ROVER_DRILL.max_depth_m:.1f} m "
+                    "(TZ 60.5: depth is bounded by the equipment, not by a code cap)"
+                ),
+            )
+            return False
+        rec = sampling_mod.drill_core(
+            column,
+            action.x,
+            action.y,
+            sampling_mod.ROVER_DRILL,
+            depth,
+            self.tick,
+            self._rngs.get(_GEO_RNG_STREAM),
+        )
+        if isinstance(rec, str):  # defensive: the caps were pre-checked
+            self._fail(unit, "drill_refused", events, detail=rec)
+            return False
+        facts = rec.to_facts()
+        core_mass = sum(
+            float(iv["recovered_mass_kg"]) for iv in facts["intervals"]
+        )
+        if unit.samples_mass_kg + core_mass > SAMPLE_STORE_CAP_KG:
+            self._fail(unit, "sample_store_full", events)
+            return False
+        return self._geo_op_plan(unit, "drill", facts, events, "drilling")
+
+    def _start_gpr(self, unit: Unit, action: GprScan, events: list) -> bool:
+        """Validate and start one GPR profile (TZ 60.3)."""
+        if (action.x, action.y) != (unit.x, unit.y):
+            self._fail(unit, "not_on_target", events)
+            return False
+        column = self._geo_column(action.x, action.y)
+        if column is None:
+            self._fail(unit, "no_subsurface_model", events)
+            return False
+        # The DEEP-body hint: a typed deposit of access class 'deep'
+        # under the cell is a massive dielectric body -- the radar may
+        # see an echo. The GEOMETRY (its top depth) is the ONLY fact
+        # that crosses into the method: never the type, never the
+        # composition (TZ 60.3's indirect-anomaly clause).
+        anomaly_top: float | None = None
+        did = self._typed_cells.get((int(action.x) % self.width, int(action.y)))
+        if did is not None:
+            dep = self._typed_index.get(did)
+            if dep is not None and dep.access_class == "deep":
+                anomaly_top = float(dep.depth_top_m)
+        rec = sampling_mod.gpr_scan(
+            column,
+            action.x,
+            action.y,
+            sampling_mod.ROVER_GPR,
+            self.tick,
+            self._rngs.get(_GEO_RNG_STREAM),
+            anomaly_top_m=anomaly_top,
+        )
+        if isinstance(rec, str):  # defensive: gpr_scan has no refusal path
+            self._fail(unit, "gpr_refused", events, detail=rec)
+            return False
+        return self._geo_op_plan(unit, "gpr", rec.to_facts(), events, "scanning")
+
+    @staticmethod
+    def _stored_remaining_mass(entry: dict) -> float:
+        """The curated entry's REMAINING mass -- the library's own shape
+        read (sampling.facts_remaining_mass, the ONE source)."""
+        return sampling_mod.facts_remaining_mass(entry)
+
+    def _start_analyze(self, unit: Unit, action: Analyze, events: list) -> bool:
+        """Validate and start one onboard-lab analysis (TZ 60.6).
+
+        The lab methods are the closed preset vocabulary
+        (sampling.LAB_PRESETS); the sample must be the unit's own curated
+        material with enough REMAINING mass for the method's aliquot; the
+        compute part must be operational (the instruments are
+        compute-bound -- the APXS/CheMin-class payload is part of the
+        prospector complement this rover class books by design).
+        """
+        spec = sampling_mod.LAB_PRESETS.get(action.method)
+        if spec is None:
+            self._fail(unit, "bad_method", events)
+            return False
+        if unit.parts["compute"].failed:
+            self._fail(unit, "part_failed_compute", events)
+            return False
+        entry = unit.samples.get(action.sample_id)
+        if entry is None:
+            self._fail(unit, "unknown_sample", events)
+            return False
+        try:
+            remaining = self._stored_remaining_mass(entry)
+        except (TypeError, ValueError):
+            self._fail(
+                unit, "sample_corrupt", events, detail="malformed store entry"
+            )
+            return False
+        if remaining < spec.sample_mass_kg:
+            self._fail(
+                unit,
+                "sample_exhausted",
+                events,
+                detail=(
+                    f"source mass {remaining:.4f} kg is below {action.method}'s "
+                    f"{spec.sample_mass_kg:.4f} kg sample requirement"
+                ),
+            )
+            return False
+        ticks = max(1, math.ceil(spec.time_min))
+        total_kwh = spec.energy_kj / 3600.0  # raw (see _geo_op_plan)
+        if unit.energy_kwh < total_kwh:
+            self._fail(unit, "insufficient_energy_reserve", events)
+            return False
+        unit.geo_job = {
+            "kind": "analyze",
+            "sample_id": action.sample_id,
+            "method": action.method,
+            "ticks": ticks,
+            "kwh_per_tick": total_kwh / ticks,
+            "total_kwh": total_kwh,
+        }
+        unit.action_ticks_left = ticks
+        unit.state_label = "analyzing"
+        return True
+
+    def _tick_geo_op(self, unit: Unit, events: list) -> None:
+        """One tick of a survey operation: pay the draw, maybe complete."""
+        job = getattr(unit, "geo_job", None)
+        if job is None:
+            # a foreign/lost start (defensive): nothing to progress
+            unit.current = None
+            unit.state_label = "idle"
+            return
+        if not unit.consume(float(job["kwh_per_tick"])):
+            # The battery died mid-op: the op FAILS honestly -- the bite
+            # never happened / the barrel was never pulled, so nothing is
+            # curated and nothing is booked but the energy already spent.
+            self._fail(unit, "brownout", events)
+            unit.queue.clear()
+            unit.current = None
+            unit.geo_job = None
+            unit.state_label = "idle"
+            return
+        if unit.action_ticks_left <= 0:
+            self._complete_geo_op(unit, events)
+            unit.current = None
+            unit.state_label = "idle"
+
+    def _ingest_geo_beliefs(
+        self, unit: Unit, cell: tuple[int, int], facts: dict
+    ) -> None:
+        """Feed one measurement's facts to the unit's belief store (GEO-10).
+
+        The epistemic seam: ONLY the facts dict crosses (raw numbers +
+        the explicitly-labeled interpretation + provenance -- beliefs
+        never read truth, and the survey facts are field observations
+        by construction). Brains without a belief store (or with a
+        foreign one) are skipped politely -- the getattr discipline.
+        """
+        store = getattr(unit.brain, "beliefs", None)
+        ingest = getattr(store, "ingest_geo_facts", None)
+        if callable(ingest):
+            ingest(cell, facts, self.tick)
+
+    def _complete_geo_op(self, unit: Unit, events: list) -> None:
+        """Resolve one finished survey operation (GEO-10 slice 2).
+
+        The books: the dig/drill take enters the unit's curated store
+        and the world's curated-geology credit (the material left the
+        UNTRACKED geological column, not the minable ore grid); the
+        drill's bit wear lands on the drill part (the library's
+        bit-wear model IS the honest rate); the events carry the
+        library's to_facts() payloads; the SURVEY/GPR/ANALYSIS facts
+        additionally reach the unit's belief store as revisable
+        knowledge (the dig/drill records are physical-take provenance,
+        not agent-facing knowledge -- the agent-facing view of any
+        curated material is a laboratory Measurement, never the take).
+        """
+        job = unit.geo_job
+        unit.geo_job = None
+        if job is None:  # defensive
+            return
+        kind = job["kind"]
+        record = job.get("record")
+        if kind == "survey":
+            x, y = int(record["x"]), int(record["y"])
+            events.append(
+                {
+                    "event": "SURVEY_DONE",
+                    "unit_id": unit.id,
+                    "x": x,
+                    "y": y,
+                    "kwh": job["total_kwh"],
+                    "facts": record,
+                }
+            )
+            self._ingest_geo_beliefs(unit, (x, y), record)
+        elif kind == "dig":
+            x, y = int(record["x"]), int(record["y"])
+            sample_id = record["sample_id"]
+            unit.samples[sample_id] = record
+            self._curated_geology_kg += float(record["mass_kg"])
+            self._apply_wear(unit, "manipulator", DIG_MANIP_WEAR, events)
+            events.append(
+                {
+                    "event": "SAMPLE_TAKEN",
+                    "unit_id": unit.id,
+                    "x": x,
+                    "y": y,
+                    "sample_id": sample_id,
+                    "kwh": job["total_kwh"],
+                    "facts": record,
+                }
+            )
+        elif kind == "drill":
+            x, y = int(record["x"]), int(record["y"])
+            core_id = record["core_id"]
+            core_mass = sum(
+                float(iv["recovered_mass_kg"]) for iv in record["intervals"]
+            )
+            if core_mass > 0.0:
+                # only what physically came up is curated (a jammed or
+                # fully lost run stores nothing -- the loss stays visible
+                # in the event's facts, never a phantom rack entry).
+                unit.samples[core_id] = record
+                self._curated_geology_kg += core_mass
+            self._apply_wear(
+                unit, "drill", float(record["wear_consumed"]), events
+            )
+            events.append(
+                {
+                    "event": "CORE_RECOVERED",
+                    "unit_id": unit.id,
+                    "x": x,
+                    "y": y,
+                    "core_id": core_id,
+                    "recovered_m": record["recovered_m"],
+                    "kwh": job["total_kwh"],
+                    "facts": record,
+                }
+            )
+        elif kind == "gpr":
+            x, y = int(record["x"]), int(record["y"])
+            events.append(
+                {
+                    "event": "GPR_SCANNED",
+                    "unit_id": unit.id,
+                    "x": x,
+                    "y": y,
+                    "kwh": job["total_kwh"],
+                    "facts": record,
+                }
+            )
+            self._ingest_geo_beliefs(unit, (x, y), record)
+        elif kind == "analyze":
+            self._complete_geo_analyze(unit, job, events)
+
+    def _complete_geo_analyze(
+        self, unit: Unit, job: dict, events: list
+    ) -> None:
+        """Resolve one finished laboratory analysis (TZ 60.6)."""
+        entry = unit.samples.get(job["sample_id"])
+        if entry is None:  # defensive: the start validated it
+            self._fail(unit, "unknown_sample", events)
+            return
+        spec = sampling_mod.LAB_PRESETS.get(job["method"])
+        if spec is None:  # defensive
+            self._fail(unit, "bad_method", events)
+            return
+        try:
+            record = sampling_mod.record_from_facts(entry)
+        except ValueError as exc:
+            self._fail(unit, "sample_corrupt", events, detail=str(exc))
+            return
+        result = sampling_mod.analyze_sample(
+            record,
+            job["method"],
+            spec,
+            self.tick,
+            self._rngs.get(_GEO_RNG_STREAM),
+        )
+        if isinstance(result, str):
+            # the honest lab refusal (defensive: the start pre-checked
+            # the aliquot mass; the curated record stays untouched).
+            self._fail(unit, "sample_exhausted", events, detail=result)
+            return
+        facts = result.to_facts()
+        # The aliquot physically leaves the rack into the oven/chamber:
+        # consumed_mass_kg is ADDITIVE on the entry (the record's own
+        # mass fields stay the provenance of the take), the world's
+        # lab-consumed book mirrors it for the mass ledger.
+        entry["consumed_mass_kg"] = round(
+            float(entry.get("consumed_mass_kg", 0.0)) + spec.sample_mass_kg, 6
+        )
+        self._lab_consumed_kg += spec.sample_mass_kg
+        events.append(
+            {
+                "event": "ANALYSIS_DONE",
+                "unit_id": unit.id,
+                "sample_id": job["sample_id"],
+                "method": job["method"],
+                "kwh": job["total_kwh"],
+                "facts": facts,
+            }
+        )
+        # the measurement reaches the belief store at the sample's site
+        self._ingest_geo_beliefs(
+            unit, (int(record.x), int(record.y)), facts
+        )
+
     def _tick_action(self, unit: Unit, events: list) -> None:
         """One tick of progress on the unit's current long action."""
         action = unit.current
@@ -2101,6 +2636,8 @@ class WorldState:
             self._tick_refuel(unit, events)
         elif isinstance(action, Repair):
             self._tick_repair(unit, events)
+        elif isinstance(action, (Survey, Dig, Drill, GprScan, Analyze)):
+            self._tick_geo_op(unit, events)
         elif isinstance(action, Wait):
             if unit.action_ticks_left <= 0:
                 unit.current = None
@@ -2307,14 +2844,20 @@ class WorldState:
         """Total tracked mass: deposits + cargo + stored + wrecks + alive bodies.
 
         Dead units' cargo lives inside their wreck (cleared at death), so only
-        LIVING units' cargo is counted — a corpse carries nothing.
+        LIVING units' cargo is counted — a corpse carries nothing. GEO-10
+        slice 2: the same holds for the living units' curated sample racks
+        (dead racks ride their wreck; the term is 0.0 on every legacy path,
+        float-exact).
         """
         deposits = float(self.deposit_abundance.sum())
         cargo = sum(u.cargo_kg for u in self.units.values() if u.alive)
+        samples = sum(
+            u.samples_mass_kg for u in self.units.values() if u.alive
+        )
         stored = sum(self.stored_kg.values())
         wrecks = sum(w.mass_kg for w in self.wrecks.values())
         alive_bodies = sum(u.body_mass_kg for u in self.units.values() if u.alive)
-        return deposits + cargo + stored + wrecks + alive_bodies
+        return deposits + cargo + stored + wrecks + alive_bodies + samples
 
     @property
     def initial_mass_kg(self) -> float:
@@ -2335,12 +2878,20 @@ class WorldState:
         Mass may leave (exported: boarding, ISRU loads, propellant synthesis)
         and arrive (imported: a living drone landing after an interplanetary
         hop); both flows are in the ledger, so the residual still cancels.
+        GEO-10 slice 2: the curated geological material is off-ledger
+        ground (the ore grid is the minable-mass carrier; a science bite
+        is background geology), so it credits in the same spirit as the
+        spawned unit bodies -- curated kg booked at the take, lab-
+        consumed kg booked when an analysis burns its aliquot. Both
+        terms are 0.0 on every legacy path (float-exact).
         """
         return self.mass_now_kg - (
             self.initial_mass_kg
             + self.spawned_body_mass_kg
             - self._exported_kg
             + self._imported_kg
+            + self._curated_geology_kg
+            - self._lab_consumed_kg
         )
 
     def export_mass(self, kg: float) -> None:
@@ -2627,7 +3178,11 @@ class WorldState:
         if not unit.alive:
             raise ValueError(f"cannot export a dead unit: {unit_id}")
         cargo_kg = unit.cargo_kg
-        self._exported_kg += cargo_kg + unit.body_mass_kg
+        # GEO-10 slice 2: the curated rack boards with the craft (its mass
+        # leaves this surface's books through the export ledger).
+        self._exported_kg += (
+            cargo_kg + unit.body_mass_kg + unit.samples_mass_kg
+        )
         del self.units[unit_id]
         self._pending.append(
             {
@@ -2681,7 +3236,9 @@ class WorldState:
         # The body + cargo enter this planet's books through the IMPORT side of
         # the ledger (they were exported by the origin planet, spec 17.1); a
         # fresh-spawn body credit would double-count them.
-        self._imported_kg += unit.cargo_kg + unit.body_mass_kg
+        self._imported_kg += (
+            unit.cargo_kg + unit.body_mass_kg + unit.samples_mass_kg
+        )
         # An imported body carries wear history from the origin planet --
         # run the failure net on its first tick here.
         unit.parts_dirty = True
@@ -2827,6 +3384,13 @@ class WorldState:
             d["stored_typed_kg"] = {
                 k: float(v) for k, v in sorted(self.stored_typed_kg.items())
             }
+        # GEO-10 slice 2: the curated-geology mass books ride the save
+        # ONLY when material was ever taken/analyzed (the 3-R additive
+        # idiom; a pre-slice save keeps the exact legacy dict).
+        if self._curated_geology_kg > 0.0:
+            d["curated_geology_kg"] = float(self._curated_geology_kg)
+        if self._lab_consumed_kg > 0.0:
+            d["lab_consumed_kg"] = float(self._lab_consumed_kg)
         return d
 
     @classmethod
@@ -2900,6 +3464,16 @@ class WorldState:
         world._typed_deposits = None
         world._typed_index = {}
         world._typed_cells = {}
+        # GEO-10 slice 2: the curated-geology mass books resume (a
+        # pre-slice save reads the honest 0.0 -- no invented material);
+        # the stratigraphic truth attach NEVER rides the save (pure
+        # derived data -- the sim re-attaches at the next get_surface,
+        # the set_typed_deposits semantics; a direct from_dict keeps the
+        # honest None -> every survey verb refuses no_subsurface_model).
+        world._subsurface = None
+        world._subsurface_grid = None
+        world._curated_geology_kg = float(data.get("curated_geology_kg", 0.0))
+        world._lab_consumed_kg = float(data.get("lab_consumed_kg", 0.0))
         # GEO-8: the derived-world transients (the typed map rebuilds on
         # the next attach; the surface audit book resumes empty -- the
         # grid itself is the persisted truth).

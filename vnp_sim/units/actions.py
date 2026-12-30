@@ -79,8 +79,81 @@ class NoOp(Action):
     type: Literal["no_op"] = "no_op"
 
 
+class Survey(Action):
+    """GEO-10 slice 2 (TZ-PLANETARY-GEOLOGY 60.2): the local contact
+    survey of the cell the rover stands on -- field lithological facts
+    (surface unit class, consolidation, the first contact's depth),
+    never a composition. The brain PROPOSES the station; the world
+    validates adjacency/equipment/energy and computes the outcome
+    from the attached subsurface truth (firewall I-1)."""
+
+    type: Literal["survey"] = "survey"
+    x: int
+    y: int
+
+
+class Dig(Action):
+    """GEO-10 slice 2 (TZ 60.4): one surface scoop bite of the
+    shallowest layer at the rover's cell (the ROVER_SCOOP envelope:
+    depth, mass, contamination, cost -- and the honest refusal on
+    consolidated ground beyond the blade's cutting limit)."""
+
+    type: Literal["dig"] = "dig"
+    x: int
+    y: int
+
+
+class Drill(Action):
+    """GEO-10 slice 2 (TZ 60.5): one coring run at the rover's cell via
+    the ROVER_DRILL -- layer-by-layer advance with per-interval
+    recovery/loss, jamming, bit wear and the depth CAPPED BY THE
+    EQUIPMENT (a request beyond the 2 m reach is a refusal, never a
+    silent clamp)."""
+
+    type: Literal["drill"] = "drill"
+    x: int
+    y: int
+    depth_m: float
+
+
+class GprScan(Action):
+    """GEO-10 slice 2 (TZ 60.3): one ground-penetrating-radar profile of
+    the rover's cell -- dielectric layer boundaries within the site's
+    achieved penetration plus at most ONE deep-body anomaly ECHO (an
+    indirect anomaly: depth and amplitude, never a composition)."""
+
+    type: Literal["gpr_scan"] = "gpr_scan"
+    x: int
+    y: int
+
+
+class Analyze(Action):
+    """GEO-10 slice 2 (TZ 60.6): one onboard-laboratory analysis of a
+    CURATED sample (the store's own id) by one of the closed lab
+    presets (XRF/XRD/TGA/MOISTURE/DENSITY). The information content
+    is the METHOD's -- the measurement consumes aliquot mass and
+    reports what the instrument can honestly see."""
+
+    type: Literal["analyze"] = "analyze"
+    sample_id: str
+    method: str
+
+
 AnyAction = (
-    MoveTo | Mine | Salvage | ReturnHome | Unload | Refuel | Repair | Wait | NoOp
+    MoveTo
+    | Mine
+    | Salvage
+    | ReturnHome
+    | Unload
+    | Refuel
+    | Repair
+    | Wait
+    | NoOp
+    | Survey
+    | Dig
+    | Drill
+    | GprScan
+    | Analyze
 )
 
 
@@ -94,6 +167,11 @@ _ACTION_TYPES: dict[str, type[Action]] = {
     "repair": Repair,
     "wait": Wait,
     "no_op": NoOp,
+    "survey": Survey,
+    "dig": Dig,
+    "drill": Drill,
+    "gpr_scan": GprScan,
+    "analyze": Analyze,
 }
 
 

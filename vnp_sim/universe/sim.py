@@ -3902,6 +3902,21 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             if surface._typed_deposits is None:
                 surface.set_typed_deposits(self._typed_map_for(planet, surface))
             self.surfaces[planet_id] = surface
+            # GEO-10 slice 2 (night 67): the stratigraphic attach. PURE
+            # DATA -- subsurface_for derives the model from the episode
+            # seed's geo: streams + the geo-stack cache (no surface
+            # stream consumed, so the legacy anchors stay byte-identical);
+            # idempotent through the _subsurface attribute guard; NEVER
+            # serialized (a loaded surface re-attaches here on the next
+            # build, the set_typed_deposits semantics). The cell->column
+            # resolver rides with it: the province grid of the SAME
+            # partition the model's columns were built from. Without an
+            # attach every survey verb refuses `no_subsurface_model`.
+            if getattr(surface, "_subsurface", None) is None:
+                surface.set_subsurface(
+                    self.subsurface_for(planet_id),
+                    self._geo_stack_for(planet, surface)[1].grid,
+                )
         return self.surfaces[planet_id]
 
     def _typed_map_for(self, planet, surface):

@@ -343,9 +343,48 @@ class Unit:
         # FUEL_SYNTHESIZED ONLY when > 0 (the additive-key rule).
         self.o2_vented_kg = 0.0
 
+        # GEO-10 slice 2 (night 67, TZ-PLANETARY-GEOLOGY 60.4/60.5): the
+        # craft's curated SAMPLE STORE -- {id: the JSON-safe to_facts() of
+        # the library's SampleRecord/CoreRecord} -- the physical rack of
+        # material the scoop/drill actually took, with its provenance.
+        # WORLD-OWNED bookkeeping: the brain never sees it through the
+        # snapshot seam (the agent-facing view of any curated material is
+        # a Measurement through the ANALYZE action, never this store).
+        # Empty = the pre-slice craft (old saves resume empty).
+        self.samples: dict[str, dict] = {}
+        # GEO-10 slice 2: the in-flight survey-op book (the computed
+        # record + the per-tick draw of the running op; serialized so a
+        # mid-op save/load replays the run factor exactly). None = idle.
+        self.geo_job: dict | None = None
+
     @property
     def cargo_kg(self) -> float:
         return sum(self.cargo.values())
+
+    @property
+    def samples_mass_kg(self) -> float:
+        """GEO-10: the curated sample rack's mass (the ledger's term).
+
+        The REMAINING mass of each entry: the take's own mass (a scoop's
+        ``mass_kg``; a core's summed recovered intervals) minus the
+        aliquots laboratory analyses have consumed
+        (``consumed_mass_kg``, additive). The entry's own record fields
+        stay the provenance of the take and are never mutated.
+        (Shape mirror of world/sampling.facts_remaining_mass -- the ONE
+        source; units keeps its own copy because the layers must not
+        import the world truth home.)
+        """
+        total = 0.0
+        for s in getattr(self, "samples", {}).values():
+            if "core_id" in s:
+                base = sum(
+                    float(iv.get("recovered_mass_kg", 0.0))
+                    for iv in s.get("intervals") or ()
+                )
+            else:
+                base = float(s.get("mass_kg", 0.0))
+            total += max(0.0, base - float(s.get("consumed_mass_kg", 0.0)))
+        return total
 
     # NOTE (cleanup 2026-12-17): a `Unit.charge()` method used to live here;
     # it was dead code -- the solar top-up is inlined in world/state.py:~810
@@ -475,6 +514,13 @@ class Unit:
             d["cargo_typed_kg"] = {
                 k: float(v) for k, v in sorted(self.cargo_typed_kg.items())
             }
+        # GEO-10 slice 2: the curated sample store and the in-flight
+        # survey-op book ride only when they exist (the 3-R additive
+        # idiom; a pre-slice save keeps the exact legacy dict).
+        if self.samples:
+            d["samples"] = dict(sorted(self.samples.items()))
+        if self.geo_job is not None:
+            d["geo_job"] = dict(self.geo_job)
         return d
 
     @classmethod
@@ -555,4 +601,13 @@ class Unit:
         unit.cargo_typed_kg = {
             str(k): float(v) for k, v in (data.get("cargo_typed_kg") or {}).items()
         }
+        # GEO-10 slice 2: the curated sample store resumes (a pre-slice
+        # save reads the honest empty rack -- no invented material); the
+        # in-flight survey-op book resumes with it (a mid-op save replays
+        # the op's exact run factor; None = idle).
+        unit.samples = {
+            str(k): dict(v) for k, v in (data.get("samples") or {}).items()
+        }
+        _job = data.get("geo_job")
+        unit.geo_job = dict(_job) if _job else None
         return unit

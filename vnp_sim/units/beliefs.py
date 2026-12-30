@@ -97,6 +97,13 @@ RECHECK_VAR = 4.0  # the contradiction-widened variance floor
 # Hypothesis bookkeeping caps (the knowledge map stays bounded).
 MAX_HYPOTHESES = 64
 MAX_CELLS = 4096
+# The survey knowledge store's per-site depth: the newest K geological
+# fact records a site keeps in working memory (Class-C: an onboard
+# curation-memory bound -- the expensive contact observations stay, the
+# oldest redundant copies roll off; the raw facts themselves are never
+# edited -- revision means APPENDING a better measurement, TZ 60.7).
+GEO_FACTS_MAX_PER_CELL = 8
+
 # The orbital survey's PUBLISHED catalogue size: the strongest K
 # anomalies the pass reports (a real survey publishes a ranked catalogue,
 # not every pixel above the detection limit -- the full pixel map stays
@@ -322,6 +329,17 @@ class BeliefStore:
     # The contact-verdict counters (the drill's words, VKL-verified).
     confirmed_total: int = 0
     refuted_total: int = 0
+    # GEO-10 slice 2 (night 67, TZ 60.7): the geological FACT RECORDS --
+    # per site, the appended fact dicts of the craft's own survey/GPR/
+    # lab observations (raw instrument numbers + the labeled
+    # interpretation, exactly as the library's to_facts() emitted
+    # them). REVISABLE KNOWLEDGE: entries are append-only and never
+    # edited -- the agent may re-interpret the raw numbers later by
+    # APPENDING a newer measurement (the belief map stores facts, not
+    # conclusions). This store never touches the abundance posteriors:
+    # the survey/GPR/lab methods measure lithology, echoes and
+    # aliquots -- not the ore-abundance quantity `cells` tracks.
+    geo_facts: dict[tuple[int, int], list[dict]] = field(default_factory=dict)
     # Set when a real update landed (a new-window measurement, a
     # censoring, a contact verdict) -- refresh_hypotheses only runs
     # when the map actually changed, never per poll.
@@ -396,6 +414,35 @@ class BeliefStore:
                         self.dirty = True
         if len(self.cells) != n_before:
             self.dirty = True
+
+    def ingest_geo_facts(
+        self, cell: tuple[int, int], facts: dict, tick: int
+    ) -> None:
+        """GEO-10 slice 2: append one geological observation's facts.
+
+        The world calls this at the SURVEY_DONE / GPR_SCANNED /
+        ANALYSIS_DONE seams with the library's JSON-safe facts dict
+        (the agent-facing record -- raw numbers + the explicitly
+        labeled interpretation + provenance, TZ 60.7's separation
+        kept verbatim). Only the FACTS DICT crosses the firewall (the
+        epistemic rule: beliefs never read truth, only measurements).
+        A full map refuses new SITES politely (never evicts -- the
+        contact lessons and the fact records are the expensive
+        knowledge); a site's list keeps its newest K records.
+        """
+        if not facts:
+            return
+        entry = dict(facts)
+        entry.setdefault("tick", int(tick))
+        lst = self.geo_facts.get(cell)
+        if lst is None:
+            if len(self.geo_facts) >= MAX_CELLS:
+                return  # map full: refuse politely, never evict facts
+            lst = []
+            self.geo_facts[cell] = lst
+        lst.append(entry)
+        if len(lst) > GEO_FACTS_MAX_PER_CELL:
+            del lst[:-GEO_FACTS_MAX_PER_CELL]  # keep the newest records
 
     def apply_contact(
         self, cell: tuple[int, int], verdict: str, tick: int
@@ -582,6 +629,19 @@ class BeliefStore:
             "hypotheses": [h.to_dict() for h in self.hypotheses],
             "confirmed_total": self.confirmed_total,
             "refuted_total": self.refuted_total,
+            # GEO-10 slice 2: the geological fact records ride the save
+            # only when they exist (the additive idiom; a pre-slice
+            # brain resumes with the honest empty record store).
+            **(
+                {
+                    "geo_facts": {
+                        f"{x},{y}": list(records)
+                        for (x, y), records in sorted(self.geo_facts.items())
+                    }
+                }
+                if self.geo_facts
+                else {}
+            ),
         }
 
     @classmethod
@@ -602,6 +662,17 @@ class BeliefStore:
                 continue
         store.confirmed_total = int(d.get("confirmed_total", 0))
         store.refuted_total = int(d.get("refuted_total", 0))
+        # GEO-10 slice 2: the geological fact records resume (a pre-slice
+        # save reads the honest empty store; junk keys skip like the
+        # cells/hypotheses loaders above).
+        for key, records in (d.get("geo_facts") or {}).items():
+            try:
+                x_s, y_s = str(key).split(",")
+                store.geo_facts[(int(x_s), int(y_s))] = [
+                    dict(r) for r in records if isinstance(r, dict)
+                ]
+            except (ValueError, TypeError):
+                continue
         # A loaded map re-derives once on the next refresh (the seam for
         # direct-construction paths; the runtime's own ingest marks
         # dirty anyway -- this guarantees the first decide settles it).
