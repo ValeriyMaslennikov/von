@@ -1196,11 +1196,24 @@ class BeliefStore:
             # any member is still open (the confirmed core is real)
             if h.state == "open":
                 h.state = "confirmed"
-        # -- the evidence base: the log records whose sites lie inside
+        # -- the evidence base: the log records whose sites lie inside.
+        #    PERF (night 67, the orchestrator's fix): the original
+        #    ``site in ([m[0], m[1]] for m in members)`` was a
+        #    per-record O(members) generator scan -- with 64 hypotheses
+        #    x LOG_CAP records x every dirty refresh it evaluated ~175M
+        #    generator steps per 3 evo strides (62% of the whole run,
+        #    caught by the gate-on evo differential: y=53 vs y=316). A
+        #    precomputed tuple SET makes the test O(1) per record with
+        #    IDENTICAL semantics (2-sequence equality; non-sequence
+        #    sites -- None, a scalar -- never matched before and still
+        #    never match).
+        member_sites = {(m[0], m[1]) for m in members}
         evidence = [
             dict(rec)
             for rec in self.log
-            if rec.get("site") in ([m[0], m[1]] for m in members)
+            if isinstance(rec.get("site"), (list, tuple))
+            and len(rec["site"]) == 2
+            and (rec["site"][0], rec["site"][1]) in member_sites
         ]
         evidence.sort(key=lambda r: (
             int(r.get("window", r.get("tick", 0))),
