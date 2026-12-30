@@ -53,11 +53,12 @@
 ## Приёмка
 
 - Целевые батареи: test_geo8_truth 8/8, test_subsurface 19/19, test_sampling 18/18, test_tailings 18/18 — GREEN; якорные (test_planet_realism sha256 seed-42, test_world, test_ore_deposits, test_refinery 33, test_geo7_integration 20, test_sensing 31, test_beliefs 35, test_b1_chain, test_firewall, test_mass_ledger, test_analytic_warp, test_production, test_synth_chemistry, test_drone_flights, test_no_random_outside_rng) — GREEN.
+- **ПОЙМАН ГЕЙТОМ СЛОЁВ (честная находка приёмки, исправлена в партии `95cc0ef`)**: books_active() в refinery.py импортировал vnp_sim.world (engineering→world — запрещённое направление фазового плана); флаг VON_CAUSAL_GEO переехал в `vnp_sim/core/gates.py` — единственная каноническая привязка в слое, который читают все; читатели переведены на ленивое чтение (паттерн monkeypatch сохранён); упавший чанк 3 перепущен rc=0.
 - ruff 0 по всему дереву.
-- Полный корпус: 143 файла (144 с first_departure), 8 чанков — verdicts ниже.
-- first_departure отсоединённо — verdict ниже.
-
-*(заполняется по завершении корпуса)*
+- **Полный корпус: 143 файла (144 с first_departure), 8 чанков — ВСЕ rc=0** (чанки 0–2, 4–7 с первого прогона; чанк 3 перепущен после фикса гейта слоёв; два прецедентных условных скипа — датазависимые предохранители test_assists/test_observability, воспроизводятся на чистой базе, не эффекты партии).
+- **first_departure отсоединённо: rc=0, 7/7** (соло-прогон после корпуса).
+- Дефолтный путь (VON_CAUSAL_GEO=0, VON_TYPED_MINING=0) байт-идентичен ночи 65 по построению (якорные sha256-пины сетки зелёные) — эво-якоря ночи 65 остаются в силе, эво-перепрогон не требуется; дифференциальный инструмент производного мира — батарея test_geo8_truth (гейт-менеджмент через monkeypatch).
+- E2E живого шлюза: не прогонялся в эту смену (партия не трогала гейтвей/протокол; затронутые швы — только мир/инжиниринг/вселенная); зарегистрировано честно как остаток приёмки следующей партии.
 
 ## Точка продолжения
 
