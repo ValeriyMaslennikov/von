@@ -69,12 +69,14 @@ def books_active() -> bool:
     DERIVED from the typed map there, so every mined cell is typed ground
     by construction and the books must ride). One gate = one consistent
     world: in the derived world the CRUST_FRACTION fallback never engages
-    on mined cells. Reads the module attributes lazily so the tests'
-    monkeypatch pattern keeps working on BOTH flags.
+    on mined cells. The flag is read LAZILY from core.gates (the
+    cross-layer binding -- the layer contract forbids engineering ->
+    world imports) so the tests' monkeypatch pattern keeps working on
+    BOTH flags.
     """
-    from vnp_sim.world import planet_formation
+    from vnp_sim.core import gates
 
-    return bool(TYPED_MINING or planet_formation.CAUSAL_GEO)
+    return bool(TYPED_MINING or gates.CAUSAL_GEO)
 
 # ---------------------------------------------------------------------------
 # Section 1. The element routing (TZ section 30: one process per family)

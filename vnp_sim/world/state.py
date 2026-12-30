@@ -200,9 +200,9 @@ class WorldState:
         _planet = getattr(self.params, "planet_ref", None)
         _causal = False
         if _planet is not None:
-            from vnp_sim.world import planet_formation as pf_mod
+            from vnp_sim.core import gates as gates_mod
 
-            _causal = bool(pf_mod.CAUSAL_GEO)
+            _causal = bool(gates_mod.CAUSAL_GEO)
         if _causal:
             from vnp_sim.world import geology as geo_mod
             from vnp_sim.world import ore_deposits as od_mod

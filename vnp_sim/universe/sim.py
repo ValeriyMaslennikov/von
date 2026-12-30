@@ -3814,7 +3814,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     f"({planet.body_class}) — карта невозможна"
                 )
             rngs = RngRegistry(stream_seed(self.seed, f"surface:{planet_id}"))
-            from vnp_sim.world import planet_formation as _pf
+            from vnp_sim.core import gates as _g
 
             surface = WorldState(
                 rngs,
@@ -3848,7 +3848,7 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     # -> provinces -> typed deposits) and DERIVES the
                     # P1-T05 grid from it (one geological truth, TZ 57.1).
                     # Gate closed: the legacy generator, byte-identical.
-                    planet_ref=(planet if _pf.CAUSAL_GEO else None),
+                    planet_ref=(planet if _g.CAUSAL_GEO else None),
                 ),
                 width=self.size,
                 height=max(1, self.size // 2),

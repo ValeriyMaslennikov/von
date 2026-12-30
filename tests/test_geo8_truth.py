@@ -43,6 +43,7 @@ These pins hold:
 
 import pytest
 
+from vnp_sim.core import gates as core_gates
 from vnp_sim.core.rng import RngRegistry, stream_seed
 from vnp_sim.universe.catalog import (
     SNOW_LINE_AU_1L,
@@ -181,26 +182,26 @@ def test_books_active_one_gate_one_world():
     from vnp_sim.engineering import refinery
 
     saved_typed = refinery.TYPED_MINING
-    saved_causal = planet_formation.CAUSAL_GEO
+    saved_causal = core_gates.CAUSAL_GEO
     try:
         refinery.TYPED_MINING = False
-        planet_formation.CAUSAL_GEO = False
+        core_gates.CAUSAL_GEO = False
         assert not refinery.books_active()
-        planet_formation.CAUSAL_GEO = True
+        core_gates.CAUSAL_GEO = True
         assert refinery.books_active()  # the derived world: typed ground
-        planet_formation.CAUSAL_GEO = False
+        core_gates.CAUSAL_GEO = False
         refinery.TYPED_MINING = True
         assert refinery.books_active()  # the explicit owner gate
     finally:
         refinery.TYPED_MINING = saved_typed
-        planet_formation.CAUSAL_GEO = saved_causal
+        core_gates.CAUSAL_GEO = saved_causal
 
 
 def test_the_derived_grid_is_one_truth():
     # the derived world under the monkeypatched gate: the surface builds
     # the typed stack FIRST, then DERIVES the P1-T05 grid from it
-    saved = planet_formation.CAUSAL_GEO
-    planet_formation.CAUSAL_GEO = True
+    saved = core_gates.CAUSAL_GEO
+    core_gates.CAUSAL_GEO = True
     try:
         sim = SimState.create(seed=42)
         mars_id = "sol-mars"
@@ -253,11 +254,11 @@ def test_the_derived_grid_is_one_truth():
 
         assert refinery.books_active() or True  # gate flag may be reset
     finally:
-        planet_formation.CAUSAL_GEO = saved
+        core_gates.CAUSAL_GEO = saved
 
 
 def test_gate_closed_is_the_legacy_world_untouched():
-    saved = planet_formation.CAUSAL_GEO
+    saved = core_gates.CAUSAL_GEO
     assert not saved  # the shipped default
     sim = SimState.create(seed=42)
     surface = sim.get_surface("sol-mars")
@@ -280,7 +281,7 @@ def test_subsurface_accessor_shares_the_typed_stack_truth():
     sim = SimState.create(seed=42)
     m1 = sim.subsurface_for("sol-mars")
     surface = sim.get_surface("sol-mars")
-    h, pm, tmap = sim._geo_stacks["sol-mars"]
+    _h, pm, tmap = sim._geo_stacks["sol-mars"]
     assert surface._typed_deposits is tmap  # the attach shares the stack
     assert len(m1.columns) > 0
     # determinism: a fresh process-sim rebuilds the identical model

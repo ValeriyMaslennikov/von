@@ -48,19 +48,21 @@ convention) is ONE gate = ONE consistent world:
       untouched (the whole corpus stays byte-identical; the flip is an
       owner decision per TZ 58.6, evidenced by this module's battery).
 
-Pure functions only; the only state is the module-level gate flag.
+Pure functions only; the one gate (VON_CAUSAL_GEO) lives in
+vnp_sim.core.gates -- the cross-layer binding the layer contract
+requires (engineering reads it too).
 """
 
 from __future__ import annotations
 
-import os
 from dataclasses import replace
 
 from vnp_sim.world import geochem
 
-# The gate, module-level like refinery.TYPED_MINING (the established
-# flip convention; tests monkeypatch this attribute).
-CAUSAL_GEO: bool = os.environ.get("VON_CAUSAL_GEO", "0") == "1"
+# The VON_CAUSAL_GEO gate lives in vnp_sim.core.gates (the cross-layer
+# binding: engineering reads it too and the layer contract forbids that
+# import direction). Every reader accesses gates.CAUSAL_GEO LAZILY so
+# the tests' monkeypatch pattern keeps working.
 
 # The thin-disk metallicity band (Class-C): the LOCAL thin disk's [Fe/H]
 # spread is roughly -0.5 .. +0.4 dex (the solar neighborhood population;

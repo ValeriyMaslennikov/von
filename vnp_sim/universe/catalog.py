@@ -315,9 +315,11 @@ def real_sol_planets(rngs: RngRegistry) -> tuple[Planet, ...]:
     # ore-field density stops being the seeded U(0.5, 1.5) draw and
     # becomes the fertility of their OWN measured crust + tectonics.
     # Sol is the [Fe/H]=0.0 yardstick by definition.
-    from vnp_sim.world import planet_formation as _pf
+    from vnp_sim.core import gates as _g
 
-    if _pf.CAUSAL_GEO:
+    if _g.CAUSAL_GEO:
+        from vnp_sim.world import planet_formation as _pf
+
         bodies = [
             _pf.apply_causal(b, 0.0, SNOW_LINE_AU_1L) for b in bodies
         ]
@@ -539,12 +541,14 @@ def generate_exo_planets(
         # disk's metallicity). The legacy draws all happened ABOVE (the
         # planets:<star> stream keeps its exact consumption order), so
         # gate closed = the historical universe byte-identical.
-        from vnp_sim.world import planet_formation as _pf
+        from vnp_sim.core import gates as _pf
 
         if _pf.CAUSAL_GEO:
-            _feh = _pf.star_feh(rngs, star)
+            from vnp_sim.world import planet_formation as _pfl
+
+            _feh = _pfl.star_feh(rngs, star)
             planets = [
-                _pf.apply_causal(p, _feh, snow_line) for p in planets
+                _pfl.apply_causal(p, _feh, snow_line) for p in planets
             ]
         by_star[star.id] = tuple(planets)
     return by_star
