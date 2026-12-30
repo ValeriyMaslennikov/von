@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from vnp_sim.units import survey_brain
 from vnp_sim.units.actions import (
     Action,
     Mine,
@@ -96,6 +97,8 @@ class ScriptedBrain:
         home_blocked: bool = False,
         refuel_mark: float | None = None,
         beliefs_raw: dict | None = None,
+        declined: tuple[tuple[int, int], ...] = (),
+        lab_done: tuple[tuple[str, str], ...] = (),
     ) -> None:
         self.known_deposits = set(known_deposits)
         self.explore_index = explore_index
@@ -129,6 +132,18 @@ class ScriptedBrain:
         # (beliefs.py; the truth firewall is absolute). Rides the save
         # additively; an old pickle resumes with the empty map.
         self.beliefs = BeliefStore.from_dict(beliefs_raw)
+        # GEO-11 slice 1 (night 67, gated VON_SURVEY_BRAIN): the ECONOMIC
+        # memory -- cells the agent's OWN reserve ledger declined (with
+        # the recorded reason, brain-local: an economic refusal under one
+        # energy/equipment state is not a geological fact, so it never
+        # rides the belief map), and the lab bookkeeping -- the
+        # (sample_id, method) runs already INGESTED from the snapshot's
+        # lab_results log (the exactly-once partner of the belief map's
+        # own lab_window guard). Additive: old pickles resume empty.
+        self.declined: dict[tuple[int, int], str] = {
+            tuple(c): str(r) for c, r in declined
+        }
+        self.lab_done: set[tuple[str, str]] = set(lab_done)
         # The confirmation probe: the world sets last_result ONLY on
         # refusals (a completed mining op is silent), so "we proposed
         # Mine and no refusal came back" is the CONTACT success event
@@ -226,6 +241,23 @@ class ScriptedBrain:
         self.beliefs.ingest_snapshot(
             obs.visible_deposits, obs.tick, tuple(in_range_known)
         )
+        # GEO-11 slice 1 (night 67, GATED -- VON_SURVEY_BRAIN): slurp
+        # the LABORATORY results into the map BEFORE any routing -- the
+        # same pattern as the mast slurp above: the map must be current
+        # before a decision reads it. Each result lands on its own site
+        # cell with the per-method knowledge ladder (beliefs.ingest_lab;
+        # the exactly-once guard is the cell's lab_window). The
+        # (sample_id, method) bookkeeping feeds the survey cycle's rack
+        # discipline below. Gate-off: the legacy corpus byte-identical
+        # (a legacy bot never runs a lab, so the block is empty anyway
+        # -- but the read itself stays under the gate, one flag = one
+        # behavior).
+        if obs.lab_results and survey_brain.survey_brain_active():
+            self.beliefs.ingest_lab(obs.lab_results, obs.tick)
+            for m in obs.lab_results:
+                self.lab_done.add(
+                    (str(m.get("sample_id")), str(m.get("method")))
+                )
         self.beliefs.refresh_hypotheses(obs.tick)
         wrecks = {(wx, wy): m for wx, wy, m in obs.visible_wrecks if m > 0}
 
@@ -349,16 +381,51 @@ class ScriptedBrain:
             and visible.get((ux, uy), 0.0) >= MIN_USABLE_ABUNDANCE
         ):
             if _belief_here is None or p_usable(_belief_here) >= P_COMMIT:
-                self.target = (ux, uy)
-                self.refuel_dry = False
-                self.proposal = None
-                self.mine_probe = (ux, uy)
-                return (Mine(x=ux, y=uy),)
-            # Marginal underfoot: wait out the window, re-measure.
-            return (Wait(ticks=_window_left(obs.tick)),)
+                # GEO-11 (gated): the commit runs through the agent's OWN
+                # reserve ledger -- the knowledge grade the map really
+                # holds, the rover's own rig, the agent's economics. A
+                # declined cell is recorded WITH its reason (the economic
+                # memory) and never mined; the routing falls through to
+                # the survey cycle / travel below. Gate-off: the legacy
+                # proposal, byte-identical.
+                _mine_ok = True
+                if survey_brain.survey_brain_active() and _belief_here is not None:
+                    _mine_ok, _reason = survey_brain.mine_or_decline(
+                        self.beliefs, (ux, uy), obs
+                    )
+                    if not _mine_ok:
+                        self.declined[(ux, uy)] = str(_reason)
+                if _mine_ok:
+                    self.target = (ux, uy)
+                    self.refuel_dry = False
+                    self.proposal = None
+                    self.mine_probe = (ux, uy)
+                    return (Mine(x=ux, y=uy),)
+                # declined underfoot: fall through -- the survey cycle
+                # (3.S) or the travel routing (4) take over
+            elif not survey_brain.survey_brain_active():
+                # Marginal underfoot: wait out the window, re-measure.
+                return (Wait(ticks=_window_left(obs.tick)),)
+            # (gated marginal underfoot: fall to 3.S -- the contact
+            # check replaces the window re-measure)
 
         # 3.5. Standing on a wreck with cargo space -> salvage it (spec 10.4 spirit:
         #      dead units' mass is a resource, and scrapping beats idle travel).
+        # 3.S GEO-11 slice 1 (night 67, GATED -- VON_SURVEY_BRAIN): the
+        #      autonomous survey cycle. The rack discipline first (an
+        #      un-analyzed sample is analyzed BEFORE any new take -- the
+        #      finite rack must keep turning over), then the marginal
+        #      ground underfoot gets its CONTACT check (dig / drill,
+        #      the kind and the geophysics cues choose, the energy
+        #      budget gates). None = not the survey's case: route on.
+        if survey_brain.survey_brain_active():
+            _survey_act = survey_brain.survey_step(
+                obs, self.beliefs, self.lab_done, set(self.declined)
+            )
+            if _survey_act is not None:
+                self.proposal = None
+                self.target = None
+                return (_survey_act,)
         if (ux, uy) in wrecks:
             return (Salvage(x=ux, y=uy),)
 
@@ -387,6 +454,7 @@ class ScriptedBrain:
             return (Wait(ticks=_window_left(obs.tick)),)
         candidates = []
         marginal_wait = False
+        marginal_cells: list[tuple[int, int]] = []
         if drill_ok:
             for (x, y) in sorted(self.known_deposits):
                 if (x, y) in self.failed_targets:
@@ -395,6 +463,11 @@ class ScriptedBrain:
                 if _cb is not None and _cb.refuted:
                     # GEO-6: the map's refuted cells are the SINGLE
                     # geological record -- never a target again
+                    continue
+                # GEO-11 (gated): a ledger-declined cell is not a target
+                # (the economic memory -- un-declining is a re-evaluation,
+                # a later slice)
+                if survey_brain.survey_brain_active() and (x, y) in self.declined:
                     continue
                 if (x, y) in visible and visible[(x, y)] < MIN_USABLE_ABUNDANCE:
                     continue
@@ -405,9 +478,33 @@ class ScriptedBrain:
                             # In range + plausible: the next window
                             # re-measures it -- cheaper than a doomed walk.
                             marginal_wait = True
+                            marginal_cells.append((x, y))
+                        continue
+                # GEO-11 (gated): the TRAVEL commitment runs the ledger
+                # too -- walking to a cell the agent's own books reject
+                # is a doomed trip, priced in real energy
+                if survey_brain.survey_brain_active() and _cb is not None:
+                    _ok, _why = survey_brain.mine_or_decline(
+                        self.beliefs, (x, y), obs
+                    )
+                    if not _ok:
+                        self.declined[(x, y)] = str(_why)
                         continue
                 candidates.append((abs(x - ux) + abs(y - uy), x, y))
         if marginal_wait and not candidates:
+            # GEO-11 (gated): the marginal cell gets the CONTACT check,
+            # not another remote window -- walk to the nearest one and
+            # let the survey cycle (3.S) sample it. Gate-off: the legacy
+            # window wait, byte-identical.
+            if survey_brain.survey_brain_active() and marginal_cells:
+                marginal_cells.sort(
+                    key=lambda c: (abs(c[0] - ux) + abs(c[1] - uy), c)
+                )
+                _mx, _my = marginal_cells[0]
+                if (_mx, _my) != (ux, uy):
+                    self.target = (_mx, _my)
+                    self.proposal = "move"
+                    return (MoveTo(x=_mx, y=_my),)
             # Nothing committed yet, but a marginal cell is observable here:
             # hold the position for the next integration window.
             return (Wait(ticks=_window_left(obs.tick)),)
@@ -510,6 +607,11 @@ class ScriptedBrain:
         # rides the VKL ledger instead (ai.memory.geo_worlds).
         self.beliefs = BeliefStore()
         self.mine_probe = None
+        # GEO-11: the economic memory and the lab bookkeeping are
+        # PLANET-LOCAL like the map -- a declined cell of the old world
+        # says nothing about the new one.
+        self.declined = {}
+        self.lab_done = set()
 
     # --- Save/load ---
     def to_dict(self) -> dict[str, Any]:
@@ -528,6 +630,13 @@ class ScriptedBrain:
             # and hypotheses, additive (a pre-GEO-5 pickle resumes with
             # the empty map, no invented knowledge).
             "beliefs": self.beliefs.to_dict(),
+            # GEO-11 slice 1 (night 67): the economic memory (cell ->
+            # the ledger's recorded refusal reason) and the lab runs
+            # bookkeeping -- additive, JSON-safe.
+            "declined": [
+                [list(c), r] for c, r in sorted(self.declined.items())
+            ],
+            "lab_done": sorted(self.lab_done),
         }
 
     @classmethod
@@ -542,4 +651,14 @@ class ScriptedBrain:
             home_blocked=bool(data.get("home_blocked", False)),
             refuel_mark=(float(_mark) if _mark is not None else None),
             beliefs_raw=data.get("beliefs"),
+            declined=tuple(
+                (tuple(row[0]), str(row[1]))
+                for row in data.get("declined", ())
+                if isinstance(row, (list, tuple)) and len(row) == 2
+            ),
+            lab_done=tuple(
+                (str(row[0]), str(row[1]))
+                for row in data.get("lab_done", ())
+                if isinstance(row, (list, tuple)) and len(row) == 2
+            ),
         )

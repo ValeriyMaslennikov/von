@@ -72,6 +72,7 @@ from dataclasses import dataclass, field
 
 from vnp_sim.units.unit import MIN_USABLE_ABUNDANCE
 from vnp_sim.world import sensing
+from vnp_sim.world.ore_deposits import PHASE_TARGETS
 
 # The neighbor-mixing share of the mast footprint (0.05 + 0.05 halo on
 # each separable axis, both directions -- a conservative bound on how
@@ -104,6 +105,123 @@ MAX_CELLS = 4096
 # catalogue).
 ORBITAL_CATALOGUE = 256
 
+# ---------------- GEO-11 slice 1: the laboratory evidence ladder ----------------
+#
+# TZ 61 (night 67): the LABORATORY results are observations too -- a
+# recovered sample is CONTACT-class ground truth OF ITS OWN KIND (the
+# scoop/drill touched the ground; GEO-4/5's ladder: only contact awards
+# 'confirmed'), but the contact is METHOD-BOUNDED: an instrument cannot
+# confirm what it cannot see. The per-method sight table is the honest
+# ladder -- XRF quantifies ELEMENTS/oxides and makes NO mineralogical
+# claim, XRD sees CRYSTALLINE phases (amorphous material is invisible,
+# no element quantification), TGA/MOISTURE see WATER release bands,
+# DENSITY sees bulk physical properties. A method's result therefore
+# confirms the cell's claim ONLY when the claim is ABOUT a component
+# the method sees.
+LAB_METHOD_SIGHT: dict[str, tuple[str, ...]] = {
+    "XRF": ("elements",),
+    "XRD": ("mineralogy",),
+    "TGA": ("water",),
+    "MOISTURE": ("water",),
+    "DENSITY": ("bulk",),
+}
+
+#: What each spectral kind's USABILITY claim is ABOUT, and therefore
+#: which evidence component can confirm it (the per-method ladder's
+#: decision half: a metal-ore claim is elemental -> only XRF confirms
+#: it; a silicates claim is mineralogical -> only XRD; the regolith's
+#: useful component is its extractable water -> TGA/MOISTURE).
+KIND_CLAIM: dict[str, str] = {
+    "metal_ore": "elements",
+    "silicates": "mineralogy",
+    "regolith": "water",
+}
+
+#: The prior on a component's SHARE (wt% of the sample): uninformative
+#: on the wt% scale -- no invented ore (the lab share posterior is kept
+#: SEPARATE from the mast's kg posterior: a share and a mass are two
+#: different measurands, never mixed into one number).
+SHARE_PRIOR_MEAN = 0.0
+SHARE_PRIOR_VAR = 50.0 ** 2  # wide: covers the whole 0-100 wt% band
+
+
+def _routed_phases() -> frozenset[str]:
+    """The phases the PUBLISHED route table marks as ore carriers.
+
+    Engineering knowledge (world/ore_deposits.PHASE_TARGETS -- the
+    plant's spec sheet, published facts): which minerals CARRY a
+    target is process knowledge, never a planet's secret.
+    """
+    return frozenset(PHASE_TARGETS)
+
+
+def _site_of(result: dict) -> tuple[int, int] | None:
+    """The measurement's site cell, parsed from its OWN provenance.
+
+    The provenance chain carries ``site=(x,y)`` (sampling.py's site
+    label); a record without a parseable site is skipped -- never
+    guessed onto a cell.
+    """
+    for entry in result.get("provenance") or ():
+        tag = str(entry)
+        if not tag.startswith("site="):
+            continue
+        body = tag[5:].strip("()")
+        parts = body.split(",")
+        if len(parts) == 2:
+            try:
+                return (int(parts[0]), int(parts[1]))
+            except ValueError:
+                return None
+    return None
+
+
+def _component_reading(result: dict) -> tuple[str, float, bool]:
+    """(component, share reading wt%, censored?) of one lab result.
+
+    The reading is the instrument's OWN published number (the raw /
+    interpretation blocks), never a re-derivation from truth:
+    XRF -> the published total-Fe head line (the elemental claim's
+       quantifier; a None reading = no metal above the LOD -> censored);
+    XRD -> the sum of the reported phases the ROUTE TABLE marks as ore
+       carriers (which minerals carry a target is published engineering
+       knowledge); a sample whose crystalline total is EMPTY is amorphous
+       blind -- censored, never read as barren;
+    TGA -> the sum of the reported water bands (free + structural);
+    MOISTURE -> the free-water bake-out number;
+    DENSITY -> no share claim at all (bulk properties only).
+    """
+    method = str(result.get("method", ""))
+    raw = result.get("raw") or {}
+    interp = result.get("interpretation") or {}
+    if method == "XRF":
+        fe = interp.get("fe_total_wt_pct")
+        if fe is None or float(fe) <= 0.0:
+            return "elements", 0.0, True
+        return "elements", float(fe), False
+    if method == "XRD":
+        phases = raw.get("phases_wt_pct") or {}
+        total = float(raw.get("crystalline_reported_total_wt_pct") or 0.0)
+        if total <= 0.0 and not phases:
+            # amorphous blindness: the unreported remainder is UNCLAIMED
+            return "mineralogy", 0.0, True
+        routed = _routed_phases()
+        share = sum(float(v) for pid, v in phases.items() if pid in routed)
+        return "mineralogy", share, False
+    if method == "TGA":
+        bands = raw.get("bands_wt_pct") or {}
+        if not bands:
+            return "water", 0.0, True
+        free = float(interp.get("free_water_wt_pct") or 0.0)
+        structural = float(interp.get("structural_water_wt_pct") or 0.0)
+        return "water", max(0.0, free + structural), False
+    if method == "MOISTURE":
+        free = interp.get("free_water_wt_pct")
+        if free is None:
+            return "water", 0.0, True
+        return "water", float(free), False
+    return "bulk", 0.0, True
+
 
 @dataclass
 class CellBelief:
@@ -117,6 +235,19 @@ class CellBelief:
     recheck: bool = False  # a contradiction awaits a fresh measurement
     kind: str = "unknown"  # the last reported spectral kind
     refuted: bool = False  # the world's drill verdict blacklisted it
+    # GEO-11 slice 1 (night 67): the LABORATORY evidence -- a recovered
+    # sample's contact knowledge, kept per COMPONENT (the method ladder:
+    # XRF's elements, XRD's mineralogy, TGA's water never cross-confirm).
+    # ``lab_share`` -- component -> (share mean wt%, var); ``lab_seen`` --
+    # METHOD -> the best grade that method's contact evidence reached
+    # ('confirmed' = a real detection; 'censored' = the method looked and
+    # its own LOD hid everything) -- the ladder is PER-METHOD, so the
+    # bookkeeping is too; ``lab_window`` -- the last ingested result's
+    # tick (the exactly-once guard, the mast window's analog).
+    # Additive: an old pickle resumes with empty lab fields.
+    lab_share: dict[str, tuple[float, float]] = field(default_factory=dict)
+    lab_seen: dict[str, str] = field(default_factory=dict)
+    lab_window: int = -1
 
     def to_dict(self) -> dict:
         return {
@@ -128,10 +259,23 @@ class CellBelief:
             "recheck": self.recheck,
             "kind": self.kind,
             "refuted": self.refuted,
+            # GEO-11: the lab evidence (JSON-safe: tuples -> lists).
+            "lab_share": {
+                k: [round(v[0], 4), round(v[1], 6)]
+                for k, v in sorted(self.lab_share.items())
+            },
+            "lab_seen": dict(sorted(self.lab_seen.items())),
+            "lab_window": self.lab_window,
         }
 
     @classmethod
     def from_dict(cls, d: dict) -> CellBelief:
+        lab_share: dict[str, tuple[float, float]] = {}
+        for key, pair in (d.get("lab_share") or {}).items():
+            try:
+                lab_share[str(key)] = (float(pair[0]), max(1e-6, float(pair[1])))
+            except (TypeError, ValueError, IndexError):
+                continue
         return cls(
             mean=float(d.get("mean", PRIOR_MEAN)),
             var=max(1e-6, float(d.get("var", PRIOR_VAR))),
@@ -141,7 +285,82 @@ class CellBelief:
             recheck=bool(d.get("recheck", False)),
             kind=str(d.get("kind", "unknown")),
             refuted=bool(d.get("refuted", False)),
+            lab_share=lab_share,
+            lab_seen={
+                str(k): str(v) for k, v in (d.get("lab_seen") or {}).items()
+            },
+            lab_window=int(d.get("lab_window", -1)),
         )
+
+
+def update_from_lab(
+    belief: CellBelief, result: dict, tick: int
+) -> CellBelief:
+    """One LABORATORY result as a contact observation (GEO-11, TZ 61).
+
+    The update runs in the spirit of the mast rules: a Normal-Normal
+    precision-weighted step on the component's SHARE posterior with the
+    instrument's OWN published error band as the measurement sigma, a
+    censored reading filled at LOD/2 with the inflated variance, the
+    mean clamped at >= 0 -- but the KNOWLEDGE LADDER is per-method: the
+    sample is contact-class ONLY for the components the method SEES
+    (LAB_METHOD_SIGHT); a detection confirms the cell's claim when the
+    claim is ABOUT a seen component (KIND_CLAIM), and a censoring of
+    the claim's component on a confidently-usable cell is a
+    CONTRADICTION -> the recheck flag (the map arbitrates, it never
+    silently eats the conflict -- and a censored spot sample is NEVER
+    a refutation: one below-LOD aliquot does not kill a cell only the
+    world's drill verdict can).
+    """
+    rtick = int(result.get("tick", tick))
+    if rtick <= belief.lab_window or belief.refuted:
+        return belief
+    method = str(result.get("method", ""))
+    sight = LAB_METHOD_SIGHT.get(method, ())
+    component, reading, censored = _component_reading(result)
+    belief.lab_window = rtick
+    if component not in sight and component != "bulk":
+        # defensive: the reading's component must be inside the method's
+        # own sight table (a mismatch is a caller bug -- skip, never
+        # invent evidence the instrument does not carry)
+        return belief
+    lod = float(result.get("detection_limit") or 0.0)
+    band = abs(float(result.get("error_band_pct") or 10.0)) / 100.0
+    if component in sight:
+        share = belief.lab_share.get(component, (SHARE_PRIOR_MEAN, SHARE_PRIOR_VAR))
+        claim = KIND_CLAIM.get(belief.kind)
+        if censored:
+            fill = 0.5 * lod
+            v_fill = max((fill * band) ** 2, (0.5 * lod) ** 2) * CENSOR_VAR_MULT
+            w_prior = 1.0 / share[1]
+            w_fill = 1.0 / v_fill
+            mean = (w_prior * share[0] + w_fill * fill) / (w_prior + w_fill)
+            var = 1.0 / (w_prior + w_fill)
+            # The contradiction rule (update_censored's analog): the
+            # claim's component came back below the LOD while the cell
+            # is confidently usable and the share prior sat well above
+            # the limit -> flag, never swallow.
+            if component == claim and p_usable(belief) >= P_COMMIT \
+                    and share[0] >= 2.0 * max(lod, 1.0):
+                belief.recheck = True
+            belief.lab_share[component] = (max(0.0, mean), max(1e-6, var))
+            belief.lab_seen[method] = "censored"
+        else:
+            v_meas = max((reading * band) ** 2, (0.5 * lod) ** 2)
+            w_prior = 1.0 / share[1]
+            w_meas = 1.0 / v_meas
+            mean = (w_prior * share[0] + w_meas * reading) / (w_prior + w_meas)
+            var = 1.0 / (w_prior + w_meas)
+            belief.lab_share[component] = (max(0.0, mean), max(1e-6, var))
+            # A DETECTION is contact-class for what the method sees: the
+            # method's evidence is 'confirmed'... and it confirms the
+            # CELL's claim only when the claim is about a component the
+            # method sees (the per-method ladder -- XRF never confirms a
+            # mineralogy claim, XRD never quantifies an elemental one).
+            belief.lab_seen[method] = sensing.KNOWLEDGE_CONFIRMED
+            if component == claim and belief.grade != sensing.KNOWLEDGE_CONFIRMED:
+                belief.grade = sensing.KNOWLEDGE_CONFIRMED
+    return belief
 
 
 @dataclass
@@ -396,6 +615,37 @@ class BeliefStore:
                         self.dirty = True
         if len(self.cells) != n_before:
             self.dirty = True
+
+    def ingest_lab(self, lab_results: tuple[dict, ...], tick: int) -> None:
+        """Slurp the snapshot's lab_results block into the map (GEO-11).
+
+        Each measurement lands on its OWN site cell (the provenance's
+        site label); the exactly-once guard is the cell's lab_window
+        (the log re-rides every snapshot -- a result ingested once is
+        never double-counted). A lab result on an unmeasured cell
+        CREATES the cell (the apply_contact precedent: the scoop
+        touched the ground -- the contact is knowledge even where the
+        mast never reported). The dirty flag drives the hypothesis
+        refresh exactly like the mast path.
+        """
+        if not lab_results:
+            return
+        for result in sorted(lab_results, key=lambda r: int(r.get("tick", 0))):
+            site = _site_of(result)
+            if site is None:
+                continue
+            cell = self.cells.get(site)
+            if cell is None:
+                self._evict_for(site)
+                if len(self.cells) >= MAX_CELLS:
+                    continue
+                cell = CellBelief()
+                self.cells[site] = cell
+                self.dirty = True
+            before = (cell.mean, cell.var, cell.n_meas, cell.grade, cell.recheck)
+            update_from_lab(cell, result, tick)
+            if (cell.mean, cell.var, cell.n_meas, cell.grade, cell.recheck) != before:
+                self.dirty = True
 
     def apply_contact(
         self, cell: tuple[int, int], verdict: str, tick: int
