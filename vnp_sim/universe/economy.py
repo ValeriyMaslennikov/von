@@ -480,9 +480,17 @@ class EconomyMixin:
             if self._fabricate_rover(ship, surface, self._ship_planet(ship)):
                 ship.rover_planet_id = ship.planet_id
 
-    def _fail(self, ship: Ship, reason: str) -> bool:
-        """Rejected proposal: event + one-shot feedback (spec 9.2)."""
-        self._emit("ACTION_FAILED", ship_id=ship.id, reason=reason)
+    def _fail(self, ship: Ship, reason: str, detail: str | None = None) -> bool:
+        """Rejected proposal: event + one-shot feedback (spec 9.2).
+
+        GEO-12 slice 2: the optional ``detail`` rides the event payload
+        (the honest numbers behind the refusal -- never replaces the
+        machine-readable reason; ``last_result`` stays the reason word).
+        """
+        payload = {"ship_id": ship.id, "reason": reason}
+        if detail:
+            payload["detail"] = detail
+        self._emit("ACTION_FAILED", **payload)
         ship.last_result = reason
         return False
 
@@ -1060,6 +1068,152 @@ class EconomyMixin:
             fused_kg=round(outcome.fused_kg, 1),
             new_heap_kg=round(outcome.tailings.tailings_kg, 1),
             new_heap_grade_wt=round(outcome.tailings.grade_residual_wt, 6),
+        )
+        return True
+
+    def deep_mine(self, ship_id: str, x: int | None = None,
+                  y: int | None = None, kg: float | None = None) -> bool:
+        """GEO-12 slice 2b (TZ 62.2 -- the mandatory part): one DEEP-MINING
+        campaign through the installed chain rig.
+
+        The chain is honest end to end: a deep typed body exists under
+        the site only in the typed world (the books gate -- the legacy
+        grid never expresses deep bodies, the GEO-8 pin); the body is
+        resolved through the world's OWN deep seam (typed_deep_at -- the
+        probe finds the SITE from the GPR anomaly echo, GEO-10, never
+        from the abundance grid); the rig drills the overburden at the
+        DEEP_RIG's own penetration physics over the REAL stratigraphic
+        column (the batch-A subsurface attach; a first campaign pays the
+        hole -- the drilled hole is world state, a re-entry campaign
+        skips the drilling energy); the extraction lifts the drawn batch
+        (mgh at the body's own gravity); the drawn ore leaves the
+        UNTRACKED geological reservoir into the ship's hold with its
+        realized composition booked (add_ore -- the same GEO-6 seam the
+        depot loads use); the body's depletion ledger rides the world
+        (drawn vs ore_mass -- a depleted body refuses at zero).
+
+        The equipment caps are the LIBRARY's own: a body deeper than the
+        DEEP_RIG's 50 m reach refuses depth_beyond_equipment (TZ 60.5's
+        clause carried into mining), and the campaign's energy is priced
+        through the chain window (chain_budget_kg -- the same pacing the
+        smelt pays; plant_busy when the window cannot power the
+        campaign).
+        """
+        ship = self.ships[ship_id]
+        from vnp_sim.engineering.production import (
+            PROD_CHAIN,
+            chain_budget_kg,
+        )
+        from vnp_sim.engineering.refinery import books_active
+        from vnp_sim.world import sampling as sampling_mod
+
+        if not PROD_CHAIN:
+            return self._fail(ship, "prod_chain_off")
+        if ship.state not in ("ORBITING", "LANDED"):
+            return self._fail(ship, "not_in_orbit")
+        if not books_active():
+            return self._fail(ship, "books_off")
+        if int(getattr(ship, "chain_rigs", 0) or 0) < 1:
+            return self._fail(ship, "no_rig")
+        surface = self.get_surface(ship.planet_id)
+        # resolve the site: the caller's cell, or the body itself picks
+        # (the probe surveyed the anomaly; the rig sits on the echo)
+        if x is None or y is None:
+            best = None
+            for (cx, cy), did in surface._typed_cells.items():
+                d = surface._typed_index.get(did)
+                if d is not None and d.access_class == "deep":
+                    if best is None or d.depth_top_m < best[0].depth_top_m:
+                        best = (d, cx, cy)
+            if best is None:
+                return self._fail(ship, "no_deep_body")
+            dep, x, y = best
+        else:
+            dep = surface.typed_deep_at(int(x), int(y))
+            if dep is None:
+                return self._fail(
+                    ship, "no_deep_body",
+                    detail=f"no deep body under ({int(x)}, {int(y)})",
+                )
+        if dep.depth_top_m > sampling_mod.DEEP_RIG.max_depth_m:
+            # the EQUIPMENT's own cap (never a silent clamp; the same
+            # refusal the rover drill's depth gate gives)
+            return self._fail(
+                ship, "depth_beyond_equipment",
+                detail=(
+                    f"top {dep.depth_top_m:.1f} m exceeds the rig's "
+                    f"{sampling_mod.DEEP_RIG.max_depth_m:.1f} m reach"
+                ),
+            )
+        remaining = max(
+            0.0, dep.ore_mass_kg
+            - float(surface._typed_drawn_kg.get(dep.did, 0.0))
+        )
+        if remaining <= 1e-9:
+            return self._fail(ship, "deposit_exhausted")
+        # the campaign's energy: the hole (once) + the lift (per kg)
+        hole_depth = surface.deep_hole_depth(x, y, dep.did)
+        new_hole = hole_depth < dep.depth_top_m - 1e-9
+        drill_j = 0.0
+        if new_hole:
+            minutes = surface.overburden_drill_minutes(x, y, dep.depth_top_m)
+            drill_j = sampling_mod.DEEP_RIG.power_w * minutes * 60.0
+        gravity = float(getattr(surface.params, "gravity_ms2", 3.7) or 3.7)
+        lift_j_per_kg = gravity * dep.depth_center_m  # mgh, J per kg
+        # the window's energy budget -> the campaign's kg cap
+        flux = self._chain_flux(ship)
+        power_j_per_tick_window = (
+            chain_budget_kg(ship, self.tick, 1.0, flux) * 1.0
+        )  # kg at 1 J/kg == the window's TOTAL joules
+        window_j = power_j_per_tick_window
+        if window_j <= drill_j:
+            return self._fail(
+                ship, "plant_busy",
+                detail=(
+                    f"the window carries {window_j / 1e3:.0f} kJ; opening "
+                    f"the hole needs {drill_j / 1e3:.0f} kJ"
+                ),
+            )
+        max_kg = (window_j - drill_j) / lift_j_per_kg if lift_j_per_kg > 0.0 else 0.0
+        want = remaining if kg is None else min(float(kg), remaining)
+        take = min(want, max_kg)
+        if take <= 1e-9:
+            return self._fail(ship, "plant_busy")
+        parcel = surface.draw_typed_deep(dep.did, take)
+        if parcel is None or parcel["drawn_kg"] <= 0.0:
+            return self._fail(ship, "deposit_exhausted")
+        take = parcel["drawn_kg"]
+        if new_hole:
+            surface.open_deep_hole(x, y, dep.did, dep.depth_top_m)
+        # the drawn rock enters the ship's hold as TYPED ore with its
+        # realized composition (the GEO-6 seam the depot loads use)
+        from vnp_sim.engineering.production import add_ore
+
+        add_ore(
+            ship, take,
+            contained={k: v for k, v in parcel["contained"].items() if v > 0.0},
+            typed_kg=take,
+        )
+        ship.plant_wear = min(1.0, ship.plant_wear + take * 1e-6)
+        self._bank_reactor_chain_work(ship)
+        ship.chain_tick = self.tick
+        ship.burn_draw_w_s = 0.0
+        ship.zbo_draw_w_s = 0.0
+        self._record_chain_op("deep_mine")
+        self._emit(
+            "DEEP_MINED",
+            ship_id=ship_id,
+            planet_id=ship.planet_id,
+            deposit_id=dep.did,
+            x=int(x), y=int(y),
+            depth_top_m=round(dep.depth_top_m, 2),
+            drawn_kg=round(take, 1),
+            remaining_kg=round(parcel["remaining_kg"], 1),
+            new_hole=bool(new_hole),
+            drill_kj=round(drill_j / 1e3, 1),
+            lift_kj=round(lift_j_per_kg * take / 1e3, 1),
+            contained_kg={k: round(v, 1)
+                          for k, v in sorted(parcel["contained"].items())},
         )
         return True
 

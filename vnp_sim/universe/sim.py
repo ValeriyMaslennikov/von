@@ -6708,6 +6708,15 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             # 2.0 regrind energy band, second-pass recovery strictly
             # below the first; refusals as one-shot verdicts).
             self.reprocess_tailings(ship.id, action.get("material"))
+        elif atype == "deep_mine":
+            # GEO-12 slice 2b (TZ 62.2 -- mandatory): one deep-mining
+            # campaign through the installed chain rig (the DEEP_RIG's
+            # own penetration physics over the real stratigraphic
+            # column; the depletion ledger; the typed parcel into the
+            # hold with its realized composition).
+            self.deep_mine(
+                ship.id, action.get("x"), action.get("y"), action.get("kg")
+            )
         elif atype == "fabricate_part":
             # PHASE 7 deeper: machine a named spare part / rig.
             self.fabricate_part(ship.id, str(action.get("kind", "")))

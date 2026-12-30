@@ -339,6 +339,17 @@ class WorldState:
         # the analysis. Both 0.0 on every legacy path (float-exact).
         self._curated_geology_kg = 0.0
         self._lab_consumed_kg = 0.0
+        # GEO-12 slice 2b (night 67): the DEEP-MINING books. Deep typed
+        # bodies (access_class 'deep') never express in the legacy grid
+        # (the GEO-8 pin) -- they are an UNTRACKED geological reservoir
+        # until a deep rig physically extracts rock. The depletion
+        # ledger {did: drawn ore kg} and the drilled-hole book
+        # {hole_key: drilled depth} are WORLD STATE (they persist; the
+        # drawn ore is a fact of history -- the typed map itself stays
+        # the pure rebuilt-from-seed truth, only the LEDGER rides the
+        # save). Both empty on every legacy path (the additive idiom).
+        self._typed_drawn_kg: dict[str, float] = {}
+        self._deep_holes: dict[str, dict] = {}
         # GEO-8: the DERIVED world carries its typed map from construction
         # (the grid was derived FROM it) -- attach immediately so the
         # books' seams (_typed_deposit_at) see the same truth that shaped
@@ -490,6 +501,117 @@ class WorldState:
         if d is not None and d.access_class != "deep":
             return d
         return None
+
+    def typed_deep_at(self, x: int, y: int):
+        """GEO-12 slice 2b: the DEEP typed body under a cell (None = none).
+
+        The deliberate twin of ``_typed_deposit_at``: where the surface
+        seam EXCLUDES deep bodies (they never express in the grid -- the
+        GEO-8 pin), the deep-mining seam resolves EXACTLY those. A deep
+        body is reachable ONLY through this seam: the probe's knowledge
+        of it comes from the GPR anomaly echo (GEO-10) and the rig's
+        own bit, never from the abundance grid.
+        """
+        if self._typed_deposits is None:
+            return None
+        did = self._typed_cells.get((int(x) % self.width, int(y)))
+        if did is None:
+            return None
+        d = self._typed_index.get(did)
+        if d is not None and d.access_class == "deep":
+            return d
+        return None
+
+    def deep_hole_key(self, x: int, y: int, did: str) -> str:
+        """The drilled-hole book's key: one hole per (cell, body) pair."""
+        return f"{did}@{int(x) % self.width},{int(y)}"
+
+    def deep_hole_depth(self, x: int, y: int, did: str) -> float:
+        """The drilled depth of the hole at (cell, body); 0.0 = no hole."""
+        hole = self._deep_holes.get(self.deep_hole_key(x, y, did))
+        return float(hole["depth_m"]) if hole else 0.0
+
+    def open_deep_hole(self, x: int, y: int, did: str, depth_m: float) -> None:
+        """Record a drilled hole (world state; rides the save)."""
+        if depth_m <= 0.0:
+            return
+        self._deep_holes[self.deep_hole_key(x, y, did)] = {
+            "x": int(x) % self.width, "y": int(y),
+            "did": str(did), "depth_m": float(depth_m),
+        }
+
+    def overburden_drill_minutes(self, x: int, y: int, depth_m: float) -> float:
+        """The honest drilling time through the overburden (minutes).
+
+        The library's own penetration model over the REAL stratigraphic
+        column (the batch-A subsurface attach): every layer above the
+        body contributes thickness / penetration_rate(strength, power).
+        Without an attached model the honest Class-C hard-rock floor
+        (150 MPa, the library's own band) -- the refusal would hide
+        physics, the estimate never does.
+        """
+        from vnp_sim.world import sampling as sampling_mod
+
+        column = self._geo_column(x, y)
+        minutes = 0.0
+        depth_left = float(depth_m)
+        if column is not None:
+            for layer in column.layers:
+                if depth_left <= 0.0:
+                    break
+                thick = min(layer.bottom_m - layer.top_m, depth_left)
+                rate = sampling_mod.penetration_rate_m_per_min(
+                    layer.strength_mpa, sampling_mod.DEEP_RIG.power_w
+                )
+                minutes += thick / rate if rate > 0.0 else float("inf")
+                depth_left -= thick
+            if depth_left <= 0.0:
+                return minutes
+        # no model (or the column shallower than the body -- the deep
+        # basement below the modeled column): the Class-C hard-rock rate
+        rate = sampling_mod.penetration_rate_m_per_min(
+            150.0, sampling_mod.DEEP_RIG.power_w
+        )
+        return minutes + depth_left / rate
+
+    def draw_typed_deep(self, did: str, kg: float) -> dict | None:
+        """GEO-12 slice 2b: draw ore rock from a DEEP typed body.
+
+        The depletion ledger's ONE choke point: the take is clamped to
+        the body's REMAINING ore mass (drawn book vs the drawn ore_mass
+        truth -- a depleted body refuses honestly at zero, never a
+        negative reservoir), and the parcel's realized content is the
+        GEO-3 stoichiometry (realized_contained -- the same pure
+        function the surface mining seam consumes). The drawn mass
+        leaves the UNTRACKED geological reservoir for the caller's
+        container (the ship's hold books it; the surface mass ledger is
+        untouched -- the body was never in it). Returns None for an
+        unknown or non-deep body.
+        """
+        d = self._typed_index.get(did)
+        if d is None or d.access_class != "deep":
+            return None
+        drawn = float(self._typed_drawn_kg.get(did, 0.0))
+        remaining = max(0.0, d.ore_mass_kg - drawn)
+        take = min(max(0.0, float(kg)), remaining)
+        if take <= 0.0:
+            return {
+                "drawn_kg": 0.0,
+                "remaining_kg": 0.0,
+                "exhausted": True,
+                "deposit": d,
+                "contained": {},
+            }
+        from vnp_sim.world.ore_deposits import realized_contained
+
+        self._typed_drawn_kg[did] = drawn + take
+        return {
+            "drawn_kg": take,
+            "remaining_kg": remaining - take,
+            "exhausted": remaining - take <= 0.0,
+            "deposit": d,
+            "contained": realized_contained(d.carriers, d.ore_share, take),
+        }
 
     def depot_struct_frac(self) -> float:
         """GEO-6: the booked water's STRUCTURAL share (the mix read).
@@ -3391,6 +3513,18 @@ class WorldState:
             d["curated_geology_kg"] = float(self._curated_geology_kg)
         if self._lab_consumed_kg > 0.0:
             d["lab_consumed_kg"] = float(self._lab_consumed_kg)
+        # GEO-12 slice 2b: the deep-mining state rides the save ONLY
+        # when deep rock was ever drawn (the additive idiom; the hole
+        # book carries the drilled depth + the cell, the depletion
+        # ledger the drawn ore kg per body -- both JSON-safe).
+        if self._typed_drawn_kg:
+            d["typed_drawn_kg"] = {
+                k: float(v) for k, v in sorted(self._typed_drawn_kg.items())
+            }
+        if self._deep_holes:
+            d["deep_holes"] = {
+                k: dict(v) for k, v in sorted(self._deep_holes.items())
+            }
         return d
 
     @classmethod
@@ -3474,6 +3608,16 @@ class WorldState:
         world._subsurface_grid = None
         world._curated_geology_kg = float(data.get("curated_geology_kg", 0.0))
         world._lab_consumed_kg = float(data.get("lab_consumed_kg", 0.0))
+        # GEO-12 slice 2b: the deep-mining books resume (a pre-slice
+        # save reads the honest empty ledgers -- no invented depletion)
+        world._typed_drawn_kg = {
+            str(k): float(v)
+            for k, v in (data.get("typed_drawn_kg") or {}).items()
+        }
+        world._deep_holes = {
+            str(k): dict(v)
+            for k, v in (data.get("deep_holes") or {}).items()
+        }
         # GEO-8: the derived-world transients (the typed map rebuilds on
         # the next attach; the surface audit book resumes empty -- the
         # grid itself is the persisted truth).
