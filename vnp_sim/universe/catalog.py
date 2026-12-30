@@ -309,6 +309,18 @@ def real_sol_planets(rngs: RngRegistry) -> tuple[Planet, ...]:
                 chemistry=geochem.REAL_CHEMISTRY[b.id],
             )
         )
+    # GEO-8 (night 66, VON_CAUSAL_GEO): the causal ore-field density for
+    # the REAL bodies too -- their chemistry is an XRF FACT and is never
+    # modulated (apply_causal honors real=True), but the surface
+    # ore-field density stops being the seeded U(0.5, 1.5) draw and
+    # becomes the fertility of their OWN measured crust + tectonics.
+    # Sol is the [Fe/H]=0.0 yardstick by definition.
+    from vnp_sim.world import planet_formation as _pf
+
+    if _pf.CAUSAL_GEO:
+        bodies = [
+            _pf.apply_causal(b, 0.0, SNOW_LINE_AU_1L) for b in bodies
+        ]
     return tuple(bodies)
 
 
@@ -519,6 +531,21 @@ def generate_exo_planets(
                     chemistry=chem,
                 )
             )
+        # GEO-8 (night 66, VON_CAUSAL_GEO): the seeded bodies' chemistry
+        # and ore-field density go CAUSAL -- modulated by the host star's
+        # metallicity (its own feh:<star_id> stream -- the chem:<star>
+        # precedent) and the snow line, with resource_rich REPLACED by
+        # ore_fertility (the crust's own chemistry + tectonics + the
+        # disk's metallicity). The legacy draws all happened ABOVE (the
+        # planets:<star> stream keeps its exact consumption order), so
+        # gate closed = the historical universe byte-identical.
+        from vnp_sim.world import planet_formation as _pf
+
+        if _pf.CAUSAL_GEO:
+            _feh = _pf.star_feh(rngs, star)
+            planets = [
+                _pf.apply_causal(p, _feh, snow_line) for p in planets
+            ]
         by_star[star.id] = tuple(planets)
     return by_star
 

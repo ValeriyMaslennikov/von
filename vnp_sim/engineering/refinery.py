@@ -60,6 +60,22 @@ from typing import Any
 # The gate module-level like PROD_CHAIN (the established flip convention).
 TYPED_MINING: bool = os.environ.get("VON_TYPED_MINING", "0") == "1"
 
+
+def books_active() -> bool:
+    """The typed composition books' ACTIVITY predicate (GEO-8, night 66).
+
+    True when EITHER the explicit owner gate VON_TYPED_MINING is open OR
+    the whole world is CAUSAL (VON_CAUSAL_GEO -- the P1-T05 grid is
+    DERIVED from the typed map there, so every mined cell is typed ground
+    by construction and the books must ride). One gate = one consistent
+    world: in the derived world the CRUST_FRACTION fallback never engages
+    on mined cells. Reads the module attributes lazily so the tests'
+    monkeypatch pattern keeps working on BOTH flags.
+    """
+    from vnp_sim.world import planet_formation
+
+    return bool(TYPED_MINING or planet_formation.CAUSAL_GEO)
+
 # ---------------------------------------------------------------------------
 # Section 1. The element routing (TZ section 30: one process per family)
 # ---------------------------------------------------------------------------
@@ -240,7 +256,7 @@ def refine_move_contained(
     only the excess past the gangue bites the drawn content
     proportionally (an over-refined rich ore loses product honestly).
     """
-    if not TYPED_MINING:
+    if not books_active():
         return
     ore_typed_kg = float(getattr(ship, "hold_ore_typed_kg", 0.0) or 0.0)
     if ore_typed_kg <= 0.0 or batch_kg <= 0.0 or ore_partition_kg <= 0.0:
@@ -325,7 +341,7 @@ def smelt_books(
     mass; the proof is pinned in tests/test_refinery.py). A no-op
     without a book; gate closed -> never called.
     """
-    if not TYPED_MINING:
+    if not books_active():
         return
     book: dict[str, float] = getattr(ship, "feed_contained_kg", None) or {}
     typed_kg = float(getattr(ship, "feed_typed_kg", 0.0) or 0.0)
@@ -379,6 +395,7 @@ __all__ = [
     "DEHYDRATION_J_PER_KG_H2O",
     "ELEMENT_MATERIAL",
     "TYPED_MINING",
+    "books_active",
     "drain_contained",
     "gangue_of",
     "mix_contained",

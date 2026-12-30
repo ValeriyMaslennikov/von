@@ -185,18 +185,68 @@ class WorldState:
         # chosen by ORBITAL SURVEY -- safety first, then proximity to usable
         # ore (a base 130 cells from the nearest deposit cannot mine; the
         # frozen-fleet diagnosis). The site stays fixed afterwards.
-        self.deposit_fields, self.deposit_ids, self.deposit_abundance = (
-            deposits_mod.generate_deposits(
-                rngs,
-                self.terrain,
+        #
+        # GEO-8 (night 66, VON_CAUSAL_GEO): the DERIVED world. When the
+        # transient planet_ref is present AND the causal gate is open,
+        # the P1-T05 grid is no longer an independent generator: the
+        # typed geological stack (history -> provinces -> typed deposits)
+        # builds FIRST, and the grid DERIVES from it
+        # (deposits.derive_deposits) -- one geological truth per planet
+        # (TZ PART XX 57.1/58). Gate closed, or no planet_ref (every
+        # historical call shape, tests, scenario harnesses): the legacy
+        # generator verbatim, byte-identical.
+        self._derived_surface_kg: dict[str, float] = {}
+        self._typed_map: object | None = None
+        _planet = getattr(self.params, "planet_ref", None)
+        _causal = False
+        if _planet is not None:
+            from vnp_sim.world import planet_formation as pf_mod
+
+            _causal = bool(pf_mod.CAUSAL_GEO)
+        if _causal:
+            from vnp_sim.world import geology as geo_mod
+            from vnp_sim.world import ore_deposits as od_mod
+
+            _h = geo_mod.geological_history(_planet, self._rngs.episode_seed)
+            _pm = geo_mod.partition_provinces(
+                _planet,
+                _h,
+                heights_km=self.heights,
                 mare=self.mare,
-                resource_rich=self.params.resource_rich,
-                # Night 26: the body's own crust chemistry scales ore mass
-                # (empty tuple on every legacy/unknown body -> scale 1.0,
-                # byte-identical grid).
-                chemistry=self.params.chemistry,
+                terrain_classes=self.terrain,
+                episode_seed=self._rngs.episode_seed,
+                craters=tuple(self.craters),
             )
-        )
+            _tmap = od_mod.generate_typed_deposits(
+                _planet, _h, _pm, episode_seed=self._rngs.episode_seed
+            )
+            (
+                self.deposit_fields,
+                self.deposit_ids,
+                self.deposit_abundance,
+                self._derived_surface_kg,
+            ) = deposits_mod.derive_deposits(
+                self._rngs,
+                self.terrain,
+                self.mare,
+                _tmap,
+                self.params.chemistry,
+                self.params.age_gyr,
+            )
+            self._typed_map = _tmap
+        else:
+            self.deposit_fields, self.deposit_ids, self.deposit_abundance = (
+                deposits_mod.generate_deposits(
+                    rngs,
+                    self.terrain,
+                    mare=self.mare,
+                    resource_rich=self.params.resource_rich,
+                    # Night 26: the body's own crust chemistry scales ore mass
+                    # (empty tuple on every legacy/unknown body -> scale 1.0,
+                    # byte-identical grid).
+                    chemistry=self.params.chemistry,
+                )
+            )
         # GEO-4 (night 62): the landing site is chosen off the ORBITAL
         # SURVEY map -- the ship's one measured pass (footprint averaging,
         # counting noise, censoring below the detection limit), never the
@@ -249,6 +299,12 @@ class WorldState:
         self._typed_deposits = None
         self._typed_index: dict[str, Any] = {}
         self._typed_cells: dict[tuple[int, int], str] = {}
+        # GEO-8: the DERIVED world carries its typed map from construction
+        # (the grid was derived FROM it) -- attach immediately so the
+        # books' seams (_typed_deposit_at) see the same truth that shaped
+        # the grid. The legacy world attaches from the sim's surface seam.
+        if self._typed_map is not None:
+            self.set_typed_deposits(self._typed_map)
         self._spawn_counter = 0
         self._wreck_counter = 0
         self._last_draw: dict[str, float] = {}  # per-kind rollback record
@@ -1798,13 +1854,13 @@ class WorldState:
         # batch's share. Unknown crust water (unbooked) never pays --
         # the honest floor.
         from vnp_sim.engineering.refinery import (
-            TYPED_MINING as _TM,
+            books_active as _TM,
         )
         from vnp_sim.engineering.refinery import (
             structural_premium_j_per_kg_h2o as _prem,
         )
 
-        if _staged is not None and _TM:
+        if _staged is not None and _TM():
             _sf = self.depot_struct_frac()
             if _sf > 0.0:
                 _h2o_per_kg_product = (
@@ -2163,9 +2219,9 @@ class WorldState:
         _mean_water = self._crust_water_wt
         _struct_frac = 0.0
         _dep = None
-        from vnp_sim.engineering.refinery import TYPED_MINING
+        from vnp_sim.engineering.refinery import books_active
 
-        if TYPED_MINING:
+        if books_active():
             _dep = self._typed_deposit_at(x, y)
             if _dep is not None and _mean_water is not None:
                 _vol = float(_dep.ore_share) * (
@@ -2337,7 +2393,7 @@ class WorldState:
         cont_draw: dict[str, dict[str, float]] = {}
         typed_draw: dict[str, float] = {}
         struct_draw: dict[str, float] = {}
-        from vnp_sim.engineering.refinery import TYPED_MINING
+        from vnp_sim.engineering.refinery import books_active
 
         for kind in sorted(self.stored_kg):
             part = min(self.stored_kg[kind], remaining)
@@ -2363,7 +2419,7 @@ class WorldState:
                         # zero rows (the additive-save rule)
                         self.stored_book_kg.pop(kind, None)
                         self.stored_water_kg.pop(kind, None)
-                if TYPED_MINING and mass_k > 0.0 and part > 0.0:
+                if books_active() and mass_k > 0.0 and part > 0.0:
                     # GEO-6: the typed books drain with the SAME
                     # proportional fraction. The composition rides the
                     # TYPED mass basis (its own book -- never the water
@@ -2844,6 +2900,11 @@ class WorldState:
         world._typed_deposits = None
         world._typed_index = {}
         world._typed_cells = {}
+        # GEO-8: the derived-world transients (the typed map rebuilds on
+        # the next attach; the surface audit book resumes empty -- the
+        # grid itself is the persisted truth).
+        world._typed_map = None
+        world._derived_surface_kg = {}
         world.sun_flux = float(data["sun_flux"])
         world.sun_angle_rad = float(data["sun_angle_rad"])
         world.temperature_c = float(data["temperature_c"])

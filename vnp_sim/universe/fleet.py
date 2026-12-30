@@ -564,13 +564,13 @@ class FleetMixin:
             # window basis (the booked parcel water's mineral-bound
             # share; the staged module stays VERBATIM -- TZ 29.1).
             from vnp_sim.engineering.refinery import (
-                TYPED_MINING as _TM,
+                books_active as _TM,
             )
             from vnp_sim.engineering.refinery import (
                 structural_premium_j_per_kg_h2o as _prem,
             )
 
-            if _TM:
+            if _TM():
                 from vnp_sim.engineering.production import hold_ore_struct_share
 
                 _sf = hold_ore_struct_share(ship)
@@ -2343,13 +2343,13 @@ class FleetMixin:
             # cheaper than the act it green-lights).
             from vnp_sim.engineering.production import hold_ore_struct_share
             from vnp_sim.engineering.refinery import (
-                TYPED_MINING as _TM,
+                books_active as _TM,
             )
             from vnp_sim.engineering.refinery import (
                 structural_premium_j_per_kg_h2o as _prem,
             )
 
-            if _TM:
+            if _TM():
                 _sf = hold_ore_struct_share(ship)
                 if _sf > 0.0:
                     from vnp_sim.engineering.prop_stages import staged_plan

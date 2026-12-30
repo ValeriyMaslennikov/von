@@ -3814,6 +3814,8 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                     f"({planet.body_class}) — карта невозможна"
                 )
             rngs = RngRegistry(stream_seed(self.seed, f"surface:{planet_id}"))
+            from vnp_sim.world import planet_formation as _pf
+
             surface = WorldState(
                 rngs,
                 terrain_mod.SurfaceParams(
@@ -3840,6 +3842,13 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                         else None
                     ),
                     chemistry=planet.chemistry,
+                    # GEO-8 (night 66, VON_CAUSAL_GEO): the transient
+                    # planet reference -- the DERIVED-world seam. Gate
+                    # open: the WorldState builds the typed stack (history
+                    # -> provinces -> typed deposits) and DERIVES the
+                    # P1-T05 grid from it (one geological truth, TZ 57.1).
+                    # Gate closed: the legacy generator, byte-identical.
+                    planet_ref=(planet if _pf.CAUSAL_GEO else None),
                 ),
                 width=self.size,
                 height=max(1, self.size // 2),
@@ -3881,17 +3890,16 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             # a stored float is pure data (no streams, no behavior until
             # a declared-kind synthesis reads it).
             surface.set_crust_water_wt(self.crust_water_wt(planet_id))
-            # GEO-6 (night 64, gated VON_TYPED_MINING): attach the body's
-            # TYPED deposit map (the truth side of the composition layer:
-            # mining books the parcel's realized content, the water draw
-            # re-bands to the deposit's own volatiles, the smelt seam
-            # reads the mix). Built LAZILY from the EPISODE seed's geo:
-            # streams -- no surface stream is ever consumed, the legacy
-            # grid is untouched; gate closed: nothing is built (every
-            # historical run stays byte-identical).
-            from vnp_sim.engineering.refinery import TYPED_MINING
-
-            if TYPED_MINING:
+            # GEO-6 (night 64): the typed attach. GEO-8 (night 66) promotes
+            # it UNCONDITIONAL in the legacy world too: the attach is PURE
+            # DATA (geo:<pid>:deposits episode streams, never a surface
+            # stream -- the byte-identity is pinned in the ore-deposits
+            # battery), and the typed map is the geological TRUTH the
+            # representations derive from -- it must exist even where the
+            # behavior seams (books) stay gated. The BEHAVIOR stays behind
+            # refinery.books_active() (VON_TYPED_MINING or VON_CAUSAL_GEO).
+            # The DERIVED world attached its own map at construction.
+            if surface._typed_deposits is None:
                 surface.set_typed_deposits(self._typed_map_for(planet, surface))
             self.surfaces[planet_id] = surface
         return self.surfaces[planet_id]

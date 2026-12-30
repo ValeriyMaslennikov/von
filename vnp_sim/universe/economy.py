@@ -828,10 +828,10 @@ class EconomyMixin:
         # on the unbooked share, refinery.smelt_mix), never the flat
         # table; the want caps at what the pile physically carries. Gate
         # closed: the historical smelt_pass verbatim (frac=None).
-        from vnp_sim.engineering.refinery import TYPED_MINING, smelt_books, smelt_mix
+        from vnp_sim.engineering.refinery import books_active, smelt_books, smelt_mix
 
         _frac_eff = None
-        if TYPED_MINING:
+        if books_active():
             _frac_eff, _cap_kg = smelt_mix(
                 ship, feed, material, CRUST_FRACTION[material]
             )
@@ -866,7 +866,7 @@ class EconomyMixin:
             "slag_kg": round(slag, 1),
             "wear": round(ship.plant_wear, 4),
         }
-        if TYPED_MINING and _frac_eff is not None:
+        if books_active() and _frac_eff is not None:
             # GEO-6 additive: the plant's realized mix fraction (a
             # post-processing fact -- what the drawn feed actually
             # carried; never the ground's hidden truth).
@@ -1421,13 +1421,13 @@ class EconomyMixin:
             _j_per_kg_product = chain.energy_j_per_kg_product
             from vnp_sim.engineering.production import hold_ore_struct_share
             from vnp_sim.engineering.refinery import (
-                TYPED_MINING as _TM,
+                books_active as _TM,
             )
             from vnp_sim.engineering.refinery import (
                 structural_premium_j_per_kg_h2o as _prem,
             )
 
-            if _TM:
+            if _TM():
                 _sf = hold_ore_struct_share(ship)
                 if _sf > 0.0 and chain.product_per_ore > 0.0:
                     _h2o_per_kg = (1.0 / chain.product_per_ore) * float(water)
@@ -2215,13 +2215,13 @@ class EconomyMixin:
             # the staged module stays VERBATIM -- TZ 29.1).
             from vnp_sim.engineering.production import hold_ore_struct_share
             from vnp_sim.engineering.refinery import (
-                TYPED_MINING as _TM,
+                books_active as _TM,
             )
             from vnp_sim.engineering.refinery import (
                 structural_premium_j_per_kg_h2o as _prem,
             )
 
-            if _TM:
+            if _TM():
                 _sf = hold_ore_struct_share(ship)
                 if _sf > 0.0 and water > 0.0:
                     from vnp_sim.engineering.prop_stages import staged_plan

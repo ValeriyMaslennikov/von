@@ -181,6 +181,13 @@ class SurfaceParams:
     tectonics: str = ""  # "plate-active" | "episodic" | "ancient" | ""
     atmosphere: str | None = None  # None = derive; "" | "thin" | "thick"
     chemistry: tuple[tuple[str, float], ...] = ()  # (oxide, wt%) pairs
+    # GEO-8 (night 66, VON_CAUSAL_GEO): the transient planet reference --
+    # the derived-world seam. The WorldState constructor reads it to build
+    # the typed geological stack (history -> provinces -> typed deposits)
+    # and DERIVE the P1-T05 grid from it (deposits.derive_deposits -- one
+    # geological truth). NEVER serialized (transient by contract): saves
+    # carry the materialized grid, the typed map rebuilds from the seed.
+    planet_ref: object | None = None
 
     @property
     def cell_km(self) -> tuple[float, float]:
