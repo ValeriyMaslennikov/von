@@ -304,6 +304,108 @@ def _component_content(pid: str, kind: str, name: str) -> float:
 
 
 # ---------------------------------------------------------------------------
+# Section 2.5. The processing routing (GEO-6: carriers -> VON materials)
+# ---------------------------------------------------------------------------
+#
+# The WORLD side of the GEO-6 route table: one carrier's declared TARGET
+# (PHASE_TARGETS, section 2 above) priced at the demonstrated route share
+# and routed to the VON material whose process vocabulary the engineering
+# layer owns (refinery.ELEMENT_MATERIAL / CARRIER_VENT -- the layer
+# direction runs world -> engineering, never the reverse; the first
+# draft's reverse edges were exactly what tests/test_layer_contracts
+# caught).
+
+
+def route_recovery(pid: str) -> float:
+    """The demonstrated-route recovery share of one carrier (the public
+    face of ``_recovery``; the honest 0.70 floor for unknown routes)."""
+    return _recovery(pid)
+
+
+def route_material(pid: str) -> str | None:
+    """The VON material one carrier's TARGET feeds (None = gangue).
+
+    Follows PHASE_TARGETS exactly: one carrier, one target component,
+    never the "all elements" bookkeeping. Water targets (free/structural)
+    return None HERE -- water books through the B-1 parcel mechanism,
+    never through the composition table (TZ section 29.1).
+    """
+    from vnp_sim.engineering.refinery import ELEMENT_MATERIAL
+
+    kind, name = PHASE_TARGETS.get(pid, ("element", ""))
+    if kind in ("h2o-free", "h2o-structural"):
+        return None
+    return ELEMENT_MATERIAL.get(name)
+
+
+def route_vent(pid: str) -> str | None:
+    """The mandatory route byproduct gas of a carrier (None = none;
+    the calcination/sulfide-roast rule, TZ section 27.3)."""
+    from vnp_sim.engineering.refinery import CARRIER_VENT
+
+    return CARRIER_VENT.get(pid)
+
+
+def realized_contained(
+    carriers: tuple[tuple[str, float], ...],
+    ore_share: float,
+    kg: float,
+) -> dict[str, float]:
+    """The realized per-material content of ONE mined batch (kg of rock).
+
+    Pure stoichiometry x the route table: for every carrier phase with a
+    VON-routable target, ``kg * ore_share * carrier_share *
+    target_content(carrier) * recovery(carrier)`` books to its material
+    (the GEO-6 mining seam consumes this at the op's completion). The
+    structural/free WATER never lands here (the B-1 parcel books own
+    it); non-routable targets (Na, S, Ca, P, Mg...) are the honest
+    gangue -- registered gaps, never fake materials.
+    """
+    out: dict[str, float] = {}
+    for pid, share in carriers:
+        mat = route_material(pid)
+        if mat is None:
+            continue
+        name = PHASE_TARGETS[pid][1]
+        content = _component_content(pid, "element", name)
+        if content <= 0.0:
+            continue
+        got = (
+            float(kg) * float(ore_share) * float(share) * content * _recovery(pid)
+        )
+        if got > 0.0:
+            out[mat] = out.get(mat, 0.0) + got
+    return out
+
+
+def route_facts() -> list[dict]:
+    """The route table as plain facts (for the AI layer / the docs).
+
+    This is ENGINEERING KNOWLEDGE, not planet truth: which carrier
+    families process to which VON material, at which demonstrated
+    recovery, with which mandatory byproduct -- the plant's spec sheet.
+    Publishing it can never leak a deposit: the agent must still MEASURE
+    which carriers a cell actually carries (GEO-4) and believe it
+    (GEO-5) before any of this becomes actionable.
+    """
+    rows: list[dict] = []
+    for pid in sorted(PHASE_TARGETS):
+        kind, name = PHASE_TARGETS[pid]
+        mat = route_material(pid)
+        rows.append(
+            {
+                "phase": pid,
+                "target_kind": kind,
+                "target": name,
+                "material": mat or "",
+                "recovery": round(route_recovery(pid), 3),
+                "vent": route_vent(pid) or "",
+            }
+        )
+    return rows
+
+
+# ---------------------------------------------------------------------------
 # Section 3. The deposit-type registry (TZ section 13: causal types)
 # ---------------------------------------------------------------------------
 
@@ -1117,6 +1219,71 @@ def local_detail(deposit: DepositModel, episode_seed: int,
     shares = rng.dirichlet(np.full(cells, 5.0))
     shares = shares / shares.sum()
     return tuple(float(s) for s in shares)
+
+
+# ---------------------------------------------------------------------------
+# Section 6.5. The cell->deposit footprint (GEO-6; pure geometry, no draws)
+# ---------------------------------------------------------------------------
+
+
+def deposit_footprints(
+    dmap: TypedDepositMap,
+    width: int,
+    height: int,
+) -> dict[tuple[int, int], str]:
+    """Cell -> deposit id for every typed deposit on the grid (GEO-6).
+
+    ``DepositModel`` carries the deposit's center and ``area_cells`` as
+    AREA STATISTICS, not a cell list; this pure function derives the
+    footprint the statistics describe: a deterministic breadth-first
+    expansion from each deposit's center (ring order fixed: the 8
+    neighbours in (dx, dy) sorted order), claiming up to
+    ``area_cells`` UNCLAIMED cells, x wrapping the antimeridian, y
+    clipped at the poles. Deposits claim in the map's stable order
+    (``did`` -- the generation's own sort), so a contested cell belongs
+    to the earlier deposit deterministically.
+
+    NO rng stream is consumed -- the footprint is a fixed geometric rule
+    derived from already-drawn facts (center, area), so the same map
+    always yields the same footprint, and a save/load replays it without
+    persisting anything. The legacy abundance grid is NOT touched: the
+    footprint only labels WHICH deposit a cell's mass belongs to; the
+    minable mass carrier stays the P1-T05 grid.
+    """
+    claim: dict[tuple[int, int], str] = {}
+    # the 8-neighbour ring order, deterministic (dx before dy, sign order -0+)
+    ring = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)]
+    for d in dmap.deposits:
+        need = max(1, int(d.area_cells))
+        placed = 0
+        if d.center not in claim:
+            # the deposit's OWN center cell belongs to it first
+            claim[d.center] = d.did
+            placed = 1
+        frontier: list[tuple[int, int]] = [d.center]
+        seen: set[tuple[int, int]] = {d.center}
+        while placed < need and frontier:
+            nxt: list[tuple[int, int]] = []
+            for (cx, cy) in frontier:
+                for dx, dy in ring:
+                    x = (cx + dx) % width  # the antimeridian wraps
+                    y = cy + dy
+                    cell = (x, y)
+                    if not (0 <= y < height) or cell in seen:
+                        continue
+                    seen.add(cell)
+                    nxt.append(cell)
+            # ring order is breadth-first: the whole next ring before any
+            # deeper one; within a ring the fixed (dx, dy) order above
+            for cell in nxt:
+                if cell in claim:
+                    continue
+                claim[cell] = d.did
+                placed += 1
+                if placed >= need:
+                    break
+            frontier = nxt
+    return claim
 
 
 # ---------------------------------------------------------------------------

@@ -224,10 +224,16 @@ def test_hypotheses_open_confirm_refute_and_keep_the_record() -> None:
     assert store.hypotheses[0].state == "confirmed"
     assert store.confirmed_total == 1
     assert store.cells[(3, 3)].grade == sensing.KNOWLEDGE_CONFIRMED
-    # A lone cell refuted by the drill: recorded, kept, p == 0.
-    store.apply_contact((9, 9), "cell_depleted", tick=12)  # unknown cell: no-op
+    # A lone UNKNOWN cell refuted by the drill: GEO-6 (the night-63
+    # double-bookkeeping merge) makes the map CREATE the refuted entry
+    # -- the contact verdict is knowledge even where no measurement
+    # preceded it (the dropped-verdict hole: the brain's single record
+    # must never silently lose the world's word on an unmeasured cell).
+    store.apply_contact((9, 9), "cell_depleted", tick=12)
+    assert store.cells[(9, 9)].refuted
+    assert store.cells[(9, 9)].mean == 0.0
     store.apply_contact((3, 4), "cell_depleted", tick=13)
-    assert store.refuted_total == 1
+    assert store.refuted_total == 2
     assert store.cells[(3, 4)].refuted
     assert p_usable(store.cells[(3, 4)]) == 0.0
     assert (3, 4) in store.hypotheses[0].refuted

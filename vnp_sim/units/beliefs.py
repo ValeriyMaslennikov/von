@@ -408,10 +408,34 @@ class BeliefStore:
         world's words). A successful op is the CONFIRMATION event:
         the cell's grade is 'confirmed' (only contact awards it --
         sensing.knowledge_grade). The verdicts feed the hypotheses.
+
+        GEO-6 (night 64, the night-63 double-bookkeeping merge): the
+        contact verdict is knowledge even where the map held NO
+        measurement yet -- the drill TOUCHED the ground and the world
+        SPOKE. Without this creation a first-contact refusal on an
+        unmeasured cell would be silently dropped and the dead cell
+        re-proposed forever (the 39k-refusals class); the map is now
+        the SINGLE record of geological verdicts (the brain-local
+        blacklist keeps only NAVIGATION verdicts, which say nothing
+        about the ground). A created entry is a LESSON -- it never
+        evicts (the distillation rule).
         """
         c = self.cells.get(cell)
         if c is None:
-            return
+            # the world's own gate prices the created belief: a
+            # REFUTED cell is proven dead (mean 0); a CONFIRMED cell
+            # was minable at contact (mean at the usable floor the
+            # world's own gate enforces); both with the honest
+            # recheck-floor uncertainty of a single contact event.
+            c = CellBelief(
+                mean=(0.0 if verdict in ("cell_depleted", "no_yield")
+                      else MIN_USABLE_ABUNDANCE),
+                var=RECHECK_VAR,
+                n_meas=1,
+                grade=sensing.KNOWLEDGE_CONFIRMED,
+            )
+            self.cells[cell] = c
+            self.dirty = True
         if verdict in ("cell_depleted", "no_yield"):
             if c.refuted:
                 return

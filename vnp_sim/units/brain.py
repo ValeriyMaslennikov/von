@@ -162,15 +162,20 @@ class ScriptedBrain:
         elif obs.last_result in ("cell_depleted", "no_yield") and self.target is not None:
             # 2026-12-04: the world PROVED the mined-out cell dead (ground
             # truth; the sensor's 256-cell cut can hide it from re-observation
-            # at industrial deposit density). Trust the verdict, blacklist the
-            # target and prune the belief -- otherwise the rover spins on the
-            # same dead cell forever (39k refusals in a 60k-tick window).
-            self.failed_targets.add(self.target)
+            # at industrial deposit density). Trust the verdict and prune the
+            # memory -- otherwise the rover spins on the same dead cell
+            # forever (39k refusals in a 60k-tick window).
             self.known_deposits.discard(self.target)
-            # GEO-5: the CONTACT verdict feeds the knowledge map -- the
-            # cell is refuted, its hypothesis records the world's word
-            # (the wrong-hypothesis cost is the wasted trip already
-            # charged; the map must remember it, never silently forget).
+            # GEO-6 (night 64, the night-63 double-bookkeeping merge): the
+            # GEOLOGICAL verdict records ONCE -- in the belief map, the
+            # single carrier of the world's contact verdicts (a contact on
+            # an unmeasured cell CREATES the refuted entry -- see
+            # beliefs.apply_contact). The brain-local blacklist keeps only
+            # NAVIGATION verdicts (unreachable paths), which say nothing
+            # about the ground; the routing still honors OLD saves'
+            # failed_targets entries on read (the union discipline).
+            # The wrong-hypothesis cost is the wasted trip already charged;
+            # the map must remember it, never silently forget).
             self.beliefs.apply_contact(self.target, obs.last_result, obs.tick)
             self.target = None
             self.proposal = None
@@ -333,10 +338,14 @@ class ScriptedBrain:
         #    window instead of burning a doomed op: the prospector does
         #    not drill noise. Every Mine proposal arms the confirmation
         #    probe (the world is silent on success, loud on refusal).
+        #    GEO-6 (night 64): the geological blacklist reads from the ONE
+        #    record -- the belief map's refuted cells (the union with the
+        #    legacy failed_targets honors old saves).
         _belief_here = self.beliefs.cells.get((ux, uy))
         if (
             drill_ok
             and (ux, uy) not in self.failed_targets
+            and not (_belief_here is not None and _belief_here.refuted)
             and visible.get((ux, uy), 0.0) >= MIN_USABLE_ABUNDANCE
         ):
             if _belief_here is None or p_usable(_belief_here) >= P_COMMIT:
@@ -382,9 +391,13 @@ class ScriptedBrain:
             for (x, y) in sorted(self.known_deposits):
                 if (x, y) in self.failed_targets:
                     continue
+                _cb = self.beliefs.cells.get((x, y))
+                if _cb is not None and _cb.refuted:
+                    # GEO-6: the map's refuted cells are the SINGLE
+                    # geological record -- never a target again
+                    continue
                 if (x, y) in visible and visible[(x, y)] < MIN_USABLE_ABUNDANCE:
                     continue
-                _cb = self.beliefs.cells.get((x, y))
                 if _cb is not None and not _cb.refuted:
                     _cp = p_usable(_cb)
                     if _cp < P_COMMIT:

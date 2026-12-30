@@ -432,6 +432,9 @@ def add_ore(
     kg: float,
     book_kg: float = 0.0,
     water_kg: float = 0.0,
+    water_struct_kg: float = 0.0,
+    contained: dict[str, float] | None = None,
+    typed_kg: float = 0.0,
 ) -> None:
     """Book NEW hold mass (depot load, belt ore, refunds) as raw ore.
 
@@ -443,6 +446,12 @@ def add_ore(
     parcel provenance survives the depot -> hold move. Zero defaults
     keep every legacy call site byte-identical (unbooked ore: the
     body-share fallback at the seams).
+
+    GEO-6 (night 64): the optional STRUCTURAL water share and the
+    realized COMPOSITION table ride the same books (the B-1 pattern
+    extended; the smelt/refine seams read the mix, the unbooked share
+    keeps the CRUST_FRACTION fallback). Zero/None defaults keep every
+    pre-GEO-6 call site byte-identical.
     """
     _add_bulk(ship, kg, "ore")
     if book_kg > 0.0 or water_kg > 0.0:
@@ -451,6 +460,20 @@ def add_ore(
         )
         ship.hold_ore_water_kg = (
             float(getattr(ship, "hold_ore_water_kg", 0.0)) + float(water_kg)
+        )
+    if water_struct_kg > 0.0:
+        ship.hold_ore_water_struct_kg = (
+            float(getattr(ship, "hold_ore_water_struct_kg", 0.0))
+            + float(water_struct_kg)
+        )
+    if contained:
+        tbl: dict[str, float] = getattr(ship, "hold_ore_contained_kg", None) or {}
+        for mat, x in contained.items():
+            tbl[mat] = max(0.0, float(tbl.get(mat, 0.0)) + max(0.0, float(x)))
+        ship.hold_ore_contained_kg = tbl
+    if typed_kg > 0.0:
+        ship.hold_ore_typed_kg = (
+            float(getattr(ship, "hold_ore_typed_kg", 0.0)) + float(typed_kg)
         )
 
 
@@ -472,6 +495,23 @@ def drain_ore_book(ship: Any, ore_kg: float) -> None:
     frac = min(1.0, float(ore_kg) / hold_pre)
     ship.hold_ore_book_kg = max(0.0, book_m - book_m * frac)
     ship.hold_ore_water_kg = max(0.0, book_w - book_w * frac)
+    # GEO-6 (night 64): the typed books drain at the SAME choke point,
+    # the same fraction -- the composition table rides the TYPED mass
+    # basis (its own book), the structural water rides the water book.
+    # The drawn content goes overboard with the ore (the consumer seams
+    # re-book what they carry forward; a plain hold take leaves the ship).
+    _tbl = getattr(ship, "hold_ore_contained_kg", None) or {}
+    if _tbl:
+        for mat in sorted(_tbl):
+            _tbl[mat] = max(0.0, float(_tbl[mat]) * (1.0 - frac))
+        for mat in [m for m, v in _tbl.items() if v <= 1e-12]:
+            _tbl.pop(mat, None)
+    _typed = float(getattr(ship, "hold_ore_typed_kg", 0.0) or 0.0)
+    if _typed > 0.0:
+        ship.hold_ore_typed_kg = max(0.0, _typed * (1.0 - frac))
+    _struct = float(getattr(ship, "hold_ore_water_struct_kg", 0.0) or 0.0)
+    if _struct > 0.0:
+        ship.hold_ore_water_struct_kg = max(0.0, _struct * (1.0 - frac))
 
 
 def hold_ore_water_share(ship: Any, body_share: float | None) -> float | None:
@@ -499,6 +539,22 @@ def hold_ore_water_share(ship: Any, body_share: float | None) -> float | None:
         return body_share
     unbooked = max(0.0, basis - book_m)
     return min(1.0, (book_w + unbooked * float(body_share)) / basis)
+
+
+def hold_ore_struct_share(ship: Any) -> float:
+    """GEO-6: the booked water's STRUCTURAL share of the hold's ore mix.
+
+    The fraction of the BOOKED parcel water that is mineral-bound (the
+    dehydration premium's basis at the ship seams); 0.0 for an empty
+    book or unknown crust water -- the unbooked share's mineral state
+    is never invented. Reads the book INDEPENDENT of the PROD_CHAIN
+    partition gate (the hold_ore_water_share convention).
+    """
+    book_w = float(getattr(ship, "hold_ore_water_kg", 0.0) or 0.0)
+    if book_w <= 1e-12:
+        return 0.0
+    struct = float(getattr(ship, "hold_ore_water_struct_kg", 0.0) or 0.0)
+    return min(1.0, max(0.0, struct / book_w))
 
 
 def add_scrap(ship: Any, kg: float) -> None:
@@ -800,19 +856,31 @@ def refine_split(ore_kg: float, purity: float) -> tuple[float, float]:
     return ore * p, ore * (1.0 - p)
 
 
-def smelt_pass(feedstock_kg: float, material: str, want_kg: float) -> tuple[float, float, float]:
+def smelt_pass(
+    feedstock_kg: float,
+    material: str,
+    want_kg: float,
+    frac: float | None = None,
+) -> tuple[float, float, float]:
     """One selective extraction pass -> (produced, slag, tailings).
 
     The tailings (the other refined oxides) RETURN to the feedstock stock;
     only the fused slag leaves the ship. Production is capped by what the
     available feedstock physically contains of the target element.
+
+    GEO-6 (night 64): ``frac`` is the realized share of the target in
+    the feed -- None keeps the historical flat ``CRUST_FRACTION``
+    (byte-identical); the typed seam passes the pile's OWN effective
+    fraction (booked content + the crust fallback on the unbooked
+    share, refinery.smelt_mix).
     """
-    frac = CRUST_FRACTION[material]
-    available = max(0.0, float(feedstock_kg)) * frac
+    if frac is None:
+        frac = CRUST_FRACTION[material]
+    available = max(0.0, float(feedstock_kg)) * float(frac)
     produced = max(0.0, min(float(want_kg), available))
     if produced <= 1e-12:
         return 0.0, 0.0, 0.0
-    feed_used = produced / frac
+    feed_used = produced / float(frac)
     slag = feed_used * SMELT_SLAG_FRACTION
     tailings = feed_used - produced - slag
     return produced, slag, max(0.0, tailings)
@@ -935,6 +1003,7 @@ __all__ = [
     "ensure_stocks",
     "fab_energy_j",
     "fab_needs",
+    "hold_ore_struct_share",
     "part_mass",
     "partitions_total",
     "rebalance_after_take",

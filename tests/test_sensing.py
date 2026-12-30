@@ -295,9 +295,13 @@ def test_false_positive_costs_one_trip_then_self_corrects() -> None:
     # The first polls: the standing Mine at the halo cell is refused
     # (true 40 < 50), the spot is blacklisted, the prospector pauses
     # the documented cooldown, then walks to the anomaly's core.
+    # GEO-6 (night 64): the geological verdict's SINGLE record is the
+    # belief map's refuted cell (the brain-local failed_targets keeps
+    # only navigation verdicts now -- the premise honestly moved).
     for _ in range(16):
         w.advance(w.tick + 1)
-    assert halo in brain.failed_targets
+    _halo_belief = brain.beliefs.cells.get(halo)
+    assert _halo_belief is not None and _halo_belief.refuted
     assert halo not in brain.known_deposits or brain.target != halo
     assert brain.target == core
 

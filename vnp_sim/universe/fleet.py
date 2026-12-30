@@ -490,14 +490,26 @@ class FleetMixin:
         # B-1 (canon §21.3): the PARCEL WATER BOOKS ride the depot -> hold
         # move (the drawn batch's booked parts; the unbooked share keeps
         # the body's registered fallback).
+        # GEO-6: the drawn batch's COMPOSITION table and STRUCTURAL water
+        # ride the same move (the B-1 pattern extended; no-ops empty).
+        from vnp_sim.engineering import refinery as _ref
         from vnp_sim.engineering.production import add_ore
 
         _hb = getattr(surface, "_last_draw_book", None) or {}
+        _hc = getattr(surface, "_last_draw_contained", None) or {}
+        _ht = getattr(surface, "_last_draw_typed", None) or {}
+        _hs = getattr(surface, "_last_draw_struct", None) or {}
+        _cont_total: dict[str, float] = {}
+        for _tbl in _hc.values():
+            _ref.mix_contained(_cont_total, _tbl)
         add_ore(
             ship,
             hold_load,
             sum(b for b, _ in _hb.values()),
             sum(w for _, w in _hb.values()),
+            water_struct_kg=sum(_hs.values()),
+            contained=(_cont_total or None),
+            typed_kg=sum(_ht.values()),
         )
         # 2) ISRU: depot ore -> propellant, pumped into the tanks BEFORE
         #    ignition (you fill up on the surface, then launch). PHYS stage 10:
@@ -548,6 +560,28 @@ class FleetMixin:
             from vnp_sim.engineering.prop_stages import stage_energy_j_per_kg
 
             synth_j_per_kg = stage_energy_j_per_kg(water)
+            # GEO-6 (gated): the structural-water premium rides the same
+            # window basis (the booked parcel water's mineral-bound
+            # share; the staged module stays VERBATIM -- TZ 29.1).
+            from vnp_sim.engineering.refinery import (
+                TYPED_MINING as _TM,
+            )
+            from vnp_sim.engineering.refinery import (
+                structural_premium_j_per_kg_h2o as _prem,
+            )
+
+            if _TM:
+                from vnp_sim.engineering.production import hold_ore_struct_share
+
+                _sf = hold_ore_struct_share(ship)
+                if _sf > 0.0:
+                    from vnp_sim.engineering.prop_stages import staged_plan
+
+                    _ppr = staged_plan(water).product_per_ore
+                    if _ppr > 0.0:
+                        synth_j_per_kg += _prem(_sf) * (
+                            (1.0 / _ppr) * float(water)
+                        )
         else:
             synth_j_per_kg = PROP_SYNTH_J_PER_KG
         synth_cap = chain_budget_kg(
@@ -2303,6 +2337,28 @@ class FleetMixin:
             from vnp_sim.engineering.prop_stages import stage_energy_j_per_kg
 
             synth_j_per_kg = stage_energy_j_per_kg(water)
+            # GEO-6 (gated): the readiness projection pays the SAME
+            # structural premium the action seam pays (the mineral-bound
+            # share of the booked water -- the projection must never be
+            # cheaper than the act it green-lights).
+            from vnp_sim.engineering.production import hold_ore_struct_share
+            from vnp_sim.engineering.refinery import (
+                TYPED_MINING as _TM,
+            )
+            from vnp_sim.engineering.refinery import (
+                structural_premium_j_per_kg_h2o as _prem,
+            )
+
+            if _TM:
+                _sf = hold_ore_struct_share(ship)
+                if _sf > 0.0:
+                    from vnp_sim.engineering.prop_stages import staged_plan
+
+                    _ppr = staged_plan(water).product_per_ore
+                    if _ppr > 0.0:
+                        synth_j_per_kg += _prem(_sf) * (
+                            (1.0 / _ppr) * float(water)
+                        )
         else:
             synth_j_per_kg = PROP_SYNTH_J_PER_KG
         budget = chain_budget_kg(

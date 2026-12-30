@@ -754,6 +754,12 @@ class EconomyMixin:
         # what the yield loss physically bought.
         yield_frac = crust
         feed, slag = refine_split(batch, yield_frac)
+        # GEO-6 (night 64, gated): the drawn share's COMPOSITION books
+        # move ore -> feedstock (gangue-first on the yield loss -- the
+        # legacy mass split is untouched; a no-op without a book).
+        from vnp_sim.engineering.refinery import refine_move_contained
+
+        refine_move_contained(ship, batch, ore, yield_frac)
         stocks["ore"] = ore - batch
         stocks["feedstock"] = float(stocks.get("feedstock", 0.0)) + feed
         ship.hold_kg = max(0.0, ship.hold_kg - slag)
@@ -817,10 +823,26 @@ class EconomyMixin:
         if budget <= 1e-9:
             return self._fail(ship, "plant_busy")
         want = budget if kg is None else min(float(kg), budget)
-        produced, slag, tailings = smelt_pass(feed, material, want)
+        # GEO-6 (night 64, gated): the typed seam -- the pass's realized
+        # fraction is the PILE'S OWN (booked content + the crust fallback
+        # on the unbooked share, refinery.smelt_mix), never the flat
+        # table; the want caps at what the pile physically carries. Gate
+        # closed: the historical smelt_pass verbatim (frac=None).
+        from vnp_sim.engineering.refinery import TYPED_MINING, smelt_books, smelt_mix
+
+        _frac_eff = None
+        if TYPED_MINING:
+            _frac_eff, _cap_kg = smelt_mix(
+                ship, feed, material, CRUST_FRACTION[material]
+            )
+            want = min(want, max(0.0, _cap_kg))
+        produced, slag, tailings = smelt_pass(feed, material, want, frac=_frac_eff)
         if produced <= 1e-9:
             return self._fail(ship, "no_feedstock")
-        feed_used = produced / CRUST_FRACTION[material]
+        feed_used = produced / (
+            CRUST_FRACTION[material] if _frac_eff is None else _frac_eff
+        )
+        smelt_books(ship, feed, feed_used, produced, material, slag)
         stocks["feedstock"] = feed - feed_used + tailings
         stocks.setdefault("materials", {})[material] = (
             float(stocks["materials"].get(material, 0.0)) + produced
@@ -834,17 +856,22 @@ class EconomyMixin:
         ship.burn_draw_w_s = 0.0
         ship.zbo_draw_w_s = 0.0  # N43: the coolers' window closes with it
         self._record_chain_op("smelt")  # PHASE 10-3 item 2: proven practice
-        self._emit(
-            "MATERIALS_SMELTED",
-            ship_id=ship_id,
-            planet_id=ship.planet_id,
-            material=material,
-            produced_kg=round(produced, 1),
-            feed_used_kg=round(feed_used, 1),
-            tailings_kg=round(tailings, 1),
-            slag_kg=round(slag, 1),
-            wear=round(ship.plant_wear, 4),
-        )
+        _payload = {
+            "ship_id": ship_id,
+            "planet_id": ship.planet_id,
+            "material": material,
+            "produced_kg": round(produced, 1),
+            "feed_used_kg": round(feed_used, 1),
+            "tailings_kg": round(tailings, 1),
+            "slag_kg": round(slag, 1),
+            "wear": round(ship.plant_wear, 4),
+        }
+        if TYPED_MINING and _frac_eff is not None:
+            # GEO-6 additive: the plant's realized mix fraction (a
+            # post-processing fact -- what the drawn feed actually
+            # carried; never the ground's hidden truth).
+            _payload["mix_frac"] = round(_frac_eff, 4)
+        self._emit("MATERIALS_SMELTED", **_payload)
         return True
 
     def fabricate_part(self, ship_id: str, kind: str) -> bool:
@@ -1386,13 +1413,32 @@ class EconomyMixin:
             from vnp_sim.engineering import prop_stages
 
             chain = prop_stages.staged_plan(water)
+            # GEO-6 (night 64, gated): the STRUCTURAL-water premium rides
+            # the window budget basis (the mineral-bound share of the
+            # booked water pays the dehydration band; prop_stages stays
+            # VERBATIM -- the premium prices the PARCEL's own structural
+            # fact on the seam, TZ 29.1).
+            _j_per_kg_product = chain.energy_j_per_kg_product
+            from vnp_sim.engineering.production import hold_ore_struct_share
+            from vnp_sim.engineering.refinery import (
+                TYPED_MINING as _TM,
+            )
+            from vnp_sim.engineering.refinery import (
+                structural_premium_j_per_kg_h2o as _prem,
+            )
+
+            if _TM:
+                _sf = hold_ore_struct_share(ship)
+                if _sf > 0.0 and chain.product_per_ore > 0.0:
+                    _h2o_per_kg = (1.0 / chain.product_per_ore) * float(water)
+                    _j_per_kg_product += _prem(_sf) * _h2o_per_kg
             conv = min(
                 space,
                 ship.hold_kg * chain.product_per_ore,
                 chain_budget_kg(
                     ship,
                     self.tick,
-                    chain.energy_j_per_kg_product,
+                    _j_per_kg_product,
                     self._chain_flux(ship),
                 ),
                 ship.stage_kind_room_kg(kind),
@@ -2164,6 +2210,27 @@ class EconomyMixin:
             from vnp_sim.engineering.prop_stages import stage_energy_j_per_kg
 
             synth_j_per_kg = stage_energy_j_per_kg(water)
+            # GEO-6 (gated): the structural-water premium rides the SAME
+            # window basis (the mineral-bound share of the booked water;
+            # the staged module stays VERBATIM -- TZ 29.1).
+            from vnp_sim.engineering.production import hold_ore_struct_share
+            from vnp_sim.engineering.refinery import (
+                TYPED_MINING as _TM,
+            )
+            from vnp_sim.engineering.refinery import (
+                structural_premium_j_per_kg_h2o as _prem,
+            )
+
+            if _TM:
+                _sf = hold_ore_struct_share(ship)
+                if _sf > 0.0 and water > 0.0:
+                    from vnp_sim.engineering.prop_stages import staged_plan
+
+                    _ppr = staged_plan(water).product_per_ore
+                    if _ppr > 0.0:
+                        synth_j_per_kg += _prem(_sf) * (
+                            (1.0 / _ppr) * float(water)
+                        )
         else:
             synth_j_per_kg = PROP_SYNTH_J_PER_KG
         budget = chain_budget_kg(
@@ -2294,14 +2361,26 @@ class EconomyMixin:
         # PHASE 7 deeper: depot mass enters the ONE hold as raw ore.
         # B-1 (canon §21.3): the PARCEL WATER BOOKS ride the depot -> hold
         # move (the drawn batch's booked parts).
+        # GEO-6: the drawn batch's COMPOSITION table and STRUCTURAL water
+        # ride the same move (the B-1 pattern extended; no-ops empty).
+        from vnp_sim.engineering import refinery as _ref
         from vnp_sim.engineering.production import add_ore
 
         _hb = getattr(surface, "_last_draw_book", None) or {}
+        _hc = getattr(surface, "_last_draw_contained", None) or {}
+        _ht = getattr(surface, "_last_draw_typed", None) or {}
+        _hs = getattr(surface, "_last_draw_struct", None) or {}
+        _cont_total: dict[str, float] = {}
+        for _tbl in _hc.values():
+            _ref.mix_contained(_cont_total, _tbl)
         add_ore(
             ship,
             got,
             sum(b for b, _ in _hb.values()),
             sum(w for _, w in _hb.values()),
+            water_struct_kg=sum(_hs.values()),
+            contained=(_cont_total or None),
+            typed_kg=sum(_ht.values()),
         )
         surface.export_mass(got)
         self._emit(

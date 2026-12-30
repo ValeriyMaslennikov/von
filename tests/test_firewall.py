@@ -110,8 +110,13 @@ def test_depleted_own_cell_is_blacklisted_after_first_refusal() -> None:
                 refusals += 1
     # The first proposal is refused once; the verdict must blacklist the cell
     # (old code re-proposed it every tick: ~60 refusals in this window).
+    # GEO-6 (night 64): the geological verdict's SINGLE record is the belief
+    # map's refuted cell (the map CREATES the entry on a first contact with
+    # an unmeasured cell -- the dropped-verdict hole the merge closed);
+    # the brain-local failed_targets keeps only navigation verdicts.
     assert 1 <= refusals <= 2
-    assert (ux, uy) in unit.brain.failed_targets
+    _dead_belief = unit.brain.beliefs.cells.get((ux, uy))
+    assert _dead_belief is not None and _dead_belief.refuted
     assert (ux, uy) not in unit.brain.known_deposits
     assert MIN_USABLE_ABUNDANCE > 0.0  # sanity: the floor is the honest cut
 

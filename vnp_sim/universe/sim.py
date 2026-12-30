@@ -761,6 +761,19 @@ class Ship:
     # typed-draw choke point (rebalance_after_take / refine_ore).
     hold_ore_book_kg: float = 0.0
     hold_ore_water_kg: float = 0.0
+    # GEO-6 (night 64, gated VON_TYPED_MINING): the HOLD's typed books --
+    # the TYPED parcels' own mass basis (the composition rides THIS,
+    # never the water book: dry deposits carry metal too) with the
+    # booked realized {VON material: kg}, the STRUCTURAL share of the
+    # booked water, and the FEEDSTOCK's own basis pair (the refine moves
+    # the ore books into it, mass-weighted, gangue-first on the yield
+    # loss). All readers getattr-guarded; empty/0 = the pre-GEO-6
+    # legacy (byte-identical).
+    hold_ore_typed_kg: float = 0.0
+    hold_ore_contained_kg: dict[str, float] = field(default_factory=dict)
+    hold_ore_water_struct_kg: float = 0.0
+    feed_typed_kg: float = 0.0
+    feed_contained_kg: dict[str, float] = field(default_factory=dict)
     visited_stars: tuple[str, ...] = ()
     bot: Any = None
     bot_class: Any = None
@@ -3849,8 +3862,53 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
             # a stored float is pure data (no streams, no behavior until
             # a declared-kind synthesis reads it).
             surface.set_crust_water_wt(self.crust_water_wt(planet_id))
+            # GEO-6 (night 64, gated VON_TYPED_MINING): attach the body's
+            # TYPED deposit map (the truth side of the composition layer:
+            # mining books the parcel's realized content, the water draw
+            # re-bands to the deposit's own volatiles, the smelt seam
+            # reads the mix). Built LAZILY from the EPISODE seed's geo:
+            # streams -- no surface stream is ever consumed, the legacy
+            # grid is untouched; gate closed: nothing is built (every
+            # historical run stays byte-identical).
+            from vnp_sim.engineering.refinery import TYPED_MINING
+
+            if TYPED_MINING:
+                surface.set_typed_deposits(self._typed_map_for(planet, surface))
             self.surfaces[planet_id] = surface
         return self.surfaces[planet_id]
+
+    def _typed_map_for(self, planet, surface):
+        """GEO-6 (gated): the body's typed deposit map, cached per process.
+
+        history + provinces + the typed deposits all derive from the
+        EPISODE seed's ``geo:`` streams (deterministic in (id, seed)), so
+        the map is pure truth data: built once per planet on first need,
+        rebuilt identically after any load. The province partition reads
+        the arrays of the JUST-BUILT surface (heights/mare/terrain/
+        craters -- the exact inputs the night-60 convention pinned; the
+        surface is NOT regenerated and no surface stream is consumed).
+        """
+        cache: dict = getattr(self, "_typed_maps", None) or {}
+        self._typed_maps = cache
+        pid = planet.id
+        if pid not in cache:
+            from vnp_sim.world import geology as geo_mod
+            from vnp_sim.world import ore_deposits as od
+
+            h = geo_mod.geological_history(planet, self.seed)
+            pm = geo_mod.partition_provinces(
+                planet,
+                h,
+                heights_km=surface.heights,
+                mare=surface.mare,
+                terrain_classes=surface.terrain,
+                episode_seed=self.seed,
+                craters=tuple(surface.craters),
+            )
+            cache[pid] = od.generate_typed_deposits(
+                planet, h, pm, episode_seed=self.seed
+            )
+        return cache[pid]
 
     # ---------------- viewer imagery (survey map + local 3D patch) ----------
     def get_map_png(self, planet_id: str) -> tuple[bytes, dict[str, Any]]:

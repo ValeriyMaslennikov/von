@@ -242,6 +242,21 @@ class Unit:
         # share, byte-identical).
         self.cargo_book_kg: dict[str, float] = {}
         self.cargo_water_kg: dict[str, float] = {}
+        # GEO-6 (night 64): the typed COMPOSITION book rides the same
+        # B-1 provenance pattern -- per ore kind, {VON material: realized
+        # kg} priced at the demonstrated route share (refinery.py). The
+        # water targets never land here (the parcel books own water,
+        # TZ 29.1). The companion STRUCTURAL share of the booked water
+        # (the hydrate fraction of the drawn parcel) prices the
+        # dehydration premium at the seams. Empty = the pre-GEO-6 legacy
+        # (the CRUST_FRACTION fallback, byte-identical).
+        self.cargo_contained_kg: dict[str, dict[str, float]] = {}
+        self.cargo_water_struct_kg: dict[str, float] = {}
+        # GEO-6: the typed parcels' OWN mass basis -- the composition table
+        # rides THIS, never the water book (a DRY deposit books no water
+        # [TZ 29.1] and its metal content must still flow; the pin that
+        # caught the wrong piggyback: the criterion chain's dry magnetite).
+        self.cargo_typed_kg: dict[str, float] = {}
         self.wear = 0.0
         self.mined_total_kg = 0.0
         self.salvaged_total_kg = 0.0
@@ -446,6 +461,20 @@ class Unit:
             d["cargo_water_kg"] = {
                 k: float(v) for k, v in sorted(self.cargo_water_kg.items())
             }
+        # GEO-6: the typed composition books ride only when the cart
+        # carries typed provenance (the same 3-R additive idiom).
+        if self.cargo_contained_kg:
+            d["cargo_contained_kg"] = {
+                k: {m: float(x) for m, x in sorted(v.items())}
+                for k, v in sorted(self.cargo_contained_kg.items())
+            }
+            d["cargo_water_struct_kg"] = {
+                k: float(v)
+                for k, v in sorted(self.cargo_water_struct_kg.items())
+            }
+            d["cargo_typed_kg"] = {
+                k: float(v) for k, v in sorted(self.cargo_typed_kg.items())
+            }
         return d
 
     @classmethod
@@ -512,5 +541,18 @@ class Unit:
         }
         unit.cargo_water_kg = {
             str(k): float(v) for k, v in (data.get("cargo_water_kg") or {}).items()
+        }
+        # GEO-6: the typed composition books resume (a pre-GEO-6 save
+        # reads empty dicts -- the honest untyped resume).
+        unit.cargo_contained_kg = {
+            str(k): {str(m): float(x) for m, x in (v or {}).items()}
+            for k, v in (data.get("cargo_contained_kg") or {}).items()
+        }
+        unit.cargo_water_struct_kg = {
+            str(k): float(v)
+            for k, v in (data.get("cargo_water_struct_kg") or {}).items()
+        }
+        unit.cargo_typed_kg = {
+            str(k): float(v) for k, v in (data.get("cargo_typed_kg") or {}).items()
         }
         return unit
