@@ -774,6 +774,14 @@ class Ship:
     hold_ore_water_struct_kg: float = 0.0
     feed_typed_kg: float = 0.0
     feed_contained_kg: dict[str, float] = field(default_factory=dict)
+    # GEO-12 slice 2 (night 67, gated books_active()): the TAILINGS
+    # BOOKS -- {heap_id: TailingsBook.to_dict()}: the heap the last
+    # smelt passes left on the pile, with its residual realized content
+    # (the TZ 62.7 "real heap, not a bare tailings_kg"). The heap's
+    # MASS lives in the feedstock pile (the returned tailings); the
+    # book tracks WHAT that mass carries. Empty = no heap booked (the
+    # pre-slice ship and every gate-off run; readers getattr-guard).
+    tailings_books: dict[str, dict] = field(default_factory=dict)
     visited_stars: tuple[str, ...] = ()
     bot: Any = None
     bot_class: Any = None
@@ -6694,6 +6702,12 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         elif atype == "smelt_materials":
             # PHASE 7 deeper: one selective extraction pass.
             self.smelt_materials(ship.id, str(action.get("material", "")), action.get("kg"))
+        elif atype == "reprocess_tailings":
+            # GEO-12 slice 2 (TZ 62.7): re-work one booked tailings heap
+            # (its own process: regrade floor, campaign minimum, the
+            # 2.0 regrind energy band, second-pass recovery strictly
+            # below the first; refusals as one-shot verdicts).
+            self.reprocess_tailings(ship.id, action.get("material"))
         elif atype == "fabricate_part":
             # PHASE 7 deeper: machine a named spare part / rig.
             self.fabricate_part(ship.id, str(action.get("kind", "")))

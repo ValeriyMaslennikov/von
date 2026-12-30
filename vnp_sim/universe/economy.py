@@ -842,11 +842,54 @@ class EconomyMixin:
         feed_used = produced / (
             CRUST_FRACTION[material] if _frac_eff is None else _frac_eff
         )
+        # GEO-12 slice 2 (night 67, gated): the drawn share's realized
+        # content -- captured BEFORE smelt_books drains the pile's book,
+        # computed by the SAME proportional geometry (a pure read: the
+        # drawn fraction of the booked table; the drain itself stays
+        # smelt_books' own move, never done twice).
+        _drawn_content: dict[str, float] = {}
+        if _frac_eff is not None:
+            _fb = getattr(ship, "feed_contained_kg", None) or {}
+            _ftk = float(getattr(ship, "feed_typed_kg", 0.0) or 0.0)
+            if _fb and _ftk > 0.0 and feed_used > 0.0:
+                _frac_draw = min(1.0, feed_used / _ftk)
+                _drawn_content = {
+                    str(m): float(v) * _frac_draw
+                    for m, v in sorted(_fb.items())
+                    if float(v) * _frac_draw > 0.0
+                }
         smelt_books(ship, feed, feed_used, produced, material, slag)
         stocks["feedstock"] = feed - feed_used + tailings
         stocks.setdefault("materials", {})[material] = (
             float(stocks["materials"].get(material, 0.0)) + produced
         )
+        # GEO-12 slice 2 (gated): the pass books its HEAP. The drawn
+        # feed NET of the fused slag is the balance basis (the
+        # book_from_smelt convention) so the heap lands exactly on the
+        # returned tailings mass; vents 0.0 is the honest seam fact --
+        # the smelt pass itself vents nothing (the roasts/carb vents
+        # left the stream at the refine stage; a post-vent gangue
+        # retreatment vents no gas it does not carry).
+        _heap_dict: dict | None = None
+        if books_active() and _frac_eff is not None:
+            from vnp_sim.engineering import tailings as tail_mod
+
+            _heap = tail_mod.book_from_smelt(
+                feed_kg=feed_used - slag,
+                produced_kg=produced,
+                drawn_book=_drawn_content,
+                frac_eff=_frac_eff,
+                vents_kg=0.0,
+                heap_id=f"{ship.id}:heap:{self.tick}:{material}",
+                tick=self.tick,
+                material=material,
+            )
+            _store = getattr(ship, "tailings_books", None)
+            if _store is None:
+                _store = {}
+                ship.tailings_books = _store
+            _store[_heap.heap_id] = _heap.to_dict()
+            _heap_dict = _heap.to_dict()
         ship.hold_kg = max(0.0, ship.hold_kg - slag)
         ship.plant_wear = min(1.0, ship.plant_wear + feed_used * SMELTER_WEAR_PER_KG)
         # V-9 fix (see refine_ore): bank BEFORE the stamp.
@@ -871,7 +914,153 @@ class EconomyMixin:
             # post-processing fact -- what the drawn feed actually
             # carried; never the ground's hidden truth).
             _payload["mix_frac"] = round(_frac_eff, 4)
+            # GEO-12 slice 2 additive: the heap the pass left behind
+            # (the book's summary -- the residual realized content the
+            # first pass did NOT recover, re-processable by the
+            # reprocess_tailings verb; never a rename of tailings_kg,
+            # which stays the returned mass).
+            if _heap_dict is not None:
+                _payload["heap_id"] = _heap_dict["heap_id"]
+                _payload["heap_kg"] = round(float(_heap_dict["tailings_kg"]), 1)
+                _payload["heap_grade_wt"] = round(
+                    float(_heap_dict["grade_residual_wt"]), 6
+                )
         self._emit("MATERIALS_SMELTED", **_payload)
+        return True
+
+    def reprocess_tailings(self, ship_id: str, material: str | None = None) -> bool:
+        """GEO-12 slice 2 (TZ 62.7): re-work one booked tailings heap.
+
+        The heap is a REAL heap: its mass rides the feedstock pile (the
+        smelt's returned tailings), its content rides the pile's book.
+        One campaign is its OWN process (the night-66 library's
+        reprocess_plan/apply_reprocess): feasible only at the regrade
+        floor and the campaign minimum, ONE routable target per pass,
+        the second-pass recovery STRICTLY below the first-pass route
+        share, the energy the primary smelt band times the 2.0 regrind
+        multiplier per kg of product, and the plant pays the smelter
+        wear over the whole drawn heap. The LEANER second heap replaces
+        the book -- never zero (nothing magically vanishes). Gate
+        closed: the honest refusal (books_off) -- the heap book only
+        exists in the typed world.
+        """
+        ship = self.ships[ship_id]
+        from vnp_sim.engineering import tailings as tail_mod
+        from vnp_sim.engineering.production import (
+            PROD_CHAIN,
+            SMELT_E_J_PER_KG,
+            chain_budget_kg,
+            ensure_stocks,
+        )
+        from vnp_sim.engineering.refinery import books_active
+
+        if not PROD_CHAIN:
+            return self._fail(ship, "prod_chain_off")
+        if ship.state not in ("ORBITING", "LANDED"):
+            return self._fail(ship, "not_in_orbit")
+        if not books_active():
+            return self._fail(ship, "books_off")
+        store = getattr(ship, "tailings_books", None) or {}
+        if not store:
+            return self._fail(ship, "no_heap")
+        # pick the campaign's heap: the largest book that plans (the
+        # dominant campaign target -- the biggest heap carries the most
+        # residual); an explicit material pins the target.
+        best_plan = None
+        best_heap = None
+        best_book = None
+        refusal = "unroutable_residual"
+        for heap_id, bdict in sorted(
+            store.items(), key=lambda kv: -float(kv[1].get("tailings_kg", 0.0))
+        ):
+            book = tail_mod.TailingsBook.from_dict(bdict)
+            plan = tail_mod.reprocess_plan(book, material=material)
+            if plan is not None:
+                if best_plan is None or plan.yield_kg > best_plan.yield_kg:
+                    best_plan, best_heap, best_book = plan, heap_id, book
+            elif best_plan is None:
+                # keep refining the honest refusal reason off the
+                # LARGEST heap the caller owns
+                if book.tailings_kg < tail_mod.MIN_REPROCESS_BATCH_KG:
+                    refusal = "heap_too_small"
+                elif book.grade_residual_wt < tail_mod.MIN_REGRADE_WT:
+                    refusal = "heap_too_lean"
+        if best_plan is None:
+            return self._fail(ship, refusal)
+        assert best_book is not None and best_heap is not None
+        stocks = ensure_stocks(ship)
+        feed = float(stocks.get("feedstock", 0.0))
+        if feed < best_book.tailings_kg - 1e-9:
+            # the pile no longer carries the heap (other draws ate it):
+            # the book is a record of a heap that is GONE -- refuse and
+            # retire the stale record honestly (validated BEFORE any
+            # energy is priced: a dead heap never reads plant_busy).
+            store.pop(best_heap, None)
+            return self._fail(ship, "heap_drained")
+        # the energy gate: the campaign's product must fit the chain's
+        # flux budget THIS window (the smelt's own plant_busy semantics,
+        # priced at the regrind multiplier band).
+        budget_kg = chain_budget_kg(
+            ship, self.tick,
+            SMELT_E_J_PER_KG[best_plan.target_material]
+            * tail_mod.REGRIND_ENERGY_MULT,
+            self._chain_flux(ship),
+        )
+        if budget_kg < best_plan.yield_kg - 1e-9:
+            return self._fail(ship, "plant_busy")
+        outcome = tail_mod.apply_reprocess(best_book, best_plan)
+        # the physical moves (the heap rides the pile: drawn heap out,
+        # leaner second heap back, product to materials, fused clinker
+        # overboard -- the smelt's own slag convention).
+        stocks["feedstock"] = (
+            feed - best_book.tailings_kg + outcome.tailings.tailings_kg
+        )
+        stocks.setdefault("materials", {})
+        stocks["materials"][best_plan.target_material] = (
+            float(stocks["materials"].get(best_plan.target_material, 0.0))
+            + best_plan.yield_kg
+        )
+        ship.hold_kg = max(0.0, ship.hold_kg - outcome.fused_kg)
+        ship.plant_wear = min(1.0, ship.plant_wear + outcome.wear)
+        # the pile's COMPOSITION books lose the product's target share
+        # (the rest of the heap's content stays booked -- it still rides
+        # the second heap inside the pile).
+        _fb = getattr(ship, "feed_contained_kg", None)
+        if _fb is not None and best_plan.yield_kg > 0.0:
+            _fb[best_plan.target_material] = max(
+                0.0,
+                float(_fb.get(best_plan.target_material, 0.0))
+                - best_plan.yield_kg,
+            )
+            if _fb[best_plan.target_material] <= 1e-12:
+                _fb.pop(best_plan.target_material, None)
+            ship.feed_typed_kg = max(
+                0.0,
+                float(getattr(ship, "feed_typed_kg", 0.0) or 0.0)
+                - best_plan.yield_kg,
+            )
+        # the LEANER second heap replaces the book (never zero -- the
+        # library's own invariant; a vanished heap raises, not returns).
+        store[best_heap] = outcome.tailings.to_dict()
+        self._bank_reactor_chain_work(ship)
+        ship.chain_tick = self.tick
+        ship.burn_draw_w_s = 0.0
+        ship.zbo_draw_w_s = 0.0
+        self._record_chain_op("reprocess")
+        self._emit(
+            "MATERIALS_REPROCESSED",
+            ship_id=ship_id,
+            planet_id=ship.planet_id,
+            heap_id=best_heap,
+            material=best_plan.target_material,
+            produced_kg=round(best_plan.yield_kg, 1),
+            energy_kj=round(best_plan.energy_kj, 1),
+            time_min=round(best_plan.time_min, 1),
+            wear=round(ship.plant_wear, 4),
+            fused_kg=round(outcome.fused_kg, 1),
+            new_heap_kg=round(outcome.tailings.tailings_kg, 1),
+            new_heap_grade_wt=round(outcome.tailings.grade_residual_wt, 6),
+        )
         return True
 
     def fabricate_part(self, ship_id: str, kind: str) -> bool:
