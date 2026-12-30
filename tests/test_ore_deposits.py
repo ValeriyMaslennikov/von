@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import inspect
 import math
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -654,6 +655,66 @@ def test_local_detail_conserves_mass_and_never_rewrites(real_maps) -> None:
 
 
 # ------------- purity: streams, layers, the legacy anchor ------------------
+
+
+
+# ------------- GEO-9 slice 3: the genetic deposit geometry (TZ 59.2) ------
+
+
+def test_genetic_geometry_follows_the_types_genesis(real_maps) -> None:
+    """TZ 59.2: the geometry must follow the GENESIS -- the closed form
+    vocabulary is assigned per type by the process that built the body,
+    never drawn (a hydrothermal lode is a VEIN, a bedded salt is
+    STRATIFORM, a VMS/brine conduit is a PIPE, and so on)."""
+    for pid, entry in real_maps.items():
+        deposits = list(_all_deposits(entry))
+        assert deposits, pid
+        for d in deposits:
+            assert d.geometry is not None, d.did
+            assert d.geometry.form == od.GENETIC_FORMS[d.dtype], d.did
+            assert d.geometry.form in od.FORM_SPECS  # the closed vocabulary
+
+
+def test_genetic_geometry_parameter_bands(real_maps) -> None:
+    """Every geometry parameter sits inside its per-form Class-B/C band
+    (FORM_SPECS); dip is the honest None exactly where no coherent
+    structural surface exists (DISSEMINATED)."""
+    for _pid, entry in real_maps.items():
+        for d in _all_deposits(entry):
+            g = d.geometry
+            fs = od.FORM_SPECS[g.form]
+            assert fs["aspect"][0] <= g.aspect_ratio <= fs["aspect"][1], d.did
+            assert fs["continuity"][0] <= g.continuity <= fs["continuity"][1], d.did
+            assert 0.0 <= g.strike_deg < 360.0, d.did
+            if fs["dip"] is None:
+                assert g.dip_deg is None, d.did
+            else:
+                assert fs["dip"][0] <= g.dip_deg <= fs["dip"][1], d.did
+
+
+def test_geometry_is_identity_derived_and_stream_free(real_maps) -> None:
+    """The geometry is a PURE function of the record identity: rebuilding
+    it replays bit-identically, and the function body touches no stream
+    (SHA hashing only -- the night-61..66 replay pins stand untouched)."""
+    src = inspect.getsource(od.deposit_geometry)
+    assert "generator(" not in src
+    assert "stream_seed" not in src
+    for _pid, entry in real_maps.items():
+        for d in _all_deposits(entry):
+            again = od.deposit_geometry(replace(d, geometry=None))
+            assert again == d.geometry, d.did
+
+
+def test_geometry_leaves_the_mass_books_untouched(real_maps) -> None:
+    """TZ 59.2 adds the geometry WITHOUT rewriting one gram: the mass
+    books still close on the generation's own area x thickness x density
+    (the mass identity before/after the geometry batch)."""
+    for _pid, entry in real_maps.items():
+        for d in _all_deposits(entry):
+            expect = d.area_km2 * 1.0e6 * d.thickness_m * d.density_kg_m3
+            assert d.rock_mass_kg == pytest.approx(expect, rel=1e-9), d.did
+            assert d.ore_mass_kg == pytest.approx(
+                d.rock_mass_kg * d.ore_share, rel=1e-12), d.did
 
 
 def test_module_purity_no_rng_outside_streams() -> None:

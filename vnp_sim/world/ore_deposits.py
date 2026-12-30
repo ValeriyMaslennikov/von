@@ -70,6 +70,7 @@ are KNOWLEDGE classes that only instruments (GEO-4) and hypothesis updating
 """
 from __future__ import annotations
 
+import hashlib
 import math
 from dataclasses import dataclass, replace
 
@@ -718,6 +719,172 @@ _DEPOSIT_TYPES: tuple[DepositType, ...] = (
 
 DEPOSIT_TYPES: dict[str, DepositType] = {t.dtype: t for t in _DEPOSIT_TYPES}
 
+# ---------------------------------------------------------------------------
+# Section 3.5. GEO-9 slice 3: the GENETIC deposit geometry (TZ section 59.2)
+# ---------------------------------------------------------------------------
+
+# The CLOSED form vocabulary (TZ 59.2: the shape must follow the GENESIS;
+# one centre + radius is forbidden where the type implies veins, beds,
+# lenses, pipes, placers or disseminations). Every type maps to its form BY
+# THE PROCESS THAT BUILT IT (read each type's own origin in _DEPOSIT_TYPES):
+# a fault-controlled hydrothermal lode -> VEIN; a bedded sedimentary /
+# evaporitic / melt-sheet / cold-trap member -> STRATIFORM; a cumulate or
+# metamorphic segregation pod -> LENS; a vertical upflow conduit (the VMS
+# feeder system, the brine faculae) -> PIPE; a water-winnowed channel lag
+# -> PLACER; fines disseminated through flows, regolith or altered crust
+# -> DISSEMINATED.
+GENETIC_FORMS: dict[str, str] = {
+    "magmatic-segregation": "LENS",          # cumulate pods/bands in the intrusion
+    "volcanic-hosted": "DISSEMINATED",       # oxide disseminations through the flow stack
+    "regolith-concentrate": "DISSEMINATED",  # gardening-concentrated fines blanket
+    "primordial-crust": "STRATIFORM",        # the flotation crust IS a layer
+    "impact-reworked": "STRATIFORM",         # crater-floor melt sheets, suevite blankets
+    "hydrothermal-vein": "VEIN",             # fault-controlled veins (the lode class)
+    "seafloor-massive-sulfide": "PIPE",      # the upflow conduit system (VMS stringer zone)
+    "placer": "PLACER",                      # water-winnowed heavy-mineral lags
+    "sedimentary": "STRATIFORM",             # bedded chemical/clastic members
+    "diagenetic": "STRATIFORM",              # post-burial concretion/cement horizons
+    "evaporite": "STRATIFORM",               # closing-basin bedded salts
+    "cryogenic": "STRATIFORM",               # cold-trap accumulation layers
+    "hydrated": "DISSEMINATED",              # aqueous alteration through the crust
+    "brine-derived": "PIPE",                 # vertical brine-conduit salt residues
+    "metamorphic-hosted": "LENS",            # segregations along the foliation
+    "orogenic-magmatic": "LENS",             # pegmatite-class zoned pods
+}
+
+# Per-form parameter bands. Every band carries its evidence class:
+#   aspect_ratio -- length/width of the body at district scale:
+#     VEIN >= 3 (the lode runs along its fault); STRATIFORM 1-4 (beds run
+#       but basins are broad); LENS 1-3; PIPE 0.2-1.5 (a conduit is as
+#       deep as it is broad or deeper); PLACER 1-4 (the channel runs);
+#       DISSEMINATED 0.5-2.5 (no preferred direction).  [Class-C: the
+#       aspect of an ore body at mapping scale, an honest shape order]
+#   continuity -- the 0-1 lateral persistence of the payable interval:
+#     VEIN 0.3-0.8  [Class-B: fault-controlled lodes pinch-and-swell along
+#       strike; continuity rises only with dense drill spacing -- the
+#       orogenic-gold precedent]
+#     STRATIFORM 0.7-0.95  [Class-B: bedded chemical/clastic units are the
+#       most laterally continuous bodies at district scale]
+#     LENS 0.4-0.8  [Class-C: pod lenses pinch out along strike and dip]
+#     PIPE 0.5-0.9  [Class-C: the conduit core is geometrically continuous
+#       but narrow]
+#     PLACER 0.4-0.85  [Class-B: channel lags follow the drainage but
+#       shuffle with the flow -- the nugget effect]
+#     DISSEMINATED 0.2-0.6  [Class-B: disseminations are the honest worst
+#       case; grade domes die between sections]
+#   dip -- the plunge band of the payable interval in degrees, or None
+#     where NO coherent structural surface exists (DISSEMINATED): the
+#     honest None, never a convenient constant.  [Class-B for VEIN (steep
+#     lodes) / STRATIFORM (beds lie flat) / PLACER (gentle palaeo-gradients);
+#     Class-C for LENS / PIPE]
+FORM_SPECS: dict[str, dict] = {
+    "VEIN": {
+        "aspect": (3.0, 12.0), "continuity": (0.3, 0.8),
+        "dip": (55.0, 90.0),
+    },
+    "STRATIFORM": {
+        "aspect": (1.0, 4.0), "continuity": (0.7, 0.95),
+        "dip": (0.0, 15.0),
+    },
+    "LENS": {
+        "aspect": (1.0, 3.0), "continuity": (0.4, 0.8),
+        "dip": (20.0, 75.0),
+    },
+    "PIPE": {
+        "aspect": (0.2, 1.5), "continuity": (0.5, 0.9),
+        "dip": (70.0, 90.0),
+    },
+    "PLACER": {
+        "aspect": (1.0, 4.0), "continuity": (0.4, 0.85),
+        "dip": (0.0, 8.0),
+    },
+    "DISSEMINATED": {
+        "aspect": (0.5, 2.5), "continuity": (0.2, 0.6),
+        "dip": None,
+    },
+}
+
+# the tables are CLOSED against the type registry: a new type without a
+# genesis form, or a form without bands, is a loud import-time error
+assert set(GENETIC_FORMS) == set(DEPOSIT_TYPES), \
+    "the genetic form table must cover every deposit type"
+assert set(GENETIC_FORMS.values()) == set(FORM_SPECS), \
+    "every used form must carry its band spec"
+
+
+def _sha_uniform(*key: object) -> float:
+    """Stable SHA-derived uniform in [0, 1): no stream, no state, no draws.
+
+    The geochem.parcel_water_wt / deposits._cell_jitter precedent (night
+    66): identity-keyed hashing keeps the episode streams untouched, so
+    the night-61..66 generation pins and every recorded replay stay
+    byte-identical. Deterministic in the key alone; machine-independent.
+    """
+    digest = hashlib.sha256(
+        ":".join(str(k) for k in key).encode()
+    ).digest()
+    return int.from_bytes(digest[:8], "big") / float(2**64)
+
+
+@dataclass(frozen=True)
+class DepositGeometry:
+    """The genetic spatial geometry of one deposit (TZ 59.2).
+
+    ``form`` -- the closed genetic vocabulary (VEIN / STRATIFORM / LENS /
+    PIPE / PLACER / DISSEMINATED), assigned BY THE TYPE'S GENESIS, never
+    drawn. ``strike_deg`` -- the azimuth of the long axis, 0..360.
+    ``dip_deg`` -- the plunge of the payable interval where a coherent
+    structural surface exists; None where it does not (DISSEMINATED).
+    ``aspect_ratio`` -- length/width, per-form band (FORM_SPECS).
+    ``continuity`` -- the 0-1 lateral persistence of the payable interval
+    (the Class-B/C bands in FORM_SPECS; honest district-scale values, NOT
+    post-drilling confidence).
+
+    Every parameter is a PURE function of the deposit's identity -- the
+    SHA hash of (did, body, 'geom', parameter): NOT ONE draw is taken from
+    the ``geo:<pid>:deposits`` stream (the night-61..66 pins stand; the
+    mass books are untouched by construction). The geometry is pure ADDED
+    data: rock mass stays area x thickness x density, exactly as the
+    generation drew it.
+    """
+
+    form: str
+    strike_deg: float
+    dip_deg: float | None
+    aspect_ratio: float
+    continuity: float
+
+
+def deposit_geometry(deposit: DepositModel) -> DepositGeometry:
+    """The deposit's genetic geometry -- a pure function of its identity.
+
+    Deterministic in (did, dtype) alone via SHA hashing (no rng stream is
+    created, touched or consumed -- the GEO-9 slice 3 rule: the geometry
+    may not perturb a single recorded replay). The bands are the per-form
+    FORM_SPECS values; each band's evidence class is stated there.
+    """
+    form = GENETIC_FORMS[deposit.dtype]  # unknown type: loud KeyError
+    spec = FORM_SPECS[form]
+    did = deposit.did
+    pid = did.split("#", 1)[0]  # the generation's own id embeds the body
+    a_lo, a_hi = spec["aspect"]
+    c_lo, c_hi = spec["continuity"]
+    dip_band = spec["dip"]
+    return DepositGeometry(
+        form=form,
+        strike_deg=360.0 * _sha_uniform("geo9", did, pid, "geom", "strike"),
+        dip_deg=None if dip_band is None else (
+            dip_band[0] + (dip_band[1] - dip_band[0])
+            * _sha_uniform("geo9", did, pid, "geom", "dip")
+        ),
+        aspect_ratio=a_lo + (a_hi - a_lo)
+        * _sha_uniform("geo9", did, pid, "geom", "aspect"),
+        continuity=c_lo + (c_hi - c_lo)
+        * _sha_uniform("geo9", did, pid, "geom", "continuity"),
+    )
+
+
+
 
 def _body_gates(planet: PlanetFacts,
                 history: GeologicalHistory) -> dict[str, bool]:
@@ -824,6 +991,11 @@ class DepositModel:
     overburden_kg: float
     hazard: str
     note: str
+    # GEO-9 slice 3 (TZ 59.2): the genetic geometry. Pure identity-derived
+    # data (SHA on (did, body, 'geom') -- zero draws on the geo:<pid>:
+    # deposits stream); None only for a hand-built record, never after a
+    # real generation (deposit_invariants flags it).
+    geometry: DepositGeometry | None = None
 
 
 @dataclass(frozen=True)
@@ -1199,10 +1371,14 @@ def generate_typed_deposits(
     # stable order: type, then center -- ids follow the order (determinism)
     collected.sort(key=lambda d: (d.dtype, d.center[0], d.center[1],
                                   d.province_pid))
-    deposits = tuple(
-        replace(d, did=f"{planet.id}#d{i:03d}")
-        for i, d in enumerate(collected)
-    )
+    # GEO-9 slice 3: the genetic geometry rides the renumbering pass -- it
+    # is derived from the FINAL identity (did) by SHA hashing, never drawn
+    # from the stream (which the draws above have already fully consumed).
+    numbered: list[DepositModel] = []
+    for i, d in enumerate(collected):
+        nd = replace(d, did=f"{planet.id}#d{i:03d}")
+        numbered.append(replace(nd, geometry=deposit_geometry(nd)))
+    deposits = tuple(numbered)
     return TypedDepositMap(
         planet_id=planet.id, deposits=deposits, column=column
     )
@@ -1409,17 +1585,55 @@ def deposit_invariants(
             bad.append(f"{tag}: uncertainty out of (0, 100)")
         if d.reserve_class != "inferred":
             bad.append(f"{tag}: truth layer awards knowledge classes")
+        # GEO-9 slice 3 (TZ 59.2): the genetic geometry must exist on every
+        # generated record and follow the type's genesis with its bands.
+        if d.geometry is None:
+            bad.append(f"{tag}: the genetic geometry is missing")
+        else:
+            g = d.geometry
+            if g.form not in FORM_SPECS:
+                bad.append(f"{tag}: form {g.form!r} outside the closed "
+                           "vocabulary")
+            else:
+                if GENETIC_FORMS.get(d.dtype) != g.form:
+                    bad.append(f"{tag}: form {g.form!r} does not follow the "
+                               "type's genesis")
+                a_lo, a_hi = FORM_SPECS[g.form]["aspect"]
+                if not a_lo - 1e-9 <= g.aspect_ratio <= a_hi + 1e-9:
+                    bad.append(f"{tag}: aspect ratio {g.aspect_ratio!r} "
+                               f"outside the {g.form} band")
+                c_lo, c_hi = FORM_SPECS[g.form]["continuity"]
+                if not c_lo - 1e-9 <= g.continuity <= c_hi + 1e-9:
+                    bad.append(f"{tag}: continuity {g.continuity!r} "
+                               f"outside the {g.form} band")
+                if not 0.0 <= g.strike_deg < 360.0:
+                    bad.append(f"{tag}: strike {g.strike_deg!r} not an "
+                               "azimuth in [0, 360)")
+                dip_band = FORM_SPECS[g.form]["dip"]
+                if dip_band is None:
+                    if g.dip_deg is not None:
+                        bad.append(f"{tag}: {g.form} has no structural "
+                                   "surface -- dip must be None")
+                elif g.dip_deg is None \
+                        or not dip_band[0] - 1e-9 <= g.dip_deg \
+                        <= dip_band[1] + 1e-9:
+                    bad.append(f"{tag}: dip {g.dip_deg!r} outside the "
+                               f"{g.form} band")
     return bad
 
 
 __all__ = [
     "DEPOSIT_TYPES",
+    "FORM_SPECS",
+    "GENETIC_FORMS",
     "PHASE_TARGETS",
     "RECOVERY_ROUTES",
+    "DepositGeometry",
     "DepositModel",
     "DepositType",
     "SubsurfaceLayer",
     "TypedDepositMap",
+    "deposit_geometry",
     "deposit_invariants",
     "generate_typed_deposits",
     "local_detail",
