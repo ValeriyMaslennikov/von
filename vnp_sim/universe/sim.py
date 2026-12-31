@@ -5464,8 +5464,37 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
                 )
                 if rover_unit is not None and rover_unit.alive:
                     snapshot = rover_surface.snapshot_for(rover_unit)
+                    # GEO-11 remainder 2 (N70-A, night 70): the
+                    # CROSS-WORLD deep EV search rides the advice -- the
+                    # ship's own geo_worlds records, the hop menu's own
+                    # one-way tickets (the environment's quote the
+                    # fleet survey policy itself prices), the craft's
+                    # own tank and the brain's declined book (the
+                    # surface's residual flags). Additive keyword feed:
+                    # the two-argument advice shape is unchanged and the
+                    # ranked next-world rows ride the dict as new keys.
+                    _mem = getattr(ship, "ai_memory", None)
+                    _geo = (
+                        _mem.get("geo_worlds")
+                        if isinstance(_mem, dict) else None
+                    )
+                    _tickets: dict[str, float] = {}
+                    try:
+                        _tickets = {
+                            str(row["planet_id"]): float(row["fuel_kg"])
+                            for row in self.reachable_targets(ship)
+                        }
+                    except (KeyError, TypeError, ValueError, OverflowError):
+                        _tickets = {}  # no honest quote: no ranking input
                     block["survey"] = _sb.survey_advice(
-                        rover_unit.brain.beliefs, snapshot
+                        rover_unit.brain.beliefs, snapshot,
+                        geo_worlds=(dict(_geo) if _geo is not None else {}),
+                        here_pid=str(ship.planet_id),
+                        tickets=_tickets,
+                        fuel_kg=float(getattr(ship, "fuel_kg", 0.0) or 0.0),
+                        declined=set(
+                            getattr(rover_unit.brain, "declined", None) or {}
+                        ),
                     )
             except KeyError:
                 pass  # the rover's surface is gone: route knowledge only
