@@ -5436,6 +5436,41 @@ class SimState(EconomyMixin, ReproductionMixin, PanelsMixin, FleetMixin):
         out.sort(key=lambda t: (not t["affordable"], t["years"], t["planet_id"]))
         return out
 
+    def geo_advice_for(self, ship: Ship) -> dict[str, Any]:
+        """GEO-11 slice 3 (TZ PART XX 61.5): the pilot's geological advice.
+
+        The ROUTE-KNOWLEDGE summary (the §61.5 six bullets -- carriers,
+        processes, byproducts, impurity interference, equipment limits,
+        unobtainable materials; published engineering facts, never planet
+        truth) plus, when the craft's own rover is on the ground, the
+        PROSPECTOR'S survey advice (the agent's own belief map and books
+        summarized -- the same facts-only dict survey_brain.survey_advice
+        publishes). Called by the AI layer's observation builder under
+        the existing AI gates; the content is facts-only and NEVER
+        requires the VON_SURVEY_BRAIN behavior gate (that gate governs
+        autonomous survey behavior, not knowledge publication). The
+        rover's snapshot is the surface's own frozen sensor view
+        (deterministic, per-window cached -- the same public blocks the
+        survey loop reads).
+        """
+        from vnp_sim.units import survey_brain as _sb
+
+        block: dict[str, Any] = {"route": _sb.route_knowledge()}
+        if ship.rover_planet_id:
+            try:
+                rover_surface = self.get_surface(ship.rover_planet_id)
+                rover_unit = rover_surface.units.get(
+                    rover_unit_id(ship.id)
+                )
+                if rover_unit is not None and rover_unit.alive:
+                    snapshot = rover_surface.snapshot_for(rover_unit)
+                    block["survey"] = _sb.survey_advice(
+                        rover_unit.brain.beliefs, snapshot
+                    )
+            except KeyError:
+                pass  # the rover's surface is gone: route knowledge only
+        return block
+
     def _bot_observation(self, ship: Ship) -> dict[str, Any]:
         depot_kg = 0.0
         if ship.state == "LANDED":
