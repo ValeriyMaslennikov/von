@@ -754,44 +754,58 @@ class BeliefStore:
         anomalies are the scarce decision evidence and survive the
         trim). Deterministic: the trim scans in list order.
         """
+        self._log_extend((record,))
+
+    def _log_extend(self, records: tuple[dict, ...] | list[dict]) -> None:
+        """Append a BATCH of measurement records; ONE trim pass after.
+
+        PERF (night 70, the orchestrator's fix -- the registered
+        volume candidate, the night-67/68/69 precedent): the mast
+        stream's integration window appends a LOG_CAP-scale batch per
+        poll (measured 5,106,562 _log_append calls = 26.5 s of the
+        150-s gated window; the store itself holds only LOG_CAP=128
+        records -- virtually every append was ALSO a trim). The batch
+        form does the same selection ONCE: the end state is IDENTICAL
+        to the per-record loop (proven over all three regimes -- the
+        mast-sufficient case drops exactly the first ``overflow``
+        masts in list order, exactly the masts the per-record loop
+        dropped one per overflowing append; the scarce case keeps the
+        last LOG_CAP after the same mast-first exhaustion; the
+        no-trim case notes the index per record in the same order).
+        Nothing reads the log between one batch's records (the mast
+        block is one code path; the readers -- the refresh, the advice
+        seam, save -- all run after it returns), so the intermediate
+        states were never observable. The derived mast index shifts
+        with every drop: invalidated once per batch, rebuilt lazily
+        on the next trim (the existing night-68 mechanism).
+        """
         if os.environ.get("VON_SURVEY_BRAIN", "0") != "1":
             return  # the default-off corpus never fills the log
-        self.log.append(record)
-        if len(self.log) <= LOG_CAP:
-            self._mast_index_note(record)
-            return
-        # PERF (night 68, the orchestrator's fix -- IDENTICAL
-        # semantics, the same record selection): the original trim
-        # rebuilt the whole list on EVERY overflowing append (an
-        # O(LOG_CAP) scan + copy per record; with the mast stream's
-        # volume the 12-31 profile counted 183M list.append calls =
-        # ~46% of the gated window). The mast index now locates the
-        # EARLIEST mast in O(1) and deletes it in place: the selection
-        # is exactly the list-order first-mast the scan found, the
-        # surviving order is the list order (no records move), and the
-        # all-scarce fallback still drops the oldest wholesale (then
-        # the index rebuilds lazily -- the wholesale drop shifts every
-        # position).
-        if self._mast_gaps is None:
-            self._rebuild_mast_index()
-        self._mast_index_note(record)
+        self.log.extend(records)
         overflow = len(self.log) - LOG_CAP
-        while overflow > 0 and self._mast_gaps:
-            i = self._mast_gaps[0]
-            del self.log[i]
-            gap = self._mast_gaps.popleft()
-            if self._mast_gaps:
-                # the non-masts before the dropped mast now precede
-                # the next mast: fold the gap forward.
-                self._mast_gaps[0] += gap
-            else:
-                self._mast_pending += gap
-            overflow -= 1
-        # still over (a log of only scarce records): drop the oldest
-        # wholesale; the index invalidates (every position shifted).
-        if len(self.log) > LOG_CAP:
-            del self.log[: len(self.log) - LOG_CAP]
-            self._mast_gaps = None
+        if overflow <= 0:
+            for rec in records:
+                self._mast_index_note(rec)
+            return
+        # ONE trim pass: the earliest ``overflow`` masts in list order
+        # go first (the per-record loop's own selection, computed once).
+        kept: list[dict] = []
+        dropped = 0
+        for rec in self.log:
+            if dropped < overflow and rec.get("kind") == "mast":
+                dropped += 1
+                continue
+            kept.append(rec)
+        if len(kept) > LOG_CAP:
+            # still over (a log short of masts): the wholesale fallback
+            # keeps the LAST LOG_CAP -- exactly the per-record loop's
+            # own ``del log[:len-LOG_CAP]`` after its mast exhaustion.
+            kept = kept[-LOG_CAP:]
+        self.log[:] = kept
+        # the positions shifted: the index invalidates and rebuilds
+        # lazily on the next trim (the wholesale-drop precedent).
+        self._mast_gaps = None
+        self._mast_pending = 0
 
     def _mast_index_note(self, record: dict) -> None:
         """Maintain the mast index across one append (O(1))."""
@@ -892,6 +906,7 @@ class BeliefStore:
         # log is the bounded proof base, not a mirror of the sensor.
         if window != self.mast_log_window:
             self.mast_log_window = window
+            records: list[dict] = []
             for (x, y), c in sorted(self.cells.items()):
                 if not (
                     p_usable(c) >= P_OPEN
@@ -899,7 +914,7 @@ class BeliefStore:
                     or c.grade == sensing.KNOWLEDGE_CONFIRMED
                 ):
                     continue
-                self._log_append({
+                records.append({
                     "kind": "mast",
                     "window": int(window),
                     "site": [int(x), int(y)],
@@ -907,6 +922,7 @@ class BeliefStore:
                     "abundance": round(float(c.mean), 3),
                     "grade": str(c.grade),
                 })
+            self._log_extend(records)
 
     def ingest_lab(self, lab_results: tuple[dict, ...], tick: int) -> None:
         """Slurp the snapshot's lab_results block into the map (GEO-11).
