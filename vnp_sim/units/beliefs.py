@@ -1123,11 +1123,25 @@ class BeliefStore:
         if not self.dirty and not force:
             return
         self.dirty = False
-        live = {
-            cell
-            for cell, c in self.cells.items()
-            if not c.refuted and p_usable(c) >= P_OPEN
-        }
+        # PERF (night 69, the orchestrator's fix): ONE p_usable pass per
+        # refresh -- the live set and the distillation keep-set both asked
+        # the SAME pure function per cell (the map's cells are not mutated
+        # between the two passes; p_usable(CellBelief) is pure), so each
+        # cell's probability is derived once and both decisions reuse it
+        # (15.5M p_usable calls in the profiled 150 s window halved).
+        live: set = set()
+        keep: set = set()
+        for cell, c in self.cells.items():
+            pu = p_usable(c)
+            if not c.refuted and pu >= P_OPEN:
+                live.add(cell)
+            if (
+                c.refuted
+                or c.recheck
+                or c.grade == sensing.KNOWLEDGE_CONFIRMED
+                or pu >= P_OPEN
+            ):
+                keep.add(cell)
         clusters: list[set[tuple[int, int]]] = []
         while live:
             seed = next(iter(live))
@@ -1205,14 +1219,10 @@ class BeliefStore:
         # map; it re-enters through the next measurement. This bounds
         # the store to the actionable knowledge (the seed pass and
         # every ingest respect the same rule by construction).
-        keep = {
-            cell
-            for cell, c in self.cells.items()
-            if c.refuted
-            or c.recheck
-            or c.grade == sensing.KNOWLEDGE_CONFIRMED
-            or p_usable(c) >= P_OPEN
-        }
+        #    PERF (night 69, the orchestrator's fix): the single early
+        #    pass above computed `keep` together with `live` -- the map
+        #    is not mutated between the two passes (the hypothesis blocks
+        #    touch only self.hypotheses), so the kept set is identical.
         if len(keep) != len(self.cells):
             self.cells = {cell: self.cells[cell] for cell in keep}
         # GEO-11 slice 2 (TZ 61.3): the STRUCTURE-level maintenance --
@@ -1237,12 +1247,23 @@ class BeliefStore:
                     ev_index.setdefault((site[0], site[1]), []).append(rec)
         else:
             ev_index = {}
+        # PERF (night 69, the orchestrator's fix): the shared per-refresh
+        # conflict cache -- the 64-hypothesis book overlaps its member
+        # cells heavily and lab_conflict(CellBelief) is PURE (reads the
+        # record only, never mutates), so each cell's verdict is derived
+        # ONCE per refresh instead of once per hypothesis member pass
+        # (the 13.2M generator steps of the status `any` were ~13% of
+        # the profiled gated window).
+        conflict: dict[tuple[int, int], bool] = {}
         for h in self.hypotheses:
-            self._maintain_structure(h, ev_index)
+            self._maintain_structure(h, ev_index, conflict)
 
     # -- the structure book (GEO-11 slice 2, TZ 61.3) -------------------
 
-    def _maintain_structure(self, h: Hypothesis, ev_index: dict | None = None) -> None:
+    def _maintain_structure(
+        self, h: Hypothesis, ev_index: dict | None = None,
+        conflict: dict | None = None,
+    ) -> None:
         """Derive one hypothesis's structure-level fields from the map.
 
         PURE derivation, idempotent, deterministic (the refresh calls
@@ -1256,12 +1277,14 @@ class BeliefStore:
         members = set(h.cells)
         # -- the status (the slice-1 states keep their meaning; the new
         #    statuses only ever get derived on top) ----------------------
+        #    PERF (night 69): the `any` consumes the shared per-refresh
+        #    conflict cache (built by refresh_hypotheses); the None caller
+        #    (direct/test use) computes per member exactly as before --
+        #    identical verdicts either way, lab_conflict is pure.
         all_refuted = bool(h.cells) and members <= set(h.refuted)
         if all_refuted:
             h.state = "refuted"
-        elif any(
-            lab_conflict(c) for c in (self.cells.get(m) for m in members) if c
-        ):
+        elif any(self._conflict_of(m, conflict) for m in members):
             h.state = "contradictory"
         elif (
             h.confirmed
@@ -1295,39 +1318,53 @@ class BeliefStore:
         #    sort key is unique per record, so the sorted evidence is
         #    identical either way.
         if ev_index is not None:
-            evidence = [
-                dict(rec)
+            recs = [
+                rec
                 for m in members
                 for rec in ev_index.get((m[0], m[1]), ())
             ]
         else:
             member_sites = {(m[0], m[1]) for m in members}
-            evidence = [
-                dict(rec)
+            recs = [
+                rec
                 for rec in self.log
                 if isinstance(rec.get("site"), (list, tuple))
                 and len(rec["site"]) == 2
                 and (rec["site"][0], rec["site"][1]) in member_sites
             ]
-        evidence.sort(key=lambda r: (
+        #    PERF (night 69, the orchestrator's fix): the evidence list
+        #    holds REFERENCES through the sort and only the RETAINED
+        #    tail (the last EVIDENCE_CAP after the sort) is copied into
+        #    the book. The sort key reads the same values either way
+        #    (a dict(rec) copy compares equal to rec itself), the tail
+        #    records are the same copies as before, and the transient
+        #    non-retained copies were never observable outside this
+        #    method -- identical semantics, the dict-copy storm of the
+        #    profiled window (580k _maintain calls) is gone.
+        recs.sort(key=lambda r: (
             int(r.get("window", r.get("tick", 0))),
             str(r.get("kind")),
             r.get("site"),
         ))
-        h.evidence = tuple(evidence[-EVIDENCE_CAP:])
+        h.evidence = tuple(dict(rec) for rec in recs[-EVIDENCE_CAP:])
         # -- the spent-ops price (the agent's own estimate; the
         #    wrong-hypothesis cost is this record, kept forever)
+        #    PERF (night 69): the sampling import hoisted OUT of the
+        #    per-member loop (a package subimport inside the loop cost
+        #    13.4M _handle_fromlist calls in the profiled window); the
+        #    binding is the identical module object, resolved once per
+        #    call instead of once per member.
         spent_kj = 0.0
         spent_ops = 0
         contact_kj = contact_energy_bound_kj()
         spent_ops += len(h.confirmed) + len(h.refuted)
         spent_kj += (len(h.confirmed) + len(h.refuted)) * contact_kj
+        from vnp_sim.world import sampling as _sampling
+
         for member in members:
             c = self.cells.get(member)
             if c is None:
                 continue
-            from vnp_sim.world import sampling as _sampling
-
             for method in sorted(c.lab_seen):
                 spec = getattr(_sampling, method, None)
                 if spec is not None:
@@ -1335,6 +1372,25 @@ class BeliefStore:
                     spent_ops += 1
         h.spent_kj = round(spent_kj, 3)
         h.spent_ops = spent_ops
+
+    def _conflict_of(self, m: tuple[int, int], cache: dict | None) -> bool:
+        """One member cell's lab_conflict verdict, cache-shared per refresh.
+
+        The refresh caller passes the shared per-refresh cache; a None
+        cache (direct/test use of _maintain_structure) computes per member
+        exactly as the original inline generator did. Identical verdicts:
+        ``lab_conflict`` is pure and the map's cells are not mutated
+        inside one refresh pass.
+        """
+        if cache is not None:
+            v = cache.get(m)
+            if v is not None:
+                return v
+        c = self.cells.get(m)
+        v = lab_conflict(c) if c else False
+        if cache is not None:
+            cache[m] = v
+        return v
 
     def structure_probability(self, h: Hypothesis) -> float | None:
         """The structure's probability from its member cells' evidence.
