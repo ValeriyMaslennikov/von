@@ -2340,7 +2340,6 @@ __all__ = [
     "TechnicalCaps",
     "TypedDepositMap",
     "block_panel",
-    "route_abrasiveness",
     "borate_facies",
     "deposit_geometry",
     "deposit_invariants",
@@ -2349,5 +2348,6 @@ __all__ = [
     "parcel_carrier_rows",
     "realized_b2o3_kg",
     "reserve_ledger",
+    "route_abrasiveness",
     "subsurface_column",
 ]
