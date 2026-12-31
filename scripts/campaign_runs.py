@@ -53,13 +53,19 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from batch_runs import _GATES
+from batch_runs import _DECIDE_ROUNDS, _GATES
 
 import vnp_sim.universe.sim as simmod
 from vnp_sim.universe.bots import load_bot_class
 from vnp_sim.universe.sim import SimState
 
-simmod.WARP_MAX_DECIDE_ROUNDS = 4
+# ISOLATION FIX (night 68, 2026-12-31): the module-level
+# ``simmod.WARP_MAX_DECIDE_ROUNDS = 4`` was an import side effect leaking
+# the tight decide budget into any importing process (caught by the
+# night-68 corpus when the new geo batteries shifted geo7_integration
+# into test_n60_campaign's pytest chunk). The set now rides INSIDE
+# run_one with a try/finally restore (the batch_runs fix); the import
+# is side-effect-free and every run still decides at 4.
 
 STRIDE = 2_000_000
 # The gate registry extension: the VKL axis as first-class config (the
@@ -173,6 +179,9 @@ def run_one(seed: int, years: float, config: dict[str, Any],
     """One campaign run: the batch_runs loop + the VKL/production/expansion
     collectors. The record is JSON-safe and carries its own manifest."""
     undo = _set_gates(config)
+    # the tight decide budget for THIS run only (the isolation fix)
+    saved_rounds = simmod.WARP_MAX_DECIDE_ROUNDS
+    simmod.WARP_MAX_DECIDE_ROUNDS = _DECIDE_ROUNDS
     try:
         Bot = load_bot_class()
         sim = SimState.create(seed=int(seed))
@@ -314,6 +323,7 @@ def run_one(seed: int, years: float, config: dict[str, Any],
         }
         return record
     finally:
+        simmod.WARP_MAX_DECIDE_ROUNDS = saved_rounds
         _restore_gates(undo)
 
 

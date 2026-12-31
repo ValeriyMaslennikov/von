@@ -68,7 +68,19 @@ from vnp_sim.universe.sim import SimState
 # NOTE (cleanup 2026-12-17): WARP_MAX_SURFACE_STEPS/TICKS were dead knobs
 # the sim never read (night-14 class: dead references); the REAL bounded-work
 # knobs live in universe/sim.py (WARP_SURFACE_WINDOW/BUDGET/DUTY).
-simmod.WARP_MAX_DECIDE_ROUNDS = 4
+# ISOLATION FIX (night 68, 2026-12-31): this used to be a MODULE-LEVEL
+# ``simmod.WARP_MAX_DECIDE_ROUNDS = 4`` -- an import side effect that
+# leaked the tight decide budget into ANY process importing this module.
+# The night-68 corpus caught it: the two new geo batteries shifted
+# tests/test_geo7_integration.py into the same pytest CHUNK as
+# tests/test_h1_pilot.py (whose import set the knob to 4), and the geo7
+# outcome pins moved (mined_ops 80->82, rover_fuel_ops 1->2,
+# full-profile Al 88.9->94.0) -- the pins are the CLEAN WARP-8 values,
+# confirmed by a standalone probe on the final tree. The set now rides
+# INSIDE run_one with a try/finally restore, so the import is
+# side-effect-free; every run still decides at 4 (the standalone
+# campaign behavior UNCHANGED).
+_DECIDE_ROUNDS = 4  # the tight per-stride decide budget (the evo parity)
 
 STRIDE = 2_000_000  # ~3.8 sim-years per stride
 BOT_SHIPS = 3  # the same fleet shape the evo evidence uses
@@ -106,6 +118,10 @@ def run_one(seed: int, years: float, config: dict[str, bool],
             stride: int = STRIDE) -> dict[str, Any]:
     """One full fleet run; returns the JSON-safe metrics record."""
     undo = _set_gates(config)
+    # the tight decide budget for THIS run only (the isolation fix: never
+    # an import side effect; restored with the gate journal)
+    saved_rounds = simmod.WARP_MAX_DECIDE_ROUNDS
+    simmod.WARP_MAX_DECIDE_ROUNDS = _DECIDE_ROUNDS
     try:
         Bot = load_bot_class()
         sim = SimState.create(seed=int(seed))
@@ -197,6 +213,7 @@ def run_one(seed: int, years: float, config: dict[str, bool],
         }
         return record
     finally:
+        simmod.WARP_MAX_DECIDE_ROUNDS = saved_rounds
         _restore_gates(undo)
 
 

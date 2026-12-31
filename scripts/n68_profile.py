@@ -24,7 +24,7 @@ os.environ["VON_SURVEY_BRAIN"] = "1"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "tests"))
 
-import evo_headless  # noqa: E402  (the established window harness)
+import evo_headless  # the established window harness
 
 WALL_S = float(os.environ.get("N68_PROF_WALL_S", "150"))
 
