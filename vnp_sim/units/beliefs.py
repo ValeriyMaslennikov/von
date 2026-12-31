@@ -69,6 +69,7 @@ from __future__ import annotations
 
 import math
 import os
+from collections import deque
 from dataclasses import dataclass, field
 
 from vnp_sim.units.unit import MIN_USABLE_ABUNDANCE
@@ -711,6 +712,21 @@ class BeliefStore:
     log: list[dict] = field(default_factory=list)
     mast_log_window: int = -1
     geophys_window: int = -1
+    # PERF (night 68, the orchestrator's fix): the mast-index over the
+    # bounded log -- a deque of per-mast "non-mast records before me"
+    # gaps so the LOG_CAP trim finds the earliest mast in O(1) instead
+    # of rebuilding the whole list on every overflowing append (the
+    # 12-31 profile: 1.4M appends x the O(LOG_CAP) rebuild = ~80 s of
+    # a 150 s gated window, 183M list.append calls). DERIVED state:
+    # never serialized, rebuilt lazily (old pickles resume, then the
+    # first gated append rebuilds in O(len(log))); invalidated (set
+    # None) whenever the front of the log shifts wholesale (the
+    # all-scarce fallback trim). ``_mast_pending`` -- the non-mast
+    # records appended since the last mast (the next mast's gap).
+    _mast_gaps: deque[int] | None = field(
+        default=None, compare=False, repr=False
+    )
+    _mast_pending: int = field(default=0, compare=False, repr=False)
     # Set when a real update landed (a new-window measurement, a
     # censoring, a contact verdict) -- refresh_hypotheses only runs
     # when the map actually changed, never per poll.
@@ -742,18 +758,63 @@ class BeliefStore:
             return  # the default-off corpus never fills the log
         self.log.append(record)
         if len(self.log) <= LOG_CAP:
+            self._mast_index_note(record)
             return
+        # PERF (night 68, the orchestrator's fix -- IDENTICAL
+        # semantics, the same record selection): the original trim
+        # rebuilt the whole list on EVERY overflowing append (an
+        # O(LOG_CAP) scan + copy per record; with the mast stream's
+        # volume the 12-31 profile counted 183M list.append calls =
+        # ~46% of the gated window). The mast index now locates the
+        # EARLIEST mast in O(1) and deletes it in place: the selection
+        # is exactly the list-order first-mast the scan found, the
+        # surviving order is the list order (no records move), and the
+        # all-scarce fallback still drops the oldest wholesale (then
+        # the index rebuilds lazily -- the wholesale drop shifts every
+        # position).
+        if self._mast_gaps is None:
+            self._rebuild_mast_index()
+        self._mast_index_note(record)
         overflow = len(self.log) - LOG_CAP
-        dropped = 0
-        kept: list[dict] = []
-        for rec in self.log:
-            if dropped < overflow and rec.get("kind") == "mast":
-                dropped += 1
-                continue
-            kept.append(rec)
+        while overflow > 0 and self._mast_gaps:
+            i = self._mast_gaps[0]
+            del self.log[i]
+            gap = self._mast_gaps.popleft()
+            if self._mast_gaps:
+                # the non-masts before the dropped mast now precede
+                # the next mast: fold the gap forward.
+                self._mast_gaps[0] += gap
+            else:
+                self._mast_pending += gap
+            overflow -= 1
         # still over (a log of only scarce records): drop the oldest
-        kept = kept[-LOG_CAP:] if len(kept) > LOG_CAP else kept
-        self.log = kept
+        # wholesale; the index invalidates (every position shifted).
+        if len(self.log) > LOG_CAP:
+            del self.log[: len(self.log) - LOG_CAP]
+            self._mast_gaps = None
+
+    def _mast_index_note(self, record: dict) -> None:
+        """Maintain the mast index across one append (O(1))."""
+        if record.get("kind") != "mast":
+            # a non-mast record: it widens the gap after the last mast
+            self._mast_pending += 1
+            return
+        if self._mast_gaps is not None:
+            self._mast_gaps.append(self._mast_pending)
+        self._mast_pending = 0
+
+    def _rebuild_mast_index(self) -> None:
+        """Rebuild the derived mast index from the log (O(len(log)))."""
+        gaps: deque[int] = deque()
+        pending = 0
+        for rec in self.log:
+            if rec.get("kind") == "mast":
+                gaps.append(pending)
+                pending = 0
+            else:
+                pending += 1
+        self._mast_gaps = gaps
+        self._mast_pending = pending
 
     def _evict_for(self, cell: tuple[int, int]) -> None:
         """Make room for one new cell at the rank cap.
@@ -1159,12 +1220,29 @@ class BeliefStore:
         # its evidence base re-cited from the log and its spent-ops
         # price re-accounted (the wrong-hypothesis cost stays recorded
         # even after refutation -- the book never deletes the lesson).
+        # PERF (night 68, the orchestrator's fix): the evidence base
+        # scan is now a ONE-PER-REFRESH shared site index built over
+        # the log (O(LOG_CAP) once), consumed per hypothesis at O(its
+        # members) -- the per-hypothesis full-log scan (64 hypotheses
+        # x LOG_CAP records x every dirty refresh) was ~13% of the
+        # gated window. IDENTICAL semantics: the index preserves the
+        # log order within each site bucket and the (window, kind,
+        # site) sort key is unique per record (the exactly-once window
+        # guards), so the sorted evidence equals the scanned version.
+        if self.hypotheses:
+            ev_index: dict[tuple[int, int], list[dict]] = {}
+            for rec in self.log:
+                site = rec.get("site")
+                if isinstance(site, (list, tuple)) and len(site) == 2:
+                    ev_index.setdefault((site[0], site[1]), []).append(rec)
+        else:
+            ev_index = {}
         for h in self.hypotheses:
-            self._maintain_structure(h)
+            self._maintain_structure(h, ev_index)
 
     # -- the structure book (GEO-11 slice 2, TZ 61.3) -------------------
 
-    def _maintain_structure(self, h: Hypothesis) -> None:
+    def _maintain_structure(self, h: Hypothesis, ev_index: dict | None = None) -> None:
         """Derive one hypothesis's structure-level fields from the map.
 
         PURE derivation, idempotent, deterministic (the refresh calls
@@ -1207,14 +1285,30 @@ class BeliefStore:
         #    IDENTICAL semantics (2-sequence equality; non-sequence
         #    sites -- None, a scalar -- never matched before and still
         #    never match).
-        member_sites = {(m[0], m[1]) for m in members}
-        evidence = [
-            dict(rec)
-            for rec in self.log
-            if isinstance(rec.get("site"), (list, tuple))
-            and len(rec["site"]) == 2
-            and (rec["site"][0], rec["site"][1]) in member_sites
-        ]
+        #    PERF (night 68, the orchestrator's fix): the shared
+        #    per-refresh site index (``ev_index`` from
+        #    refresh_hypotheses) replaces the whole-log scan per
+        #    hypothesis; a None caller (direct/test use) builds the
+        #    scan exactly as before -- the two paths select the same
+        #    records for unique (window, kind, site) keys (the
+        #    exactly-once window guards), and the (window, kind, site)
+        #    sort key is unique per record, so the sorted evidence is
+        #    identical either way.
+        if ev_index is not None:
+            evidence = [
+                dict(rec)
+                for m in members
+                for rec in ev_index.get((m[0], m[1]), ())
+            ]
+        else:
+            member_sites = {(m[0], m[1]) for m in members}
+            evidence = [
+                dict(rec)
+                for rec in self.log
+                if isinstance(rec.get("site"), (list, tuple))
+                and len(rec["site"]) == 2
+                and (rec["site"][0], rec["site"][1]) in member_sites
+            ]
         evidence.sort(key=lambda r: (
             int(r.get("window", r.get("tick", 0))),
             str(r.get("kind")),
