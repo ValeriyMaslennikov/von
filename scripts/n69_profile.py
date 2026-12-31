@@ -1,4 +1,8 @@
-"""Night-69 orchestrator profiling pass: the post-fix landscape -- the REGISTERED next candidate is the evidence MATERIALIZATION in refresh (dict copies + sort). Relative costs are what matter: VON_SURVEY_BRAIN gate-on cost.
+"""Night-69 orchestrator profiling pass: the post-fix landscape.
+
+The REGISTERED next candidate is the evidence MATERIALIZATION in
+refresh (dict copies + sort). Relative costs are what matter here;
+VON_SURVEY_BRAIN gate-on cost.
 
 Runs the same protocol window as the night-67 evo differential but under
 cProfile, dumping the top cumulative functions. Purpose: pin the two
@@ -7,7 +11,7 @@ REGISTERED candidates for the remaining ~3x gated-vs-ungated cost
 BEFORE any owner-gate flip decision. Relative costs are what matters
 here; the absolute y/s window is re-run on a quiet box after the corpus.
 
-Usage: VON_SURVEY_BRAIN=1 .venv/bin/python scripts/n68_profile.py
+Usage: VON_SURVEY_BRAIN=1 .venv/bin/python scripts/n69_profile.py
 """
 
 from __future__ import annotations
