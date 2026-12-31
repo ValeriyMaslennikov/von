@@ -99,6 +99,7 @@ class ScriptedBrain:
         beliefs_raw: dict | None = None,
         declined: tuple[tuple[int, int], ...] = (),
         lab_done: tuple[tuple[str, str], ...] = (),
+        declined_energy: tuple[tuple[tuple[int, int], float], ...] = (),
     ) -> None:
         self.known_deposits = set(known_deposits)
         self.explore_index = explore_index
@@ -144,6 +145,17 @@ class ScriptedBrain:
             tuple(c): str(r) for c, r in declined
         }
         self.lab_done: set[tuple[str, str]] = set(lab_done)
+        # GEO-11 remainder (N70-A, night 70, gated VON_SURVEY_BRAIN):
+        # the declined book's ENERGY CONTEXT -- the tank fraction each
+        # verdict was made at (the entry-level state the re-decline
+        # seam re-reads on every poll). Additive: an old pickle resumes
+        # empty, and an empty context reads HEALTHY (the survival bar
+        # precedes the ledger in decide(), so every decline the wired
+        # path itself records carries a healthy-context fraction; the
+        # re-open seam serves the states that path cannot reach).
+        self.declined_energy: dict[tuple[int, int], float] = {
+            tuple(c): float(f) for c, f in declined_energy
+        }
         # The confirmation probe: the world sets last_result ONLY on
         # refusals (a completed mining op is silent), so "we proposed
         # Mine and no refusal came back" is the CONTACT success event
@@ -273,6 +285,27 @@ class ScriptedBrain:
                 (obs.unit.x, obs.unit.y),
                 obs.tick,
             )
+        # GEO-11 remainder (N70-A, night 70, gated VON_SURVEY_BRAIN):
+        # the ENERGY-STATE RE-DECLINE. A decline is a function of the
+        # state it was made in; the entry carries its energy context
+        # (the tank fraction at the verdict). A poll that observes a
+        # MATERIALLY different state -- the recorded context sat below
+        # the survival line and the tank now reads at/above it (the
+        # shipped band: the same ENERGY_RESERVE_FRAC line the survival
+        # bar reads) -- re-opens the entry: the routing falls back to
+        # the ledger and the EXISTING decide path re-runs
+        # mine_or_decline (nothing is ever auto-committed). The other
+        # semantics stand: healthy-context declines ignore noise (the
+        # class crossing IS the hysteresis), context-less entries (old
+        # saves) read healthy and stay closed, and the book still
+        # resets on the hop.
+        if survey_brain.survey_brain_active() and self.declined:
+            _frac = survey_brain.decline_energy_frac(obs)
+            for _cell in survey_brain.reopen_declined(
+                self.declined_energy, _frac
+            ):
+                self.declined.pop(_cell, None)
+                self.declined_energy.pop(_cell, None)
         self.beliefs.refresh_hypotheses(obs.tick)
         wrecks = {(wx, wy): m for wx, wy, m in obs.visible_wrecks if m > 0}
 
@@ -410,6 +443,11 @@ class ScriptedBrain:
                     )
                     if not _mine_ok:
                         self.declined[(ux, uy)] = str(_reason)
+                        # N70-A: the verdict's energy context rides the
+                        # book (the re-decline seam's own record)
+                        self.declined_energy[(ux, uy)] = (
+                            survey_brain.decline_energy_frac(obs)
+                        )
                 if _mine_ok:
                     self.target = (ux, uy)
                     self.refuel_dry = False
@@ -504,6 +542,11 @@ class ScriptedBrain:
                     )
                     if not _ok:
                         self.declined[(x, y)] = str(_why)
+                        # N70-A: the verdict's energy context rides the
+                        # book (the re-decline seam's own record)
+                        self.declined_energy[(x, y)] = (
+                            survey_brain.decline_energy_frac(obs)
+                        )
                         continue
                 candidates.append((abs(x - ux) + abs(y - uy), x, y))
         if marginal_wait and not candidates:
@@ -626,6 +669,7 @@ class ScriptedBrain:
         # PLANET-LOCAL like the map -- a declined cell of the old world
         # says nothing about the new one.
         self.declined = {}
+        self.declined_energy = {}
         self.lab_done = set()
 
     # --- Save/load ---
@@ -651,6 +695,13 @@ class ScriptedBrain:
             "declined": [
                 [list(c), r] for c, r in sorted(self.declined.items())
             ],
+            # N70-A: the declined book's energy context (additive; an
+            # old pickle resumes without it -- the entries then read
+            # healthy and stay closed, no invented state).
+            "declined_energy": [
+                [list(c), round(float(f), 6)]
+                for c, f in sorted(self.declined_energy.items())
+            ],
             "lab_done": sorted(self.lab_done),
         }
 
@@ -669,6 +720,11 @@ class ScriptedBrain:
             declined=tuple(
                 (tuple(row[0]), str(row[1]))
                 for row in data.get("declined", ())
+                if isinstance(row, (list, tuple)) and len(row) == 2
+            ),
+            declined_energy=tuple(
+                (tuple(row[0]), float(row[1]))
+                for row in data.get("declined_energy", ())
                 if isinstance(row, (list, tuple)) and len(row) == 2
             ),
             lab_done=tuple(

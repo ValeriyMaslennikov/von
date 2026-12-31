@@ -1,8 +1,19 @@
-"""GEO-11 slice 1 + 2 (TZ PART XX 61, night 67): the survey-routing brain.
+"""GEO-11 slices 1-3 + the N70-A remainders (TZ PART XX 61, nights 67-70).
 
 GEO-11 SLICE 2 (night 67 wave 2, task N67-F) adds the EV SURVEY
 PLANNING (TZ 61.2), the STRUCTURE-level hypothesis consumption and the
 LLM advice seam (TZ 61.5) -- see the slice-2 sections below.
+
+GEO-11 REMAINDERS (night 70, task N70-A -- the two REGISTERED gaps the
+night-67/68 journals carried, closed here): (1) the ENERGY-STATE
+RE-DECLINE -- a decline is a function of the state it was made in, so
+the book entry carries its energy context and a poll that observes a
+materially different state re-opens it for re-evaluation by the EXISTING
+decide path; (2) the CROSS-WORLD DEEP EV SEARCH -- when the surface's
+prospects are exhausted/declined, a pure EV ranking of the NEXT world
+over the ship's geo_worlds records, priced with the honest round-trip
+ticket. Both ride the VON_SURVEY_BRAIN gate where behavior is wired and
+stay pure facts elsewhere.
 
 The PROSPECTOR'S OWN survey loop, wired into ScriptedBrain.decide under
 the VON_SURVEY_BRAIN gate (default 0 = the legacy corpus byte-identical;
@@ -72,6 +83,7 @@ from vnp_sim.units.beliefs import (
 from vnp_sim.world import sampling, sensing
 from vnp_sim.world.deposits import KIND_HARDNESS
 from vnp_sim.world.ore_deposits import (
+    KNOWLEDGE_DRESSING,
     PHASE_TARGETS,
     DepositModel,
     Economics,
@@ -217,6 +229,69 @@ def _energy_ok(obs: ObservationSnapshot, energy_kj: float) -> bool:
     """The physical budget gate: keep the survival reserve intact."""
     reserve = ENERGY_RESERVE_FRAC * obs.unit.battery_kwh
     return obs.unit.energy_kwh - energy_kj / 3600.0 >= reserve
+
+
+# ---------------- GEO-11 remainder 1 (N70-A, night 70): the energy re-decline --
+#
+# The night-67/68 registration: «повторная проверка при изменении
+# энергосостояния». A decline verdict is a function of the state it was
+# made in (the TZ 61 honesty rule); the energy context of that state is
+# the tank's own fraction of the battery, and the MATERIALITY line is
+# the shipped seam's own survival bar -- ENERGY_RESERVE_FRAC, the same
+# line decide()'s branch 1 and SurveyBudget.from_obs read (never a new
+# constant, never a new unit).
+
+
+def decline_energy_frac(obs: ObservationSnapshot) -> float:
+    """The poll's energy state: the tank's own fraction of the battery.
+
+    The shipped seam's own battery fraction -- the honest scalar the
+    decline's energy context records and every later poll re-reads.
+    """
+    cap = float(obs.unit.battery_kwh)
+    if cap <= 1e-9:
+        return 0.0
+    return max(0.0, float(obs.unit.energy_kwh)) / cap
+
+
+def decline_energy_marginal(frac: float) -> bool:
+    """The energy context's CLASS: below the survival reserve line.
+
+    A decline made below the line was made by a craft in survival mode
+    -- the state in which no op budget exists at all; above the line
+    the craft is operational (the line is the shipped band, and the
+    class crossing IS the hysteresis: noise on one side never fires).
+    """
+    return frac < ENERGY_RESERVE_FRAC
+
+
+def reopen_declined(
+    energy_book: dict[tuple[int, int], float], frac: float
+) -> tuple[tuple[int, int], ...]:
+    """The decline entries the poll's energy state RE-OPENS (N70-A).
+
+    A decline whose RECORDED context sat below the survival line (the
+    marginal state: the craft could afford nothing when the books said
+    no) is re-opened when the poll reads AT/ABOVE the line -- the
+    recovery events the registration names (battery refueled / reactor
+    recovered / solar season changed) are exactly the state changes that
+    can make a marginal-state decline wrong. Every other combination
+    stays closed: a healthy-context decline ignores ANY later healthy
+    state (noise or swing -- the wired recorder sits behind the
+    survival bar, so its own entries are healthy-context by
+    construction and this seam never fires on them), and an entry
+    without a context (a pre-N70-A save -- the old book's rows never
+    carried one) is not in the energy book at all and reads healthy:
+    never re-opened. The verdict itself is NEVER re-derived here -- the
+    entry simply leaves the book so the EXISTING decide path re-runs
+    mine_or_decline on the next pass (nothing is ever auto-committed).
+    """
+    return tuple(
+        cell
+        for cell in sorted(energy_book)
+        if decline_energy_marginal(float(energy_book[cell]))
+        and not decline_energy_marginal(frac)
+    )
 
 
 def choose_method(cell: CellBelief) -> str:
@@ -992,14 +1067,260 @@ def survey_plan(
     return SurveyPlan(verdict="route_on", ranked=ranked, best=None)
 
 
+# ------- GEO-11 remainder 2 (N70-A, night 70): the cross-world deep EV search --
+#
+# The night-67/68 registration: «глубокий EV-поиск между мирами». The
+# shipped survey_plan is the INTRA-WORLD optimum (pinned, untouched);
+# the registered gap is the NEXT-WORLD ranking -- when the surface's
+# prospects are exhausted/declined, which measured world maximizes the
+# expected value of the NEXT survey campaign. A PURE function of the
+# ship's own books (the ai_memory geo_worlds records -- own-measured or
+# second-hand inherited, with their confidence/provenance grades), the
+# current surface's residual state and the environment's own hop-menu
+# tickets: observations + books in, a ranked decision out; no truth
+# symbol, no random draw anywhere (the survey_plan discipline).
+
+#: The honest survey ticket's ROUND-TRIP factor: outbound + the same
+#: back (the my_bot survey-jump precedent, night 63 -- a prospector
+#: never flies one-way into a fuel trap on a guess). The one-way price
+#: is the ship's own hop-menu quote (the environment's row the fleet
+#: survey policy itself prices); the round trip is that ticket DOUBLED
+#: -- the same arithmetic my_bot's unmeasured-tour policy runs
+#: (2.0 x ticket x margin). Class-C registration: the brain-level seam
+#: publishes facts and carries NO adaptive margin (a margin is a
+#: policy actor's learned state; the brain is a fact engine).
+SURVEY_ROUND_TRIP = 2.0
+
+#: The advice's next-world rows cap (the advice's own bounded style:
+#: the cells cap at 8, the ledger at 4 -- the LLM context stays
+#: bounded; the full menu stays in the pilot's own hop-menu quote).
+NEXT_WORLD_ROWS = 8
+
+
+@dataclass(frozen=True)
+class WorldOption:
+    """One ranked NEXT-WORLD candidate (facts + prices, never scores).
+
+    ``world_class``: "measured" -- the record holds LIVE measured
+    cells (a kg book the EV can price); "surveyed" -- a record exists
+    but no live cell book (the first-pass richness row only, or every
+    measured cell dead by the record's own facts -- known, never
+    unknown, but unpriceable in the EV currency); "unknown" -- no
+    record at all (the never-known class; nothing about that body's
+    deposits is knowable from this ledger). ``expected_kg`` -- the
+    record's live measured cells, each dressed by its own knowledge
+    grade (the ledger's own KNOWLEDGE_DRESSING table), times the
+    record-level confidence (own 1.0, inherited degraded per
+    generation); ``round_trip_kg`` -- the honest survey ticket
+    (SURVEY_ROUND_TRIP x the menu's one-way quote); ``score`` -- the
+    value-per-cost the ranking reads (the SurveyOption.score
+    precedent); ``affordable`` -- the round-trip ticket against the
+    craft's own tank (None = the tank was not priced -- the honest
+    unpriced-unknown doctrine, never a silent pass or fail).
+    """
+
+    planet_id: str
+    world_class: str
+    provenance: str
+    measured_cells: int
+    live_cells: int
+    confidence: float
+    expected_kg: float
+    one_way_kg: float
+    round_trip_kg: float
+    score: float
+    affordable: bool | None
+
+    def sort_key(self) -> tuple:
+        """The ranking: measured worlds by EV score, then the bookless
+        worlds by the honest price of the look (the my_bot tour rule:
+        the unknown is ranked by the COST of asking, never by a
+        guess), ties break deterministically by planet id."""
+        if self.world_class == "measured":
+            return (0, -self.score, self.round_trip_kg, self.planet_id)
+        order = 1 if self.world_class == "surveyed" else 2
+        return (order, self.round_trip_kg, self.planet_id)
+
+
+def _record_live_rows(rec: dict) -> list[dict]:
+    """The record's LIVE measured rows: the measured cells its own
+    deposit-facts do not mark dead.
+
+    A cell the record's facts verdict 'refuted' (the world's one-shot
+    depletion) or 'decline' (the ledger verdict the measuring state
+    recorded) is not a live prospect for the book it rides -- the
+    wrong-hypothesis cost and the economic refusal stay recorded facts.
+    The verdicts themselves ride verbatim (an inherited record keeps
+    them at the record's confidence -- the values are the parent's
+    own words, never re-derived).
+    """
+    facts = rec.get("deposit_facts") or {}
+    dead = {
+        str(k)
+        for k, v in facts.items()
+        if isinstance(v, dict) and str(v.get("verdict")) in ("refuted", "decline")
+    }
+    live = []
+    for row in rec.get("measured") or ():
+        site = row.get("site")
+        if not isinstance(site, (list, tuple)) or len(site) != 2:
+            continue  # not a site row the packer ever wrote: skipped
+        try:
+            key = f"{int(site[0])},{int(site[1])}"
+        except (TypeError, ValueError):
+            continue  # never guessed onto a cell (the beliefs doctrine)
+        if key in dead:
+            continue
+        live.append(row)
+    return live
+
+
+def world_survey_plan(
+    geo_worlds: dict | None,
+    here_pid: str,
+    tickets: dict,
+    *,
+    fuel_kg: float | None = None,
+) -> tuple[WorldOption, ...]:
+    """The cross-world deep EV ranking (N70-A): the NEXT campaign's world.
+
+    PURE: the ship's geo_worlds records + the hop menu's one-way
+    tickets in; the ranked candidates out (identical inputs -> the
+    identical ranking; no truth symbol, no draw -- the audit battery
+    re-derives the ranking from the books). A world without a finite
+    menu ticket is not a candidate at all (no honest price, no
+    flight -- the menu's own not-published doctrine); the CURRENT
+    world never ranks (the ranking is for the NEXT campaign). The
+    ranking rule (the my_bot fleet precedent at the BRAIN level):
+    measured worlds by the EV score (the live book x confidence over
+    the round-trip ticket), the bookless after them by the price of
+    the look -- the unknown NEVER outranks a measured world on a
+    guess.
+    """
+    records = geo_worlds if isinstance(geo_worlds, dict) else {}
+    out: list[WorldOption] = []
+    for pid in sorted(tickets):
+        if str(pid) == str(here_pid):
+            continue  # the current world: the ranking is for the NEXT one
+        try:
+            one_way = float(tickets[pid])
+        except (TypeError, ValueError):
+            continue
+        if one_way != one_way or one_way <= 0.0:  # NaN / a free lunch: no honest price
+            continue
+        rec = records.get(str(pid))
+        if not isinstance(rec, dict):
+            rec = None
+        if rec is None:
+            out.append(WorldOption(
+                planet_id=str(pid),
+                world_class="unknown",
+                provenance="",
+                measured_cells=0,
+                live_cells=0,
+                confidence=0.0,
+                expected_kg=0.0,
+                one_way_kg=one_way,
+                round_trip_kg=SURVEY_ROUND_TRIP * one_way,
+                score=0.0,
+                affordable=_affordable(fuel_kg, SURVEY_ROUND_TRIP * one_way),
+            ))
+            continue
+        confidence = float(rec.get("confidence", 1.0) or 0.0)
+        measured = [r for r in (rec.get("measured") or ())
+                    if isinstance(r, dict) and isinstance(r.get("site"), (list, tuple))]
+        live = _record_live_rows(rec)
+        book = 0.0
+        for row in live:
+            grade = str(row.get("grade", ""))
+            book += float(row.get("mean", 0.0) or 0.0) * KNOWLEDGE_DRESSING.get(grade, 0.0)
+        expected = confidence * book
+        round_trip = SURVEY_ROUND_TRIP * one_way
+        out.append(WorldOption(
+            planet_id=str(pid),
+            world_class="measured" if live else "surveyed",
+            provenance=str(rec.get("provenance", "")),
+            measured_cells=len(measured),
+            live_cells=len(live),
+            confidence=confidence,
+            expected_kg=expected,
+            one_way_kg=one_way,
+            round_trip_kg=round_trip,
+            score=expected / max(round_trip, 1.0),
+            affordable=_affordable(fuel_kg, round_trip),
+        ))
+    return tuple(sorted(out, key=WorldOption.sort_key))
+
+
+def _affordable(fuel_kg: float | None, round_trip_kg: float) -> bool | None:
+    """The round-trip ticket against the craft's own tank.
+
+    The my_bot affordability arithmetic at the brain level (the tank
+    covers the round trip, the same comparison the fleet survey
+    policy runs); None = the tank was not priced -- the honest
+    unpriced unknown, never a silent verdict.
+    """
+    if fuel_kg is None:
+        return None
+    return fuel_kg + 1e-9 >= round_trip_kg
+
+
+def surface_residual(
+    beliefs: BeliefStore, declined: object = None
+) -> dict:
+    """The current surface's residual prospect state (the trigger facts).
+
+    ``live_prospects`` -- the map's non-refuted cells at/above the
+    doubt-band floor (the smallest honest prospect line: below it a
+    cell is noise, not a prospect); ``exhausted`` -- measurements
+    exist and NONE is a live prospect (an unmeasured map is NOT
+    exhausted -- the survey has not started); ``declined`` -- the
+    brain's economic memory count. These are the facts the deep EV
+    search's registered trigger reads (the surface's prospects
+    exhausted/declined -> the NEXT-world ranking is the live
+    question); published as facts, never as a hidden switch.
+    """
+    live = 0
+    refuted = 0
+    for cell in beliefs.cells.values():
+        if cell.refuted:
+            refuted += 1
+        elif p_usable(cell) >= P_DOUBT_FLOOR:
+            live += 1
+    try:
+        declined_n = len(declined or ())
+    except TypeError:
+        declined_n = 0
+    return {
+        "live_prospects": live,
+        "refuted": refuted,
+        "declined": declined_n,
+        "exhausted": bool(beliefs.cells) and live == 0,
+    }
+
+
 # ---------------- the LLM-pilot advice seam (TZ 61.5, GEO-11 slice 2) --------
 
 
 def survey_advice(
     beliefs: BeliefStore,
     obs: ObservationSnapshot,
+    *,
+    geo_worlds: dict | None = None,
+    here_pid: str = "",
+    tickets: dict | None = None,
+    fuel_kg: float | None = None,
+    declined: object = None,
 ) -> dict:
     """The compact factual survey summary for an LLM pilot's context.
+
+    N70-A (night 70): the optional keyword block feeds the CROSS-WORLD
+    deep EV search -- the ship's geo_worlds records, the hop menu's
+    one-way tickets, the craft's tank and the brain's declined book
+    (the surface's residual flags). Additive contract: the two-argument
+    call publishes EXACTLY the pre-N70-A keys (the next_worlds key
+    rides only when the world inputs are provided -- the advice adds
+    keys, never changes one).
 
     EVERYTHING the pilot needs to consume the route knowledge and the
     agent's own books, and NOTHING else: the belief rows (the map's
@@ -1072,7 +1393,7 @@ def survey_advice(
         for pid in sorted(_xrd_phases_at(obs, cell)):
             phases[pid] = route_material(pid) or ""
     budget = SurveyBudget.from_obs(obs)
-    return {
+    out = {
         "cells": cells,
         "structures": beliefs.structure_rows(cap=8),
         "ledger": ledger,
@@ -1089,6 +1410,42 @@ def survey_advice(
             "spent-ops price (wrong hypotheses stay recorded)"
         ),
     }
+    if geo_worlds is not None:
+        # N70-A: the cross-world deep EV search rides the advice (the
+        # ranked NEXT-world candidates + the current surface's residual
+        # flags -- additive keys only, gated on the caller providing
+        # the world inputs).
+        ranked = world_survey_plan(
+            geo_worlds, here_pid, tickets or {}, fuel_kg=fuel_kg
+        )
+        out["next_worlds"] = {
+            "here_residual": surface_residual(beliefs, declined),
+            "candidates": [
+                {
+                    "planet_id": o.planet_id,
+                    "class": o.world_class,
+                    "provenance": o.provenance,
+                    "measured_cells": o.measured_cells,
+                    "live_cells": o.live_cells,
+                    "confidence": round(o.confidence, 4),
+                    "expected_kg": round(o.expected_kg, 1),
+                    "one_way_kg": round(o.one_way_kg, 1),
+                    "round_trip_kg": round(o.round_trip_kg, 1),
+                    "score": round(o.score, 6),
+                    "affordable": o.affordable,
+                }
+                for o in ranked[:NEXT_WORLD_ROWS]
+            ],
+            "note": (
+                "the cross-world deep EV ranking (N70-A): each world's "
+                "LIVE measured book x its record confidence over the "
+                "honest round-trip ticket (outbound + the same back); "
+                "a bookless world ranks by the price of the look, "
+                "never by a guess -- the unknown never outranks a "
+                "measured one"
+            ),
+        }
+    return out
 
 
 # ---------------- the route-knowledge summary (TZ 61.5, GEO-11 slice 3) ------
