@@ -4598,12 +4598,25 @@ class WorldState:
                 k: {m: float(x) for m, x in sorted(v.items())}
                 for k, v in sorted(self.stored_contained_kg.items())
             }
+            d["stored_typed_kg"] = {
+                k: float(v) for k, v in sorted(self.stored_typed_kg.items())
+            }
+        # N70-B (night 70): the STRUCTURAL water companion rides under its
+        # OWN non-empty check -- the GEO-6 idiom used to nest it inside the
+        # contained-book block, so a water-bearing body with NO routable
+        # VON content (the pure hydrated blanket: serpentine/smectite
+        # carriers, zero routable elements) LOST its structural book on
+        # save, and the reloaded free fund then counted the mineral-bound
+        # water as free (exposed by this slice's save/load battery). The
+        # key appears exactly when the struct book is non-empty (a strict
+        # superset of the historical appearance; a pre-slice save loads
+        # verbatim; the water family's draw discipline now survives the
+        # round trip). The typed-mass basis' same coupling stays
+        # registered in NOTES.md (outside the water seam).
+        if self.stored_water_struct_kg:
             d["stored_water_struct_kg"] = {
                 k: float(v)
                 for k, v in sorted(self.stored_water_struct_kg.items())
-            }
-            d["stored_typed_kg"] = {
-                k: float(v) for k, v in sorted(self.stored_typed_kg.items())
             }
         # GEO-12 slice 3: the provenance + water-class depot books ride
         # under the same idiom (only when non-empty -- a pre-GEO-12 save
