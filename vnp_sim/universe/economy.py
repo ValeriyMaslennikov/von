@@ -978,6 +978,7 @@ class EconomyMixin:
         """
         ship = self.ships[ship_id]
         from vnp_sim.engineering import beneficiation as bf
+        from vnp_sim.engineering import reagents as rg
         from vnp_sim.engineering.production import (
             PROD_CHAIN,
             chain_budget_kg,
@@ -1060,6 +1061,13 @@ class EconomyMixin:
         if drawn <= 1e-9 or not carriers:
             return _refund("no_amenable_content")
 
+        # GEO-12 slice 4 (TZ 62.4): the LEACH route's own gate -- the
+        # plant's CURRENT acid mass (the tank row is the one authority;
+        # an empty tank keeps the registered no_reagent_circuit verdict
+        # whatever the carriers carry, and the auto-pick then skips the
+        # method exactly as before -- the honest differential).
+        _acid_kg = rg.acid_mass_kg(ship)
+
         def _plan_for(parcel: float, meth: str) -> bf.BeneficiationPlan:
             if parcel >= drawn - 1e-12:
                 rows, wfree, wstruct = carriers, water_kg, struct_kg
@@ -1077,6 +1085,7 @@ class EconomyMixin:
                 parcel_water_free_kg=wfree,
                 parcel_water_struct_kg=wstruct,
                 temp_c=surface.temperature_c,
+                acid_available_kg=_acid_kg,
             )
 
         # the method: EXPLICIT, or the honest auto-pick over the plan
@@ -1143,24 +1152,49 @@ class EconomyMixin:
         # ledger -- the concentrate's mass enters the hold here).
         if not bf.load_concentrate(ship, outcome.concentrate):
             return _refund("books_off")
+        # GEO-12 slice 4 (TZ 62.6): the LEACH route's acid DEBIT -- the
+        # reagent row leaves the tank (the campaign consumed it into the
+        # spent solution that rides the heap). The plan already gated the
+        # demand against this same tank row, so the debit cannot over-draw
+        # (the tank row is the one authority; the stocks partition mirrors
+        # it, the tailings-store rule).
+        if plan.acid_demand_kg > 0.0:
+            rg.acid_withdraw(
+                ship,
+                plan.acid_demand_kg,
+                self.tick,
+                campaign=f"{ship_id}:{self.tick}",
+            )
         stocks = ensure_stocks(ship)
+        if plan.acid_demand_kg > 0.0:
+            stocks.setdefault("reagents", {})[rg.ACID_KEY] = rg.acid_mass_kg(
+                ship
+            )
         ship.hold_kg += outcome.concentrate.mass_kg
-        # the heap files into the pond; the partition IS the store
+        # the heap files into the pond; the partition IS the store. A
+        # LEACH campaign's heap carries the SPENT ACID's mass -- acid that
+        # was already aboard -- so the hold gains the heap MINUS the acid
+        # it absorbed (the reagent mass never double-counts).
         heap_id = store_tailings_heap(ship, outcome.tailings.to_dict())
         stocks["tailings"] = (
             max(0.0, float(stocks.get("tailings", 0.0)))
             + outcome.tailings.tailings_kg
         )
-        ship.hold_kg += outcome.tailings.tailings_kg
+        ship.hold_kg += outcome.tailings.tailings_kg - plan.acid_demand_kg
         # the drawn mass left the surface: the concentrate and the heap
-        # boarded the ship, the DRY route's vapor vented at the plant (the
-        # booked off-stream, the slag precedent -- it never boards, but
-        # it DID leave the surface's tracked mass; the 17.1 ledger closes
-        # exactly: conc + heap + vapor == parcel + process water).
+        # boarded the ship, the DRY route's vapor / the LEACH route's
+        # calcination steam vented at the plant (the booked off-stream,
+        # the slag precedent -- it never boards, but it DID leave the
+        # surface's tracked mass). The 17.1 ledger closes exactly: for
+        # the physical methods conc + heap + vapor == parcel + process
+        # water; for the LEACH route conc + heap + steam - acid == parcel
+        # + water (the acid came from the ship's own tank, and its mass
+        # rides the heap home -- never a second surface export).
         surface.export_mass(
             outcome.concentrate.mass_kg
             + outcome.tailings.tailings_kg
             + plan.dried_vapor_kg
+            - plan.acid_demand_kg
         )
         ship.plant_wear = min(
             1.0, ship.plant_wear + plan.parcel_kg * SMELTER_WEAR_PER_KG
@@ -1193,6 +1227,235 @@ class EconomyMixin:
             drying_energy_j=round(plan.drying_energy_j, 1),
             water_demand_kg=round(plan.water_demand_kg, 1),
             dried_vapor_kg=round(plan.dried_vapor_kg, 1),
+            wear=round(ship.plant_wear, 4),
+            # GEO-12 slice 4 additive: the LEACH route's reagent row -- the
+            # acid the campaign consumed (the tank's debit) + the tank row
+            # it left; consumers tolerate the keys' absence (the
+            # backward-compatible rule, every pre-slice payload loads).
+            acid_consumed_kg=round(plan.acid_demand_kg, 3),
+            acid_tank=rg.acid_book(ship).to_dict(),
+        )
+        return True
+
+    def produce_reagent(self, ship_id: str, kg: float | None = None) -> bool:
+        """GEO-12 slice 4 (TZ PART XX 62.5/62.6): the ACID PLANT -- one
+        sulfide parcel -> the H2SO4 reagent BOOK + the Fe2O3 slag heap +
+        the H2 vent (the circuit behind the leaching seam).
+
+        The refine_ore-shaped verb the pure roast library awaited: it
+        draws a provenanced batch from the BASE DEPOT (the same
+        ``draw_depot`` discipline; the carrier rows re-derived from the
+        provenance book's typed bodies), roasts the parcel's
+        PYRITE/TROILITE rows (``reagents.roast_plan`` -- chalcopyrite
+        refuses honestly: its roast would slag its copper; the smelt
+        route owns that carrier), electrolyzes the O2 out of the depot's
+        FREE parcel moisture (the ISRU fund -- the S3 band prices it),
+        books the acid into the plant's TANK (the AcidBook row -- JSON
+        safe, additive; the stocks partition mirrors it), files the
+        Fe2O3-slag heap into the TAILINGS POND, vents the H2 co-product
+        with an additive counter (the o2_vented precedent -- no capture
+        stage in the acid plant; the staged LH2 line is the future
+        consumer seam), and pays the plant's energy window / wear / the
+        reactor banking exactly like refine_ore. The TZ 62.6 balance
+        closes inside ``apply_roast`` (parcel + water == acid + slag
+        heap + H2 vent, to 1e-9 or RAISES); the surface's 17.1 identity
+        stays exact through the export.
+
+        Refusals (each ATOMIC -- every draw refunded with its books):
+        prod_chain_off, not_landed, books_off, nothing_to_roast,
+        'untyped batch refuses the acid plant', no_roastable_sulfide,
+        no_water, plant_busy, hold_full.
+        """
+        ship = self.ships[ship_id]
+        from vnp_sim.engineering import beneficiation as bf
+        from vnp_sim.engineering import reagents as rg
+        from vnp_sim.engineering.production import (
+            PROD_CHAIN,
+            chain_budget_kg,
+            ensure_stocks,
+            store_tailings_heap,
+        )
+        from vnp_sim.engineering.quality import SMELTER_WEAR_PER_KG
+        from vnp_sim.engineering.refinery import books_active
+        from vnp_sim.world import ore_deposits as _od
+
+        if not PROD_CHAIN:
+            return self._fail(ship, "prod_chain_off")
+        if ship.state != "LANDED":
+            return self._fail(ship, "not_landed")
+        if not books_active():
+            # the acid plant is a TYPED-books consumer by construction:
+            # the parcel provenance, the acid book and the slag heap all
+            # ride the typed seams; a closed gate leaves the verb
+            # refusing before one book moves (the beneficiate rule).
+            return self._fail(ship, "books_off")
+        surface = self.get_surface(ship.planet_id)
+        depot_ore = sum(
+            sum(tbl.values()) for tbl in surface.stored_parcel_dep_kg.values()
+        )
+        if depot_ore <= 1e-9:
+            return self._fail(ship, "nothing_to_roast")
+        space = ship.hold_cap_kg - ship.hold_kg
+        if space <= 1e-9:
+            return self._fail(ship, "hold_full")
+        want = depot_ore if kg is None else min(float(kg), depot_ore)
+        batch = min(want, space)
+        if batch <= 1e-9 or surface.draw_depot(batch) <= 1e-9:
+            return self._fail(ship, "nothing_to_roast")
+
+        def _refund(reason: str) -> bool:
+            surface.put_depot_exact()
+            return self._fail(ship, reason)
+
+        def _rows_and_water():
+            """The CURRENT draw's carrier rows + water companions (the
+            draw's own books; re-read after any partial return)."""
+            dep_draw = getattr(surface, "_last_draw_dep", None) or {}
+            book_draw = getattr(surface, "_last_draw_book", None) or {}
+            parcel = sum(sum(t.values()) for t in dep_draw.values())
+            water = sum(w for _, w in book_draw.values())
+            merged: dict[str, list] = {}
+            for kind in sorted(dep_draw):
+                for did in sorted(dep_draw[kind]):
+                    dep = surface._typed_index.get(did)
+                    if dep is None:
+                        # a provenance row naming no attached body: the
+                        # typed truth detached -- the honest refusal.
+                        return None, 0.0, 0.0
+                    rows = _od.parcel_carrier_rows(
+                        dep, float(dep_draw[kind][did])
+                    )
+                    for pid, ore_kg, content in rows:
+                        row = merged.setdefault(pid, [0.0, {}])
+                        row[0] += ore_kg
+                        for m, v in content.items():
+                            row[1][m] = row[1].get(m, 0.0) + v
+            carriers = tuple(
+                bf.CarrierSlice(pid, row[0], dict(row[1]))
+                for pid, row in sorted(merged.items())
+                if row[0] > 0.0
+            )
+            return carriers, parcel, water
+
+        carriers, drawn, water_kg = _rows_and_water()
+        # every kilogram of the drawn batch must name a typed body (the
+        # beneficiate discipline: the plant never runs on untyped rock).
+        if carriers is None or drawn < sum(
+            getattr(surface, "_last_draw", {}).values()
+        ) - 1e-6:
+            return _refund("untyped batch refuses the acid plant")
+        if drawn <= 1e-9 or not carriers:
+            return _refund("no_roastable_sulfide")
+
+        def _plan_for(parcel: float) -> rg.RoastPlan:
+            if parcel >= drawn - 1e-12:
+                rows, water = carriers, water_kg
+            else:
+                f = parcel / drawn
+                rows = tuple(
+                    bf.CarrierSlice(
+                        c.phase, c.ore_kg * f,
+                        {m: v * f for m, v in c.content.items()},
+                    ) for c in carriers
+                )
+                water = water_kg * f
+            return rg.roast_plan(parcel, rows, parcel_water_kg=water)
+
+        plan = _plan_for(drawn)
+        if not plan.applicable:
+            return _refund(plan.refusal)
+        # the process water (the contact step + the electrolysis feed)
+        # draws from the depot's FREE parcel moisture (the ISRU fund).
+        avail = surface.free_depot_water_kg()
+        if plan.water_demand_kg > avail + 1e-9:
+            return _refund("no_water")
+        # the power window paces the batch (the plan's own energy per kg;
+        # the excess draw returns with its books -- the beneficiate rule).
+        j_per_kg = plan.energy_j / drawn
+        budget = chain_budget_kg(ship, self.tick, j_per_kg, self._chain_flux(ship))
+        if budget <= 1e-9:
+            return _refund("plant_busy")
+        if budget + 1e-9 < drawn:
+            back = surface.put_depot_part(drawn - budget)
+            if back <= 1e-9:
+                return _refund("plant_busy")
+            carriers, drawn, water_kg = _rows_and_water()
+            if not carriers or drawn <= 1e-9:
+                return _refund("nothing_to_roast")
+            plan = _plan_for(drawn)
+            if not plan.applicable:
+                return _refund(plan.refusal)
+        # execute: the acid out, the slag heap left (the TZ 62.6 balance
+        # closes inside apply_roast or RAISES -- the water draw follows:
+        # a raising plan never drinks the fund).
+        try:
+            outcome = rg.apply_roast(
+                plan,
+                heap_id=f"{ship_id}:{self.tick}:roast",
+                tick=self.tick,
+                source_id=f"{ship_id}:{self.tick}",
+            )
+        except ValueError as exc:
+            return _refund(f"roast_refused: {exc}")
+        if plan.water_demand_kg > 0.0:
+            surface.draw_depot_water(plan.water_demand_kg)
+        # the acid boards the TANK (the book; the stocks partition mirrors
+        # the row -- the tailings-store one-ledger rule).
+        rg.acid_deposit(
+            ship, outcome.acid_kg, self.tick, campaign=f"{ship_id}:{self.tick}"
+        )
+        stocks = ensure_stocks(ship)
+        stocks.setdefault("reagents", {})[rg.ACID_KEY] = rg.acid_mass_kg(ship)
+        ship.hold_kg += outcome.acid_kg
+        # the H2 co-product vents at the plant (the additive counter, the
+        # o2_vented precedent -- a booked fact, never a silent discard).
+        if outcome.h2_vented_kg > 0.0:
+            ship.h2_vented_kg = (
+                float(getattr(ship, "h2_vented_kg", 0.0) or 0.0)
+                + outcome.h2_vented_kg
+            )
+        # the slag heap files into the pond; the partition IS the store
+        heap_id = store_tailings_heap(ship, outcome.tailings.to_dict())
+        stocks["tailings"] = (
+            max(0.0, float(stocks.get("tailings", 0.0)))
+            + outcome.tailings.tailings_kg
+        )
+        ship.hold_kg += outcome.tailings.tailings_kg
+        # the drawn mass left the surface: the acid and the heap boarded,
+        # the H2 vented at the plant -- the 17.1 ledger closes exactly
+        # (acid + heap + H2 == parcel + the drawn process water).
+        surface.export_mass(
+            outcome.acid_kg
+            + outcome.tailings.tailings_kg
+            + outcome.h2_vented_kg
+        )
+        ship.plant_wear = min(
+            1.0, ship.plant_wear + plan.parcel_kg * SMELTER_WEAR_PER_KG
+        )
+        # V-9 fix (see refine_ore): bank BEFORE the stamp.
+        self._bank_reactor_chain_work(ship)  # PHASE 3-R: the bus worked
+        ship.chain_tick = self.tick
+        # V-8b (TZ-SIM-DEEPENING §18): the new window starts clean.
+        ship.burn_draw_w_s = 0.0
+        ship.zbo_draw_w_s = 0.0  # N43: the coolers' window closes with it
+        self._record_chain_op("produce_reagent")  # the proven-practice ledger
+        self._emit(
+            "REAGENT_PRODUCED",
+            ship_id=ship_id,
+            planet_id=ship.planet_id,
+            parcel_kg=round(plan.parcel_kg, 1),
+            sulfide_kg=round(plan.sulfide_kg, 1),
+            acid_kg=round(outcome.acid_kg, 1),
+            fe2o3_slag_kg=round(outcome.fe2o3_kg, 1),
+            o2_kg=round(plan.o2_kg, 1),
+            h2_vented_kg=round(outcome.h2_vented_kg, 1),
+            water_demand_kg=round(plan.water_demand_kg, 1),
+            roast_energy_j=round(plan.roast_energy_j, 1),
+            electro_energy_j=round(plan.electro_energy_j, 1),
+            energy_j=round(plan.energy_j, 1),
+            acid_tank=rg.acid_book(ship).to_dict(),
+            tailings_heap_id=heap_id,
+            tailings_book=outcome.tailings.to_dict(),
             wear=round(ship.plant_wear, 4),
         )
         return True

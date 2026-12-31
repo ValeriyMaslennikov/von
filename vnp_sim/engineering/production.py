@@ -370,6 +370,9 @@ def partitions_total(stocks: dict[str, Any]) -> float:
     # Slice 7 (TZ-STAGE-OBJECTS §6.6 п.2): the per-alloy typed scrap table
     # rides the partition invariant -- recycled KNOWN alloys are hold mass
     # the same gram-for-gram as everything else.
+    # GEO-12 slice 4 (TZ 62.5/62.6): the REAGENT tanks are hold mass too
+    # (the acid the plant produced boards the ship) -- additive with a
+    # default 0, so every pre-slice partition pin stays bit-identical.
     return (
         float(stocks.get("ore", 0.0))
         + float(stocks.get("feedstock", 0.0))
@@ -378,6 +381,7 @@ def partitions_total(stocks: dict[str, Any]) -> float:
         + sum(float(v) for v in stocks.get("alloy_scrap", {}).values())
         + sum(float(v) for v in stocks.get("materials", {}).values())
         + sum(float(v) for v in stocks.get("spares", {}).values())
+        + sum(float(v) for v in stocks.get("reagents", {}).values())
     )
 
 

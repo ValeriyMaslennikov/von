@@ -50,15 +50,19 @@ What this module owns
 The honest limitations (registered, never silently bypassed)
 ------------------------------------------------------------
 * FLOTATION needs WATER and a COLLECTOR (a xanthate-class reagent). VON
-  has NO reagent production chain: the table carries only the
-  COLLECTORLESS rougher shares (low, Class-C, explicitly marked) and
-  ``method_facts()`` publishes the limitation. A future reagent slice
-  re-prices the table; until then the plan REFUSES nothing but reports
-  the low shares and the 2.0 kg/kg water demand the seam must fund.
-* SELECTIVE LEACHING needs an ACID circuit -- the honest refusal
-  ``no_reagent_circuit`` (the method exists in the vocabulary so the AI
-  layer can SEE why it is unavailable; the refusal is a first-class
-  outcome, not a silent skip).
+  has NO collector synthesis and never will in this design: the table
+  carries only the COLLECTORLESS rougher shares (low, Class-C, explicitly
+  marked) and ``method_facts()`` publishes the limitation
+  (reagents.FLOTATION_COLLECTORLESS_SHARES pins the unchanged pin). The
+  plan REFUSES nothing but reports the low shares and the 2.0 kg/kg
+  water demand the seam must fund.
+* SELECTIVE LEACHING needs an ACID circuit -- GEO-12 slice 4 DELIVERS it
+  (``engineering/reagents.py``: the sulfide roast -> H2SO4 book). The
+  method's verdict flips on the funded circuit: an acid-less caller
+  still gets the honest refusal ``no_reagent_circuit`` (the registered
+  differential, unchanged); a funded plant gets the leach plan at the
+  anchored Class-B band. The refusal stays a first-class outcome, never
+  a silent skip.
 * The GEOLOGIC boron carriers (evaporitic borates) are the world side's
   registered remainder; a parcel's B2O3-flux book rows ride the content
   tables like any row (refinery.B2O3_FLUX_KEY is the registered row
@@ -75,6 +79,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from vnp_sim.engineering.reagents import LEACH_RECOVERY
 from vnp_sim.engineering.refinery import (
     WATER_CLASS_ADSORBED_J_PER_KG,
     WATER_DRYING_J_PER_KG_H2O,
@@ -170,12 +175,22 @@ DEFAULT_FEED_P80_M: float = 10e-3
 #:   quartz), DRY -- the honest advantage on airless bodies: sands
 #:   circuits recover 80-90%: 0.85. Native metals conduct: 0.85-0.90.
 #: flotation -- THE HONEST LIMITATION: sulfide flotation needs WATER
-#:   and a COLLECTOR (a xanthate-class reagent); VON has NO reagent
-#:   production. The entries are the COLLECTORLESS rougher shares ONLY
-#:   (Class-C: chalcopyrite's native hydrophobicity recovers ~30-60% in
-#:   collectorless lab flotation; the industrial 85-92% is unreachable
-#:   without the reagent circuit): chalcopyrite 0.35, pyrite 0.25.
-#:   A future reagent slice re-prices this table.
+#:   and a COLLECTOR (a xanthate-class reagent); VON has NO collector
+#:   synthesis and never will in this design. The entries are the
+#:   COLLECTORLESS rougher shares ONLY (Class-C: chalcopyrite's native
+#:   hydrophobicity recovers ~30-60% in collectorless lab flotation; the
+#:   industrial 85-92% is unreachable without the collector): chalcopyrite
+#:   0.35, pyrite 0.25 -- reagents.FLOTATION_COLLECTORLESS_SHARES pins
+#:   them UNCHANGED (GEO-12 slice 4 delivers the acid circuit, never the
+#:   collector).
+#: leaching -- THE ACID ROUTE (GEO-12 slice 4, TZ 62.4/62.5): the
+#:   applicability row for the OXIDIZED/silicate-bearing carriers the
+#:   physical methods cannot reach. The AUTHORITATIVE table lives in
+#:   ``engineering/reagents.py`` (LEACH_RECOVERY -- the Class-B band
+#:   anchored on heap-leach practice, sources there); the row below is its
+#:   published copy (one table, pinned equal in tests/test_reagents.py).
+#:   NO liberation coupling on the leach (the acid reaches unliberated
+#:   grains through the pore network -- the registered simplification).
 METHOD_RECOVERY: dict[str, dict[str, float]] = {
     "magnetic": {
         "magnetite": 0.90,
@@ -204,6 +219,7 @@ METHOD_RECOVERY: dict[str, dict[str, float]] = {
         "chalcopyrite": 0.35,
         "pyrite": 0.25,
     },
+    "leaching": dict(LEACH_RECOVERY),
 }
 
 #: The weakly magnetic carriers: pulling them needs the HIGH-FIELD
@@ -248,10 +264,12 @@ METHODS: tuple[str, ...] = (
 )
 
 #: THE HONEST REFUSAL of the leaching route (TZ 62.4: selective
-#: leaching of oxides/carbonates needs an ACID circuit; VON has no acid
-#: production chain -- the refusal is a first-class outcome the AI layer
-#: can read, never a silent skip; reagent production is the registered
-#: future slice that re-opens it).
+#: leaching of oxides/silicates needs an ACID circuit). GEO-12 slice 4
+#: delivers the circuit (``engineering/reagents.py``): the refusal now
+#: fires only for an UNFUNDED plant (the acid book empty or below the
+#: demand) -- the registered differential, the same name slice 2
+#: registered (a first-class outcome the AI layer reads, never a silent
+#: skip); the funded plant gets the leach plan.
 LEACHING_REFUSAL: str = "no_reagent_circuit"
 
 #: The refusal vocabulary of the circuit (the plan's ``refusal`` field).
@@ -395,6 +413,9 @@ class BeneficiationPlan:
     this parcel and why), never an exception. ``residual_content`` is
     the heap's per-material book (what the method did NOT recover --
     the non-amenable carriers' rows included, never a silent loss).
+    ``acid_demand_kg`` is the LEACH route's reagent demand (0 for every
+    physical method; the acid-plant book debits it at the seam -- the
+    TZ 62.6 reagent row, GEO-12 slice 4).
     """
 
     method: str
@@ -418,6 +439,7 @@ class BeneficiationPlan:
     dried_vapor_kg: float
     water_class_mix: dict[str, float]
     parcel_water_kg: float
+    acid_demand_kg: float = 0.0
 
     @property
     def applicable(self) -> bool:
@@ -463,6 +485,7 @@ class BeneficiationPlan:
             "dried_vapor_kg": self.dried_vapor_kg,
             "water_class_mix": dict(self.water_class_mix),
             "parcel_water_kg": self.parcel_water_kg,
+            "acid_demand_kg": self.acid_demand_kg,
         }
 
 
@@ -567,6 +590,7 @@ def beneficiation_plan(
     temp_c: float | None = None,
     grind_p80_m: float | None = None,
     feed_p80_m: float = DEFAULT_FEED_P80_M,
+    acid_available_kg: float = 0.0,
 ) -> BeneficiationPlan:
     """The applicability gate + the campaign plan for ONE method (TZ 62.4).
 
@@ -589,6 +613,10 @@ def beneficiation_plan(
                     finer amenable carriers honestly get less).
       feed_p80_m -- the parcel's as-mined size (the run-of-mine default;
                     mineral sands pass their own fine feed).
+      acid_available_kg -- the acid plant tank's CURRENT H2SO4 mass
+                    (GEO-12 slice 4; 0 = the unfunded plant, the
+                    registered LEACHING_REFUSAL verdict -- byte-identical
+                    for every pre-slice caller).
 
     Returns the plan (applicable or refused -- ``refusal`` names the
     honest reason). NO universal recovery anywhere: the yield rows are
@@ -638,9 +666,55 @@ def beneficiation_plan(
     if method not in METHODS:
         return _refused(REFUSAL_UNKNOWN_METHOD)
     if method == "leaching":
-        # THE HONEST REFUSAL (TZ 62.4): no acid/reagent production chain
-        # exists in VON -- registered, visible, never silently skipped.
-        return _refused(LEACHING_REFUSAL)
+        # GEO-12 SLICE 4 (TZ 62.4/62.5): the ACID route. The acid gate
+        # refuses FIRST (an unfunded plant keeps the slice-2 registered
+        # verdict -- the honest differential); a funded plant gets the
+        # leach campaign's own chemistry (reagents.leach_facts: the
+        # Class-B heap-leach band, the acid demand, the Fe3+ sludge row,
+        # the calcined-oxide product that feeds the EXISTING smelt seam).
+        from vnp_sim.engineering.reagents import leach_facts
+
+        facts = leach_facts(
+            parcel,
+            rows,
+            _nonneg("acid_available_kg", acid_available_kg),
+            parcel_water_kg=parcel_water,
+            leaching_refusal=LEACHING_REFUSAL,
+            refusal_not_amenable=REFUSAL_NOT_AMENABLE,
+            refusal_no_content=REFUSAL_NO_CONTENT,
+        )
+        if facts.refusal:
+            return _refused(facts.refusal)
+        return BeneficiationPlan(
+            method=method,
+            parcel_kg=parcel,
+            refusal="",
+            amenable=facts.amenable,
+            grind_p80_m=feed_p80_m,  # the ROM crush the leach runs on
+            work_index_kwh_per_t=0.0,  # no comminution duty (registered)
+            liberation={},  # no liberation coupling (registered)
+            recovery_shares=dict(facts.recovery_shares),
+            concentrate_kg=facts.concentrate_kg,
+            concentrate_content=dict(facts.concentrate_content),
+            residual_content=dict(facts.residual_content),
+            tailings_kg=(
+                parcel
+                + facts.acid_demand_kg
+                + facts.water_demand_kg
+                - facts.concentrate_kg
+                - facts.steam_kg
+            ),
+            grind_energy_j=0.0,
+            sep_energy_j=facts.energy_j,
+            drying_energy_j=0.0,
+            energy_j=facts.energy_j,
+            water_demand_kg=facts.water_demand_kg,
+            heap_water_kg=facts.heap_water_kg,
+            dried_vapor_kg=facts.steam_kg,  # the calcination steam (vent)
+            water_class_mix=dict(water_mix),
+            parcel_water_kg=parcel_water,
+            acid_demand_kg=facts.acid_demand_kg,
+        )
 
     table = METHOD_RECOVERY[method]
     amenable = tuple(sorted(sl.phase for sl in rows if sl.phase in table))
@@ -798,7 +872,12 @@ def apply_beneficiation(
     )
     heap = book_from_beneficiation(
         parcel_kg=plan.parcel_kg,
-        process_water_kg=plan.water_demand_kg,
+        # GEO-12 slice 4 (TZ 62.6): a LEACH campaign's liquid feed
+        # includes the consumed ACID mass (the reagent row of the
+        # balance -- the spent solution rides the heap); the physical
+        # methods keep the historical single-water term verbatim
+        # (acid_demand_kg == 0 for them, bit-identical).
+        process_water_kg=plan.water_demand_kg + plan.acid_demand_kg,
         concentrate_kg=plan.concentrate_kg,
         concentrate_content=plan.concentrate_content,
         residual_content=plan.residual_content,
@@ -814,6 +893,7 @@ def apply_beneficiation(
         "grind_energy_j": plan.grind_energy_j,
         "sep_energy_j": plan.sep_energy_j,
         "drying_energy_j": plan.drying_energy_j,
+        "acid_consumed_kg": plan.acid_demand_kg,  # GEO-12 slice 4
     }
     return BeneficiationOutcome(
         concentrate=conc,
@@ -835,8 +915,11 @@ def method_facts() -> list[dict[str, Any]]:
         "flotation": "collectorless only -- VON has no reagent production "
         "(a xanthate-class collector); the shares are the low collectorless "
         "rougher band, Class-C",
-        "leaching": f"REFUSED ({LEACHING_REFUSAL}) -- selective leaching "
-        "needs an acid circuit VON does not have",
+        "leaching": f"applicable ONLY with the H2SO4 book funded (the "
+        f"acid circuit, GEO-12 slice 4); an unfunded plant refuses "
+        f"{LEACHING_REFUSAL} -- the oxidized/silicate carriers at the "
+        f"heap-leach Class-B band, the Fe3+ sludge to the heap, the "
+        f"calcined oxide into the smelt route",
         "electrostatic": "DRY process: the free/adsorbed parcel water is "
         "driven off first (the drying duty, a booked off-stream)",
         "magnetic": "weakly magnetic carriers (ilmenite, hematite) engage "
