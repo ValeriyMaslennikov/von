@@ -247,7 +247,7 @@ def test_the_fifteen_condition_classes_all_have_representatives(scan,
             p for p, e in entries.items() if len(_kinds(e)) >= 4),
         # the honest scan gap: no seed-42 body is resource-deficient --
         # the GEO-7 Class-anchor world is the registered representative
-        "resource-deficient": frozenset(worlds),
+        "resource-deficient": frozenset({"insufficient"}) & set(worlds),
     }
     assert tuple(reps) == CLASSES
     for cls, members in reps.items():

@@ -219,7 +219,7 @@ def _sms_fixture():
 def _corpus(scan, worlds):
     """Every (planet, history, provinces, typed) the audit runs over: the
     22 scan bodies + the 7 scenario worlds + the twin pair + the surgical
-    SMS fixture -- 32 worlds, 680+ deposits."""
+    SMS fixture -- 32 worlds, 649 deposits (the pinned census below)."""
     _sim, entries = scan
     out = list(entries.values())
     out += [
