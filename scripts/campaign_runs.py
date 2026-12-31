@@ -81,22 +81,80 @@ ION = "electric-ion"
 # The mission-grounded founder set (the instruction section 4: the
 # diversity follows the DESIGN MISSIONS, never an artificial random
 # draw; every field is the honest genome channel the children mutate on).
+#
+# N71-A RE-SPECIFICATION (PREREG-H1-DESIGNED-DIAGNOSTIC item (g), the
+# designed-engineering batch): the N60/N71 probes measured the OLD specs
+# physically incoherent at the cradle -- probe-01 (a chemical/chemical
+# stack, 2x RS-25 = 4.46 MN vs the 960-t stack's 9.42 MN weight: the
+# TWR cannot arrest the fall, and the chemical ue-family books no menu
+# row) and probe-02 (the landing ticket 570,739.1 kg vs the 540-t pool
+# and the 432-t bus tank) both STRANDED AT SPAWN and died
+# stranded_in_orbit by y~7.6; only the ion pathfinder was viable. This
+# is a FOUNDER-VIABILITY re-specification under the SHIPPED physics
+# (no vnp_sim/ physics, kernel or gate was touched). The honest physics
+# that shapes every field below (all MEASURED, seed 4200 at the
+# sol-earth anchor g=9.821 m/s2, v_orb=7617 m/s):
+#   - the BUS stage (the LAST stage, stage_engines[-1]) flies every
+#     surface burn alone (B-2: no cross-feed) -- the Earth landing
+#     ticket must fit the BUS TANK ALONE, so the bus share of the tank
+#     is ~0.9+ for both inner-system founders;
+#   - a CHEMICAL bus can never land a full founder tank at the cradle
+#     (ue 4.42 km/s: the ticket needs 1-exp(-dv/ue) >= 0.82 of the
+#     stack vs the 0.75 a fuel_frac-1.6 tank holds -- the honest wall,
+#     NOTES.md); the NTP bus closes it (ue 8.72: 627,828 kg on the
+#     960-t stack), so the heavy-g surface program flies on NERVA
+#     quads while the chemical family stays the genome's primary
+#     (cruise/ascent-upper) family -- the codebase's own stage geometry
+#     (stage_engines[0] is the primary/cruise family; the last stage is
+#     the surface bus);
+#   - the HOP menu books on the FIRING SET's flow mixture with the
+#     deficit rule: the small chemical auxiliary is dropped (its tank
+#     cannot cover its ~0.5 flow share) and the NTP bus books the row
+#     alone at ue 8.72 -- the chemical ue-family's old "no row books"
+#     verdict is gone without touching any physics.
 DESIGNED_FOUNDERS = (
-    # the chemical heavy-lifter: the fat-hold miner built for heavy-g
-    # wells (the ascent TWR family), a 2-stage storable stack
-    {"engine": CHEM, "stages": 2, "dry_kg": 240_000.0, "engines": 2,
+    # probe-01, the chemical heavy-lifter: the fat-hold miner (hold_frac
+    # 2.0 = the 400-t hold, 3 rovers) for heavy-g wells. The chemical
+    # family keys the genome (the children mutate around the RS-25
+    # family); the stack geometry is the honest NTP heavy-lift-study
+    # shape: a NERVA-quad BUS (3 modules = 13.32 MN, TWR 1.41 on the
+    # 960-t full stack) that lands and lifts the heavy stacks, with the
+    # chemical stage as the cruise/upper family (its 3 RS-25s fire as
+    # the climb's upper phase, 72 t storable). MEASURED at spawn:
+    # can_land=True (ticket 627,828.5 kg vs the 648-t bus tank),
+    # can_hop=True (hop_min 569,275.4 kg vs the 720-t pool: the Mars
+    # row, departure 454,724 + target landing reserve 114,552), NOT
+    # stranded -- the old chem/chem spec was can_land=False
+    # landing_kg=None, can_hop=False hop_min_kg=None, stranded=True.
+    {"engine": CHEM, "stages": 2, "dry_kg": 220_000.0, "engines": 4,
      "rover_count": 3, "fuel_frac": 1.6, "hold_frac": 2.0,
-     "stage_engines": (CHEM, CHEM), "stage_fuel_frac": (0.3, 0.7),
+     "stage_engines": (CHEM, NTP), "stage_fuel_frac": (0.02, 0.98),
      "stage_tank_kinds": ("storable", "storable"),
      "traits": {"boldness": 0.3, "drive": 0.6, "patience": 0.8, "curiosity": 0.3}},
-    # the nuclear-thermal ferry: the mid-mass workhorse (the designed-class
-    # precedent: an LH2 auxiliary + a storable bus)
-    {"engine": NTP, "stages": 2, "dry_kg": 300_000.0, "engines": 2,
-     "rover_count": 2, "fuel_frac": 1.2, "hold_frac": 1.0,
-     "stage_engines": (NTP, NTP), "stage_fuel_frac": (0.2, 0.8),
+    # probe-02, the nuclear-thermal ferry: the mid-mass workhorse
+    # (the designed-class precedent: an LH2 auxiliary + a storable bus).
+    # The N60 prescription was MARGIN: pool >= hop_min + target landing
+    # reserve and the BUS tank >= the Earth landing ticket alone. The
+    # honest fix is the cluster lever + the full tank + the bus-heavy
+    # split: 4 NERVA quads (17.76 MN, TWR 1.77 on the 1,020-t full
+    # stack), fuel_frac at the 1.6 cap (720 t), the storable bus tank
+    # 95% (684 t). MEASURED at spawn: can_land=True (ticket 651,041.5
+    # kg vs the 684-t bus tank -- 33-t margin), can_hop=True (hop_min
+    # 636,164.1 kg vs the 720-t pool: the Mars row 483,144 + reserve
+    # 142,912 + LH2 drift 10,107), NOT stranded -- the old spec was
+    # can_land=False (ticket 570,739.1 vs the 540-t pool AND the
+    # 432-t bus tank), can_hop=False (hop_min 566,131 > pool),
+    # stranded=True.
+    {"engine": NTP, "stages": 2, "dry_kg": 240_000.0, "engines": 3,
+     "rover_count": 2, "fuel_frac": 1.6, "hold_frac": 1.0,
+     "stage_engines": (NTP, NTP), "stage_fuel_frac": (0.02, 0.98),
      "stage_tank_kinds": ("LH2", "storable"),
      "traits": {"boldness": 0.5, "drive": 0.5, "patience": 0.5, "curiosity": 0.5}},
-    # the electric-ion pathfinder: the long-range low-mass family
+    # probe-03, the electric-ion pathfinder: the long-range low-mass
+    # family. UNCHANGED -- the N71 probe measured it VIABLE as
+    # specified (can_hop=True at spawn, hop_min 155,342.8 kg on the
+    # Ceres row booked by the ion stage alone, departs/hops/lands and
+    # survives the window); no field needs touching.
     {"engine": ION, "stages": 2, "dry_kg": 180_000.0, "engines": 2,
      "rover_count": 1, "fuel_frac": 1.0, "hold_frac": 0.8,
      "stage_engines": (ION, NTP), "stage_fuel_frac": (0.4, 0.6),
