@@ -1164,8 +1164,12 @@ def _record_live_rows(rec: dict) -> list[dict]:
     for row in rec.get("measured") or ():
         site = row.get("site")
         if not isinstance(site, (list, tuple)) or len(site) != 2:
-            continue
-        if f"{int(site[0])},{int(site[1])}" in dead:
+            continue  # not a site row the packer ever wrote: skipped
+        try:
+            key = f"{int(site[0])},{int(site[1])}"
+        except (TypeError, ValueError):
+            continue  # never guessed onto a cell (the beliefs doctrine)
+        if key in dead:
             continue
         live.append(row)
     return live
