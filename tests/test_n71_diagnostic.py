@@ -341,6 +341,26 @@ def test_uniform_calibration_arm_reports_fit_founders(real_env) -> None:
     assert rec["census"]["departures"] >= 1
 
 
+def test_uniform_calibration_full_fit_over_a_12_year_window(real_env) -> None:
+    """The instrument's positive control: over a 12-year window the
+    KNOWN-VIABLE uniform fleet (the nights 57/58 long-run evidence, the
+    prereg's calibration class) measures fit_for_campaign=True -- founders
+    not stranded at spawn, landings AND departures in the window, zero
+    strand deaths, zero bot errors, zero strand episodes (measured on
+    this tree, seed 4200: 3 landings / 12 departures -- seconds, still
+    the bounded-scene discipline). The gate CAN say yes: the designed
+    arm's honest 'no' is a measurement, never a bias."""
+    rec = n71.diagnose_seed(4200, 12.0, "uniform")
+    verdict = n71.evaluate_fit([rec])
+    assert verdict["fit_for_campaign"] is True
+    assert verdict["reasons"] == []
+    assert rec["census"]["landings"] == 3
+    assert rec["census"]["departures"] == 12
+    assert rec["census"]["deaths"] == 0
+    assert rec["census"]["stranded_episodes"] == 0
+    assert rec["census"]["bot_errors"] == 0
+
+
 def test_census_counts_events_honestly(real_env) -> None:
     """Task (d) -- the census never invents: a tiny window with ZERO
     landings reports zero (measured on this tree, seed 4200, the uniform
