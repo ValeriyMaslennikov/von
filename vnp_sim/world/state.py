@@ -2681,16 +2681,43 @@ class WorldState:
             # SAME split the binary books booked (the typed carrier
             # mineralogy set it: ice -> free, the hydrous silicates ->
             # structural) -- no second water machine, the rows are the
-            # data view of it. Pore/adsorbed stay absent (honest zeros --
-            # the registered remainder: the GEO-3 volatile truth carries
-            # no pore/adsorbed split to view).
+            # data view of it.
             from vnp_sim.engineering import refinery as _ref
 
             _w_kg = yield_kg * _share
+            # N70-B (night 70, the GEO-12 registered remainder): the
+            # PORE/ADSORBED rows -- the finer Class-C conventions the
+            # parcel's carriers physically imply (the smectite interlayer
+            # + the dust monolayer, mineralogy.PHASE_*_WATER_WT). They
+            # ride as PURE ADDITIVE data rows ONLY on the WET ground --
+            # the parcels whose deposit truth already carries FREE water
+            # (volatile_free_wt > 0: the dirty-ice/icy-regolith case
+            # where the seam's own T-gate is live and the dust's held-
+            # water conventions are registered facts). A body whose
+            # registered truth is anhydrous-free (the h2o-structural
+            # resource) keeps the binary rows VERBATIM -- its carriers'
+            # H2O-equivalent IS its registered structural book, and no
+            # pore column is invented for it (TZ 65: no invented
+            # moisture; the anchor discipline). The rows never touch the
+            # binary water books (the registered volatile truth's mass
+            # stands; these are the data view's richer vocabulary).
+            _pore_kg = 0.0
+            _ads_kg = 0.0
+            if _dep is not None and float(_dep.volatile_free_wt) > 0.0:
+                from vnp_sim.world import mineralogy as _mn
+
+                _fac2 = getattr(_dep, "borate_facies", None)
+                _m2 = float(_fac2.member_share) if _fac2 is not None else 0.0
+                _pw, _aw = _mn.carrier_pore_adsorbed_wt(_dep.carriers)
+                _basis = yield_kg * float(_dep.ore_share) * (1.0 - _m2)
+                _pore_kg = _basis * _pw
+                _ads_kg = _basis * _aw
             _mix = _ref.classify_parcel_water(
                 _w_kg * (1.0 - _struct_frac),
                 _w_kg * _struct_frac,
                 self.temperature_c,
+                pore_kg=_pore_kg,
+                adsorbed_kg=_ads_kg,
             )
             _tbl = self._cart_water_class.setdefault(unit.id, {}).setdefault(
                 field.kind, {}
@@ -3381,10 +3408,26 @@ class WorldState:
             from vnp_sim.engineering import refinery as _ref
 
             _w_kg = float(yield_kg) * _share
+            # N70-B: the PORE/ADSORBED additive rows, the deep twin of
+            # the surface op's (the wet-ground gate: the deep body's own
+            # registered free-water truth; the held-water conventions of
+            # its carriers -- never a second water machine, and never a
+            # touch on the binary books).
+            _pore_kg = 0.0
+            _ads_kg = 0.0
+            if float(deep.volatile_free_wt) > 0.0:
+                from vnp_sim.world import mineralogy as _mn
+
+                _pw, _aw = _mn.carrier_pore_adsorbed_wt(deep.carriers)
+                _basis = float(yield_kg) * float(deep.ore_share) * (1.0 - _m)
+                _pore_kg = _basis * _pw
+                _ads_kg = _basis * _aw
             _mix = _ref.classify_parcel_water(
                 _w_kg * (1.0 - _struct_frac),
                 _w_kg * _struct_frac,
                 self.temperature_c,
+                pore_kg=_pore_kg,
+                adsorbed_kg=_ads_kg,
             )
             _tbl = self._cart_water_class.setdefault(unit.id, {}).setdefault(
                 kind, {}
@@ -3718,10 +3761,28 @@ class WorldState:
             from vnp_sim.engineering import refinery as _ref
 
             _w_kg = yield_kg * _share
+            # N70-B: the PORE/ADSORBED additive rows, the panel twin of
+            # the surface op's (the wet-ground gate on the body's own
+            # registered free-water truth; the rows are the carriers'
+            # composition facts at the untextured ore basis -- the block
+            # grade multiplier textures the TARGET, never the dust's
+            # held-water convention; never a second water machine, and
+            # never a touch on the binary books).
+            _pore_kg = 0.0
+            _ads_kg = 0.0
+            if float(dep.volatile_free_wt) > 0.0:
+                from vnp_sim.world import mineralogy as _mn
+
+                _pw, _aw = _mn.carrier_pore_adsorbed_wt(dep.carriers)
+                _basis = yield_kg * float(dep.ore_share) * (1.0 - _m)
+                _pore_kg = _basis * _pw
+                _ads_kg = _basis * _aw
             _mix = _ref.classify_parcel_water(
                 _w_kg * (1.0 - _struct_frac),
                 _w_kg * _struct_frac,
                 self.temperature_c,
+                pore_kg=_pore_kg,
+                adsorbed_kg=_ads_kg,
             )
             _tbl = self._cart_water_class.setdefault(unit.id, {}).setdefault(
                 field.kind, {}
@@ -4537,12 +4598,25 @@ class WorldState:
                 k: {m: float(x) for m, x in sorted(v.items())}
                 for k, v in sorted(self.stored_contained_kg.items())
             }
+            d["stored_typed_kg"] = {
+                k: float(v) for k, v in sorted(self.stored_typed_kg.items())
+            }
+        # N70-B (night 70): the STRUCTURAL water companion rides under its
+        # OWN non-empty check -- the GEO-6 idiom used to nest it inside the
+        # contained-book block, so a water-bearing body with NO routable
+        # VON content (the pure hydrated blanket: serpentine/smectite
+        # carriers, zero routable elements) LOST its structural book on
+        # save, and the reloaded free fund then counted the mineral-bound
+        # water as free (exposed by this slice's save/load battery). The
+        # key appears exactly when the struct book is non-empty (a strict
+        # superset of the historical appearance; a pre-slice save loads
+        # verbatim; the water family's draw discipline now survives the
+        # round trip). The typed-mass basis' same coupling stays
+        # registered in NOTES.md (outside the water seam).
+        if self.stored_water_struct_kg:
             d["stored_water_struct_kg"] = {
                 k: float(v)
                 for k, v in sorted(self.stored_water_struct_kg.items())
-            }
-            d["stored_typed_kg"] = {
-                k: float(v) for k, v in sorted(self.stored_typed_kg.items())
             }
         # GEO-12 slice 3: the provenance + water-class depot books ride
         # under the same idiom (only when non-empty -- a pre-GEO-12 save

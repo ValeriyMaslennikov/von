@@ -1394,6 +1394,108 @@ def phase_is_ice(pid: str) -> bool:
     return pid in MINERALS and MINERALS[pid].anion == "ice"
 
 
+# ---------------------------------------------------------------------------
+# The pore/adsorbed WATER-CLASS table (GEO-12/N70-B, TZ 62.10, night 70)
+# -----------------------------------------------------------------------
+#
+# TZ 62.10 separates the FREE water (ice/liquid) and the STRUCTURAL water
+# (the OH/hydrate mass the formula carries) from the PHYSICALLY HELD
+# classes: PORE water (interlayer/channel sites -- the smectite interlayer
+# and the zeolite channels) and ADSORBED water (the grain-surface
+# monolayer). The binary books (GEO-3/GEO-6: `phase_water_equivalent`)
+# price the formula's own H2O equivalent as STRUCTURAL; these two tables
+# carry the finer Class-C conventions the carriers physically imply. Every
+# phase the tables do not carry keeps the honest ABSENT row (0.0) --
+# never an invented number.
+
+#: Class-C. The PORE-water table: mass fraction of H2O a carrier holds in
+#: its interlayer/channel sites at ambient, per kg of the CARRIER (the
+#: H2O released in the 100-250 C TGA band -- `sampling._TGA_BANDS`
+#: assigns the smectites exactly that band, the shipped convention this
+#: table rides).
+#:
+#: Anchors: the smectite interlayer holds discrete hydrate layers -- the
+#: classical stages are ~2.5 wt% H2O (one interlayer layer), ~5 wt%
+#: (two layers), >10 wt% (saturated) at ambient humidity (Mooney, Keenan
+#: & Wood 1952, J. Am. Chem. Soc. 74:1367; Brindley & Brown 1980,
+#: "Crystal Structures of Clay Minerals", ch. 5 -- the montmorillonite
+#: hydrate stages). The point 0.05 is the two-layer ambient stage.
+#: The ZEOLITE channel convention (the other physical anchor of the
+#: class: channel water ~10-25 wt% -- heulandite ~14-16, chabazite
+#: ~18-23, analcime ~8; the IZA handbook data) is REGISTERED HERE but
+#: stays an honest ABSENT row: the catalog carries no zeolite phase, so
+#: no carrier ever derives a zeolite pore row (a future zeolite carrier
+#: enters through this table with its own channel convention -- the
+#: hydroxylapatite/F-Cl precedent for deferred families).
+PHASE_PORE_WATER_WT: dict[str, float] = {
+    "montmorillonite": 0.05,
+    "nontronite": 0.05,
+}
+
+#: Class-C. The ADSORBED-water table: mass fraction of the grain-surface
+#: monolayer, per kg of the CARRIER -- the sub-wt% fine-fraction case.
+#:
+#: Anchor: one monolayer of H2O is ~0.3 mg per m^2 (a ~0.3 nm film at
+#: 1000 kg/m^3); over the several-m^2/g effective external surface of
+#: the fine dust fraction the monolayer convention sits at ~0.2 wt% (the
+#: sub-wt% Phoenix/TECP-class adsorbed-water band of basaltic fines,
+#: 0.1-1 wt% at martian ambient; Fanale & Cannon 1971-type basalt
+#: powder adsorption). Assigned to the phases whose catalog habit IS the
+#: fine fraction: the smectites (bentonite fines), palagonite (the Mars
+#: dust analog -- "water/ice interacted with tephra"), ferrihydrite (the
+#: nanophase dust pigment). Coarse-booked carriers keep the honest
+#: absent row.
+PHASE_ADSORBED_WATER_WT: dict[str, float] = {
+    "montmorillonite": 0.002,
+    "nontronite": 0.002,
+    "palagonite": 0.002,
+    "ferrihydrite": 0.002,
+}
+
+
+def phase_pore_water_wt(pid: str) -> float:
+    """The PORE-class water convention of one carrier (mass fraction).
+
+    Interlayer/channel-held water, released in the 100-250 C TGA band.
+    A phase the table does not carry returns the honest 0.0 (the absent
+    row) -- including the zeolite family, which the catalog does not
+    carry at all (never an invented channel-water number).
+    """
+    return float(PHASE_PORE_WATER_WT.get(pid, 0.0))
+
+
+def phase_adsorbed_water_wt(pid: str) -> float:
+    """The ADSORBED-class water convention of one carrier (mass fraction).
+
+    The grain-surface monolayer of the fine-fraction phases; the honest
+    0.0 absent row for every coarse-booked carrier.
+    """
+    return float(PHASE_ADSORBED_WATER_WT.get(pid, 0.0))
+
+
+def carrier_pore_adsorbed_wt(
+    carriers: tuple[tuple[str, float], ...],
+) -> tuple[float, float]:
+    """The (pore, adsorbed) water conventions of a carrier blend, per kg
+    of the ORE assemblage (the deposit's carrier mix -- `share * table
+    row` per carrier, the same linear mass balance `_ore_composition`
+    uses for the oxide report).
+
+    The seam side of the N70-B data completion: the state-side water
+    books multiply this by the parcel's ore mass. An empty/unknown
+    carrier mix returns (0.0, 0.0) -- the honest absent rows.
+    """
+    pore = sum(
+        float(share) * phase_pore_water_wt(pid)
+        for pid, share in carriers
+    )
+    ads = sum(
+        float(share) * phase_adsorbed_water_wt(pid)
+        for pid, share in carriers
+    )
+    return pore, ads
+
+
 def phase_density_kg_m3(pid: str) -> float:
     return MINERALS[pid].density_kg_m3 if pid in MINERALS \
         else AMORPHOUS[pid].density_kg_m3
