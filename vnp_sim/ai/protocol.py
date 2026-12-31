@@ -292,14 +292,34 @@ def build_observation(sim: Any, ship: Any) -> dict[str, Any]:
     obs["role"] = ship_role(ship)
     obs["thoughts_recent"] = ring
     obs["memory"] = dict(getattr(ship, "ai_memory", {}) or {})
+    # GEO-11 slice 3 (TZ PART XX 61.5): the GEOLOGICAL ADVICE block -- the
+    # pilot's prompt context gains the survey_advice dict (the prospector's
+    # own books, when the craft's rover is on the ground) and the
+    # route-knowledge summary (the §61.5 six bullets). RIDES THE EXISTING
+    # AI GATES (AI_RUNTIME + VKL -- the same gates the memory block rides;
+    # gates closed = no key, the legacy packet byte-identical); the advice
+    # is FACTS-ONLY and never requires VON_SURVEY_BRAIN (that gate governs
+    # autonomous survey behavior, not knowledge publication). The content
+    # is built on the SIM side (geo_advice_for -- the layer matrix lets the
+    # universe reach the survey brain; the AI layer reads it off the sim
+    # object exactly like _chain_flux/crust_water_wt) and is TRUTH-FREE by
+    # key set (pinned by the battery: no truth symbol ever rides the block).
     # §60: the DESIGN GUIDE -- what a build action's `design` may propose
     # (the same fields/clamps reproduction.apply_design enforces), so a
     # technology EXPERIMENT is proposed inside the legal bounds. The
     # world still validates every field (I-1); this only tells the agent
     # what the vocabulary IS. The build cost itself is NOT knowable
     # before the validator runs -- the refusal is the honest feedback.
+    from vnp_sim.ai import AI_RUNTIME as _air_gate
+    from vnp_sim.ai import VKL as _vkl_gate
     from vnp_sim.universe.reproduction import ENGINE_CLUSTER_MAX, TRAIT_KEYS
 
+    if _air_gate and _vkl_gate:
+        _geo_advice = getattr(sim, "geo_advice_for", None)
+        if callable(_geo_advice):
+            _block = _geo_advice(ship)
+            if isinstance(_block, dict) and _block:
+                obs["geo_advice"] = _block
     obs["design_guide"] = {
         "can_build": str(getattr(ship, "state", "")) == "ORBITING",
         "last_verdict": getattr(ship, "last_result", None),

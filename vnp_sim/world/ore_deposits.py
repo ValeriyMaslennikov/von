@@ -355,6 +355,16 @@ def route_vent(pid: str) -> str | None:
     return CARRIER_VENT.get(pid)
 
 
+def route_abrasiveness(pid: str) -> float:
+    """GEO-11 slice 3 (TZ 61.5): the published relative ABRASIVENESS of
+    a carrier phase (0-1) -- which impurities grind the bits (the
+    classical free-silica / hard-anhydrous-oxide rule). The public face
+    of the ``_ABRASIVENESS`` table (the route_recovery precedent: the
+    processing-interference facts for the AI layer's knowledge summary;
+    0.0 for phases the table does not carry)."""
+    return _ABRASIVENESS.get(pid, 0.0)
+
+
 def realized_contained(
     carriers: tuple[tuple[str, float], ...],
     ore_share: float,
@@ -2338,5 +2348,6 @@ __all__ = [
     "parcel_carrier_rows",
     "realized_b2o3_kg",
     "reserve_ledger",
+    "route_abrasiveness",
     "subsurface_column",
 ]

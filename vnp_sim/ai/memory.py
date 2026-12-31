@@ -58,6 +58,45 @@ MIN_WEIGHT = 0.05           # the floor: quieter entries are erased
 # label (the panel and the future selection read it); it mutates 30% of
 # the time so the lineages do not ossify. NEVER a physics input (I-1).
 ROLE_INHERIT_PROB = 0.7
+# GEO-11 slice 3 (TZ PART XX 61.6): the geological knowledge record --
+# the caps keep the per-planet geo record bounded (the ship-level map is
+# the INHERITANCE record, not the working map: the rover's BeliefStore
+# stays the working memory; this rides ai_memory for the lineage).
+GEO_MEASUREMENTS_CAP = 16   # measured cells carried per planet record
+GEO_HYPOTHESES_CAP = 8      # hypothesis rows carried per planet record
+GEO_DEPOSIT_CAP = 8         # deposit-specific facts per planet record
+# The SECOND-HAND confidence an inherited measurement carries (61.6: the
+# child inherits the parent's planet measurements as second-hand -- the
+# confidence DEGRADES every generation; the VALUES ride verbatim, never
+# silently distorted -- the slice-1 measurement-is-a-measurement pin).
+GEO_INHERIT_CONF = 0.5
+# The provenance markers: "own" = the craft measured it itself;
+# f"inherited:{parent_id}" = the immediate ancestor that did.
+GEO_PROV_OWN = "own"
+# The six-way classification of one planet's geological knowledge
+# (TZ PART XX 61.6 -- the table both sides pin):
+#   general_science -- (a) confirmed general science: CODE-LEVEL constants
+#       (the mineralogy/route tables); the record only CITES them -- public
+#       and always inheritable;
+#   measurements    -- (b) the planet's measured cells (the parent's own
+#       belief measurements for THIS planet id);
+#   interpretations  -- (c) the deposit-extent hypotheses (the agent's own
+#       claims, never the world's verdict);
+#   deposit_facts   -- (d) deposit-specific economic memory (mine/decline
+#       verdicts, ledger estimates -- keyed BY PLANET, never applicable
+#       to another body);
+#   refuted         -- (e) the refuted hypotheses carried at their cost
+#       (the error memory, planet-keyed);
+#   unknown         -- (f) what the parent never knew: no record at all --
+#       the child inherits NOTHING about it (the §63.5 preview).
+GEO_CLASSES = (
+    "general_science",
+    "measurements",
+    "interpretations",
+    "deposit_facts",
+    "refuted",
+    "unknown",
+)
 
 
 def empty_memory() -> dict[str, Any]:
@@ -372,6 +411,19 @@ def inherit_vkl(parent: Any, child: Any, rng: Any = None) -> dict[str, Any]:
             geo = survivors
         else:
             geo = {str(pid): dict(rec) for pid, rec in sorted(geo.items())}
+        # GEO-11 slice 3 (TZ 61.6): the SURVIVING records pass through the
+        # six-way policy -- every transferred entry becomes the CHILD's
+        # second-hand geological knowledge (provenance-carrying, the
+        # confidence degraded, the grade never 'confirmed' for the child,
+        # the hypotheses unverified, the refuted kept at cost). The VALUES
+        # ride verbatim (the slice-1 pin: a whole-entry FORGET is the only
+        # loss channel, a measurement is never silently distorted); the
+        # planets the parent never surveyed produce NO entry -- the child
+        # starts geo-blind there (the unknown class).
+        geo = {
+            str(pid): inherit_geo_record(rec, str(getattr(parent, "id", "?")))
+            for pid, rec in geo.items()
+        }
         mem["geo_worlds"] = geo
         kinds["geo_worlds"] = len(geo)
         kinds["notes"] = len(mem["notes"])
@@ -385,6 +437,227 @@ def inherit_vkl(parent: Any, child: Any, rng: Any = None) -> dict[str, Any]:
     event["kinds"] = kinds
     event["composition"] = vkl_composition(mem)
     return event
+
+
+# ---------------- GEO-11 slice 3 (TZ PART XX 61.6) ----------------
+# The geological knowledge record: one planet-keyed dict per surveyed
+# body inside ai_memory["geo_worlds"]. The slice-1 row ({"rich", "tick"}
+# -- the first-pass survey belief) keeps its keys verbatim; the six-way
+# machinery rides ADDITIVE blocks: "science" (the citation), "measured"
+# (the cells), "hypotheses" (the structure book), "deposit_facts" (the
+# economic memory), "provenance" + "confidence" (the epistemic stamps).
+# An old pickle with only {"rich", "tick"} resumes cleanly: every block
+# reads as empty, the classification table stays derivable, and the
+# writers re-grow it. The truth firewall is absolute: nothing here reads
+# world state -- the callers hand in the AGENT'S OWN measurements.
+
+
+def geo_record(mem: dict[str, Any], planet_id: str) -> dict[str, Any] | None:
+    """The planet's geological record -- or None (geo-blind there).
+
+    The applicability check IS the key (TZ 43): a record never leaves
+    its planet; a lookup for another body finds NOTHING, never a
+    borrowed entry. An absent record is the UNKNOWN class -- nothing
+    about that body's deposits is knowable from this ledger."""
+    geo = mem.get("geo_worlds") or {}
+    rec = geo.get(str(planet_id))
+    return rec if isinstance(rec, dict) else None
+
+
+def _geo_slot(mem: dict[str, Any], planet_id: str) -> dict[str, Any]:
+    geo = mem.setdefault("geo_worlds", {})
+    rec = geo.get(str(planet_id))
+    if not isinstance(rec, dict):
+        rec = {}
+        geo[str(planet_id)] = rec
+    return rec
+
+
+def geo_note_measurement(
+    mem: dict[str, Any],
+    planet_id: str,
+    site: tuple[int, int],
+    mean: float,
+    var: float,
+    grade: str,
+    tick: int = 0,
+) -> None:
+    """(b) ONE planet measurement the craft made ITSELF.
+
+    The OWN measurement OVERWRITES whatever the slot held: an inherited
+    second-hand entry (provenance "inherited:*") is replaced by the
+    craft's own reading (61.6: the child's own measurement overwrites
+    the prior). Bounded per planet; JSON-safe scalars only."""
+    rec = _geo_slot(mem, planet_id)
+    cells = rec.setdefault("measured", [])
+    key = [int(site[0]), int(site[1])]
+    cells[:] = [row for row in cells if row.get("site") != key]
+    cells.append(
+        {
+            "site": key,
+            "mean": round(float(mean), 3),
+            "var": round(max(1e-6, float(var)), 6),
+            "grade": str(grade),
+            "provenance": GEO_PROV_OWN,
+        }
+    )
+    del cells[: max(0, len(cells) - GEO_MEASUREMENTS_CAP)]
+    rec["tick"] = int(tick)
+    rec["provenance"] = GEO_PROV_OWN
+
+
+def geo_note_hypothesis(
+    mem: dict[str, Any],
+    planet_id: str,
+    cells: tuple[tuple[int, int], ...],
+    state: str,
+    spent_kj: float = 0.0,
+    spent_ops: int = 0,
+) -> None:
+    """(c)/(e) ONE deposit-extent hypothesis -- the agent's own claim.
+
+    A REFUTED row keeps its PRICE forever (spent_kj / spent_ops -- the
+    wrong-hypothesis cost is the record itself, never deleted); the
+    hypothesis rows are planet-keyed by construction (they ride the
+    planet's record)."""
+    rec = _geo_slot(mem, planet_id)
+    rows = rec.setdefault("hypotheses", [])
+    key = [list(map(int, c)) for c in cells]
+    rows[:] = [r for r in rows if r.get("cells") != key]
+    rows.append(
+        {
+            "cells": key,
+            "state": str(state),
+            "spent_kj": round(float(spent_kj), 3),
+            "spent_ops": int(spent_ops),
+            "provenance": GEO_PROV_OWN,
+        }
+    )
+    del rows[: max(0, len(rows) - GEO_HYPOTHESES_CAP)]
+    rec["provenance"] = GEO_PROV_OWN
+
+
+def geo_note_deposit_fact(
+    mem: dict[str, Any],
+    planet_id: str,
+    site: tuple[int, int],
+    verdict: str,
+    reason: str | None = None,
+) -> None:
+    """(d) ONE deposit-specific economic memory (mine/decline).
+
+    The ledger verdict on one site -- keyed BY PLANET (it rides the
+    planet's record; another body's ground never sees it). Bounded:
+    the oldest rows go first (deterministic dict order)."""
+    rec = _geo_slot(mem, planet_id)
+    facts = rec.setdefault("deposit_facts", {})
+    facts[f"{int(site[0])},{int(site[1])}"] = {
+        "verdict": str(verdict),
+        "reason": str(reason or ""),
+        "provenance": GEO_PROV_OWN,
+    }
+    if len(facts) > GEO_DEPOSIT_CAP:
+        for k in list(facts)[: len(facts) - GEO_DEPOSIT_CAP]:
+            del facts[k]
+    rec["provenance"] = GEO_PROV_OWN
+
+
+def geo_note_science(
+    mem: dict[str, Any], planet_id: str, citation: dict[str, Any]
+) -> None:
+    """(a) the citation of the CONFIRMED GENERAL SCIENCE the record rides.
+
+    The code-level constants (the mineralogy/route tables) are PUBLIC and
+    always inheritable -- the record only CITES them (counts/labels,
+    never a copy of the science: the same code IS the science, the child
+    runs it too)."""
+    rec = _geo_slot(mem, planet_id)
+    comp = dict(citation) if isinstance(citation, dict) else {}
+    rec["science"] = {str(k): v for k, v in comp.items()}
+    rec["provenance"] = GEO_PROV_OWN
+
+
+def geo_classify(mem: dict[str, Any], planet_id: str) -> dict[str, int]:
+    """The six-way classification table of one planet's knowledge.
+
+    Counts per class: the science citation (a); the measured cells (b);
+    the NON-refuted hypotheses (c); the deposit facts (d); the REFUTED
+    hypotheses (e); and ``unknown`` -- 1 exactly when the ledger holds
+    NO record for that planet (f: the never-known case; a KNOWN record
+    is never unknown, even when it is only the first-pass richness)."""
+    out = {c: 0 for c in GEO_CLASSES}
+    rec = geo_record(mem, planet_id)
+    if rec is None:
+        out["unknown"] = 1
+        return out
+    out["general_science"] = 1 if rec.get("science") else 0
+    # the slice-1 "rich" row IS a planet measurement (the first-pass
+    # survey belief); the cell rows are the rest (the legacy record
+    # classifies as one measurement, never as unknown).
+    out["measurements"] = len(rec.get("measured") or []) + (
+        1 if rec.get("rich") is not None else 0
+    )
+    rows = rec.get("hypotheses") or []
+    out["interpretations"] = sum(
+        1 for r in rows if str(r.get("state")) != "refuted"
+    )
+    out["refuted"] = sum(
+        1 for r in rows if str(r.get("state")) == "refuted"
+    )
+    out["deposit_facts"] = len(rec.get("deposit_facts") or {})
+    return out
+
+
+def inherit_geo_record(
+    rec: dict[str, Any], parent_id: str, conf: float = GEO_INHERIT_CONF
+) -> dict[str, Any]:
+    """The SIX-WAY policy applied to ONE planet record (61.6).
+
+    Per class: (a) the science citation rides VERBATIM (public, always
+    inheritable); (b) the measurements ride as SECOND-HAND -- the values
+    verbatim (a measurement is a measurement, never distorted), the
+    provenance becomes "inherited:<parent>", and a 'confirmed' grade
+    NEVER survives for the child (only the child's own contact
+    confirms -- second-hand evidence is at most 'indicated'); (c) the
+    non-refuted hypotheses ride UNVERIFIED with the provenance (the
+    parent's own state is kept in ``parent_state`` -- the child cannot
+    ride the parent's confirmation); (d) the deposit facts ride inside
+    the SAME planet key, provenance-stamped (never applicable
+    elsewhere); (e) the refuted hypotheses ride at their cost, still
+    marked refuted; and nothing else exists -- (f) the unknown stays
+    absent by construction (the caller never invents a record). The
+    slice-1 keys (rich/tick) ride verbatim; the record-level confidence
+    degrades multiplicatively each generation.
+    """
+    child = dict(rec)
+    child["provenance"] = f"inherited:{parent_id}"
+    prior = float(rec.get("confidence", 1.0) or 0.0)
+    child["confidence"] = round(max(0.0, prior * float(conf)), 4)
+    meas = []
+    for row in rec.get("measured") or []:
+        r = dict(row)
+        r["provenance"] = f"inherited:{parent_id}"
+        if r.get("grade") == "confirmed":
+            r["grade"] = "indicated"  # second-hand never confirms
+        meas.append(r)
+    child["measured"] = meas[-GEO_MEASUREMENTS_CAP:]
+    hy = []
+    for row in rec.get("hypotheses") or []:
+        r = dict(row)
+        state = str(r.get("state"))
+        r["provenance"] = f"inherited:{parent_id}"
+        if state != "refuted":
+            r["parent_state"] = state
+            r["state"] = "unverified"
+        hy.append(r)  # a refuted row stays refuted WITH its price
+    child["hypotheses"] = hy[-GEO_HYPOTHESES_CAP:]
+    facts: dict[str, Any] = {}
+    for k, v in sorted((rec.get("deposit_facts") or {}).items()):
+        f = dict(v) if isinstance(v, dict) else {"verdict": str(v)}
+        f["provenance"] = f"inherited:{parent_id}"
+        facts[str(k)] = f
+    child["deposit_facts"] = facts
+    return child
 
 
 def mirror_world_scars(ship: Any, bot: Any, refusal: Any) -> None:
@@ -467,6 +740,12 @@ __all__ = [
     "EXPERIMENTS_LIMIT",
     "FORGET_LAMBDA",
     "FORGET_PROB",
+    "GEO_CLASSES",
+    "GEO_DEPOSIT_CAP",
+    "GEO_HYPOTHESES_CAP",
+    "GEO_INHERIT_CONF",
+    "GEO_MEASUREMENTS_CAP",
+    "GEO_PROV_OWN",
     "GOALS_LIMIT",
     "INHERIT_NOTES_LIMIT",
     "INHERIT_REFUSALS_LIMIT",
@@ -480,6 +759,13 @@ __all__ = [
     "check_degradation",
     "empty_memory",
     "ensure_memory",
+    "geo_classify",
+    "geo_note_deposit_fact",
+    "geo_note_hypothesis",
+    "geo_note_measurement",
+    "geo_note_science",
+    "geo_record",
+    "inherit_geo_record",
     "inherit_memory",
     "inherit_vkl",
     "mirror_world_scars",

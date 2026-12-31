@@ -72,10 +72,13 @@ from vnp_sim.units.beliefs import (
 from vnp_sim.world import sampling, sensing
 from vnp_sim.world.deposits import KIND_HARDNESS
 from vnp_sim.world.ore_deposits import (
+    PHASE_TARGETS,
     DepositModel,
     Economics,
     TechnicalCaps,
     reserve_ledger,
+    route_abrasiveness,
+    route_facts,
     route_material,
 )
 
@@ -1084,5 +1087,114 @@ def survey_advice(
             "truth); route = which confirmed carriers process to a "
             "VON material; structures = the hypothesis book with its "
             "spent-ops price (wrong hypotheses stay recorded)"
+        ),
+    }
+
+
+# ---------------- the route-knowledge summary (TZ 61.5, GEO-11 slice 3) ------
+
+
+def route_knowledge() -> dict:
+    """The §61.5 engineering-knowledge summary for the AI pilot context.
+
+    TZ PART XX 61.5 -- the AI must KNOW: which minerals CARRY the needed
+    elements; which PROCESSES extract them; which BYPRODUCTS arise; which
+    IMPURITIES interfere with processing; which operations the AVAILABLE
+    equipment cannot do; which materials cannot be obtained with current
+    technologies. Everything below is PUBLISHED ENGINEERING KNOWLEDGE
+    (the plant's spec sheet): composed from the existing facts tables --
+    ore_deposits.route_facts (the carriers), beneficiation.method_facts
+    (the physical-separation methods with their honest limitations --
+    the leaching refusal is a first-class fact), refinery.water_class_facts
+    (the distinct water routes and duties) and CARRIER_VENT (the
+    mandatory byproduct gases) -- never from planet state: carrying it
+    leaks no deposit; the agent must still MEASURE which carriers the
+    ground holds (GEO-4/5) before any of it becomes actionable.
+    Deterministic, JSON-safe, facts-only.
+    """
+    from vnp_sim.engineering.beneficiation import method_facts
+    from vnp_sim.engineering.refinery import (
+        CARRIER_VENT,
+        water_class_facts,
+    )
+
+    caps = _agent_caps()
+    rows = route_facts()
+    # (1) carriers: which minerals hold which needed element and the VON
+    #     material each routes to, at which demonstrated recovery.
+    carriers = [
+        {
+            "phase": r["phase"],
+            "target_kind": r["target_kind"],
+            "target": r["target"],
+            "material": r["material"],
+            "recovery": r["recovery"],
+            "vent": r["vent"],
+        }
+        for r in rows
+    ]
+    # (2) processes: the extraction routes -- which carriers feed each VON
+    #     material, the physical-separation methods with their limitations,
+    #     and the distinct water-class routes with their duties.
+    materials: dict[str, list[str]] = {}
+    for r in rows:
+        if r["material"]:
+            materials.setdefault(r["material"], []).append(r["phase"])
+    # (3) byproducts: the mandatory route vents (CO2 calcination, SO2
+    #     sulfide roast -- the gases the plant must handle, never store).
+    # (4) impurity interference: the sulfide hosts (the SO2 roast
+    #     penalty) and the abrasive phases that grind the bits (>= 0.5 on
+    #     the published 0-1 scale -- the free-silica rule).
+    interference = {
+        "sulfide_roast_so2": sorted(
+            pid for pid, vent in CARRIER_VENT.items() if vent == "so2"
+        ),
+        "abrasive_phases": {
+            pid: round(route_abrasiveness(pid), 2)
+            for pid in sorted(PHASE_TARGETS)
+            if route_abrasiveness(pid) >= 0.5
+        },
+    }
+    # (5) equipment-limited: the rover's own rig -- the depth classes its
+    #     equipment cannot open and the reach it cannot drill past; the
+    #     beneficiation limits (the leaching refusal, the collectorless
+    #     flotation band) are carried by the method facts themselves.
+    equipment = {
+        "rig_reach_m": caps.rig_reach_m,
+        "access_classes": list(caps.access_classes),
+        "cannot_open": [
+            cls for cls in ("surface", "shallow", "deep")
+            if cls not in caps.access_classes
+        ],
+    }
+    # (6) unobtainable: the target elements with NO VON material (the
+    #     honest gangue -- registered gaps, never fake materials).
+    unobtainable = sorted(
+        {
+            r["target"]
+            for r in rows
+            if r["target_kind"] == "element" and not r["material"]
+        }
+    )
+    return {
+        "carriers": carriers,
+        "processes": {
+            "materials": materials,
+            "methods": method_facts(),
+            "water_classes": water_class_facts(),
+        },
+        "byproducts": {pid: vent for pid, vent in sorted(CARRIER_VENT.items())},
+        "impurity_interference": interference,
+        "equipment_limits": equipment,
+        "unobtainable_elements": unobtainable,
+        "note": (
+            "engineering knowledge (the plant's spec sheet), never planet "
+            "truth: which carriers process to which VON material at which "
+            "recovery, with which mandatory byproduct; the methods carry "
+            "their own honest limitations (leaching is REFUSED -- no acid "
+            "circuit); the water classes are distinct routes; deep-access "
+            "bodies and depth beyond rig reach are beyond the rover's "
+            "equipment; the unobtainable elements are the registered "
+            "honest gaps"
         ),
     }

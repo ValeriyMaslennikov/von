@@ -2218,6 +2218,90 @@ class EconomyMixin:
         )
         return True
 
+    def _geo_pack_parent(self, ship: Ship) -> None:
+        """GEO-11 slice 3 (TZ PART XX 61.6): pack the parent's OWN
+        geological knowledge into the ship-level geo record.
+
+        The six-way inheritance consumes the SHIP's geo record
+        (ai_memory["geo_worlds"]); the real books -- the deployed rover's
+        belief map (cells/hypotheses with their costs) and the
+        mine/decline economic memory -- live on the SURFACE unit's brain.
+        This pack reads them out (pure reads of the agent's own state;
+        the truth firewall holds -- nothing here touches the world's
+        grid) and writes the classified rows through the ai-memory
+        writers, bounded by the record caps, in deterministic sorted
+        order. A no-op with no live rover: the world-survey richness row
+        (the slice-1 record) is then the whole record and the inheritance
+        still applies the six-way policy to it. Called from build_child
+        ONLY under the AI gates, right before inherit_vkl.
+        """
+        from vnp_sim.ai import memory as _mem_mod
+
+        mem = _mem_mod.ensure_memory(ship)
+        if not ship.rover_planet_id:
+            return
+        try:
+            surface = self.get_surface(ship.rover_planet_id)
+        except KeyError:
+            return
+        rover = surface.units.get(_sim.rover_unit_id(ship.id))
+        if rover is None or not getattr(rover, "alive", False):
+            return
+        brain = getattr(rover, "brain", None)
+        beliefs = getattr(brain, "beliefs", None)
+        if beliefs is None:
+            return
+        pid = str(ship.rover_planet_id)
+        # (a) the science citation: the record CITES the code-level
+        #     constants (which published route phases exist) -- never a
+        #     copy of the science.
+        from vnp_sim.world.ore_deposits import PHASE_TARGETS
+
+        _mem_mod.geo_note_science(
+            mem, pid, {"route_phases": len(PHASE_TARGETS)}
+        )
+        # (b) the measured cells, priority: the lessons (confirmed /
+        #     refuted) and the commit-grade ground first, then the rest
+        #     (deterministic sort; capped).
+        from vnp_sim.units.beliefs import P_COMMIT, p_usable
+
+        rows = []
+        for cell, c in sorted(beliefs.cells.items()):
+            if c.grade == "confirmed" or c.refuted:
+                pri = 0
+            elif p_usable(c) >= P_COMMIT:
+                pri = 1
+            else:
+                pri = 2
+            rows.append((pri, cell, c))
+        for _pri, cell, c in sorted(rows, key=lambda r: (r[0], r[1]))[
+            : _mem_mod.GEO_MEASUREMENTS_CAP
+        ]:
+            if c.refuted:
+                # the drill's one-shot verdict at a site is a
+                # DEPOSIT-SPECIFIC fact (d) -- the world's words at that
+                # ground, keyed by planet; the reason string is not
+                # carried on the cell (the verdict IS the fact).
+                _mem_mod.geo_note_deposit_fact(mem, pid, cell, "refuted", "")
+                continue
+            _mem_mod.geo_note_measurement(
+                mem, pid, cell, c.mean, c.var, c.grade, int(self.tick)
+            )
+        # (c)/(e) the structure book: the hypothesis states with their
+        #     spent-ops prices (a refuted row keeps its cost forever).
+        for h in beliefs.hypotheses[: _mem_mod.GEO_HYPOTHESES_CAP]:
+            _mem_mod.geo_note_hypothesis(
+                mem, pid, h.cells, h.state, h.spent_kj, h.spent_ops
+            )
+        # (d) the deposit-specific economic memory: the declined cells'
+        #     recorded reasons (the ledger's own words).
+        declined = getattr(brain, "declined", None)
+        if isinstance(declined, dict):
+            for cell, reason in sorted(declined.items()):
+                _mem_mod.geo_note_deposit_fact(
+                    mem, pid, cell, "decline", reason
+                )
+
     def build_child(self, ship_id: str, design: dict[str, Any] | None = None) -> bool:
         """ORBITING + hold >= cost -> a child probe with a MUTATED genome.
 
@@ -2782,6 +2866,16 @@ class EconomyMixin:
                 generator(stream_seed(self.seed, f"genome:{child_id}mem"))
             )
             if VKL:
+                # GEO-11 slice 3 (TZ PART XX 61.6): pack the parent's OWN
+                # geological knowledge (the deployed rover's belief map +
+                # the mine/decline economic memory) into the ship-level geo
+                # record BEFORE the inheritance, so the six-way policy
+                # consumes the REAL books (the world-survey richness row
+                # alone is the slice-1 fallback record). A pure read of
+                # the agent's own state (the belief map is the AGENT'S
+                # measurements, never the world's grid); deterministic
+                # (sorted order, no draws); a no-op with no live rover.
+                self._geo_pack_parent(ship)
                 # N60-B (canon §29.2): the POLICY-AWARE inheritance (the
                 # H2 axis). The event is LOGGED (P5-T04: "inheritance
                 # events logged") into sim.vkl_log -- the K(g) source.
