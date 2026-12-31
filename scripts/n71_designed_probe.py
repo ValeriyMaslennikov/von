@@ -28,10 +28,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import campaign_runs as cr
+
 import vnp_sim.universe.sim as simmod
 from vnp_sim.universe.bots import load_bot_class
-
-import campaign_runs as cr
 
 
 def probe(seed: int, years: float) -> int:
