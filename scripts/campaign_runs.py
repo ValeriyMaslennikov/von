@@ -101,12 +101,13 @@ ION = "electric-ion"
 #   - a CHEMICAL bus can never land a full founder tank at the cradle
 #     (ue 4.42 km/s: the ticket needs 1-exp(-dv/ue) >= 0.82 of the
 #     stack vs the 0.75 a fuel_frac-1.6 tank holds -- the honest wall,
-#     NOTES.md); the NTP bus closes it (ue 8.72: 627,828 kg on the
-#     960-t stack), so the heavy-g surface program flies on NERVA
-#     quads while the chemical family stays the genome's primary
-#     (cruise/ascent-upper) family -- the codebase's own stage geometry
-#     (stage_engines[0] is the primary/cruise family; the last stage is
-#     the surface bus);
+#     reports/night-71-subagent-notes-N71A.md); the NTP bus closes it
+#     (ue 8.72: 595,555.9 kg on the lifter's 940-t stack, 627,828.5 kg
+#     on the ferry's 960-t stack), so the heavy-g surface program flies
+#     on NERVA quads while the chemical family stays the genome's
+#     primary (cruise/ascent-upper) family -- the codebase's own stage
+#     geometry (stage_engines[0] is the primary/cruise family; the
+#     last stage is the surface bus);
 #   - the HOP menu books on the FIRING SET's flow mixture with the
 #     deficit rule: the small chemical auxiliary is dropped (its tank
 #     cannot cover its ~0.5 flow share) and the NTP bus books the row
@@ -117,14 +118,14 @@ DESIGNED_FOUNDERS = (
     # 2.0 = the 400-t hold, 3 rovers) for heavy-g wells. The chemical
     # family keys the genome (the children mutate around the RS-25
     # family); the stack geometry is the honest NTP heavy-lift-study
-    # shape: a NERVA-quad BUS (3 modules = 13.32 MN, TWR 1.41 on the
-    # 960-t full stack) that lands and lifts the heavy stacks, with the
-    # chemical stage as the cruise/upper family (its 3 RS-25s fire as
-    # the climb's upper phase, 72 t storable). MEASURED at spawn:
-    # can_land=True (ticket 627,828.5 kg vs the 648-t bus tank),
-    # can_hop=True (hop_min 569,275.4 kg vs the 720-t pool: the Mars
-    # row, departure 454,724 + target landing reserve 114,552), NOT
-    # stranded -- the old chem/chem spec was can_land=False
+    # shape: a NERVA-quad BUS (engines=4 -> 4 quads = 17.76 MN, TWR 1.93
+    # on the 940-t full stack [220 t dry + 720 t fuel], g=9.821) that
+    # lands and lifts the heavy stacks, with the chemical stage as the
+    # cruise/upper family (its 4 RS-25s, 14.4 t storable + the LOX slot
+    # at the catalog O/F). MEASURED at spawn (the n71 probe, seed 4200):
+    # can_land=True (ticket 595,555.9 kg vs the 705.6-t bus tank =
+    # 0.98 x 720 t), can_hop=True (hop_min 549,250.7 kg vs the 720-t
+    # pool), NOT stranded -- the old chem/chem spec was can_land=False
     # landing_kg=None, can_hop=False hop_min_kg=None, stranded=True.
     {"engine": CHEM, "stages": 2, "dry_kg": 220_000.0, "engines": 4,
      "rover_count": 3, "fuel_frac": 1.6, "hold_frac": 2.0,
@@ -135,16 +136,17 @@ DESIGNED_FOUNDERS = (
     # (the designed-class precedent: an LH2 auxiliary + a storable bus).
     # The N60 prescription was MARGIN: pool >= hop_min + target landing
     # reserve and the BUS tank >= the Earth landing ticket alone. The
-    # honest fix is the cluster lever + the full tank + the bus-heavy
-    # split: 4 NERVA quads (17.76 MN, TWR 1.77 on the 1,020-t full
-    # stack), fuel_frac at the 1.6 cap (720 t), the storable bus tank
-    # 95% (684 t). MEASURED at spawn: can_land=True (ticket 651,041.5
-    # kg vs the 684-t bus tank -- 33-t margin), can_hop=True (hop_min
-    # 636,164.1 kg vs the 720-t pool: the Mars row 483,144 + reserve
-    # 142,912 + LH2 drift 10,107), NOT stranded -- the old spec was
-    # can_land=False (ticket 570,739.1 vs the 540-t pool AND the
-    # 432-t bus tank), can_hop=False (hop_min 566,131 > pool),
-    # stranded=True.
+    # honest fix is the cluster lever + the leaner hull + the full tank
+    # + the bus-heavy split: engines=3 -> the bus's 3 NERVA quads =
+    # 13.32 MN (TWR 1.41 on the 960-t full stack [240 t dry + 720 t
+    # fuel], g=9.821), fuel_frac at the 1.6 cap (720 t), the storable
+    # bus tank 98% (705.6 t; the LH2 auxiliary keeps the 14.4-t kick
+    # stage + its drift book). MEASURED at spawn (the n71 probe, seed
+    # 4200): can_land=True (ticket 627,828.5 kg vs the 705.6-t bus
+    # tank -- a 77.8-t margin), can_hop=True (hop_min 574,762.6 kg vs
+    # the 720-t pool), NOT stranded -- the old spec was can_land=False
+    # (ticket 570,739.1 vs the 540-t pool AND the 108-t LH2 bus tank),
+    # can_hop=False (hop_min 566,131 > pool), stranded=True.
     {"engine": NTP, "stages": 2, "dry_kg": 240_000.0, "engines": 3,
      "rover_count": 2, "fuel_frac": 1.6, "hold_frac": 1.0,
      "stage_engines": (NTP, NTP), "stage_fuel_frac": (0.02, 0.98),

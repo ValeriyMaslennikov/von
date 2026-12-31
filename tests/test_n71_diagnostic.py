@@ -266,26 +266,42 @@ def test_spawn_truth_books_the_per_tank_kined_fills(real_env) -> None:
 def test_cradle_verdict_measures_the_tree_truth(real_env) -> None:
     """Task (b) -- the instrument's honesty pin: the cradle verdict calls
     the fleet's own gates (sim._orbit_strand_state) and reports the
-    MEASURED truth of the tree it runs on. On this tree (base d15d0b8,
-    the OLD founder specs) the chemical lifter's stack cannot arrest its
-    own fall nor book any menu row: stranded=True at spawn -- the honest
-    pre-re-spec record the PREREG registered; the ion pathfinder books a
-    hop at spawn (can_hop=True). If N71-A's re-specification lands on the
-    base, this pin is expected to MOVE -- re-measure, never relax."""
+    MEASURED truth of the tree it runs on. On the N71-A RE-SPECIFIED tree
+    every designed founder closes its cradle gates: the chemical lifter
+    (an NTP bus stage at a 0.98 share, 4 NERVA quads) can_land=True with
+    the ticket inside the bus tank and can_hop=True with the cheapest row
+    inside the pool; the NTP ferry likewise; the ion pathfinder books its
+    hop (its landing ticket honestly exceeds the xenon bus tank -- the
+    pathfinder lands where the ticket is cheap). This pin MOVED with the
+    re-specification exactly as its pre-re-spec docstring mandated:
+    re-measure, never relax -- the OLD tree's record (both inner founders
+    stranded=True at spawn) is preserved in the night-71 journal's
+    before/after table."""
     rec = n71.diagnose_seed(4200, 1.0, "designed")
     by_id = {f["id"]: f for f in rec["founders"]}
     lifter = by_id["probe-01"]["cradle_verdict"]
     ferry = by_id["probe-02"]["cradle_verdict"]
     pathfinder = by_id["probe-03"]["cradle_verdict"]
-    assert lifter["stranded"] is True
-    assert lifter["can_land"] is False and lifter["can_hop"] is False
-    assert ferry["stranded"] is True
-    # the NTP ferry's landing ticket EXISTS but exceeds the pool (the
-    # prereg's measured 570 739.1 kg quote against the 540 000 kg pool)
-    assert ferry["landing_kg"] == pytest.approx(570_739.1, abs=0.2)
+    # the re-specified inner founders: no stranding, both gates closed
+    assert lifter["stranded"] is False
+    assert lifter["can_land"] is True and lifter["can_hop"] is True
+    assert lifter["landing_kg"] == pytest.approx(595_555.9, abs=0.2)
+    assert lifter["hop_min_kg"] == pytest.approx(549_250.7, abs=0.2)
+    assert ferry["stranded"] is False
+    assert ferry["can_land"] is True and ferry["can_hop"] is True
+    # the NTP ferry's landing ticket now fits the 705.6-t bus tank
+    # (the OLD spec's 570 739.1 kg ticket exceeded BOTH the 540-t pool
+    # and the 108-t LH2 bus tank -- the prereg's measured quote,
+    # preserved in the journal's before/after table)
+    assert ferry["landing_kg"] == pytest.approx(627_828.5, abs=0.2)
+    assert ferry["hop_min_kg"] == pytest.approx(574_762.6, abs=0.2)
+    # the ion pathfinder unchanged: the hop books, the cradle landing
+    # ticket honestly exceeds the xenon bus tank (it lands at the cheap
+    # target instead -- the viable program)
     assert pathfinder["stranded"] is False
     assert pathfinder["can_hop"] is True
     assert pathfinder["hop_min_kg"] == pytest.approx(155_342.8, abs=0.2)
+    assert pathfinder["can_land"] is False
 
 
 def test_broken_founder_specs_flag_through_the_dynamic_read(
@@ -422,9 +438,15 @@ def test_cli_writes_a_well_formed_verdict_record(real_env, monkeypatch,
     (``--fleet designed --seeds 1 --years 3 --out <dir>``) writes
     <out>/diagnostic.json -- one well-formed JSON document whose
     fleet_verdict block carries the clause sub-flags and whose honest
-    pre-re-spec verdict on this tree is fit_for_campaign=False (the
-    registered strandings), with the reasons naming every violated
-    clause."""
+    verdict for THE WINDOW IT MEASURED is recorded: on the re-specified
+    tree a 3-year window finds every founder not-stranded-at-spawn and
+    channel-legal (the re-specification's own achievement) but no
+    landing yet (the founders' surface program takes more than 3 years)
+    -- fit_for_campaign=False on the activity clause alone, the reasons
+    naming it. The campaign-readiness bar is the 50-year gate (the
+    night-71 journal's measured fit_for_campaign=True with
+    landings=2/departures=3 per seed). Never relaxed, never faked: the
+    gate reports the window's truth."""
     out = tmp_path / "diag"
     argv = [sys.argv[0], "--fleet", "designed", "--seeds", "1",
             "--years", "3", "--out", str(out)]
@@ -435,8 +457,12 @@ def test_cli_writes_a_well_formed_verdict_record(real_env, monkeypatch,
     assert doc["fleet"] == "designed" and doc["seeds"] == [4200]
     assert doc["universe"] == "real"
     verdict = doc["fleet_verdict"]
+    # the 3-year window: the founders are spawn-viable (the re-spec's
+    # achievement) but the surface program has not landed inside 3 years
     assert verdict["fit_for_campaign"] is False
     assert verdict["every_founder_genome_channel_legal"] is True
-    assert verdict["every_founder_not_stranded_at_spawn"] is False
+    assert verdict["every_founder_not_stranded_at_spawn"] is True
+    assert verdict["zero_stranded_in_orbit_deaths"] is True
+    assert verdict["zero_bot_errors"] is True
     reasons = " | ".join(verdict["reasons"])
-    assert "stranded at spawn" in reasons
+    assert "landing" in reasons.lower()

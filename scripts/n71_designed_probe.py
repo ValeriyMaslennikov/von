@@ -73,7 +73,9 @@ def probe(seed: int, years: float) -> int:
         for ev in sim.drain_events():
             events[ev.get("event", "?")] += 1
             if ev.get("event") == "SHIP_LOST":
-                lost[str(ev.get("ship", ev.get("id", "?")))] = (
+                # the event's own key (ship_id; the N71-B instrument's
+                # attribution -- the probe's old fallback printed '?')
+                lost[str(ev.get("ship_id", ev.get("ship", "?")))] = (
                     round(sim.years, 1), str(ev.get("cause", "?")))
             if ev.get("event") in ("ACTION_FAILED", "BOT_ERROR"):
                 fails[str(ev.get("reason", "?"))] += 1
