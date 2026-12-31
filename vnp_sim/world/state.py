@@ -89,7 +89,7 @@ from vnp_sim.units.unit import (
     panel_health_of_dose,
 )
 from vnp_sim.world import deposits as deposits_mod
-from vnp_sim.world import environment, sensing, weather
+from vnp_sim.world import environment, mine_panel, sensing, weather
 from vnp_sim.world import sampling as survey_mod
 from vnp_sim.world import terrain as terrain_mod
 from vnp_sim.world.wrecks import Wreck
@@ -402,6 +402,26 @@ class WorldState:
         # mined-out book; TZ 62.2). The rover's 2 m auger holes are NOT
         # here: uncased granular ground closes behind the string.
         self._boreholes: dict[tuple[int, int], dict[str, Any]] = {}
+        # GEO-9 slice 4 (TZ PART XX 59.6/59.8 + 62.1/62.3, night 68): the
+        # block-panel mining runtime's stores -- all THREE additive, riding
+        # the save only when non-empty (the stored_book_kg idiom; a
+        # pre-slice save keeps the exact historical dict, and a legacy run
+        # that never mines a typed panel body saves NOTHING here).
+        # _panel_states: did -> live PanelState (the per-body depletion
+        # book over the slice-3 BlockPanel; full-precision facts ride the
+        # save and the closure is RE-VALIDATED on load -- rot raises).
+        # _panel_overburden_kg: did -> the body's site overburden book,
+        # derived ONCE at the first panel op from the SITE's stratigraphic
+        # column at the actual mining cell (else the deposit's registered
+        # GEO-3 nominal when no survey context is attached).
+        # _waste_moved_kg: did -> the spoil heap's booked waste mass -- a
+        # BOOKED FACT OFF the tracked mass identity (the overburden was
+        # never in the P1-T05 ore grid, so the heap never enters
+        # mass_now_kg; the registered position, stated in the module docs
+        # of world/mine_panel.py).
+        self._panel_states: dict[str, mine_panel.PanelState] = {}
+        self._panel_overburden_kg: dict[str, float] = {}
+        self._waste_moved_kg: dict[str, float] = {}
         self._spawn_counter = 0
         self._wreck_counter = 0
         self._last_draw: dict[str, float] = {}  # per-kind rollback record
@@ -1910,6 +1930,18 @@ class WorldState:
                 return self._mine_op_start_borehole(
                     unit, x, y, _deep, events, stamp_tick
                 )
+            # GEO-9 slice 4 (TZ PART XX 62.1/62.3, night 68): the
+            # BLOCK-PANEL dispatch -- a typed SURFACE body carrying its
+            # genetic geometry mines through the bench-panel runtime; a
+            # geometryless record keeps the AGGREGATE legacy books (the
+            # slice-3 contract: the panel is geometry-derived, never
+            # fabricated); DEEP bodies never reach here (the borehole
+            # branch above owns them -- no deep panel, by construction).
+            _pdep, _pstate = self._panel_state_for(x, y)
+            if _pstate is not None:
+                return self._mine_op_start_panel(
+                    unit, x, y, _pdep, _pstate, events, stamp_tick
+                )
         dep_id = int(self.deposit_ids[x, y])
         ab = float(self.deposit_abundance[x, y])
         if dep_id < 0 or ab < MIN_USABLE_ABUNDANCE:
@@ -2493,6 +2525,16 @@ class WorldState:
             if _deep is not None:
                 return self._mine_op_complete_borehole(
                     unit, x, y, _deep, events, stamp_tick
+                )
+            # GEO-9 slice 4: the panel completion twin -- the mode is
+            # re-derived from the world state exactly like the borehole
+            # twin (a pure function: panel states never vanish mid-op;
+            # a mid-op save/load replays the completion identically, the
+            # draw happens exactly once, at the completion).
+            _pdep, _pstate = self._panel_state_for(x, y)
+            if _pstate is not None:
+                return self._mine_op_complete_panel(
+                    unit, x, y, _pdep, _pstate, events, stamp_tick
                 )
         dep_id = int(self.deposit_ids[x, y])
         field = self.deposit_fields[dep_id]
@@ -3382,6 +3424,459 @@ class WorldState:
         self._stamp_and_extend(events, local, stamp_tick)
         return float(yield_kg)
 
+
+    # ---------------- GEO-9 slice 4: the block-panel mining runtime ---------
+    # (TZ PART XX 59.6/59.8 + 62.1/62.3, night 68 -- the PanelState depletion,
+    # the bench bite, the strip pricing and the spoil book over the slice-3
+    # BlockPanel; every seam behind books_active() -- the _deep_mine_mode
+    # predicate -- so a gate-closed world NEVER enters the branch and stays
+    # byte-identical to the plain legacy world. The library side is
+    # world/mine_panel.py (pure, zero draws); this is the wiring.)
+
+    def _panel_state_for(self, x: int, y: int):
+        """(deposit, PanelState) at a mining cell -- the body's live book.
+
+        The state is BUILT ONCE per body from its own record (PanelState.open
+        over ore_deposits.block_panel -- the slice-3 pure builder, no stream
+        ever touched) and cached by did; returns (None, None) when the cell
+        carries no typed surface body, the body is DEEP (the borehole chain
+        owns it), or the record has no genetic geometry (the slice-3 refusal
+        -- the body keeps the AGGREGATE legacy books, never a fabricated
+        panel).
+        """
+        dep = self._typed_deposit_at(x, y)
+        if dep is None:
+            return None, None
+        state = self._panel_states.get(dep.did)
+        if state is None:
+            try:
+                state = mine_panel.PanelState.open(dep)
+            except ValueError:
+                return None, None  # geometryless: the aggregate path
+            self._panel_states[dep.did] = state
+        return dep, state
+
+    def _panel_overburden_for(self, dep, x: int, y: int) -> float:
+        """The body's overburden book (TZ 62.3), derived ONCE per body.
+
+        The WASTE above the deposit's top integrated over the SITE's own
+        stratigraphic column (the survey context's column at the ACTUAL
+        mining cell -- mine_panel.overburden_kg at the layers' catalog
+        densities over the body's registered footprint); a column that
+        cannot price the cover (short of the body's top, or a rockless
+        interval) REFUSES loudly -- never a silent undercount, never the
+        nominal decoy. With NO survey context attached there is no site
+        column at all, and the honest fallback is the deposit's OWN
+        registered GEO-3 nominal (overburden_kg -- the record's stated
+        pre-stripping mass).
+        """
+        cached = self._panel_overburden_kg.get(dep.did)
+        if cached is not None:
+            return cached
+        column = self._survey_column_at(x, y)
+        if column is None:
+            ob = float(dep.overburden_kg)  # the registered GEO-3 nominal
+        else:
+            ob = mine_panel.overburden_t(
+                column, float(dep.depth_top_m), float(dep.area_km2) * 1.0e6
+            )
+        self._panel_overburden_kg[dep.did] = float(ob)
+        return float(ob)
+
+    def _panel_strip_ratio_for(self, dep, x: int, y: int) -> float:
+        """The site's strip ratio: the overburden book : the body's rock."""
+        return mine_panel.strip_ratio(
+            self._panel_overburden_for(dep, x, y), float(dep.rock_mass_kg)
+        )
+
+    def _mine_op_start_panel(
+        self,
+        unit: Unit,
+        x: int,
+        y: int,
+        dep,
+        state: mine_panel.PanelState,
+        events: list,
+        stamp_tick: int | None = None,
+    ) -> bool:
+        """Start one block-panel mining op (the Mine verb's panel branch).
+
+        TZ 62.1/62.3: the body's own panel governs the op -- a mined-out
+        panel refuses 'typed body depleted' ATOMICALLY (before any energy,
+        book or event moves); the legacy grid stays the minable-MASS
+        carrier (a depleted cell refuses exactly as before -- the panel
+        only TIGHTENS the bite, it never re-roots the mass); the site is
+        prepared ONCE (the overburden book published, the first time, as
+        the SITE_PREPARED fact); and the strip RATIO prices the op: the
+        energy and the duration carry the (1 + SR) multiplier -- the
+        DEEP_MINE_ENERGY_MULT/DEEP_MINE_TIME_MULT precedent (Class-C
+        multipliers on the EXISTING books, never a second balance).
+        """
+        local: list[dict[str, Any]] = []
+        if state.current_block is None:
+            self._fail(unit, "typed body depleted", local)
+            self._stamp_and_extend(events, local, stamp_tick)
+            return False
+        dep_id = int(self.deposit_ids[x, y])
+        ab = float(self.deposit_abundance[x, y])
+        if dep_id < 0 or ab < MIN_USABLE_ABUNDANCE:
+            self._fail(unit, "cell_depleted", local)
+            self._stamp_and_extend(events, local, stamp_tick)
+            return False
+        _first_site_prep = dep.did not in self._panel_overburden_kg
+        try:
+            sr = self._panel_strip_ratio_for(dep, x, y)
+        except ValueError as exc:
+            # the site's cover cannot be priced honestly (a short or
+            # rockless column): the op refuses with the physical reason --
+            # never a silent undercount of the stripping work.
+            self._fail(unit, f"site_overburden_unpriceable: {exc}", local)
+            self._stamp_and_extend(events, local, stamp_tick)
+            return False
+        if _first_site_prep:
+            # TZ 62.3/59.8: the SITE PREP -- the overburden book published
+            # ONCE per body, at its derivation (the column's integrated
+            # waste at the site's own stratigraphy, or the registered GEO-3
+            # nominal when no survey context is attached; the source is
+            # stated so the two are never confused -- the nominal decoy is
+            # NOT the column's book).
+            local.append(
+                {
+                    "event": "SITE_PREPARED",
+                    "unit_id": unit.id,
+                    "did": dep.did,
+                    "overburden_kg": round(self._panel_overburden_kg[dep.did], 3),
+                    "overburden_source": (
+                        "column" if self._survey_column_at(x, y) is not None
+                        else "nominal"
+                    ),
+                }
+            )
+        if not unit.consume(MINE_COST_PER_OP * (1.0 + sr)):
+            self._fail(unit, "brownout", local)
+            self._stamp_and_extend(events, local, stamp_tick)
+            return False
+        hardness = self.deposit_fields[dep_id].hardness
+        duration = MINE_BASE_TICKS + hardness * MINE_TICKS_PER_HARDNESS
+        duration *= 1.0 + 2.0 * unit.parts["drill"].wear
+        duration *= min(1.0, max(0.12, ab / MINE_OP_CAP_KG))
+        # TZ 62.3: the strip prices the op -- the DEEP_MINE_* precedent.
+        duration *= 1.0 + sr
+        unit.action_ticks_left = int(duration)
+        unit.state_label = "mining"
+        self._stamp_and_extend(events, local, stamp_tick)
+        return True
+
+    def _mine_op_complete_panel(
+        self,
+        unit: Unit,
+        x: int,
+        y: int,
+        dep,
+        state: mine_panel.PanelState,
+        events: list,
+        stamp_tick: int | None = None,
+    ) -> float:
+        """Resolve one block-panel mining op; returns the extracted kg.
+
+        TZ 62.1: the bite is bounded by the CURRENT bench block (the front
+        block of the bench descent -- a block below is unreachable until
+        the block above is gone); the legacy grid (the P1-T05 mass
+        carrier), the op cap and the cargo space still bind above it, and
+        the grid drops EXACTLY the bite the panel drew (the two mass books
+        never diverge). The per-op rng factor draw is the ONE 'mining'
+        registry consumption -- identical to the legacy op (the stream
+        positions stay identical gate on/off; the panel invents no draw).
+
+        TZ 62.3: the waste moved to the spoil heap = the bite x SR -- a
+        BOOKED FACT OFF the tracked mass identity (the overburden was
+        never in the ore grid; the heap never enters mass_now_kg). The
+        books below (B-1 water, GEO-6 composition, the GEO-12 provenance
+        and water classes) are the legacy surface machinery with ONE
+        texture: the block's grade multiplier scales the parcel's realized
+        content basis (the panel TEXTURES the grade, it never re-grades
+        the body -- the mass-weighted mean multiplier is exactly 1.0).
+        Registered honest remainders, stated in mine_panel.py's docs: the
+        single multiplier textures every routable row (the borate flux
+        row is the ONE exception, never textured); metal volatiles are
+        not textured (the narrow reading: the panel textures the TARGET
+        grade -- a WATER-target body's parcel water mean IS textured).
+        """
+        local: list[dict[str, Any]] = []
+        front = state.current_block
+        if front is None:
+            # the completion twin of the start's atomic refusal: nothing
+            # drawn, no book moved.
+            self._fail(unit, "typed body depleted", local)
+            self._stamp_and_extend(events, local, stamp_tick)
+            return 0.0
+        ix, iz = front
+        _block_mass, mult, _useful = state.panel.block_at(ix, iz)
+        block_remaining = state.remaining_at(ix, iz)
+        dep_id = int(self.deposit_ids[x, y])
+        field = self.deposit_fields[dep_id]
+        rng = self._rngs.get("mining")
+        factor = 0.75 + 0.5 * float(rng.random())
+        space = CARGO_CAP_KG - unit.cargo_kg
+        available = float(self.deposit_abundance[x, y])
+        yield_kg = min(
+            available * factor, MINE_OP_CAP_KG, space, available, block_remaining
+        )
+        if yield_kg <= 0:
+            self._fail(unit, "no_yield", local)
+            self._stamp_and_extend(events, local, stamp_tick)
+            return 0.0
+        sr = self._panel_strip_ratio_for(dep, x, y)  # the cached site book
+        # the two mass books drop the SAME bite: the panel's frozen next
+        # state first (the depletion book), then the legacy grid.
+        self._panel_states[dep.did] = state.draw(yield_kg)
+        self.deposit_abundance[x, y] -= yield_kg
+        unit.cargo[field.kind] = unit.cargo.get(field.kind, 0.0) + yield_kg
+        unit.mined_total_kg += yield_kg
+        waste_kg = yield_kg * sr
+        self._waste_moved_kg[dep.did] = (
+            self._waste_moved_kg.get(dep.did, 0.0) + waste_kg
+        )
+        # -- the B-1/GEO-6/GEO-12 books: the legacy machinery, block-scaled -
+        from vnp_sim.world.geochem import parcel_water_wt
+
+        _mean_water = self._crust_water_wt
+        _struct_frac = 0.0
+        _share = 0.0
+        _salt_vol = (
+            float(dep.volatile_free_wt) + float(dep.volatile_structural_wt)
+        )
+        _m = 0.0
+        _bw = 0.0
+        _fac = getattr(dep, "borate_facies", None)
+        if _fac is not None:
+            from vnp_sim.world import mineralogy as _mn
+
+            _m = float(_fac.member_share)
+            _bw = _mn.phase_water_equivalent(_fac.phase)
+        _vol = float(dep.ore_share) * (
+            (1.0 - _m) * _salt_vol + _m * _bw
+        )
+        if _mean_water is not None and _vol > 0.0:
+            if str(dep.target) == "H2O":
+                # the WATER-target texture: the panel textures the TARGET
+                # grade, and this body's target IS the water -- the same
+                # parcel_water_wt machinery with the block's own mean.
+                _vol = _vol * mult
+            _mean_water = min(1.0, _vol)
+            _struct_part = (
+                (1.0 - _m) * float(dep.volatile_structural_wt) + _m * _bw
+            )
+            if _struct_part > 0.0:
+                _struct_frac = _struct_part / (
+                    (1.0 - _m) * _salt_vol + _m * _bw
+                )
+        if _mean_water is not None and _mean_water > 0.0:
+            _share = parcel_water_wt(
+                self._rngs.episode_seed, dep_id, x, y, _mean_water
+            )
+            unit.cargo_book_kg[field.kind] = (
+                unit.cargo_book_kg.get(field.kind, 0.0) + yield_kg
+            )
+            unit.cargo_water_kg[field.kind] = (
+                unit.cargo_water_kg.get(field.kind, 0.0) + yield_kg * _share
+            )
+            if _struct_frac > 0.0:
+                unit.cargo_water_struct_kg[field.kind] = (
+                    unit.cargo_water_struct_kg.get(field.kind, 0.0)
+                    + yield_kg * _share * _struct_frac
+                )
+        from vnp_sim.world import ore_deposits as _od
+
+        _cont = _od.realized_contained(
+            dep.carriers, float(dep.ore_share), yield_kg * mult
+        )
+        _b2o3 = _od.realized_b2o3_kg(dep, yield_kg)
+        if _b2o3 > 0.0:
+            # the borate flux row rides UNSCALED (the registered
+            # remainder: the single multiplier textures every ROUTABLE
+            # row; the facies row is never textured).
+            from vnp_sim.engineering.refinery import B2O3_FLUX_KEY
+
+            _cont = dict(_cont)
+            _cont[B2O3_FLUX_KEY] = (
+                float(_cont.get(B2O3_FLUX_KEY, 0.0)) + _b2o3
+            )
+        if _cont:
+            from vnp_sim.engineering import refinery as _ref
+
+            _ref.mix_contained(
+                unit.cargo_contained_kg.setdefault(field.kind, {}), _cont
+            )
+        unit.cargo_typed_kg[field.kind] = (
+            unit.cargo_typed_kg.get(field.kind, 0.0) + yield_kg
+        )
+        _cart_dep = self._cart_parcel_dep.setdefault(unit.id, {})
+        _kind_dep = _cart_dep.setdefault(field.kind, {})
+        _kind_dep[dep.did] = _kind_dep.get(dep.did, 0.0) + yield_kg
+        if _share > 0.0:
+            from vnp_sim.engineering import refinery as _ref
+
+            _w_kg = yield_kg * _share
+            _mix = _ref.classify_parcel_water(
+                _w_kg * (1.0 - _struct_frac),
+                _w_kg * _struct_frac,
+                self.temperature_c,
+            )
+            _tbl = self._cart_water_class.setdefault(unit.id, {}).setdefault(
+                field.kind, {}
+            )
+            for _cls, _v in _mix.items():
+                if _v > 0.0:
+                    _tbl[_cls] = _tbl.get(_cls, 0.0) + _v
+        unit.wear += 0.001
+        self._apply_wear(unit, "drill", MINE_DRILL_WEAR, local)
+        self._apply_wear(unit, "manipulator", MINE_MANIP_WEAR, local)
+        _ev: dict[str, Any] = {
+            "event": "MINING_COMPLETED",
+            "unit_id": unit.id,
+            "kind": field.kind,
+            "yield_kg": round(yield_kg, 3),
+            "x": x,
+            "y": y,
+            "deposit_dtype": dep.dtype,
+            "deposit_target": dep.target,
+            # TZ 59.8: the panel's operational facts -- the bench block the
+            # bite came from, its grade multiplier, the site's strip ratio
+            # and the waste the op moved to the spoil heap.
+            "panel_block": [int(ix), int(iz)],
+            "block_grade_mult": mult,
+            "strip_ratio": round(sr, 6),
+            "waste_moved_kg": round(waste_kg, 3),
+        }
+        if getattr(dep, "borate_facies", None) is not None:
+            _ev["borate_facies"] = dep.borate_facies.to_facts()
+        _tbl = unit.cargo_contained_kg.get(field.kind) or {}
+        _ev["booked_content_kg"] = {
+            m: round(v, 3) for m, v in sorted(_tbl.items())
+        }
+        local.append(_ev)
+        if float(self.deposit_abundance[x, y]) < MIN_USABLE_ABUNDANCE:
+            local.append(
+                {"event": "DEPOSIT_CELL_DEPLETED", "unit_id": unit.id, "x": x, "y": y}
+            )
+        self._stamp_and_extend(events, local, stamp_tick)
+        return float(yield_kg)
+
+    def _panel_op_context(self, x: int, y: int) -> dict[str, Any] | None:
+        """The per-op panel context (a GATED PURE read of the live books).
+
+        ``mine_panel.op_context`` over the body's live state and the site's
+        strip books; honest None absences (never invented facts): the books
+        gate is closed, the cell carries no typed surface body, the body
+        has no panel state (a geometryless aggregate, or never mined
+        through the panel), the site's overburden book does not exist yet,
+        or the panel is mined out. Pure: two reads return the same dict
+        and NO store moves (the observability contract).
+        """
+        from vnp_sim.engineering.refinery import books_active
+
+        if not books_active():
+            return None
+        dep = self._typed_deposit_at(x, y)
+        if dep is None:
+            return None
+        state = self._panel_states.get(dep.did)
+        if state is None:
+            return None
+        ob = self._panel_overburden_kg.get(dep.did)
+        if ob is None:
+            return None
+        return mine_panel.op_context(
+            state,
+            strip_ratio=mine_panel.strip_ratio(ob, float(dep.rock_mass_kg)),
+            overburden_kg=ob,
+        )
+
+    def panel_books(self, did: str) -> dict[str, Any] | None:
+        """GEO-9 slice 4 (TZ 59.8): the body's panel observability book.
+
+        A pure read (never a mutation): the panel facts, the depletion
+        book, the strip books and the spoil heap's mass. The overburden is
+        RE-DERIVED at the body's CENTER cell (the observability view --
+        the per-op book uses the ACTUAL mining cell where the site was
+        prepared; the two can differ when the footprint spans provinces):
+        the survey column at the center cell, else the registered GEO-3
+        nominal, an honest None + refusal note when the column cannot
+        price the cover; after a LOAD before the typed truth is
+        re-attached, the body's own cached SITE book is the honest
+        fallback. None when the body has no live panel state.
+        """
+        state = self._panel_states.get(str(did))
+        if state is None:
+            return None
+        out: dict[str, Any] = {
+            "did": str(did),
+            "panel": state.panel.to_facts(),
+            "drawn_kg": float(state.drawn_kg),
+            "remaining_kg": float(state.total_remaining_kg),
+            "mined_out": bool(state.mined_out),
+            "waste_moved_kg": float(self._waste_moved_kg.get(str(did), 0.0)),
+        }
+        ob: float | None = None
+        dep = self._typed_index.get(str(did))
+        if dep is not None:
+            cx, cy = dep.center
+            column = self._survey_column_at(cx, cy)
+            if column is None:
+                ob = float(dep.overburden_kg)
+                out["overburden_source"] = "nominal"
+            else:
+                try:
+                    ob = mine_panel.overburden_t(
+                        column,
+                        float(dep.depth_top_m),
+                        float(dep.area_km2) * 1.0e6,
+                    )
+                    out["overburden_source"] = "column"
+                except ValueError as exc:
+                    out["overburden_refusal"] = str(exc)
+        else:
+            # no typed truth attached (a post-load read before the sim's
+            # re-attach): the cached SITE book is the honest fallback.
+            ob = self._panel_overburden_kg.get(str(did))
+            if ob is not None:
+                out["overburden_source"] = "site"
+        if ob is not None:
+            out["overburden_kg"] = float(ob)
+            out["strip_ratio"] = mine_panel.strip_ratio(
+                float(ob), float(state.panel.rock_mass_kg)
+            )
+        else:
+            out["overburden_kg"] = None
+            out["strip_ratio"] = None
+        return out
+
+    def panel_ledger(
+        self,
+        did: str,
+        knowledge_grade: str,
+        technical_caps,
+        economics,
+    ):
+        """GEO-9 slice 4 (TZ 59.6): the body's reserve ledger re-derived
+        from the DEPLETED panel -- ``mine_panel.ledger_of`` over a fresh
+        caller-parameterized ``reserve_ledger`` (knowledge, equipment and
+        economics stay the CALLER's: the world layer never awards itself a
+        reserve class; the mining runtime only states the DRAWN fact).
+        None when the body has no live panel state or no typed truth.
+        """
+        state = self._panel_states.get(str(did))
+        dep = self._typed_index.get(str(did))
+        if state is None or dep is None:
+            return None
+        from vnp_sim.world import ore_deposits as _od
+
+        base = _od.reserve_ledger(
+            dep, knowledge_grade, technical_caps, economics
+        )
+        return mine_panel.ledger_of(state, base)
+
     # ---------------- Conservation & fingerprints (P1-T05 support) ----------------
     @property
     def mass_now_kg(self) -> float:
@@ -4111,6 +4606,28 @@ class WorldState:
                 }
                 for _, h in sorted(self._boreholes.items())
             ]
+        # GEO-9 slice 4 (night 68): the panel runtime's additive stores.
+        # Each rides ONLY when non-empty (the stored_book_kg idiom) -- a
+        # pre-slice save keeps the exact historical dict, and a legacy run
+        # that never mines a typed panel body saves NOTHING here (the
+        # byte-identity of the default corpus, pinned). The depletion
+        # books ride with FULL precision and the closure is re-validated
+        # at the load (rot raises, never a silent clamp).
+        if self._panel_states:
+            d["panel_states"] = {
+                did: st.to_facts()
+                for did, st in sorted(self._panel_states.items())
+            }
+        if self._panel_overburden_kg:
+            d["panel_overburden_kg"] = {
+                did: float(v)
+                for did, v in sorted(self._panel_overburden_kg.items())
+            }
+        if self._waste_moved_kg:
+            d["panel_waste_moved_kg"] = {
+                did: float(v)
+                for did, v in sorted(self._waste_moved_kg.items())
+            }
         return d
 
     @classmethod
@@ -4219,6 +4736,10 @@ class WorldState:
         world._typed_deposits = None
         world._typed_index = {}
         world._typed_cells = {}
+        # B-3 defensive default (the __init__ value; the measured share is
+        # never serialized -- the sim's surface seam re-attaches it): without
+        # this line a restored world crashed on its first mine op.
+        world._crust_water_wt = None
         # GEO-10 slice 2 (night 67): the survey runtime's stores resume;
         # a pre-GEO-10 save reads the honest empty dicts. The SURVEY
         # CONTEXT resets to None (pure derived truth -- the sim's seam
@@ -4249,6 +4770,22 @@ class WorldState:
                 "created_tick": int(h["created_tick"]),
             }
             for h in data.get("boreholes") or []
+        }
+        # GEO-9 slice 4 (night 68): the panel runtime's stores resume; a
+        # pre-slice save reads the honest empty dicts. The depletion
+        # books' closure is RE-VALIDATED here (a rotted save raises -- the
+        # mass/chemistry rule holds on load exactly as on construction).
+        world._panel_states = {
+            str(did): mine_panel.PanelState.from_facts(facts)
+            for did, facts in (data.get("panel_states") or {}).items()
+        }
+        world._panel_overburden_kg = {
+            str(did): float(v)
+            for did, v in (data.get("panel_overburden_kg") or {}).items()
+        }
+        world._waste_moved_kg = {
+            str(did): float(v)
+            for did, v in (data.get("panel_waste_moved_kg") or {}).items()
         }
         # GEO-8: the derived-world transients (the typed map rebuilds on
         # the next attach; the surface audit book resumes empty -- the
