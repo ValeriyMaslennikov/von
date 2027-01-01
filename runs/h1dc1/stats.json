@@ -1,0 +1,324 @@
+{
+  "fleets": {
+    "designed": {
+      "births": {
+        "first_birth_year": [],
+        "per_seed": {
+          "4300": 0,
+          "4301": 0,
+          "4302": 0,
+          "4303": 0,
+          "4304": 0,
+          "4305": 0
+        },
+        "total": 0
+      },
+      "bot_errors": {
+        "median_ci": {
+          "hi95": 0.0,
+          "lo95": 0.0,
+          "median": 0.0,
+          "n": 6
+        },
+        "quartiles": {
+          "median": 0.0,
+          "q25": 0.0,
+          "q75": 0.0
+        }
+      },
+      "bot_errors_total": 0,
+      "death_causes_total": {},
+      "deaths_total": 0,
+      "extinct_runs": 0,
+      "isru_refined": {
+        "median_ci": {
+          "hi95": 129.0,
+          "lo95": 27.0,
+          "median": 38.5,
+          "n": 6
+        },
+        "quartiles": {
+          "median": 38.5,
+          "q25": 29.25,
+          "q75": 51.5
+        }
+      },
+      "landings": {
+        "median_ci": {
+          "hi95": 7.5,
+          "lo95": 2.0,
+          "median": 2.0,
+          "n": 6
+        },
+        "quartiles": {
+          "median": 2.0,
+          "q25": 2.0,
+          "q75": 2.0
+        }
+      },
+      "landings_total": 23,
+      "n": 6,
+      "production": {
+        "alloy_remelted": 0,
+        "depot_loaded": 269,
+        "isru_refined": 389,
+        "parts_fabricated": 0,
+        "rover_deployed": 23,
+        "scrap_recycled": 0,
+        "stage_books_on_fleet": 18,
+        "stage_recycled": 0
+      },
+      "seeds": [
+        4300,
+        4301,
+        4302,
+        4303,
+        4304,
+        4305
+      ],
+      "stars_visited": {
+        "median_ci": {
+          "hi95": 1.0,
+          "lo95": 1.0,
+          "median": 1.0,
+          "n": 6
+        },
+        "quartiles": {
+          "median": 1.0,
+          "q25": 1.0,
+          "q75": 1.0
+        }
+      },
+      "survived_500": {
+        "ci": {
+          "hi95": 1.0,
+          "k": 6,
+          "lo95": 0.5407418735600993,
+          "n": 6,
+          "p": 1.0
+        },
+        "k": 6,
+        "n": 6,
+        "runs": {
+          "4300": 1,
+          "4301": 1,
+          "4302": 1,
+          "4303": 1,
+          "4304": 1,
+          "4305": 1
+        }
+      }
+    },
+    "uniform": {
+      "births": {
+        "first_birth_year": [
+          274.0
+        ],
+        "per_seed": {
+          "4300": 2,
+          "4301": 0,
+          "4302": 0,
+          "4303": 0,
+          "4304": 0,
+          "4305": 0
+        },
+        "total": 2
+      },
+      "bot_errors": {
+        "median_ci": {
+          "hi95": 0.0,
+          "lo95": 0.0,
+          "median": 0.0,
+          "n": 6
+        },
+        "quartiles": {
+          "median": 0.0,
+          "q25": 0.0,
+          "q75": 0.0
+        }
+      },
+      "bot_errors_total": 0,
+      "death_causes_total": {},
+      "deaths_total": 0,
+      "extinct_runs": 0,
+      "isru_refined": {
+        "median_ci": {
+          "hi95": 284.0,
+          "lo95": 31.0,
+          "median": 44.0,
+          "n": 6
+        },
+        "quartiles": {
+          "median": 44.0,
+          "q25": 33.0,
+          "q75": 81.25
+        }
+      },
+      "landings": {
+        "median_ci": {
+          "hi95": 38.0,
+          "lo95": 6.0,
+          "median": 6.0,
+          "n": 6
+        },
+        "quartiles": {
+          "median": 6.0,
+          "q25": 6.0,
+          "q75": 9.0
+        }
+      },
+      "landings_total": 100,
+      "n": 6,
+      "production": {
+        "alloy_remelted": 0,
+        "depot_loaded": 399,
+        "isru_refined": 718,
+        "parts_fabricated": 0,
+        "rover_deployed": 100,
+        "scrap_recycled": 0,
+        "stage_books_on_fleet": 0,
+        "stage_recycled": 0
+      },
+      "seeds": [
+        4300,
+        4301,
+        4302,
+        4303,
+        4304,
+        4305
+      ],
+      "stars_visited": {
+        "median_ci": {
+          "hi95": 1.0,
+          "lo95": 1.0,
+          "median": 1.0,
+          "n": 6
+        },
+        "quartiles": {
+          "median": 1.0,
+          "q25": 1.0,
+          "q75": 1.0
+        }
+      },
+      "survived_500": {
+        "ci": {
+          "hi95": 1.0,
+          "k": 6,
+          "lo95": 0.5407418735600993,
+          "n": 6,
+          "p": 1.0
+        },
+        "k": 6,
+        "n": 6,
+        "runs": {
+          "4300": 1,
+          "4301": 1,
+          "4302": 1,
+          "4303": 1,
+          "4304": 1,
+          "4305": 1
+        }
+      }
+    }
+  },
+  "n_runs": 12,
+  "paired_sign_survived_500": {
+    "n": 0,
+    "p_two_sided": 1.0,
+    "plus": 0
+  },
+  "tests_designed_vs_uniform": {
+    "births": {
+      "cliffs_delta": -0.16666666666666663,
+      "n_x": 6,
+      "n_y": 6,
+      "p_one_sided_ge": 1.0,
+      "p_two_sided_approx": 1.0,
+      "paired_sign": {
+        "n": 1,
+        "p_two_sided": 1.0,
+        "plus": 1
+      },
+      "u": 15.0
+    },
+    "bot_errors": {
+      "cliffs_delta": 0.0,
+      "n_x": 6,
+      "n_y": 6,
+      "p_one_sided_ge": 1.0,
+      "p_two_sided_approx": 1.0,
+      "paired_sign": {
+        "n": 0,
+        "p_two_sided": 1.0,
+        "plus": 0
+      },
+      "u": 18.0
+    },
+    "isru_refined": {
+      "cliffs_delta": -0.2777777777777778,
+      "n_x": 6,
+      "n_y": 6,
+      "p_one_sided_ge": 0.8051948051948052,
+      "p_two_sided_approx": 1.0,
+      "paired_sign": {
+        "n": 6,
+        "p_two_sided": 1.0,
+        "plus": 5
+      },
+      "u": 13.0
+    },
+    "landings": {
+      "cliffs_delta": -0.7222222222222222,
+      "n_x": 6,
+      "n_y": 6,
+      "p_one_sided_ge": 0.9945887445887446,
+      "p_two_sided_approx": 1.0,
+      "paired_sign": {
+        "n": 6,
+        "p_two_sided": 1.0,
+        "plus": 6
+      },
+      "u": 5.0
+    },
+    "stars_visited": {
+      "cliffs_delta": 0.0,
+      "n_x": 6,
+      "n_y": 6,
+      "p_one_sided_ge": 1.0,
+      "p_two_sided_approx": 1.0,
+      "paired_sign": {
+        "n": 0,
+        "p_two_sided": 1.0,
+        "plus": 0
+      },
+      "u": 18.0
+    }
+  },
+  "verdict_designed": {
+    "birth_arm": "horizon_beyond_500y_open_measurement",
+    "criteria": {
+      "confirm": ">=4/6 survived AND zero stranded_in_orbit AND >=1 landing per run",
+      "refute": ">=2/6 dead fleets OR strand cluster"
+    },
+    "dead_fleet_runs": 0,
+    "landings_per_run": [
+      13,
+      2,
+      2,
+      2,
+      2,
+      2
+    ],
+    "n": 6,
+    "stranded_per_run": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "survived_n": 6,
+    "verdict": "confirm_direction"
+  }
+}

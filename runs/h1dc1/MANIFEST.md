@@ -72,3 +72,11 @@ python scripts/campaign_runs.py --fleet uniform \
   другой процесс и момент) — кросс-рестарт воспроизводимость. Сразу
   запущена uniform-рука (uniform_A 4300–4302 ∥ uniform_B 4303–4305,
   тот же паттерн срезов, ~11:05 UTC).
+- 2027-01-01 13:35 UTC — РУКА UNIFORM СОБРАНА (6/6, все
+  terminated=year_cap): срезы слиты тем же `scripts/h1dc1_merge.py` в
+  `runs/h1dc1/uniform/{metrics.jsonl,summary.json}`. ПОЛНЫЙ ГРИД 12/12
+  закрыт за одну смену. Статистика §9 (фиксированный инструментарий)
+  исполнена `scripts/h1dc1_stats.py` → `runs/h1dc1/stats.json`; отчёт —
+  `reports/EXP-H1-DESIGNED-CAMPAIGN1.md`. Критерии §10 не тронуты
+  (дисциплина пререга соблюдена: отчёт писан после сбора, пороги
+  применены механически).
