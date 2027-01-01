@@ -1,0 +1,91 @@
+{
+  "arms": {
+    "all": {
+      "births_quartiles": {
+        "median": 0.0,
+        "q25": 0.0,
+        "q75": 0.0
+      },
+      "bot_errors_total": 0,
+      "consultations_total": 0,
+      "dead_wells_learned_total": 6,
+      "death_causes_total": {},
+      "deaths_total": 0,
+      "extinct_runs": 0,
+      "extinct_seeds": [],
+      "first_birth_year_quartiles": null,
+      "inter_arrivals_total": 0,
+      "kg_table": [],
+      "n": 6,
+      "no_birth_runs": 6,
+      "ships_alive_quartiles": {
+        "median": 3.0,
+        "q25": 3.0,
+        "q75": 3.0
+      }
+    }
+  },
+  "n_runs": 6,
+  "paired": [
+    {
+      "all": {
+        "alive": 3,
+        "births": 0,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": null
+      },
+      "seed": 4300
+    },
+    {
+      "all": {
+        "alive": 3,
+        "births": 0,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": null
+      },
+      "seed": 4301
+    },
+    {
+      "all": {
+        "alive": 3,
+        "births": 0,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": null
+      },
+      "seed": 4302
+    },
+    {
+      "all": {
+        "alive": 3,
+        "births": 0,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": null
+      },
+      "seed": 4303
+    },
+    {
+      "all": {
+        "alive": 3,
+        "births": 0,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": null
+      },
+      "seed": 4304
+    },
+    {
+      "all": {
+        "alive": 3,
+        "births": 0,
+        "deaths": 0,
+        "extinct": false,
+        "first_birth": null
+      },
+      "seed": 4305
+    }
+  ]
+}
