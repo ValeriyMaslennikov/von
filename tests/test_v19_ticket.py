@@ -59,6 +59,7 @@ from vnp_sim.universe.sim import (
     hop_duration_s,
 )
 
+
 @pytest.fixture(autouse=True)
 def _corpus_idiom_warp():
     """The corpus idiom (no decide loops) -- set FOR THIS MODULE'S OWN

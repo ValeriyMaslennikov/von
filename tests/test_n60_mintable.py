@@ -29,6 +29,7 @@ import vnp_sim.universe.sim as simmod
 from vnp_sim.universe.bots import load_bot_class
 from vnp_sim.universe.sim import SimState
 
+
 @pytest.fixture(autouse=True)
 def _corpus_idiom_warp():
     """The corpus idiom (no decide loops) -- set FOR THIS MODULE'S OWN
