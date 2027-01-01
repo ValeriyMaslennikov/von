@@ -29,7 +29,18 @@ import vnp_sim.universe.sim as simmod
 from vnp_sim.universe.bots import load_bot_class
 from vnp_sim.universe.sim import SimState
 
-simmod.WARP_MAX_DECIDE_ROUNDS = 4
+@pytest.fixture(autouse=True)
+def _corpus_idiom_warp():
+    """The corpus idiom (no decide loops) -- set FOR THIS MODULE'S OWN
+    tests and RESTORED after (the night-68/73 interaction-bug class: a
+    bare module-level flip leaked into every battery sharing the pytest
+    process; caught in the night-74 chunk-5 composition by the GEO-C3
+    natural-mission battery, whose autonomous campaign legitimately
+    depends on the shipped decide-rounds value)."""
+    saved = simmod.WARP_MAX_DECIDE_ROUNDS
+    simmod.WARP_MAX_DECIDE_ROUNDS = 4
+    yield
+    simmod.WARP_MAX_DECIDE_ROUNDS = saved
 
 STRIDE = 2_000_000
 VENUS_ARRIVAL_FUEL = 598_716.0   # the measured visit-1 tank state
