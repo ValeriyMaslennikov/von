@@ -96,6 +96,15 @@ def _run_mode_a(target: int) -> tuple[SimState, float]:
 
 
 def _run_mode_b(target: int, stride: int = 500_000) -> tuple[SimState, float]:
+    # ISOLATION FIX (night 73, caught by the corpus chunk-composition shift):
+    # the finally used to hardcode ``ANALYTIC_WARP = False`` -- but the
+    # SHIPPED default in vnp_sim/universe/sim.py is True, so every pytest
+    # process that ran this bench left the whole sim module in STEPWISE
+    # mode, corrupting any later test in the same chunk (the geo7 battery
+    # under a bench_tolerances+geo7_integration composition). The save/
+    # restore of the ORIGINAL value is the night-68 WARP_MAX_DECIDE_ROUNDS
+    # fix's pattern: never hardcode the restore target.
+    saved_warp = simmod.ANALYTIC_WARP
     simmod.ANALYTIC_WARP = True
     try:
         sim, _ship = _landed_sim(42)
@@ -104,7 +113,7 @@ def _run_mode_b(target: int, stride: int = 500_000) -> tuple[SimState, float]:
             sim.step(ticks=min(stride, target - sim.tick))
             sim.drain_events()
     finally:
-        simmod.ANALYTIC_WARP = False
+        simmod.ANALYTIC_WARP = saved_warp
     return sim, time.time() - t0
 
 
