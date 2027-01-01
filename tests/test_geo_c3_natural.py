@@ -38,11 +38,11 @@ from vnp_sim.universe.geo_scenarios import AUTONOMOUS_YEARS, run_experiment
 OPTS = {"operator_years": 0.0}
 
 
-def _iron() -> "object":
+def _iron() -> object:
     return run_experiment("iron-rich", **OPTS)
 
 
-def _insufficient() -> "object":
+def _insufficient() -> object:
     return run_experiment("insufficient", **OPTS)
 
 
