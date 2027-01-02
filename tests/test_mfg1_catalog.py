@@ -81,12 +81,19 @@ def test_composition_sums_with_balance() -> None:
         hi_sum = sum(row[2] for row in rows)
         assert lo_sum <= 100.5, (name, lo_sum)
         assert hi_sum >= 99.5, (name, hi_sum)
+        # The BALANCE declaration is the ALLOY/METAL contract (a balance
+        # metal absorbs the rest); oxide glasses and simulant mixes list
+        # ALL components (traces complete them to 100 -- no balance metal
+        # exists there, honestly).
         balances = [
             el
             for el, _lo, _hi, basis in spec.composition
             if "balance" in basis.lower()
         ]
-        if name not in ("PEEK-polymer",):
+        if name in (
+            "Al-6061-T6", "Ti-6Al-4V", "Steel-304", "Copper-C110",
+            "Si-monocrystal", "SiC-ceramic",
+        ):
             assert len(balances) >= 1, name  # an alloy names its balance
 
 
