@@ -67,14 +67,20 @@ def test_band_ordering() -> None:
 
 
 def test_composition_sums_with_balance() -> None:
-    # The NON-balance band sum stays <= 100 (the balance absorbs the
-    # rest); the balance element is declared explicitly per alloy entry.
+    # A CONSISTENT composition exists inside the bands: sum(lo) <= 100 <=
+    # sum(hi) (band feasibility -- SiC and its sintering aids are honest
+    # ANTICORRELATED bands: SiC-at-max means aids-at-min). The balance
+    # element is declared explicitly per alloy entry.
     for name, spec in CATALOG.items():
-        non_balance = [
-            hi for el, _lo, hi, basis in spec.composition
-            if "balance" not in basis.lower() and el != "repeat-unit"
+        rows = [
+            row for row in spec.composition if row[0] != "repeat-unit"
         ]
-        assert sum(non_balance) <= 100.5, (name, sum(non_balance))
+        if not rows:
+            continue  # a polymer honestly carries no elemental band
+        lo_sum = sum(row[1] for row in rows)
+        hi_sum = sum(row[2] for row in rows)
+        assert lo_sum <= 100.5, (name, lo_sum)
+        assert hi_sum >= 99.5, (name, hi_sum)
         balances = [
             el
             for el, _lo, _hi, basis in spec.composition

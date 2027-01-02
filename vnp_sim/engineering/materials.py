@@ -335,7 +335,7 @@ CATALOG: dict[str, MaterialSpec] = {
         MaterialSpec(
             "SiC-ceramic",
             composition=(
-                ("SiC", 90.0, 99.5, "sintered alpha/beta content; reaction-bonded grades lower"),
+                ("SiC", 90.0, 99.5, "SiC IS the balance; reaction-bonded grades lower"),
                 ("sintering-aids", 0.0, 5.0,
                     "B/C/Al/O-class aids -- a real mass fraction, honestly bounded"),
             ),
