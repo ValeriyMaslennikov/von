@@ -460,6 +460,7 @@ def add_ore(
     water_struct_kg: float = 0.0,
     contained: dict[str, float] | None = None,
     typed_kg: float = 0.0,
+    dep: dict[str, float] | None = None,
 ) -> None:
     """Book NEW hold mass (depot load, belt ore, refunds) as raw ore.
 
@@ -477,6 +478,13 @@ def add_ore(
     extended; the smelt/refine seams read the mix, the unbooked share
     keeps the CRUST_FRACTION fallback). Zero/None defaults keep every
     pre-GEO-6 call site byte-identical.
+
+    MFG-1 (night 75, TZ-MANUFACTURING-SYSTEM section 5.3): the optional
+    DEPOSIT provenance table -- the drawn batch's per-DEPOSIT mass --
+    rides the same move (the GEO-12 parcel provenance survives into the
+    ship's hold; the smelt consumes it into the material batch,
+    engineering/matbatch.py). None default keeps every pre-MFG-1 call
+    site byte-identical.
     """
     _add_bulk(ship, kg, "ore")
     if book_kg > 0.0 or water_kg > 0.0:
@@ -500,6 +508,13 @@ def add_ore(
         ship.hold_ore_typed_kg = (
             float(getattr(ship, "hold_ore_typed_kg", 0.0)) + float(typed_kg)
         )
+    if dep:
+        # MFG-1: the drawn batch's DEPOSIT provenance rides the move; the
+        # rows are kg of the NEW ore attributable to each deposit id.
+        dtbl: dict[str, float] = getattr(ship, "hold_ore_dep_kg", None) or {}
+        for did, x in sorted(dep.items()):
+            dtbl[did] = max(0.0, float(dtbl.get(did, 0.0)) + max(0.0, float(x)))
+        ship.hold_ore_dep_kg = dtbl
 
 
 def drain_ore_book(ship: Any, ore_kg: float) -> None:
@@ -515,9 +530,27 @@ def drain_ore_book(ship: Any, ore_kg: float) -> None:
     book_m = float(getattr(ship, "hold_ore_book_kg", 0.0) or 0.0)
     book_w = float(getattr(ship, "hold_ore_water_kg", 0.0) or 0.0)
     hold_pre = float(getattr(ship, "hold_kg", 0.0) or 0.0) + float(ore_kg)
-    if book_m <= 0.0 or ore_kg <= 0.0 or hold_pre <= 0.0:
+    if ore_kg <= 0.0 or hold_pre <= 0.0:
         return
     frac = min(1.0, float(ore_kg) / hold_pre)
+    # MFG-1 (night 75, TZ 5.3): the DEPOSIT provenance book drains at the
+    # SAME choke point, the same fraction -- the drawn ore's deposit
+    # attribution leaves with the mass (a plain hold take takes the
+    # provenance overboard with the ore; the consumer seams re-book what
+    # they carry forward into batches). It drains FIRST, UNCONDITIONALLY:
+    # it is provenance of the ORE MASS itself, not of the parcel WATER
+    # book -- a dry typed world (an empty water book) still carries its
+    # deposit rows, and they must not linger on mass that left the ship.
+    _dep = getattr(ship, "hold_ore_dep_kg", None) or {}
+    if _dep:
+        for did in sorted(_dep):
+            _dep[did] = max(0.0, float(_dep[did]) * (1.0 - frac))
+        for did in [d for d, v in _dep.items() if v <= 1e-12]:
+            _dep.pop(did, None)
+    if book_m <= 0.0:
+        # an empty parcel WATER book: the water-class books stay empty
+        # and the drain above already did the provenance's own work.
+        return
     ship.hold_ore_book_kg = max(0.0, book_m - book_m * frac)
     ship.hold_ore_water_kg = max(0.0, book_w - book_w * frac)
     # GEO-6 (night 64): the typed books drain at the SAME choke point,

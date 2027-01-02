@@ -906,6 +906,72 @@ class EconomyMixin:
         stocks.setdefault("materials", {})[material] = (
             float(stocks["materials"].get(material, 0.0)) + produced
         )
+        # MFG-1 (night 75, TZ-MANUFACTURING-SYSTEM section 5.2/5.3): the
+        # produced mass becomes a material BATCH -- its own provenance
+        # record with the drawn share's DEPOSIT origin, the booked
+        # product mass and the honest realized purity. Gate closed: no
+        # key is ever created (the anonymous pool stays the only truth,
+        # byte-identical). The batches ride chain_stocks (a provenance
+        # VIEW of the materials mass -- never a second mass ledger; the
+        # invariant sum(batch masses) <= materials[material] is pinned).
+        _batch_id = ""
+        if books_active():
+            from vnp_sim.engineering import matbatch as _mb
+
+            _fdep = getattr(ship, "feed_dep_kg", None) or {}
+            _dd2 = min(1.0, feed_used / feed) if feed > 0.0 else 0.0
+            _drawn_dep = {
+                _d0: v * _dd2
+                for _d0, v in sorted(_fdep.items())
+                if v * _dd2 > 0.0
+            }
+            if _drawn_dep:
+                for _d0, v in _drawn_dep.items():
+                    _fdep[_d0] = max(0.0, _fdep.get(_d0, 0.0) - v)
+                for _d0 in [k for k, v in _fdep.items() if v <= 1e-12]:
+                    _fdep.pop(_d0, None)
+                ship.feed_dep_kg = _fdep
+            _fbk = getattr(ship, "feed_contained_kg", None) or {}
+            # the drawn product's booked share: the PRE-DRAIN book's drawn
+            # row (smelt_books above already took the product's booked
+            # contribution OUT of the live book -- the drawn dict computed
+            # before it is the one authority)
+            _prod_booked = min(
+                max(0.0, float(_drawn.get(material, 0.0))), produced
+            )
+            _purity = (
+                max(0.0, min(1.0, _prod_booked / produced))
+                if produced > 0.0 else 0.0
+            )
+            _store = stocks.setdefault("mat_batches", [])
+            _seq = sum(1 for b in _store if b.get("material") == material)
+            _batch = _mb.create_batch(
+                bid=_mb.next_bid(ship_id, self.tick, material, _seq),
+                material=material,
+                mass_kg=produced,
+                planet_id=ship.planet_id,
+                deposits=_drawn_dep,
+                booked_product_kg=_prod_booked,
+                purity=_purity,
+                purity_class=(
+                    "realized-book-B" if _prod_booked > 0.0 else "proxy-crust-C"
+                ),
+                phase="bulk-ingot",
+                # the ATTESTED stages only: the dep rows attest the mined
+                # parcels and the depot draw, the verb attests itself; the
+                # intermediate op (refine vs beneficiate) is not carried
+                # per-kg by the feed book yet -- the registered boundary
+                # (the process graph is MFG-2's slice).
+                route=["mined-parcel", "depot-draw", "smelt"],
+                tick=self.tick,
+            )
+            _store.append(_batch)
+            _mb.consolidate(
+                _store, material,
+                bid=_mb.next_bid(ship_id, self.tick, material, _seq + 1),
+                tick=self.tick,
+            )
+            _batch_id = str(_batch.get("bid", ""))
         ship.hold_kg = max(0.0, ship.hold_kg - slag)
         ship.plant_wear = min(1.0, ship.plant_wear + feed_used * SMELTER_WEAR_PER_KG)
         # V-9 fix (see refine_ore): bank BEFORE the stamp.
@@ -937,6 +1003,18 @@ class EconomyMixin:
             # payload loads unchanged, the backward-compatible rule).
             _payload["tailings_heap_id"] = _heap_id
             _payload["tailings_book"] = _heap_book.to_dict()
+        if books_active() and _batch_id:
+            # MFG-1 additive: the batch's identity, the drawn share's
+            # deposit provenance and the honest realized purity (the
+            # booked product share of the produced mass). JSON-safe;
+            # consumers tolerate the keys' absence (the
+            # backward-compatible rule).
+            _payload["batch_id"] = _batch_id
+            _payload["batch_purity"] = round(_purity, 4)
+            if _drawn_dep:
+                _payload["batch_deposits"] = {
+                    str(d): round(v, 3) for d, v in sorted(_drawn_dep.items())
+                }
         self._emit("MATERIALS_SMELTED", **_payload)
         return True
 
@@ -1614,6 +1692,7 @@ class EconomyMixin:
             part_mass,
         )
         from vnp_sim.engineering.quality import SMELTER_WEAR_PER_KG
+        from vnp_sim.engineering.refinery import books_active
 
         if not PROD_CHAIN:
             return self._fail(ship, "prod_chain_off")
@@ -1676,6 +1755,26 @@ class EconomyMixin:
             return self._fail(ship, "plant_busy")
         # All gates passed: NOW take, exactly once, nothing can refuse below.
         assert consume_materials(stocks, mix)
+        # MFG-1 (night 75, TZ 5.2/5.3): the consumed mass's BATCH ledger
+        # drains with the same mix, FIFO -- the part's material
+        # consumption is now a per-batch fact (the drawn batches'
+        # identities and deposits ride the payload). Gate closed: the
+        # ledger key never existed -- byte-identical. A ledger short of
+        # the mix just runs dry (the unbooked share never had batch
+        # identity -- the honest boundary, pinned).
+        _fab_batches: list[str] = []
+        _fab_deposits: dict[str, float] = {}
+        if books_active():
+            from vnp_sim.engineering import matbatch as _mb
+
+            _store = stocks.setdefault("mat_batches", [])
+            for _m, _need in sorted(mix.items()):
+                if _need <= 1e-9:
+                    continue
+                _r = _mb.draw_batches(_store, _m, float(_need), tick=self.tick)
+                _fab_batches.extend(_r.get("bids", []))
+                for _d0, _kg in sorted(_r.get("deposits", {}).items()):
+                    _fab_deposits[_d0] = _fab_deposits.get(_d0, 0.0) + float(_kg)
         if electronics > 1e-9:
             spares_tbl["electronics"] = float(spares_tbl.get("electronics", 0.0)) - electronics
         ship.hold_kg = max(0.0, ship.hold_kg - waste)
@@ -1697,6 +1796,19 @@ class EconomyMixin:
                 mass_kg=round(mass, 1),
                 waste_kg=round(waste, 1),
                 wear=round(ship.plant_wear, 4),
+                **(
+                    {
+                        "batches": _fab_batches,
+                        **({
+                            "batch_deposits": {
+                                str(d): round(v, 3)
+                                for d, v in sorted(_fab_deposits.items())
+                            }
+                        } if _fab_deposits else {})
+                    }
+                    if (books_active() and _fab_batches)
+                    else {}
+                ),
             )
             return True
         spares_tbl[kind] = float(spares_tbl.get(kind, 0.0)) + mass
@@ -1708,6 +1820,19 @@ class EconomyMixin:
             mass_kg=round(mass, 1),
             waste_kg=round(waste, 1),
             wear=round(ship.plant_wear, 4),
+            **(
+                {
+                    "batches": _fab_batches,
+                    **({
+                        "batch_deposits": {
+                            str(d): round(v, 3)
+                            for d, v in sorted(_fab_deposits.items())
+                        }
+                    } if _fab_deposits else {})
+                }
+                if (books_active() and _fab_batches)
+                else {}
+            ),
         )
         return True
 
@@ -1761,6 +1886,7 @@ class EconomyMixin:
             remelt_prep_j_per_kg,
         )
         from vnp_sim.engineering.quality import SMELTER_WEAR_PER_KG
+        from vnp_sim.engineering.refinery import books_active
 
         if not PROD_CHAIN:
             return self._fail(ship, "prod_chain_off")
@@ -1793,6 +1919,40 @@ class EconomyMixin:
             stocks["alloy_scrap"][material] = have - batch
             mtl = stocks.setdefault("materials", {})
             mtl[material] = float(mtl.get(material, 0.0)) + produced
+            # MFG-1 (night 75, TZ 5.2/5.3): the REMELT batch -- the same
+            # material as a mined batch but a DIFFERENT origin (the TZ's
+            # own rule: two batches of one material are never
+            # automatically identical). Route 'scrap-remelt', NO deposit
+            # rows (the alloy scrap's own origin book is the honest
+            # registered gap -- the scrap table carries mass only), purity
+            # 1.0 'remelt-alloy-B' (the remelt output IS the alloy, no
+            # crustal dilution -- closing V-6's own words).
+            _rbid = ""
+            if books_active():
+                from vnp_sim.engineering import matbatch as _mb
+
+                _store = stocks.setdefault("mat_batches", [])
+                _seq = sum(1 for b in _store if b.get("material") == material)
+                _rbatch = _mb.create_batch(
+                    bid=_mb.next_bid(ship_id, self.tick, material, _seq),
+                    material=material,
+                    mass_kg=produced,
+                    planet_id=ship.planet_id,
+                    deposits={},
+                    booked_product_kg=produced,
+                    purity=1.0,
+                    purity_class="remelt-alloy-B",
+                    phase="bulk-ingot",
+                    route=["scrap-remelt"],
+                    tick=self.tick,
+                )
+                _store.append(_rbatch)
+                _mb.consolidate(
+                    _store, material,
+                    bid=_mb.next_bid(ship_id, self.tick, material, _seq + 1),
+                    tick=self.tick,
+                )
+                _rbid = str(_rbatch.get("bid", ""))
             ship.hold_kg = max(0.0, ship.hold_kg - loss)
             ship.plant_wear = min(1.0, ship.plant_wear + batch * SMELTER_WEAR_PER_KG)
             # V-9 (see refine_ore): bank BEFORE the stamp.
@@ -1812,6 +1972,7 @@ class EconomyMixin:
                 loss_kg=round(loss, 1),
                 wear=round(ship.plant_wear, 4),
                 proc_min=PROC_CHAIN_MIN,
+                **({"batch_id": _rbid} if (books_active() and _rbid) else {}),
             )
             return True
         scrap = float(stocks.get("scrap", 0.0))
@@ -3189,9 +3350,17 @@ class EconomyMixin:
         _hc = getattr(surface, "_last_draw_contained", None) or {}
         _ht = getattr(surface, "_last_draw_typed", None) or {}
         _hs = getattr(surface, "_last_draw_struct", None) or {}
+        _hd = getattr(surface, "_last_draw_dep", None) or {}
         _cont_total: dict[str, float] = {}
         for _tbl in _hc.values():
             _ref.mix_contained(_cont_total, _tbl)
+        # MFG-1 (night 75, TZ 5.3): the drawn batch's DEPOSIT provenance
+        # ({deposit id: kg}, aggregated over the drawn kinds -- the GEO-12
+        # parcel-provenance chain's ship-side continuation).
+        _dep_total: dict[str, float] = {}
+        for _tbl in _hd.values():
+            for _did, _kg in sorted(_tbl.items()):
+                _dep_total[_did] = _dep_total.get(_did, 0.0) + float(_kg)
         add_ore(
             ship,
             got,
@@ -3200,6 +3369,7 @@ class EconomyMixin:
             water_struct_kg=sum(_hs.values()),
             contained=(_cont_total or None),
             typed_kg=sum(_ht.values()),
+            dep=(_dep_total or None),
         )
         surface.export_mass(got)
         self._emit(

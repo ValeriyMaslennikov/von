@@ -774,6 +774,16 @@ class Ship:
     hold_ore_water_struct_kg: float = 0.0
     feed_typed_kg: float = 0.0
     feed_contained_kg: dict[str, float] = field(default_factory=dict)
+    # MFG-1 (night 75, TZ-MANUFACTURING-SYSTEM section 5.3): the DEPOSIT
+    # provenance books -- the hold's ORE partition carries its per-DEPOSIT
+    # mass ({deposit id: kg}, the GEO-12 parcel-provenance chain extended
+    # past the depot -> hold move) and the FEEDSTOCK carries its own (the
+    # refine moves the drawn share in, the smelt consumes it into the
+    # MATERIAL BATCH -- engineering/matbatch.py). All readers
+    # getattr-guarded; empty books = the pre-MFG-1 legacy (byte-identical
+    # -- the books only move under the typed composition world).
+    hold_ore_dep_kg: dict[str, float] = field(default_factory=dict)
+    feed_dep_kg: dict[str, float] = field(default_factory=dict)
     visited_stars: tuple[str, ...] = ()
     bot: Any = None
     bot_class: Any = None

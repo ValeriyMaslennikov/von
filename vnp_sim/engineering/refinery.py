@@ -292,6 +292,27 @@ def refine_move_contained(
     mix_contained(feed_cont, {m: v * scale for m, v in drawn.items()})
     ship.feed_typed_kg = feed_book
     ship.feed_contained_kg = feed_cont
+    # MFG-1 (night 75, TZ 5.3): the DEPOSIT provenance rides the drawn
+    # share into the feedstock book -- the drawn share's per-deposit mass
+    # moves ore -> feed proportionally to the drawn fraction, then
+    # proportionally to the mass that BECAME feed (the slag's share left
+    # the ship; provenance follows the surviving mass). The batches the
+    # smelt later creates carry exactly these rows.
+    _dep = getattr(ship, "hold_ore_dep_kg", None) or {}
+    if _dep:
+        drawn_dep = {
+            did: v * drawn_frac * float(yield_frac)
+            for did, v in sorted(_dep.items())
+            if v * drawn_frac * float(yield_frac) > 0.0
+        }
+        for did, v in drawn_dep.items():
+            _dep[did] = max(0.0, float(_dep.get(did, 0.0)) - v)
+        for did in [d for d, v in _dep.items() if v <= 1e-12]:
+            _dep.pop(did, None)
+        fdep = getattr(ship, "feed_dep_kg", None) or {}
+        for did, v in sorted(drawn_dep.items()):
+            fdep[did] = max(0.0, float(fdep.get(did, 0.0)) + v)
+        ship.feed_dep_kg = fdep
 
 
 def smelt_mix(
